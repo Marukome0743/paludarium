@@ -1743,7 +1743,7 @@ impl Processes {
                     pid: tracing.space.number(pid),
                     uid: entry.group.task_ids(pid, pid).uid,
                     status,
-                    cpu: entry.group.process_cpu(),
+                    cpu: entry.group.process_times(),
                 },
                 self.traces.tracer_task(pid).unwrap_or(tracer),
             );
@@ -1933,7 +1933,7 @@ impl Processes {
             _ => (signals::CLD_EXITED, 0),
         };
         if !(reap && ignored) {
-            let cpu = entry.group.process_cpu();
+            let cpu = entry.group.process_times();
             parent.group.notify_child(
                 code,
                 signals::ChildSignal {
@@ -2037,7 +2037,7 @@ impl Processes {
             // and its children's, the largest peak among them, and their
             // minor faults and voluntary context switches.
             let usage = crate::syscalls::ResourceUsage {
-                cpu: entry.group.process_cpu().saturating_add(entry.children_cpu),
+                cpu: entry.group.waited_times(entry.children_cpu),
                 peak: entry.group.waited_peak(),
                 faults: entry.group.waited_faults(),
                 switches: entry.group.waited_switches(),
@@ -2057,7 +2057,8 @@ impl Processes {
                     let io = entries.get(&pid).map(|child| child.group.io(None));
                     self.release(&mut entries, pid);
                     if let Some(parent) = entries.get_mut(&parent) {
-                        parent.children_cpu = parent.children_cpu.saturating_add(usage.cpu);
+                        parent.children_cpu = parent.children_cpu.saturating_add(usage.cpu.total);
+                        parent.group.reaped_system(usage.cpu.system);
                         parent.group.reaped_peak(usage.peak);
                         parent.group.reaped_faults(usage.faults);
                         parent.group.reaped_switches(usage.switches);
@@ -2109,7 +2110,7 @@ impl Processes {
             pid,
             uid: group.task_ids(pid, pid).uid,
             status: signal,
-            cpu: group.process_cpu(),
+            cpu: group.process_times(),
         };
         if let Some(parent) = entries.get(&parent)
             && parent.group.wants_stop_notices()
@@ -2180,7 +2181,7 @@ impl Processes {
         &self,
         pid: u32,
         leader: crate::credentials::TaskIds,
-        cpu: u64,
+        cpu: crate::CpuTime,
         start_stack: u64,
         auxv: Vec<u8>,
     ) -> Option<crate::coredump::Identity> {
@@ -2195,7 +2196,7 @@ impl Processes {
             uid: leader.user.shown(crate::users::Ids::User, leader.uid),
             gid: leader.user.shown(crate::users::Ids::Group, leader.gid),
             cpu,
-            children_cpu: entry.children_cpu,
+            children_cpu: entry.group.children_times(entry.children_cpu),
             start_stack,
             auxv,
             space: entry.space.clone(),
@@ -2725,7 +2726,7 @@ impl Processes {
                 pid,
                 uid: entry.group.task_ids(pid, pid).uid,
                 status: 18,
-                cpu: entry.group.process_cpu(),
+                cpu: entry.group.process_times(),
             };
             if let Some(parent) = entries.get(&parent)
                 && parent.group.wants_stop_notices()
