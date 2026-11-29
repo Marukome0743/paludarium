@@ -5613,6 +5613,7 @@ impl Kernel {
             ],
             secure,
             program: Some(&program_keep),
+            map_low: credentials.may_map_low(),
         };
         let mut memory = match mem.memory_meter() {
             Some(meter) => AddressSpace::new().with_memory_meter(meter),

@@ -32899,6 +32899,61 @@ static int overcommit_sysctl_case(void) {
     return 0;
 }
 
+/* The low-segment case: a program whose one segment is at 0x1000, below
+   vm.mmap_min_addr, run from a memfd. With CAP_SYS_RAWIO (root) it is
+   mapped and runs (exit 42); without it the segment's mapping is refused
+   past exec's point of no return, so the process ends with SIGSEGV. */
+static int low_segment_run(int as_nobody) {
+    static const unsigned char code[] = {0xbf, 42, 0, 0, 0, 0xb8, 60, 0, 0, 0, 0x0f, 0x05};
+    unsigned char image[64 + 56 + sizeof code] = {0};
+    const unsigned long long at = 0x1000, size = sizeof image;
+    memcpy(image, "\x7f" "ELF\x02\x01\x01", 7);
+    *(uint16_t *)(image + 16) = 2;        /* ET_EXEC */
+    *(uint16_t *)(image + 18) = 62;       /* EM_X86_64 */
+    *(uint32_t *)(image + 20) = 1;
+    *(uint64_t *)(image + 24) = at + 120; /* e_entry */
+    *(uint64_t *)(image + 32) = 64;       /* e_phoff */
+    *(uint16_t *)(image + 52) = 64;
+    *(uint16_t *)(image + 54) = 56;
+    *(uint16_t *)(image + 56) = 1;
+    unsigned char *ph = image + 64;
+    *(uint32_t *)ph = 1;                  /* PT_LOAD */
+    *(uint32_t *)(ph + 4) = 5;            /* PF_R | PF_X */
+    *(uint64_t *)(ph + 16) = at;
+    *(uint64_t *)(ph + 24) = at;
+    *(uint64_t *)(ph + 32) = size;
+    *(uint64_t *)(ph + 40) = size;
+    *(uint64_t *)(ph + 48) = 0x1000;
+    memcpy(image + 120, code, sizeof code);
+    int fd = memfd_create("low", 0);
+    if (fd < 0 || write(fd, image, sizeof image) != (long)sizeof image) return -1;
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (as_nobody && (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)))
+            _exit(2);
+        char *argv[] = {"low", NULL}, *envp[] = {NULL};
+        syscall(SYS_execveat, fd, "", argv, envp, AT_EMPTY_PATH);
+        _exit(100 + errno);
+    }
+    close(fd);
+    int status = 0;
+    waitpid(child, &status, 0);
+    printf("%s: exited=%d code=%d signaled=%d signal=%d\n", as_nobody ? "nobody" : "root", WIFEXITED(status),
+           WIFEXITED(status) ? WEXITSTATUS(status) : -1, WIFSIGNALED(status),
+           WIFSIGNALED(status) ? WTERMSIG(status) : -1);
+    return 0;
+}
+static int low_segment_case(void) {
+    char buf[64];
+    long long min = -1;
+    sl_number("/proc/sys/vm/mmap_min_addr", buf, sizeof buf, &min);
+    printf("mmap_min_addr above the segment=%d\n", min > 0x1000);
+    low_segment_run(0);
+    low_segment_run(1);
+    return 0;
+}
+
 /* The pid-max case: /proc/sys/kernel/pid_max, each PID namespace's own.
    The first one's value differs from machine to machine, so its form
    shows, and writes of it that change nothing: one out of range (301 to
@@ -47005,6 +47060,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "sysctl-limits")) return sysctl_limits_case();
     if (!strcmp(mode, "dump-min-sysctls")) return dump_min_sysctls_case();
     if (!strcmp(mode, "overcommit-sysctl")) return overcommit_sysctl_case();
+    if (!strcmp(mode, "low-segment")) return low_segment_case();
     if (!strcmp(mode, "pid-max")) return pid_max_case();
     if (!strcmp(mode, "poll-default")) return poll_default_case();
     if (!strcmp(mode, "uts-sysctl")) return uts_sysctl_case();
