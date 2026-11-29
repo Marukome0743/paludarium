@@ -413,8 +413,9 @@ verified.
   `mmap`.
 - **Copy-outs that run into an unmapped page, in part**: `read` and
   `readv`, `process_vm_readv`, inotify's reads, `getrandom`, `readlink`,
-  `getdents`, `getdents64` and `bpf`'s test runs write the part before the
-  page that faults, as Linux's `copy_to_user` does. Most other calls write
+  `getdents`, `getdents64`, and `bpf`'s test runs, verifier log and map
+  batches write the part before the page that faults, as Linux's
+  `copy_to_user` does. Most other calls write
   their output whole or not at all, so one that faults leaves the part
   before the fault unwritten, where Linux has written it.
 - **Page-fault counts**: `ru_minflt` counts each fault as it is taken, as
@@ -626,7 +627,10 @@ verified.
   a signature are refused. The log has no trace of each instruction or
   state, which Linux writes at levels 1 and 2, and master's diagnostics
   after an error are not written, so its size (`log_true_size`) is
-  smaller than Linux's. `BPF_PROG_TEST_RUN` runs socket filters as
+  smaller than Linux's. At level 1 Linux writes that trace and takes it
+  back once it takes the program, so a log that runs into an unmapped
+  page holds the trace's start before the page, where here it holds the
+  start of the log's own lines. `BPF_PROG_TEST_RUN` runs socket filters as
   master does, which the test machines' Linux 7.0 does otherwise in three
   ways: it takes an IPv4 or IPv6 packet shorter than its header, gives a
   packet's protocol after a length as `ETH_P_802_3` when it starts with
