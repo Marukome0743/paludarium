@@ -1,0 +1,28 @@
+# Temporary fork-only probe (never merged): processes_mrelease under the JIT in a loop.
+name: Probe mrelease
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        uses: ./.github/actions/rust-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/guest-toolchain
+        with:
+          packages: musl-tools gdb
+      - name: Runner
+        run: |
+          grep -E "Cloud|Image" /etc/*release* 2>/dev/null | head -3 || true
+          nproc; lscpu | grep -E "Model name|Thread|Core"; uname -r
+      - name: Loop processes_mrelease under the JIT
+        env:
+          ROUNDS: "150"
+        run: .github/probe-mrelease.sh
