@@ -33147,6 +33147,29 @@ static int low_segment_case(void) {
     return 0;
 }
 
+/* The segment-pages case: a page of the program's own data segment is its
+   file's (pagemap bit 61) until it is written, page by page, as a private
+   file mapping's is. Four pages of initialized data, all read, then one
+   written; each page's present and file bits. Whether a page is mapped
+   exclusively hangs on the other processes that run the same program at
+   the time, on Linux, so it is left out. */
+static char sp_data[4 * 4096] __attribute__((aligned(4096))) = {1};
+static int segment_pages_case(void) {
+    volatile char sink = 0;
+    for (int i = 0; i < 4; i++) sink += sp_data[i * 4096];
+    sp_data[4096 + 2] = 7;
+    int fd = open("/proc/self/pagemap", O_RDONLY);
+    if (fd < 0) return 1;
+    uint64_t entries[4];
+    off_t at = (off_t)((uintptr_t)sp_data / 4096 * 8);
+    if (pread(fd, entries, sizeof entries, at) != (ssize_t)sizeof entries) return 2;
+    close(fd);
+    for (int i = 0; i < 4; i++)
+        printf("page %d: present=%d file=%d\n", i, (int)(entries[i] >> 63 & 1), (int)(entries[i] >> 61 & 1));
+    printf("read %d\n", sink != 0);
+    return 0;
+}
+
 /* The exec-io case: exec's own reads of the files it runs count in
    /proc/<pid>/io, as Linux's kernel_read counts each in rchar and syscr:
    the first 256 bytes of each (prepare_binprm), an ELF program's headers
@@ -47365,6 +47388,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "dump-min-sysctls")) return dump_min_sysctls_case();
     if (!strcmp(mode, "overcommit-sysctl")) return overcommit_sysctl_case();
     if (!strcmp(mode, "low-segment")) return low_segment_case();
+    if (!strcmp(mode, "segment-pages")) return segment_pages_case();
     if (!strcmp(mode, "exec-io")) return exec_io_case();
     if (!strcmp(mode, "pid-max")) return pid_max_case();
     if (!strcmp(mode, "poll-default")) return poll_default_case();

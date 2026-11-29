@@ -1061,6 +1061,7 @@ mod linux {
         processes_script_exec => ("script-exec", "process", root),
         processes_seccomp => ("seccomp", "process"),
         processes_seccomp_notify => ("seccomp-notify", "process"),
+        processes_segment_pages => ("segment-pages", "process"),
         processes_segment_registers => ("segment-registers", "process"),
         processes_select => ("select", "process"),
         processes_sem => ("sem", "process"),
