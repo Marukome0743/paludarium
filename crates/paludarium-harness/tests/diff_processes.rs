@@ -735,6 +735,7 @@ mod linux {
         processes_enoent => ("enoent", "process"),
         processes_etxtbsy => ("etxtbsy", "process"),
         processes_exec => ("exec", "process"),
+        processes_exec_io => ("exec-io", "process"),
         processes_exec_names => ("exec-names", "process"),
         processes_exec_pending => ("exec-pending", "exec-pending"),
         processes_exec_truncated => ("exec-truncated", "process"),
