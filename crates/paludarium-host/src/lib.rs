@@ -461,6 +461,39 @@ fn bad_descriptor(err: &io::Error) -> bool {
     }
 }
 
+/// `buf` to the host's standard output in one `write`, as the guest's
+/// `write` was one, and more only for what a short write left. `std`'s
+/// standard output is line buffered: it wrote up to the last newline and
+/// then the rest, so another writer of the same pipe could land between
+/// them, which Linux does not let happen to a write of at most
+/// `PIPE_BUF` bytes. What the emulator itself printed goes out first. A
+/// write that fails after some bytes went out is the count of those, as
+/// Linux's `write` returns what it wrote before an error.
+#[cfg(unix)]
+fn write_unbuffered(buf: &[u8]) -> Result<usize, Errno> {
+    use std::os::fd::AsFd;
+    let mut out = io::stdout().lock();
+    out.flush().map_err(|e| errno_from_io(&e))?;
+    let mut done = 0;
+    while done < buf.len() {
+        let error = match rustix::io::write(out.as_fd(), &buf[done..]) {
+            Ok(0) => io::Error::from(io::ErrorKind::WriteZero),
+            Ok(count) => {
+                done += count;
+                continue;
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => io::Error::from(e),
+        };
+        return if done > 0 {
+            Ok(done)
+        } else {
+            Err(errno_from_io(&error))
+        };
+    }
+    Ok(buf.len())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn write_through(out: &mut dyn Write, buf: &[u8]) -> Result<usize, Errno> {
     out.write_all(buf).map_err(|e| errno_from_io(&e))?;
@@ -664,7 +697,14 @@ impl Host for NativeHost {
     }
 
     fn write_stdout(&self, buf: &[u8]) -> Result<usize, Errno> {
-        write_through(&mut io::stdout().lock(), buf)
+        #[cfg(unix)]
+        {
+            write_unbuffered(buf)
+        }
+        #[cfg(not(unix))]
+        {
+            write_through(&mut io::stdout().lock(), buf)
+        }
     }
     fn connect(
         &self,
