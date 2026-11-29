@@ -1255,6 +1255,8 @@ mod linux {
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_scan => ("userfaultfd-scan", "userfaultfd", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
+        userfaultfd_scan_written => ("userfaultfd-scan-written", "userfaultfd", root),
+        // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_shared => ("userfaultfd-shared", "userfaultfd", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_shmem => ("userfaultfd-shmem", "userfaultfd", root),

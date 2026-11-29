@@ -4759,16 +4759,17 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   返しません。`lseek` は Linux の `mem_lseek` と同じく、始めか今の位置からどの位置にも
   動かせ、負の位置にもなります。そこからの `read` は `EINVAL` です。終わりからは
   `EINVAL` です。書き込めません（`EINVAL`。読むためだけに開いたディスクリプタでは `EBADF`）。
-  その ioctl の `PAGEMAP_SCAN` は、Linux master の `do_pagemap_scan` と同じく、範囲の
-  ページを種類で探します。
+  その ioctl の `PAGEMAP_SCAN` は、CI のランナーの Linux 7.0 の `do_pagemap_scan` と
+  同じく（その stable の修正も含みます）、範囲のページを種類で探します。
   - 種類は `PAGE_IS_WPALLOWED`、`WRITTEN`、`FILE`、`PRESENT`、`SWAPPED`（ガード、
     ポイズン、uffd-wp のマーカー）、`PFNZERO`、`SOFT_DIRTY`、`GUARD` で、エントリーと
     同じ状態から決まります。
     - `PAGE_IS_WPALLOWED`：VMA が `UFFD_FEATURE_WP_ASYNC` を持つ `userfaultfd` に
       書き込み保護で登録されていて、プライベートな匿名メモリでないか、
       `UFFD_FEATURE_WP_UNPOPULATED` を持ちます。
-    - `PAGE_IS_WRITTEN`：書き込み保護に登録された VMA の中で、書き込み保護されて
-      いないページです。空のページも含みます。
+    - `PAGE_IS_WRITTEN`：どの VMA でも、書き込み保護されていないページです。空の
+      ページと、uffd-wp のない存在するページやマーカーです。ページテーブルのない
+      範囲は、書き込み保護に登録された VMA の中でだけ書き込まれています。
   - ページは `category_mask`、`category_anyof_mask`、`category_inverted` で選ばれ、
     `return_mask` の種類で知らされます。同じ種類で接するページは 1 つの領域に
     まとまります。
@@ -4781,7 +4782,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   - 要求は `pagemap_scan_get_args` と同じく確かめます。大きさ、フラグ、種類
     （`EINVAL`）、ページの区切りから始まること（`EINVAL`）、範囲とバッファーが
     ユーザー空間にあること（`EFAULT`）、長さがあればバッファーがあること（`EINVAL`）です。
-  - ほかの ioctl は `ENOTTY` で、アドレス空間がなくなったあとのスキャンは `ESRCH` です。
+  - ほかの ioctl は `EINVAL` で、アドレス空間がなくなったあとのスキャンはページを
+    見つけません。
 
 - `/proc/<pid>/mem`（モード 0600、大きさ 0。スレッドのものも）は、Linux の `mem_rw` が
   `FOLL_FORCE` 付きの `access_remote_vm` でするのと同じく、位置が示すアドレスでタスクの

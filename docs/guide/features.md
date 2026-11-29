@@ -5588,15 +5588,17 @@ kernel.
   from the end it is `EINVAL`. It cannot be written (`EINVAL`, `EBADF` on a
   descriptor open only for reading).
   Its ioctl `PAGEMAP_SCAN` finds the pages of a range by their categories, as
-  Linux master's `do_pagemap_scan` does:
+  the CI runners' Linux 7.0 `do_pagemap_scan` does, with its stable fixes:
   - The categories are `PAGE_IS_WPALLOWED`, `WRITTEN`, `FILE`, `PRESENT`,
     `SWAPPED` (a guard, poison or uffd-wp marker), `PFNZERO`, `SOFT_DIRTY`
     and `GUARD`, from the same state as the entries.
     - `PAGE_IS_WPALLOWED`: the VMA is registered for write protection by a
       `userfaultfd` with `UFFD_FEATURE_WP_ASYNC`, and is not private
       anonymous memory or has `UFFD_FEATURE_WP_UNPOPULATED`.
-    - `PAGE_IS_WRITTEN`: in a VMA registered for write protection, a page
-      that is not write-protected, an empty one too.
+    - `PAGE_IS_WRITTEN`: a page that is not write-protected, in any VMA:
+      an empty one, and a present page or marker without uffd-wp. A range
+      with no page table is written only in a VMA registered for write
+      protection.
   - A page is matched by `category_mask`, `category_anyof_mask` and
     `category_inverted`, and reported with the categories of `return_mask`.
     Pages that meet with the same categories are joined into one region.
@@ -5612,8 +5614,8 @@ kernel.
     and categories (`EINVAL`), a start on a page boundary (`EINVAL`), the
     range and the buffer in user space (`EFAULT`), and a buffer for a
     length (`EINVAL`).
-  - Any other ioctl is `ENOTTY`, and a scan once the address space is gone
-    is `ESRCH`.
+  - Any other ioctl is `EINVAL`, and a scan once the address space is gone
+    finds no pages.
 
 - `/proc/<pid>/mem` (mode 0600, size 0, a thread's too) reads and writes
   the task's memory at the address its position gives, as Linux's `mem_rw`

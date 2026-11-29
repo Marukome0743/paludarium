@@ -100,16 +100,11 @@ verified.
   with `CAP_SYS_ADMIN`, to whom Linux shows the physical frame; and
   user space ends at 2^47 bytes, as with 4-level page tables.
 - **`PAGEMAP_SCAN`, in part**:
-  - It follows Linux master where the CI runners' Linux 7.0 differs:
-    - A page is written (`PAGE_IS_WRITTEN`) only in a VMA registered for
-      write protection, where an empty page is written too. Linux 7.0
-      calls every present page and marker that is not write-protected
-      written, and no empty one.
-    - `PAGE_IS_ACCESSED` is taken. No page has it, as there is no read
-      protection.
-    - An unknown ioctl is `ENOTTY`, where Linux 7.0 gives `EINVAL`.
-    - A scan once the address space is gone is `ESRCH`, where Linux 7.0
-      finds no pages.
+  - It follows the CI runners' Linux 7.0 with its stable fixes, not
+    master's later changes: master calls a page written
+    (`PAGE_IS_WRITTEN`) only in a VMA registered for write protection,
+    takes `PAGE_IS_ACCESSED`, gives `ENOTTY` for an unknown ioctl and
+    `ESRCH` for a scan once the address space is gone.
   - No page is `PAGE_IS_HUGE`, as there are no huge pages.
   - Protecting a guard or poison marker's page leaves it written. Linux
     sets the marker's uffd-wp bit.
