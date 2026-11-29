@@ -1892,12 +1892,15 @@ fn select(
 /// (`io_buffers_select`), which it keeps until it completes: the first's
 /// ID, their bytes, whether a ring's last was left in part
 /// (`REQ_F_BUF_MORE`) and whether the group has none left
-/// (`REQ_F_BL_EMPTY`).
+/// (`REQ_F_BL_EMPTY`). A receive with `MSG_WAITALL` that waits for the rest
+/// keeps the buffers it received to in part as one too, with whether the
+/// first was cut short (`IORING_RECV_PARTIAL_MAP`).
 pub(super) struct Picked {
     pub(super) bid: u16,
     pub(super) pieces: Vec<(u64, usize)>,
     pub(super) more: bool,
     pub(super) emptied: bool,
+    pub(super) cut: bool,
 }
 
 impl Picked {
@@ -1943,6 +1946,7 @@ pub(super) fn select_send(
                 pieces: vec![(buffer.addr, size as usize)],
                 more: false,
                 emptied: list.is_empty(),
+                cut: false,
             })
         }
         Some(BufferList::Ring(buffers)) => buffers.take_for_send(c, len, bundle),
@@ -1969,6 +1973,7 @@ impl BufferRing {
             pieces: peeked.pieces,
             more,
             emptied: peeked.emptied,
+            cut: false,
         })
     }
 
