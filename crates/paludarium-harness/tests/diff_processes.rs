@@ -466,6 +466,7 @@ mod linux {
         copy_out_getdents => ("copy-out-getdents", "copy-out"),
         copy_out_getrandom => ("copy-out-getrandom", "copy-out"),
         copy_out_getsockopt => ("copy-out-getsockopt", "copy-out"),
+        copy_out_read => ("copy-out-read", "copy-out"),
         copy_out_readlink => ("copy-out-readlink", "copy-out"),
         copy_out_recvmsg => ("copy-out-recvmsg", "copy-out"),
         // Its AF_INET rows take a network namespace of their own.
