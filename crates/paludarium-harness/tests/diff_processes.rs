@@ -759,6 +759,7 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_ext_ack_routes => ("ext-ack-routes", "process", root),
         processes_fault_around => ("fault-around", "process"),
+        processes_fault_order => ("fault-order", "process"),
         processes_fd_attributes => ("fd-attributes", "process"),
         processes_fifo => ("fifo", "process"),
         // Changes IDs as root.
