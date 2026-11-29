@@ -5667,8 +5667,8 @@ kernel.
   mapping of `zero` is anonymous memory, shared with `MAP_SHARED`.
   `userfaultfd` is root's misc device (10:122, mode 0600), which opens for
   whoever its mode lets (`EACCES`) and makes `userfaultfd` contexts (see
-  `userfaultfd` above). `tty` (5:0, mode 0666, root's) is there with or
-  without a controlling terminal, as devtmpfs makes it; its `open` is the
+  `userfaultfd` above). `tty` (5:0, mode 0666, root's and group 5, `tty`, as
+  udev leaves it) is there with or without a controlling terminal; its `open` is the
   controlling terminal's (see the pseudo-terminals below). `fd`,
   `stdin`, `stdout` and `stderr` are links (0777) to `/proc/self/fd` and its
   first three entries, followed by `open`, `stat` and paths through them
@@ -5677,8 +5677,8 @@ kernel.
   device number.
 
 - **Pseudo-terminals**, as Linux's devpts, `pty.c` and N_TTY line discipline
-  make them. Each open of `/dev/ptmx` (5:2, mode 0666; also devpts's own
-  `/dev/pts/ptmx`) makes a pair whose slave is `/dev/pts/<n>`, the lowest
+  make them. Each open of `/dev/ptmx` (5:2, mode 0666, root's and group 5, `tty`,
+  as udev leaves it; also devpts's own `/dev/pts/ptmx`, mode 0 and root's) makes a pair whose slave is `/dev/pts/<n>`, the lowest
   free number: a character device (136:n, mode 0620, group 5, owned by
   the opener) that `/dev/pts` lists while the master is open. The slave is
   locked until `TIOCSPTLCK` unlocks it, which with `TIOCGPTN` and
@@ -5721,7 +5721,8 @@ kernel.
     slave's foreground process group, else the calling process.
   - A session leader without a controlling terminal takes one with
     `TIOCSCTTY` or by opening the slave for reading without `O_NOCTTY`;
-    its children inherit it and `setsid` drops it. `/dev/tty` opens the
+    its children inherit it and `setsid` drops it. `/dev/tty` (5:0, mode
+    0666, root's and group 5 as udev leaves it) opens the
     controlling terminal (`ENXIO` without one; a process of the session
     outside the emulator opens the host's `/dev/tty` where a mount shows
     it, else `ENXIO` too). `TIOCSPGRP`,
