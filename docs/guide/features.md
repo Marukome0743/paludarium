@@ -6355,7 +6355,13 @@ kernel.
   up to that page, and the command is `EFAULT` with `count` 0; a hash
   writes `out_batch` before `count`, an array after it. `BPF_OBJ_GET_INFO_BY_FD` gives a map's `struct bpf_map_info`
   up to the length asked for (`EBADFD` for no descriptor, `EINVAL` for one
-  of no map). Every map has an ID of the machine's, handed out from 1 up
+  of no map). It reads the caller's structure in first, up to that length,
+  so a field the map has nothing for (its BTF, an offloaded device) keeps
+  the caller's bytes, `btf_vmlinux_value_type_id` aside, which is 0, and a structure that runs into an unmapped page is
+  `EFAULT` with nothing written. A value from `LOOKUP_ELEM` or
+  `LOOKUP_AND_DELETE_ELEM` and a key from `GET_NEXT_KEY` that run into an
+  unmapped page are written up to that page too, and the command is
+  `EFAULT`; `LOOKUP_AND_DELETE_ELEM` has taken the element out by then. Every map has an ID of the machine's, handed out from 1 up
   as Linux's `idr_alloc_cyclic` does and freed as the map's last
   reference goes: `BPF_MAP_GET_NEXT_ID` gives the first one past
   `start_id` (`ENOENT` past the last, `EINVAL` from `INT_MAX`) and
