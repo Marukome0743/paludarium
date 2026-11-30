@@ -370,13 +370,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **マップされていないページにかかる書き出し、一部**：`process_vm_readv`、inotify の読み込み、
   `getrandom`、`readlink`、`getdents`、`getdents64`、`bpf` のテスト実行、検証器のログ、マップの
   検索、次のキー、検索して削除、バッチ、AF_UNIX のソケットの `getsockopt`、`recvmsg` と
-  `recvfrom` のアドレスと制御メッセージは、
-  Linux の `copy_to_user` と同じく、フォールトするページの前までを書きます。`msgrcv` と
-  `mq_timedreceive` のメッセージ、`msgctl`、`semctl`（`GETALL` の値も）、`shmctl`、`mq_getsetattr`
-  の構造体、aio のイベント、io_uring のセットアップのパラメーター、プローブ、バッファーリングの
-  状態、登録したリングの記述子も同じです。Linux が一度に書く値（`put_user`）、たとえば `msgrcv` の
-  型、`mq_timedreceive` の優先度、`io_setup` のコンテキストは、Linux でもここでも丸ごと書くか
-  何も書かないかです。パイプと通常のファイル
+  `recvfrom` のアドレスと制御メッセージ、`get_mempolicy` のノードマスク（マシンのノードより
+  先の 0 が先）、ノードを渡さない `move_pages` の状態（16 個ずつ）、`fcntl` の `F_GETLK` と
+  `F_OFD_GETLK` のロックは、Linux の `copy_to_user` と同じく、フォールトするページの前までを
+  書きます。ロックは先に丸ごと読み込むので、一部が見えるのは、書けないが読めるページのときだけです。
+  `msgrcv` と `mq_timedreceive` のメッセージ、`msgctl`、`semctl`（`GETALL` の値も）、`shmctl`、
+  `mq_getsetattr` の構造体、aio のイベント、io_uring のセットアップのパラメーター、プローブ、
+  バッファーリングの状態、登録したリングの記述子も同じです。Linux が一度に書く値（`put_user`）、
+  たとえば `msgrcv` の型、`mq_timedreceive` の優先度、`io_setup` のコンテキストは、Linux でも
+  ここでも丸ごと書くか何も書かないかです。パイプと通常のファイル
   （`/proc` のものも含む）の `read`、`readv`、`pread64`、`preadv` も同じで、写したバイト数を
   返し、ファイル位置もその分だけ進めます。seq ファイルは残りを次の読み込みのために取っておきます。
   `/proc` の `mem` と `pagemap`、`/proc/sys` のファイルは読む前に `EFAULT` を返し、位置も
