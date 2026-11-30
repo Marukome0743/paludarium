@@ -2285,16 +2285,16 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   ディレクトリをルートからのパスで返し、ルートの下にないときは、マシンのルートからのパスの前に
   `(unreachable)` を付けて返します。`fork` の子はルートを保ち、名前の変更はディレクトリと
   一緒にルートも動かし、マウント名前空間への `setns` はマシンのルートに戻します。生成される
-  `/proc` と `/dev` がほかのルートの下にあるのは、それをバインドマウントした場所だけです。
-  そこには `proc` ファイルシステムがマウントされていないからです。
+  `/proc` と `/dev` がほかのルートの下にあるのは、それをバインドマウントした場所か、
+  proc ファイルシステムをマウントした場所だけです。
 
 - `mount` は、呼び出し元のマウント名前空間のディレクトリに新しい tmpfs をマウントします。
   その前に Linux と同じ順に確かめます。型・ソース・オプションを写し（`EFAULT`。4096 バイト
   の中で終わらない文字列は `EINVAL`）、リンクをたどってターゲットを探し（`ENOENT`、
   `ENOTDIR`、`ELOOP`、`EACCES`）、`MS_NOUSER` は `EINVAL`、ファイルへのアクセスを扱う
   Landlock のドメインは `EPERM` で、マウント名前空間に対する `CAP_SYS_ADMIN` が要ります
-  （`EPERM`）。新しいマウントには、型（`EINVAL`）が `tmpfs` か `bpf`（BPF ファイルシステム、
-  後述）であること（ほかは `ENODEV`）、
+  （`EPERM`）。新しいマウントには、型（`EINVAL`）が `tmpfs`、`bpf`（BPF ファイルシステム、
+  後述）、`proc`（proc ファイルシステム、後述）のどれかであること（ほかは `ENODEV`）、
   tmpfs が受け取るオプション（ほかのもの、種類の違う値は `EINVAL`。`size`、`nr_blocks`、
   `nr_inodes`、`mode`、`uid`、`gid`、`huge`、`mpol`、`inode32`、`inode64`、`noswap`、
   クォータのもの、共通の `sync`、`dirsync`、`lazytime`、`mand` とその反対）、呼び出し元の
@@ -2337,6 +2337,19 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   スーパーブロックを読み出し専用にし、`ro` オプションはスーパーブロックだけをそうします。
   mountinfo の 2 つの `ro` の欄がそれを示します。共有マウントの上のマウントも、自分の
   ピアグループで共有になります。
+
+- 型が `proc` の `mount` は、Linux の `fs/proc/root.c` と同じく、新しい proc ファイルシステムを
+  作ります。型までの確認は同じで、そのあと次を確かめます。共通の `sync`、`dirsync`、`lazytime`、
+  `mand`、`ro` とその反対と `source` のほかのオプションは `EINVAL` です（proc 自身の
+  `hidepid`、`gid`、`subset` はできず、`EOPNOTSUPP` です）。呼び出し元の PID 名前空間を持つ
+  ユーザー名前空間での `CAP_SYS_ADMIN`（`EPERM`）が要ります。最初のユーザー名前空間が持たない
+  マウント名前空間では、すでに丸ごと見えている proc ファイルシステムが要り、新しいものはその
+  ロックされた読み出し専用とアクセス時刻のフラグを保ち、そのロックを受け継ぎます
+  （`mount_too_revealing`、`EPERM`）。最後に、呼び出し元の名前空間のマウントにある（`EINVAL`）
+  ディレクトリ（`ENOTDIR`）が要ります。カーネル自身の `/proc` の上にも重ねられ、`umount2` で
+  また外せます。そのファイルはカーネル自身の `/proc` のものです（[制限](./limitations)）。
+  `statfs` は `PROC_SUPER_MAGIC` を返し、mountinfo と mounts はソース（なければ `none`）、
+  フラグ、`rw` と一緒に並べます。
 
 - `MS_BIND` 付きの `mount` は、`CAP_SYS_ADMIN` までの同じ確認のあと、Linux の
   `do_loopback` と同じくバインドマウントを作ります。ソースが要り（ないものや空のものは
