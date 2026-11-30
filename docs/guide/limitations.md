@@ -463,9 +463,11 @@ verified.
   `msgctl`, `semctl` (with `GETALL`'s values), `shmctl` and `mq_getsetattr`,
   aio's events, io_uring's setup parameters, probe, buffer ring status and
   registered ring descriptors, seccomp's notification sizes and received
-  notifications, `UFFDIO_API`'s reply, the ID `PERF_EVENT_IOC_ID` gives, and
-  a perf event's `read` and `readv`, which are then `EFAULT`, after `ENOSPC`
-  for a buffer smaller than the read format, before the buffer is looked at.
+  notifications, `UFFDIO_API`'s reply, `listmount`'s IDs, `statmount`'s
+  strings and then its struct (a fault in the strings leaving the struct
+  unwritten), the ID `PERF_EVENT_IOC_ID` gives, and a perf event's `read`
+  and `readv`, which are then `EFAULT`, after `ENOSPC` for a buffer smaller
+  than the read format, before the buffer is looked at.
   The values Linux stores in one go (`put_user`), such as `msgrcv`'s type,
   `mq_timedreceive`'s priority, `io_setup`'s context, `lsm_list_modules`'
   IDs and `UFFDIO_REGISTER`'s ioctls, are written whole or not at all there
