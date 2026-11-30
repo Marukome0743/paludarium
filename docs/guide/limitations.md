@@ -450,20 +450,25 @@ verified.
   of `fcntl`'s `F_GETLK` and `F_OFD_GETLK` write the part before the page
   that faults, as Linux's `copy_to_user` does. The lock is read in whole
   first, so only a page that cannot be written but can be read shows its
-  part. So do `keyctl`'s `READ`, `DESCRIBE` and `CAPABILITIES` (whose zeros
-  after the capabilities come second), the messages of `msgrcv` and
-  `mq_timedreceive`, the structures of `msgctl`, `semctl` (with `GETALL`'s
-  values), `shmctl` and `mq_getsetattr`, aio's events, io_uring's setup
-  parameters, probe, buffer ring status and registered ring descriptors,
-  seccomp's notification sizes and received notifications, `UFFDIO_API`'s
-  reply, the ID `PERF_EVENT_IOC_ID` gives, and a perf event's `read` and
-  `readv`, which are then `EFAULT`, after `ENOSPC` for a buffer smaller than
-  the read format, before the buffer is looked at. The values Linux stores
-  in one go (`put_user`), such as `msgrcv`'s type, `mq_timedreceive`'s
-  priority, `io_setup`'s context, `lsm_list_modules`' IDs and
-  `UFFDIO_REGISTER`'s ioctls, are written whole or not at all there and here
-  alike. So do `read`, `readv`, `pread64` and `preadv` of a pipe or a
-  regular file, `/proc`'s included, giving the bytes copied and moving the
+  part. So do `ptrace`'s `GETREGS`, `GETFPREGS`, `GETREGSET` (whose length
+  is not written back then), `GETSIGINFO`, `PEEKSIGINFO` (which gives the
+  number copied before the one that faults), `GETSIGMASK`,
+  `GET_SYSCALL_INFO` and `GET_RSEQ_CONFIGURATION`; its `PEEK*`, `PEEKUSER`,
+  `GETEVENTMSG` and `ARCH_PRCTL`'s `GET_FS` and `GET_GS` store one value
+  (`put_user`), whole or not at all. The same goes for `keyctl`'s `READ`,
+  `DESCRIBE` and `CAPABILITIES` (whose zeros after the capabilities come
+  second), the messages of `msgrcv` and `mq_timedreceive`, the structures of
+  `msgctl`, `semctl` (with `GETALL`'s values), `shmctl` and `mq_getsetattr`,
+  aio's events, io_uring's setup parameters, probe, buffer ring status and
+  registered ring descriptors, seccomp's notification sizes and received
+  notifications, `UFFDIO_API`'s reply, the ID `PERF_EVENT_IOC_ID` gives, and
+  a perf event's `read` and `readv`, which are then `EFAULT`, after `ENOSPC`
+  for a buffer smaller than the read format, before the buffer is looked at.
+  The values Linux stores in one go (`put_user`), such as `msgrcv`'s type,
+  `mq_timedreceive`'s priority, `io_setup`'s context, `lsm_list_modules`'
+  IDs and `UFFDIO_REGISTER`'s ioctls, are written whole or not at all there
+  and here alike. So do `read`, `readv`, `pread64` and `preadv` of a pipe or
+  a regular file, `/proc`'s included, giving the bytes copied and moving the
   file position by them alone; a seq file keeps the rest for the
   next read. `/proc`'s `mem` and `pagemap` and `/proc/sys`'s files give
   `EFAULT` before reading and keep their position. When nothing fits, a
