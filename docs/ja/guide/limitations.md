@@ -373,7 +373,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （マシンのノードより先の 0 が先）、ノードを渡さない `move_pages` の状態（16 個ずつ）、`fcntl` の
   `F_GETLK` と `F_OFD_GETLK` のロックは、Linux の `copy_to_user` と同じく、フォールトするページの
   前までを書きます。ロックは先に丸ごと読み込むので、一部が見えるのは、書けないが読めるページの
-  ときだけです。`msgrcv` と `mq_timedreceive` のメッセージ、`msgctl`、`semctl`（`GETALL` の値も）、
+  ときだけです。`keyctl` の `READ`、`DESCRIBE`、`CAPABILITIES`（能力の後の 0 は二番目）も同じです。
+  `msgrcv` と `mq_timedreceive` のメッセージ、`msgctl`、`semctl`（`GETALL` の値も）、
   `shmctl`、`mq_getsetattr` の構造体、aio のイベント、io_uring のセットアップのパラメーター、
   プローブ、バッファーリングの状態、登録したリングの記述子、seccomp の通知の大きさと受け取った
   通知、`UFFDIO_API` の返答、`PERF_EVENT_IOC_ID` が返す ID、perf のイベントの `read` と `readv`
