@@ -11,7 +11,11 @@ and waits for it. Only when every run succeeded does it write ready=true,
 the version and the head to GITHUB_OUTPUT; publish.yml then publishes that
 head and creates the tag and the GitHub release last, so a version that was
 not published never gets a tag. A failed run is never dispatched again
-(performance is measured once per head); the head then needs a person.
+(performance is measured once per head); the head then needs a person. The
+one exception is a run of a workflow rerun-unacquired.yml follows whose only
+failures are jobs no hosted runner took: that workflow reruns its failed jobs
+(scripts/ci-rerun.py, at most twice), and this waits for the next attempt,
+within the same time, and judges the latest.
 
 Publication is by Trusted Publishing only, so every package must already exist
 on its registry. A new package (it needs one publication by hand before its
@@ -23,6 +27,7 @@ yanked) and uploads the rest, so a fix to the release scripts can finish a
 stopped publication.
 """
 
+import importlib.util
 import json
 import os
 import re
@@ -31,10 +36,23 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlencode
 
 import acceptance
 import check
 import policy
+
+
+def _ci_rerun():
+    """scripts/ci-rerun.py, whose decision this shares rather than repeats."""
+    path = Path(__file__).resolve().parents[1] / "ci-rerun.py"
+    spec = importlib.util.spec_from_file_location("ci_rerun", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+ci_rerun = _ci_rerun()
 
 CI = "ci.yml"
 QUALITY = ("macos-quality.yml", "quality.yml", "release-check.yml")
@@ -112,22 +130,66 @@ class Waiter:
             )
         return self.one(workflow, "workflow_dispatch")
 
-    def succeeded(self, run):
-        deadline = self.clock() + COMPLETE_SECONDS
-        while run["status"] != "completed":
-            policy.require(
-                self.clock() < deadline,
-                "{}: run {:d} did not complete in time".format(run["path"], run["id"]),
-            )
-            self.sleep(POLL_SECONDS)
-            run = self.api.get("actions/runs/{:d}".format(run["id"]))
-        policy.require(
-            run["conclusion"] == "success",
-            "{}: run {:d} concluded {}; not dispatched again for this head".format(
-                run["path"], run["id"], run["conclusion"]
-            ),
+    def rerun_coming(self, run):
+        """Whether rerun-unacquired.yml reruns this completed attempt: its
+        workflow is one it follows and ci-rerun.py's decision, made on the same
+        jobs, annotations and later runs, says so."""
+        workflow = run["path"].rsplit("/", 1)[-1]
+        if workflow not in ci_rerun.WATCHED.values():
+            return False
+        attempt = run.get("run_attempt") or 1
+        jobs = acceptance.listing(
+            self.api, "actions/runs/{:d}/attempts/{:d}/jobs".format(run["id"], attempt), "jobs"
         )
-        return run
+        notes = {
+            job["id"]: [
+                note["message"]
+                for note in self.api.get("check-runs/{:d}/annotations".format(job["id"]))
+            ]
+            for job in jobs
+            if ci_rerun.needs_annotations(job)
+        }
+        query = urlencode(dict(branch=run["head_branch"], event=run["event"], per_page=20))
+        later = self.api.get(f"actions/workflows/{workflow}/runs?{query}")["workflow_runs"]
+        rerun, reasons = ci_rerun.decide(
+            dict(run, run_attempt=attempt), jobs, notes, ci_rerun.replaced(run, later), attempt
+        )
+        for reason in reasons:
+            print("{}: run {:d}: {}".format(run["path"], run["id"], reason), file=sys.stderr)
+        return rerun
+
+    def succeeded(self, run):
+        """The run once its latest attempt succeeded. An attempt whose only
+        failures are jobs no runner took waits for the next attempt, within the
+        same deadline; any other failure stops at once."""
+        deadline = self.clock() + COMPLETE_SECONDS
+        while True:
+            while run["status"] != "completed":
+                policy.require(
+                    self.clock() < deadline,
+                    "{}: run {:d} did not complete in time".format(run["path"], run["id"]),
+                )
+                self.sleep(POLL_SECONDS)
+                run = self.api.get("actions/runs/{:d}".format(run["id"]))
+            if run["conclusion"] == "success":
+                return run
+            policy.require(
+                self.rerun_coming(run),
+                "{}: run {:d} concluded {}; not dispatched again for this head".format(
+                    run["path"], run["id"], run["conclusion"]
+                ),
+            )
+            attempt = run.get("run_attempt") or 1
+            appear = min(deadline, self.clock() + APPEAR_SECONDS)
+            while (run.get("run_attempt") or 1) == attempt:
+                policy.require(
+                    self.clock() < appear,
+                    "{}: run {:d} attempt {:d} was not rerun for the jobs no runner took".format(
+                        run["path"], run["id"], attempt
+                    ),
+                )
+                self.sleep(POLL_SECONDS)
+                run = self.api.get("actions/runs/{:d}".format(run["id"]))
 
 
 def main_head(api):
