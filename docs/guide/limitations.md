@@ -473,13 +473,16 @@ verified.
   `timerfd_settime`, `rt_sigaction`, `sigaltstack`, the timeouts that
   `select` and `recvmmsg` write back, the host terminal's `TCGETS` and
   `TIOCGWINSZ`, a pseudo-terminal's termios, termio and winsize (`TCGETS`,
-  `TCGETS2`, `TCGETA`, `TIOCGLCKTRMIOS`, `TIOCGWINSZ`) and `F_GETOWN_EX`'s
-  `f_owner_ex` are copied up to that page too, and `gettimeofday`, `time`
-  and `getcpu` write each field whole or not at all, as `put_user` does.
-  Other kinds of file, and most other calls (`stat`, `statx`, `getrusage`,
-  `wait4`, `uname` and the like), write their output whole or not at all,
-  so one that faults leaves the part before the fault unwritten, where
-  Linux has written it.
+  `TCGETS2`, `TCGETA`, `TIOCGLCKTRMIOS`, `TIOCGWINSZ`), `F_GETOWN_EX`'s
+  `f_owner_ex`, `prlimit`'s and `getrlimit`'s old limits, the rusage of
+  `wait4` and `waitid`, `capget`'s sets and `gettimeofday`'s timezone are
+  copied up to that page too. `gettimeofday`'s timeval, `time`, `getcpu`,
+  `wait4`'s status, `waitid`'s siginfo fields (leaving the bytes between
+  them), `get_robust_list`, `getresuid`, `getresgid` and `getgroups` write
+  each field whole or not at all, as `put_user` does. Other kinds of file,
+  and most other calls (`stat`, `statx`, `getrusage`, `uname` and the
+  like), write their output whole or not at all, so one that faults leaves
+  the part before the fault unwritten, where Linux has written it.
 - **A socket read that faults**: Linux keeps a large AF_UNIX stream send
   in several buffers (`unix_stream_sendmsg`), and a read that faults in one
   takes those before it; here a send is one, so the read stops before the
