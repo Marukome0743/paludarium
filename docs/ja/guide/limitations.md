@@ -395,13 +395,17 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `select` と `recvmmsg` が書き戻すタイムアウト、ホストの端末の `TCGETS` と `TIOCGWINSZ` の
   構造体、疑似端末の termios、termio、winsize（`TCGETS`、`TCGETS2`、`TCGETA`、`TIOCGLCKTRMIOS`、
   `TIOCGWINSZ`）、`F_GETOWN_EX` の `f_owner_ex`、`prlimit` と `getrlimit` の古い制限、`wait4` と
-  `waitid` の rusage、`capget` の集合、`gettimeofday` のタイムゾーンも、そのページの前までを
-  写します。`gettimeofday` の timeval、`time`、`getcpu`、`wait4` の状態、`waitid` の siginfo の
-  フィールド（その間のバイトは変えません）、`get_robust_list`、`getresuid`、`getresgid`、
-  `getgroups` は `put_user` と同じくフィールドごとに丸ごと書くか何も書きません。ほかの種類の
-  ファイルと、ほかの多くの呼び出し（`stat`、`statx`、`getrusage`、`uname` など）は、出力を丸ごと
-  書くか何も書かないので、フォールトするとその前の部分も書かれません。Linux ではそこまでは
-  書かれます。
+  `waitid` の rusage、`capget` の集合、`gettimeofday` のタイムゾーン、`getrusage`、`times`、
+  `sysinfo`、`uname`、`sched_getparam`、`sched_getattr`（大きなバッファーの残りは
+  `copy_struct_to_user` と同じく先に 0 にします）、`sched_rr_get_interval`、`sched_getaffinity`、
+  `rt_sigprocmask` の古いマスク、`rt_sigpending`、`rt_sigtimedwait` の siginfo、`adjtimex` と
+  `clock_adjtime`、`timer_create` の ID、`mincore` のベクター、`modify_ldt` の読み込みも、その
+  ページの前までを写します。`gettimeofday` の timeval、`time`、`getcpu`、`arch_prctl` の
+  `ARCH_GET_FS` と `ARCH_GET_GS`、`wait4` の状態、`waitid` の siginfo のフィールド（その間の
+  バイトは変えません）、`get_robust_list`、`getresuid`、`getresgid`、`getgroups` は `put_user` と
+  同じくフィールドごとに丸ごと書くか何も書きません。ほかの種類のファイルと、ほかの多くの呼び出し
+  （`stat`、`statx` など）は、出力を丸ごと書くか何も書かないので、フォールトするとその前の部分も
+  書かれません。Linux ではそこまでは書かれます。
 - **フォールトするソケットの読み込み**：Linux は AF_UNIX のストリームの大きな送信をいくつかのバッファーに
   分けて持ち（`unix_stream_sendmsg`）、そのひとつでフォールトした読み込みはその前のバッファーまでを
   受け取ります。ここでは送信 1 回分が 1 つなので、読み込みは送信全体の前で止まります。AF_UNIX の
