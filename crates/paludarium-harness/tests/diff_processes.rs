@@ -471,6 +471,8 @@ mod linux {
         copy_out_msg => ("copy-out-msg", "copy-out-ipc"),
         copy_out_read => ("copy-out-read", "copy-out"),
         copy_out_readlink => ("copy-out-readlink", "copy-out"),
+        copy_out_recv => ("copy-out-recv", "copy-out"),
+        copy_out_recvmmsg => ("copy-out-recvmmsg", "copy-out"),
         copy_out_recvmsg => ("copy-out-recvmsg", "copy-out"),
         copy_out_sem => ("copy-out-sem", "copy-out-ipc"),
         copy_out_shm => ("copy-out-shm", "copy-out-ipc"),
