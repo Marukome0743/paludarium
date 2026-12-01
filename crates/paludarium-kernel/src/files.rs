@@ -45,6 +45,11 @@ pub(crate) struct Descriptor {
     /// view calls on it take ([`crate::proc_mounts`]); none for the
     /// kernel's own `/proc` and any other file.
     pub(crate) proc_view: Option<Arc<crate::proc_mounts::View>>,
+    /// The detached mount its open file description keeps, as Linux's
+    /// `dissolve_on_fput` keeps the one `fsmount` gives a descriptor of,
+    /// until its last close: a mount of a file system whose files the
+    /// kernel makes, which hold none themselves.
+    pub(crate) keeps: Option<Arc<paludarium_vfs::MountPin>>,
 }
 /// The names a directory's position has passed, in the order they came. The
 /// position counts these and not places in the listing, which a later call
@@ -102,6 +107,7 @@ impl Descriptor {
             landlock: crate::landlock::FS,
             shown: None,
             proc_view: None,
+            keeps: None,
         }
     }
     /// The descriptor a process gets for this one's open file over
@@ -862,6 +868,7 @@ impl Files {
             Descriptor {
                 shown: None,
                 proc_view: None,
+                keeps: None,
                 file,
                 path: Vec::new(),
                 cloexec,
@@ -886,6 +893,7 @@ impl Files {
             Descriptor {
                 shown: None,
                 proc_view: None,
+                keeps: None,
                 file,
                 path,
                 cloexec,
@@ -936,6 +944,7 @@ impl Files {
             Descriptor {
                 shown: None,
                 proc_view: None,
+                keeps: None,
                 file,
                 path,
                 cloexec,
@@ -1043,6 +1052,7 @@ impl Files {
                     Descriptor {
                         shown: None,
                         proc_view: None,
+                        keeps: None,
                         file: Arc::new(StandardFile::new(&host, channel)),
                         path: Vec::new(),
                         cloexec: false,
@@ -1098,6 +1108,18 @@ impl Files {
             .ok_or(Errno::EBADF)?;
         crate::proc_mounts::enter(d.proc_view.clone());
         Ok(d)
+    }
+    /// Makes descriptor `fd` keep the detached mount `pin` keeps, as
+    /// `fsmount`'s descriptor keeps its mount ([`Descriptor::keeps`]).
+    pub(crate) fn keep_mount(&self, fd: u32, pin: paludarium_vfs::MountPin) {
+        if let Some(d) = self
+            .fds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&fd)
+        {
+            d.keeps = Some(Arc::new(pin));
+        }
     }
     /// The path, from the machine's root, that `p` names from `dir` (a
     /// descriptor or `AT_FDCWD`): an absolute one starts at the process's
@@ -2032,7 +2054,20 @@ pub(crate) fn proc_root(
 /// the kernel's own `/proc`, which a proc file system may be mounted on
 /// and unmounted from, unlike the files below it.
 pub(crate) fn names_proc(c: &Context<'_>, ptr: u64, follow: bool) -> Result<bool, Errno> {
-    let p = lookup_named(c, (-100i32) as u64, path(c, ptr)?, follow)?;
+    names_proc_at(c, (-100i32) as u64, path(c, ptr)?, follow)
+}
+/// [`names_proc`] of the path `raw` from the directory `dir` (a
+/// descriptor or `AT_FDCWD`).
+pub(crate) fn names_proc_at(
+    c: &Context<'_>,
+    dir: u64,
+    raw: Vec<u8>,
+    follow: bool,
+) -> Result<bool, Errno> {
+    if raw.is_empty() {
+        return Ok(false);
+    }
+    let p = lookup_named(c, dir, raw, follow)?;
     let p = match followed(c, &p, follow)? {
         Some(Followed::Path { path, .. }) => path,
         Some(Followed::File(d)) => d.path,
@@ -2164,8 +2199,10 @@ pub(crate) fn mount_at(
     if dir as i32 == -100 {
         return mount_path_in(c, dir, b".".to_vec(), false);
     }
+    // One opened through a mount of a generated file names that mount,
+    // where it is (`fsmount`'s own, a bind's).
     let d = c.files.descriptor(dir)?;
-    mount_path_in(c, (-100i32) as u64, d.path, false)
+    mount_path_in(c, (-100i32) as u64, d.shown.unwrap_or(d.path), false)
 }
 fn mount_path_in(
     c: &Context<'_>,
@@ -6261,6 +6298,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     Descriptor {
                         shown: None,
                         proc_view: None,
+                        keeps: None,
                         file,
                         path: Vec::new(),
                         cloexec,
@@ -8072,6 +8110,7 @@ mod files_tests {
         Descriptor {
             shown: None,
             proc_view: None,
+            keeps: None,
             file: fs.open(p, 66, 0o600).unwrap(),
             path: p.to_vec(),
             cloexec: false,
@@ -8399,6 +8438,7 @@ pub(crate) fn open_with(
                     // it take again.
                     proc_view: crate::proc_mounts::current()
                         .filter(|_| generated(&path) || path == b"/proc"),
+                    keeps: None,
                     file,
                     path,
                     cloexec,
@@ -10229,6 +10269,7 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
         return Ok(Some(Followed::File(Descriptor {
             shown: None,
             proc_view: None,
+            keeps: None,
             file: Arc::new(crate::mqueue::MountedRoot::new(c)),
             path: b"/dev/mqueue".to_vec(),
             cloexec: false,
@@ -10244,6 +10285,7 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
     Ok(Some(Followed::File(Descriptor {
         shown: None,
         proc_view: None,
+        keeps: None,
         file,
         path: p.to_vec(),
         cloexec: false,
