@@ -1720,3 +1720,187 @@ fn itimer_virtual_counts_user_time_and_itimer_prof_all() {
     group.expire_timer(&mut running, now);
     assert!(pending(&running, 26));
 }
+/// A thread's periodic SIGEV_THREAD_ID timer signal, already taken into
+/// that thread's own state, is kept aside when `sigaction` makes it ignored
+/// and queued to that thread again when the ignore lifts, as Linux's
+/// `posixtimer_sig_ignore` and `posixtimer_sig_unignore` do; a one-shot
+/// timer's is dropped.
+#[test]
+fn a_thread_s_periodic_timer_signal_taken_in_comes_back_when_unignored() {
+    for periodic in [true, false] {
+        let (_host, group, [(_, mut leader), (inbox, mut runner)]) = two_threads();
+        runner.signal_mask = 1 << 9; // SIGUSR1 blocked, to stay pending
+        group
+            .timers
+            .lock()
+            .unwrap()
+            .create(crate::timers::PosixTimer {
+                signal: Some(10),
+                thread: Some(2),
+                deadline: Some(5_000),
+                interval: if periodic { 1_000_000_000_000 } else { 0 },
+                ..Default::default()
+            })
+            .unwrap();
+        group.expire_due(5_000);
+        inbox.drain(&mut runner);
+        let has = |state: &ThreadState| state.pending.iter().any(|s| s.number == 10);
+        assert!(has(&runner));
+        let ignore = crate::SignalAction {
+            handler: signals::SIG_IGN,
+            ..Default::default()
+        };
+        group.set_action(10, ignore);
+        group.discard_pending(10, &mut leader);
+        // The thread catches up while it is ignored.
+        group.apply_discards(&mut runner);
+        assert!(!has(&runner));
+        group.set_action(10, crate::SignalAction::default());
+        group.unignore_timers(10, Some(1));
+        inbox.drain(&mut runner);
+        assert_eq!(has(&runner), periodic, "periodic {periodic}");
+        // Caught up only once the ignore has lifted: a periodic one stays,
+        // as Linux queued it to the thread again then.
+        runner.pending.clear();
+        group.timers.lock().unwrap().get_mut(0).unwrap().deadline = Some(6_000);
+        group.expire_due(6_000);
+        inbox.drain(&mut runner);
+        assert!(has(&runner));
+        group.set_action(10, ignore);
+        group.discard_pending(10, &mut leader);
+        group.set_action(10, crate::SignalAction::default());
+        group.unignore_timers(10, Some(1));
+        group.apply_discards(&mut runner);
+        inbox.drain(&mut runner);
+        assert_eq!(
+            runner.pending.iter().filter(|s| s.number == 10).count(),
+            usize::from(periodic),
+            "periodic {periodic}, caught up late"
+        );
+    }
+}
+/// A thread's periodic timer signal ignored by default (SIGURG), taken in
+/// while blocked, and discarded as `sigaction` gives it back `SIG_DFL`, is
+/// kept aside: a handler then does not queue it again, as Linux does that
+/// only when `SIG_IGN` gives way, and the timer's next expiry does.
+#[test]
+fn a_default_ignored_timer_signal_taken_in_waits_for_the_next_expiry() {
+    let (_host, group, [(_, mut leader), (inbox, mut runner)]) = two_threads();
+    runner.signal_mask = 1 << 22; // SIGURG blocked, to stay pending
+    let handled = crate::SignalAction {
+        handler: 0x1000,
+        ..Default::default()
+    };
+    group.set_action(23, handled);
+    group
+        .timers
+        .lock()
+        .unwrap()
+        .create(crate::timers::PosixTimer {
+            signal: Some(23),
+            thread: Some(2),
+            deadline: Some(5_000),
+            interval: 1_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+    group.expire_due(5_000);
+    inbox.drain(&mut runner);
+    let has = |state: &ThreadState| state.pending.iter().any(|s| s.number == 23);
+    assert!(has(&runner));
+    group.set_action(23, crate::SignalAction::default());
+    group.discard_pending(23, &mut leader);
+    group.apply_discards(&mut runner);
+    assert!(!has(&runner));
+    // A handler again: nothing comes until the timer expires.
+    group.set_action(23, handled);
+    group.apply_discards(&mut runner);
+    inbox.drain(&mut runner);
+    assert!(!has(&runner));
+    group.expire_due(1_005_000);
+    inbox.drain(&mut runner);
+    assert!(has(&runner));
+}
+/// The same, the thread catching up in its inbox's drain, as a wait does,
+/// and taking the signal back through the group's drain: before the ignore
+/// lifts it is handed over, after it the thread keeps it.
+#[test]
+fn a_thread_catching_up_in_a_drain_hands_its_timer_signal_over() {
+    for unignored_first in [false, true] {
+        let (_host, group, [(_, mut leader), (inbox, mut runner)]) = two_threads();
+        runner.signal_mask = 1 << 9; // SIGUSR1 blocked, to stay pending
+        group
+            .timers
+            .lock()
+            .unwrap()
+            .create(crate::timers::PosixTimer {
+                signal: Some(10),
+                thread: Some(2),
+                deadline: Some(5_000),
+                interval: 1_000_000_000_000,
+                ..Default::default()
+            })
+            .unwrap();
+        group.expire_due(5_000);
+        inbox.drain(&mut runner);
+        let has = |state: &ThreadState| state.pending.iter().any(|s| s.number == 10);
+        assert!(has(&runner));
+        let ignore = crate::SignalAction {
+            handler: signals::SIG_IGN,
+            ..Default::default()
+        };
+        group.set_action(10, ignore);
+        group.discard_pending(10, &mut leader);
+        if unignored_first {
+            group.set_action(10, crate::SignalAction::default());
+            group.unignore_timers(10, Some(1));
+            inbox.drain(&mut runner);
+            assert!(has(&runner), "kept, caught up after the unignore");
+            continue;
+        }
+        inbox.drain(&mut runner);
+        assert!(!has(&runner), "handed over while ignored");
+        group.set_action(10, crate::SignalAction::default());
+        group.unignore_timers(10, Some(1));
+        group.drain_process(&mut runner);
+        inbox.drain(&mut runner);
+        assert!(has(&runner), "back after the unignore");
+    }
+}
+/// A periodic timer's signal a thread hands over is reported, and one taken
+/// back (its ignore lifted meanwhile) is the thread's again as one sent
+/// now: a later catch-up keeps it. A thread takes back only what it handed
+/// over: another thread's signal of the same number stays, for the group to
+/// queue to that thread.
+#[test]
+fn a_handed_over_timer_signal_taken_back_is_kept() {
+    let discards = signals::Discards::default();
+    let timer = |id| signals::TimerSignal {
+        id,
+        overrun: 0,
+        value: 0,
+        seq: 0,
+        periodic: true,
+    };
+    let [mut one, mut two] = [0, 1].map(|id| {
+        let mut state = ThreadState::default();
+        state.pending.push(signals::PendingSignal {
+            timer: Some(timer(id)),
+            ..signals::PendingSignal::thread(10, signals::SI_TIMER)
+        });
+        state
+    });
+    discards.mark(10);
+    assert_eq!(discards.apply_by(&mut one, 1, |_| true), 1 << 9);
+    assert_eq!(discards.apply_by(&mut two, 2, |_| true), 1 << 9);
+    assert!(one.pending.is_empty() && two.pending.is_empty());
+    let back = discards.take_back(1, 1 << 9);
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0].timer.map(|t| t.id), Some(0));
+    one.pending.extend(back);
+    assert_eq!(discards.apply_by(&mut one, 1, |_| true), 0);
+    assert_eq!(one.pending.len(), 1);
+    let left = discards.take_handed();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].timer.map(|t| t.id), Some(1));
+}
