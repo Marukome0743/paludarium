@@ -1653,9 +1653,10 @@ fn processes_sharing_the_dispositions_share_their_signal_arrivals() {
     assert_eq!(tickets().1, before.1);
     assert_eq!(inboxes[1].others_arrivals(), 1);
     assert_eq!(inboxes[2].others_arrivals(), 0);
-    // A process-directed one counts for the other process as its own
-    // process takes it in, and once for its own threads, which add the
-    // process's count and the others' as `signalfd::observe` does.
+    // A process-directed one counts for the other process as it is sent,
+    // before its own process takes it in, and once for its own threads,
+    // which add the process's count and the others' as `signalfd::observe`
+    // does. Another of a standard number already pending counts for none.
     let seen = |group: &ThreadGroup, inbox: &SignalInbox| {
         group
             .process_pending_set()
@@ -1665,11 +1666,17 @@ fn processes_sharing_the_dispositions_share_their_signal_arrivals() {
     let own_before = seen(&first, &inboxes[0]);
     let before = tickets();
     first.send_process_from(12, 9, 0).unwrap();
-    assert_eq!(first.process_pending_set().0, 1 << 11);
     assert_ne!(tickets().0, before.0);
+    assert_eq!(seen(&sharing, &inboxes[1]), 2);
+    assert_eq!(first.process_pending_set().0, 1 << 11);
     assert_eq!(seen(&sharing, &inboxes[1]), 2);
     assert_eq!(seen(&first, &inboxes[0]), own_before.wrapping_add(1));
     assert_eq!(sharing.process_pending_set().0, 0);
+    let before = tickets();
+    first.send_process_from(12, 9, 0).unwrap();
+    assert_eq!(tickets().0, before.0);
+    assert_eq!(seen(&sharing, &inboxes[1]), 2);
+    assert_eq!(seen(&first, &inboxes[0]), own_before.wrapping_add(1));
     // After `execve`, neither process's signals reach the other, and the
     // count the process's own files see does not move as it changes.
     let own_before = seen(&first, &inboxes[0]);
@@ -1903,4 +1910,83 @@ fn a_handed_over_timer_signal_taken_back_is_kept() {
     let left = discards.take_handed();
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].timer.map(|t| t.id), Some(1));
+}
+/// For a process sharing the dispositions, each real-time signal sent to
+/// the other process counts as it is sent, however many of its number are
+/// pending, and a timer's signal counts as the timer queues it, before any
+/// thread of that process takes it in.
+#[test]
+fn a_sighand_peer_counts_real_time_and_timer_signals_as_they_are_queued() {
+    let first = ThreadGroup::default();
+    let sharing = first.fork(true);
+    let [one, two] = [(); 2].map(|()| Arc::new(SignalInbox::default()));
+    first.register(1, Arc::clone(&one));
+    sharing.register(2, Arc::clone(&two));
+    for inbox in [&one, &two] {
+        inbox.drain(&mut ThreadState::default());
+    }
+    let hub = Arc::new(crate::events::ReadinessHub::default());
+    sharing.signal_arrivals().wait_on(&hub);
+    for count in 1..=2 {
+        let before = hub.token.value();
+        first.send_process_from(40, 9, 0).unwrap();
+        assert_ne!(hub.token.value(), before);
+        assert_eq!(two.others_arrivals(), count);
+    }
+    first
+        .timers
+        .lock()
+        .unwrap()
+        .create(crate::timers::PosixTimer {
+            signal: Some(12),
+            deadline: Some(5_000),
+            ..Default::default()
+        })
+        .unwrap();
+    let before = hub.token.value();
+    first.expire_due(5_000);
+    assert_ne!(hub.token.value(), before);
+    assert_eq!(two.others_arrivals(), 3);
+}
+/// A periodic timer's signal kept aside while ignored counts for a process
+/// sharing the dispositions as `sigaction` lifts the ignore and queues it
+/// again, not as a thread takes it in.
+#[test]
+fn a_sighand_peer_counts_a_timer_signal_queued_again_at_unignore() {
+    let first = ThreadGroup::default();
+    let sharing = first.fork(true);
+    let [one, two] = [(); 2].map(|()| Arc::new(SignalInbox::default()));
+    first.register(1, Arc::clone(&one));
+    sharing.register(2, Arc::clone(&two));
+    for inbox in [&one, &two] {
+        inbox.drain(&mut ThreadState::default());
+    }
+    first.set_action(
+        12,
+        crate::SignalAction {
+            handler: signals::SIG_IGN,
+            ..Default::default()
+        },
+    );
+    first
+        .timers
+        .lock()
+        .unwrap()
+        .create(crate::timers::PosixTimer {
+            signal: Some(12),
+            deadline: Some(5_000),
+            interval: 1_000_000_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+    // Ignored as it expires: kept aside, counted for none.
+    first.expire_due(5_000);
+    assert_eq!(two.others_arrivals(), 0);
+    let hub = Arc::new(crate::events::ReadinessHub::default());
+    sharing.signal_arrivals().wait_on(&hub);
+    let before = hub.token.value();
+    first.set_action(12, crate::SignalAction::default());
+    first.unignore_timers(12, Some(1));
+    assert_ne!(hub.token.value(), before);
+    assert_eq!(two.others_arrivals(), 1);
 }

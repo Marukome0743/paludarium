@@ -983,6 +983,9 @@ impl ThreadGroup {
             let directed = timers.expire_foreign(&mut pending, task, cpu, |number, thread| {
                 self.timer_queues(number, thread, Sent::Leader)
             });
+            // Counted as they are queued, for the processes sharing the
+            // dispositions too ([`Self::count_queued`]).
+            self.count_queued(&mut pending, queued);
             let fired = pending.pending.len() > queued;
             let fired: Vec<i32> = if fired {
                 pending.pending[queued..].iter().map(|s| s.number).collect()
@@ -1100,6 +1103,8 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner);
         let times = self.accounted_times();
         let now = times.total.saturating_sub(behind);
+        // The tick lag is in CPU time, and taking it off the user time as
+        // well can only make SIGVTALRM later than Linux's, never earlier.
         let user = times.user().saturating_sub(behind);
         // `check_cpu_itimer` and `check_rlimit` send to the thread that runs.
         let send = |number| {
@@ -1248,6 +1253,7 @@ impl ThreadGroup {
                 .process_pending
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let before = pending.pending.len();
             let taken = self
                 .timers
                 .lock()
@@ -1268,6 +1274,7 @@ impl ThreadGroup {
                     }
                 }
             }
+            self.count_queued(&mut pending, before);
             (directed, queued)
         };
         if queued {
@@ -1434,15 +1441,42 @@ impl ThreadGroup {
         self.send_process_signal_to(signal, Sent::Leader)
     }
     /// The same, through its task `sent`.
+    ///
+    /// A signal it queues counts as an arrival as it is sent, for the signal
+    /// files of this process and of those sharing its dispositions, as
+    /// Linux's `signalfd_notify` wakes them then, not as a thread takes it
+    /// in later; but a standard one already pending for the process, which
+    /// queues nothing (`legacy_queue`), does not. That is looked at before
+    /// the signal is queued, under another lock: a drain or another sender
+    /// in between can make it count once where Linux wakes none.
     pub(crate) fn send_process_signal_to(
         &self,
         signal: signals::PendingSignal,
         sent: Sent,
     ) -> Result<(), Errno> {
-        if !self.prepare(signal.number, sent) {
+        let number = signal.number;
+        if !self.prepare(number, sent) {
             return Ok(());
         }
-        self.inbox_of_process().send_to(signal, sent)
+        let fresh = !(1..32).contains(&number)
+            || !self
+                .process_pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending
+                .iter()
+                .any(|s| s.number == number && s.target == signals::PendingTarget::Process);
+        let queued = self.inbox_of_process().send_queued(
+            signals::PendingSignal {
+                counted: fresh,
+                ..signal
+            },
+            sent,
+        )?;
+        if queued && fresh {
+            self.signal_arrivals().add(1);
+        }
+        Ok(())
     }
     /// Sends thread `tid` of this process `signal`, directed at it.
     pub(crate) fn send_thread_signal(
@@ -1703,6 +1737,11 @@ impl ThreadGroup {
                 .store(timers.cpu_armed(), Ordering::SeqCst);
         }
         drop(timers);
+        // The signals the timers queued count as they are queued, for the
+        // processes sharing the dispositions too, as Linux's
+        // `signalfd_notify` wakes their signal files then.
+        self.publish_process(&pending);
+        self.count_queued(&mut pending, queued);
         let timer = pending.timer;
         // `it_real_fn` sends to the leader, a POSIX timer on a wall clock to
         // the thread its interrupt finds, and one on a CPU clock to the
@@ -2885,6 +2924,21 @@ impl ThreadGroup {
     /// each wakes, shared with the processes that share the dispositions.
     pub(crate) fn signal_arrivals(&self) -> Arc<crate::signalfd::Arrivals> {
         Arc::clone(&self.arrivals.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+    /// Counts the POSIX timers' signals put into `pending` (the process's)
+    /// from index `from` on, which they push there themselves, as they are
+    /// queued, waking the signal files of the processes sharing the
+    /// dispositions; marked counted, so that taking them in adds nothing.
+    /// Under `process_pending`'s lock.
+    fn count_queued(&self, pending: &mut ThreadState, from: usize) {
+        let mut added = 0;
+        for signal in pending.pending.iter_mut().skip(from) {
+            if signal.timer.is_some() && !signal.counted {
+                signal.counted = true;
+                added += 1;
+            }
+        }
+        self.signal_arrivals().add(added);
     }
     /// Adds the process-directed signals made pending since this was last
     /// done to [`Self::arrivals`], which wakes the signal files of the
