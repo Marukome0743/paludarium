@@ -4828,7 +4828,9 @@ kernel.
   lookup (procfs finds no name it does not have, `ENOENT`, where a name
   that is there is `EEXIST` to make), the trailing slash (`ENOTDIR`,
   `EISDIR`), the permission to write the directory and then `EPERM`, as
-  procfs and devpts have no such operation; `link` and `rename` between
+  procfs and devpts have no such operation, nor here the kernel's own
+  names in `/dev` (a name root adds there goes on as on any file system);
+  `link` and `rename` between
   `/proc`, `/dev` and another file system are `EXDEV` first. The
   permission is procfs's own: a process's and a thread's directory are
   immutable (`EPERM`, root's too), a process's `fd` lets its own threads
@@ -8236,7 +8238,12 @@ one only with an `--allow-net`.
   (`fchmod`, `fchown` and `futimens` of an open device change it too). `truncate` of a regular file there that the caller may write
   succeeds and changes nothing, of a directory is `EISDIR` and of a device
   `EINVAL`. `chdir` and `fchdir` make a directory there the working
-  directory, which `getcwd` names and relative paths start from.
+  directory, which `getcwd` names and relative paths start from. Root
+  makes names of its own in `/dev` (`mkdir`, `mknod` of a FIFO, socket or
+  regular file, `symlink`, an `open` with `O_CREAT`), and removes, links
+  and renames them, as devtmpfs does: they stay for the whole machine,
+  numbered past the kernel's own, and `/dev` lists them after its own
+  names; another user gets `EACCES` from `/dev`'s mode.
 - `linkat` takes `AT_SYMLINK_FOLLOW`, which follows a symbolic link the old
   path ends in (a dangling one is `ENOENT`) and a link in `/proc/self/fd` to
   the descriptor's file, and `AT_EMPTY_PATH`, which with an empty old path
