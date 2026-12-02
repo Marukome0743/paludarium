@@ -85,6 +85,8 @@ pub(super) struct Fs {
     names: Vec<(u64, Vec<u8>)>,
     /// The xattr name an xattr request reads first (`import_xattr_name`).
     xattr: Option<u64>,
+    /// The value and its size a set reads after the name (`setxattr_copy`).
+    value: Option<(u64, u64)>,
 }
 
 enum Op {
@@ -357,6 +359,7 @@ pub(super) fn prepare(opcode: u8, flags: u8, sqe: &[u8]) -> Result<Work, Errno> 
     );
     Ok(Work::Fs(Box::new(Fs {
         xattr: xattr.then_some(addr),
+        value: matches!(opcode, OP_FSETXATTR | OP_SETXATTR).then_some((off, u64::from(len))),
         op,
         names: match opcode {
             OP_OPENAT | OP_OPENAT2 => vec![(addr, Vec::new())],
@@ -385,6 +388,13 @@ pub(super) fn prepare_memory(c: &Context<'_>, fs: &mut Fs) -> Result<(), Errno> 
         let name = crate::files::xattr_name(c, at)?;
         fs.names.push((at, name));
     }
+    // A set's value after it (`E2BIG`, `EFAULT`), which it uses whatever
+    // a request before it in its link writes there. It goes in after the
+    // path, so that a path at the same address finds its own string.
+    let value = match fs.value {
+        Some((at, size)) => Some((at, crate::files::xattr_value(c, at, size)?)),
+        None => None,
+    };
     match &mut fs.op {
         Op::Open {
             how,
@@ -423,6 +433,7 @@ pub(super) fn prepare_memory(c: &Context<'_>, fs: &mut Fs) -> Result<(), Errno> 
         | Op::Xattr { .. }
         | Op::Install { .. } => {}
     }
+    fs.names.extend(value);
     Ok(())
 }
 

@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 pub(crate) use xattrs::{
     get_open as fgetxattr_open, name as xattr_name, set_open as fsetxattr_open,
+    value as xattr_value,
 };
 pub const NUMBERS: &[u64] = &[
     0, 2, 3, 4, 5, 6, 8, 17, 18, 19, 20, 21, 22, 32, 33, 40, 72, 73, 74, 75, 76, 77, 78, 79, 80,
@@ -1748,6 +1749,16 @@ fn read_before(addr: u64) -> Option<Vec<u8>> {
         read.iter()
             .find(|(at, _)| *at == addr)
             .map(|(_, name)| name.clone())
+    })
+}
+/// The `size` bytes at `addr` read before: a name or path read there with
+/// that length holds the same bytes.
+fn read_before_sized(addr: u64, size: u64) -> Option<Vec<u8>> {
+    NAMES.with(|read| {
+        let read = read.borrow();
+        read.iter()
+            .find(|(at, bytes)| *at == addr && bytes.len() as u64 == size)
+            .map(|(_, bytes)| bytes.clone())
     })
 }
 /// The NUL-terminated string at `addr`, of at most 4096 bytes.

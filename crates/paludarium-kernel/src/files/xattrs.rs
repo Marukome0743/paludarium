@@ -238,6 +238,20 @@ pub(crate) fn name(c: &Context<'_>, ptr: u64) -> Result<Vec<u8>, Errno> {
     Ok(name)
 }
 
+/// `setxattr_copy`'s value of `size` bytes at `addr`, as io_uring reads it
+/// when it prepares a request: no more than `XATTR_SIZE_MAX` (`E2BIG`),
+/// then the bytes (`EFAULT`).
+pub(crate) fn value(c: &Context<'_>, addr: u64, size: u64) -> Result<Vec<u8>, Errno> {
+    if size > XATTR_SIZE_MAX {
+        return Err(E2BIG);
+    }
+    let mut value = vec![0; size as usize];
+    c.mem
+        .read(GuestAddr(addr), &mut value)
+        .map_err(|_| Errno::EFAULT)?;
+    Ok(value)
+}
+
 /// `xattr_resolve_name`: a namespace the file system of `target` has, with
 /// a name in it.
 fn namespace(c: &Context<'_>, target: &Target, name: &[u8]) -> Result<(), Errno> {
@@ -456,10 +470,17 @@ fn set(
     if size > XATTR_SIZE_MAX {
         return Err(E2BIG);
     }
-    let mut value = vec![0; size as usize];
-    c.mem
-        .read(GuestAddr(addr), &mut value)
-        .map_err(|_| Errno::EFAULT)?;
+    // A value an io_uring request read as it was prepared is that one.
+    let mut value = match super::read_before_sized(addr, size) {
+        Some(value) => value,
+        None => {
+            let mut value = vec![0; size as usize];
+            c.mem
+                .read(GuestAddr(addr), &mut value)
+                .map_err(|_| Errno::EFAULT)?;
+            value
+        }
+    };
     let target = target(c)?;
     target.want_write(c)?;
     let creds = &c.process.credentials;
