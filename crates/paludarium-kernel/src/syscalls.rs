@@ -1343,11 +1343,27 @@ fn sys_timer_create(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             Err(e) if !(id_value < 0 && id_value & 7 != 3) => return Err(e),
             clock => clock,
         };
+        // What `/proc/<pid>/timers` shows: the signal and notification as
+        // given (SIGALRM and SIGEV_SIGNAL without a sigevent), and the clock,
+        // which Linux's timer_create keeps as given but for
+        // CLOCK_PROCESS_CPUTIME_ID and CLOCK_THREAD_CPUTIME_ID: those become
+        // the calling process's and thread's own CPU clocks (CPUCLOCK_SCHED
+        // with PID 0), -6 and -2.
+        let mut shown = crate::timers::Shown {
+            signal: 14,
+            notify: SIGEV_SIGNAL,
+            clock: match id_value {
+                2 => -6,
+                3 => -2,
+                clock => clock,
+            },
+        };
         let (signal, value, thread) = if a[1] == 0 {
             (Some(14), None, None) // SIGALRM, with the timer ID as its value
         } else {
             let [value, word, tid] = read_words::<3>(c.mem, a[1])?;
             let (number, notify) = (word as u32 as i32, (word >> 32) as u32);
+            (shown.signal, shown.notify) = (number, notify);
             // good_sigevent: the thread must be in this thread group, then the
             // signal must be valid.
             let thread = (notify == SIGEV_THREAD_ID)
@@ -1370,6 +1386,7 @@ fn sys_timer_create(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 clock: clock.unwrap_or_default(),
                 signal,
                 thread,
+                shown,
                 ..Default::default()
             })
         })?;
