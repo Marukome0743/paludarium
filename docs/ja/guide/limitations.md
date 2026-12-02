@@ -679,7 +679,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `_STATX`、`_FALLOCATE`、`_FADVISE`、`_MADVISE`、`_RENAMEAT`、`_UNLINKAT`、`_MKDIRAT`、`_SYMLINKAT`、
   `_LINKAT`、`_FTRUNCATE`、`_PIPE`、`_SYNC_FILE_RANGE`、`_FSETXATTR`、`_SETXATTR`、`_FGETXATTR`、`_GETXATTR`、
   `_FIXED_FD_INSTALL`、`IORING_OP_MSG_RING`、`IORING_OP_SPLICE`、`_TEE`、それにソケットの要求 `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、
-  `_SEND_ZC`、`_SENDMSG_ZC` だけです。ほかの操作は、Linux 7.0 の `IORING_OP_URING_CMD128` まで `EOPNOTSUPP` で完了します。
+  `_SEND_ZC`、`_SENDMSG_ZC`、futex の要求 `IORING_OP_FUTEX_WAIT`、`_FUTEX_WAKE`、`_FUTEX_WAITV` だけです。ほかの操作は、Linux 7.0 の `IORING_OP_URING_CMD128` まで `EOPNOTSUPP` で完了します。
   `MSG_WAITALL` の受信が、`IOU_PBUF_RING_INC` のリングのバッファーや、リングの複数のバッファーの
   バンドル（`IORING_RECVSEND_BUNDLE`）を一部だけ埋めたときは、Linux 7.0 と
   同じく残りを埋めるまで待ち、そのあいだリングはヘッドが越えていない分をまた渡してしまいます。
@@ -705,6 +705,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ページから送りますが、ここの送信の経路は呼び出し元のメモリしか取らないからです。実行するあいだ、
   そのページは RLIMIT_MEMLOCK に数えません（`io_notif_account_mem`）。リンクしたタイムアウトがあると、
   送信が終わったものでは、タイムアウトの `ECANCELED` が通知より先に入ります。Linux ではあとです。
+  起床が取った futex の待ちは、起こした呼び出しの終わりに続きます。Linux は起こすときにタスクワークを
+  加えます。futex の要求は、Linux master と違うところではテストのランナーのカーネル（7.0）に
+  合わせ、差分テストはそれらの点を比べません。master では、取り消した待ちはリンクを失敗させ、
+  `IOSQE_CQE_SKIP_SUCCESS` があっても完了を入れます（9a7cbe50dd95）。起こされたベクタ
+  （`IORING_OP_FUTEX_WAITV`）のほかのワードを見つけた起床はそのワードをキューから取り、ベクタは
+  最初ではなく最後に起こされた番号を返します（7faaa6812aba）。スレッドだけが終わるときは、
+  プライベートなワードの待ちだけを取り消します（4d327bbd1cd2）。また、ここでは master と同じく、
+  プロセスの最初のスレッドより前にキューに入ったプライベートな待ちも起床が見つけます
+  （3eff68bce255）。7.0 では、そのスレッドがプロセスに自分の futex ハッシュを与えると見失います。
   `IORING_OP_SHUTDOWN`、`IORING_OP_FSYNC` と
   ファイルの要求は、Linux では close と一部の open や advice を除いてワーカーで実行するところを
   `io_uring_enter` が取ったときに実行するので、その完了は Linux が先に入れるものより先に来ることが

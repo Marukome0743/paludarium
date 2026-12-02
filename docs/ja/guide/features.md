@@ -1792,7 +1792,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `_RENAMEAT`、`_UNLINKAT`、`_MKDIRAT`、`_SYMLINKAT`、`_LINKAT`、`_FTRUNCATE`、`_PIPE`、`_SYNC_FILE_RANGE`、
   `_FSETXATTR`、`_SETXATTR`、`_FGETXATTR`、`_GETXATTR`、`_FIXED_FD_INSTALL`、`IORING_OP_MSG_RING`、`IORING_OP_SPLICE` と
   `_TEE`、それにソケットの要求
-  `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、`_SEND_ZC`、`_SENDMSG_ZC` です。ほかの操作は、Linux 7.0 の `IORING_OP_URING_CMD128` まで、それらなしでビルドした Linux と同じく
+  `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、`_SEND_ZC`、`_SENDMSG_ZC`、futex の要求 `IORING_OP_FUTEX_WAIT`、`_FUTEX_WAKE`、`_FUTEX_WAITV` です。ほかの操作は、Linux 7.0 の `IORING_OP_URING_CMD128` まで、それらなしでビルドした Linux と同じく
   `EOPNOTSUPP` で完了し、`IORING_REGISTER_PROBE` はこれらだけを報告します。リングの大きさ、オフセット、機能は Linux が返すものと同じで、記述子の `mmap` で
   見えます。記述子は `anon_inode_create_getfile` が作るのと同じく自分だけの無名 inode で、
   `fstat` は新しい inode 番号、ファイルの型のないモード 0600、作ったスレッドの `fsuid` と
@@ -1844,14 +1844,15 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
 
 - `IORING_OP_ASYNC_CANCEL` と `IORING_REGISTER_SYNC_CANCEL` は、Linux master の
   `io_uring/cancel.c` と `io_poll_cancel` と同じく、そのリングでファイルを待つ要求を取り消し、
-  それが見つからなければリングのタイムアウトを取り消します。ワーカーで走る要求はないので、
+  それが見つからなければリングの futex の待ちを、それもなければタイムアウトを取り消します。ワーカーで走る要求はないので、
   ほかに見つけるものはありません。
   - 取り消しは `user_data` で、`IORING_ASYNC_CANCEL_FD` ならファイルで（`_FD_FIXED` か
     `IOSQE_FIXED_FILE` なら登録したファイルで）、`_OP` なら操作で一致を探し、`_ANY` なら
     どの要求にも一致します。`_USERDATA` があれば `user_data` も一致しなければなりません。
-  - `_ALL` も `_ANY` もなければ、最初に一致したものを取り消して 0 を返し、なければ
-    `ENOENT` を返してリンクを失敗させます。どちらかがあれば一致したものをすべて取り消して
-    その数を返し、なければ 0 です。順序はリングのハッシュ表のもの（`user_data` の
+  - `_ALL` も `_ANY` もなければ、最初に一致したものを取り消して 0（futex の待ちでは
+    `io_cancel_remove` の数の 1）を返し、なければ `ENOENT` を返してリンクを失敗させます。
+    どちらかがあれば一致したものをすべて取り消してその数を返し、なければ 0 です。futex の
+    待ちは、一度の `io_try_cancel` がすべて見つけるので、まとめて 1 と数えます。順序はリングのハッシュ表のもの（`user_data` の
     `hash_long`、同じバケツでは新しいものが先）です。
   - 取り消された要求は、取り消しのあとで、投入したスレッドのタスクワークとして
     `ECANCELED` で完了し、リンクを失敗させます。保っていた提供バッファーは使われます
@@ -2049,6 +2050,26 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     どの送信もバイトをコピーし、Linux も loopback と veth ではそうするからです。
   - 通知はタスクワークとして入ります。送信が終わっていれば、リンクの残りが続く前に入り、送る前に
     失敗したものでは、そのあとに入ります（`io_send_zc_cleanup`）。
+
+- futex の要求は Linux 7.0 のもの（`io_uring/futex.c`）です。
+  - `IORING_OP_FUTEX_WAIT` と `_FUTEX_WAKE` は、ワードを `addr`、値（起こすものでは数）を
+    `addr2`、マスクを `addr3`、futex2 のフラグを `fd` で受け取ります。`len`、`futex_flags`、
+    `buf_index`、`file_index` は 0 で、フラグ、値、マスクは futex2 の呼び出しが受け取るものです
+    （`EINVAL`）。
+  - `_FUTEX_WAITV` は、`struct futex_waitv` のリストを `addr`、その長さ（1 から 128）を `len` で
+    受け取り、フラグ、`addr2`、`addr3` は取りません（`EINVAL`）。リストは準備のときに、
+    `futex_waitv` と同じく読みます。
+  - ビットのない待ちは `EINVAL` です。そのあと待ちは futex2 の `futex_wait` や `futex_waitv` と
+    同じくキューに入り、それらが失敗するもの（値が違えば `EAGAIN`）でリンクごと失敗します。
+    そうでなければ、リングかどの呼び出しかの起床がそれを取るまで待ちます。そのあと、送った
+    スレッドのタスクワークとして、0 で完了します。ベクタは最初の起床が取ったワードの番号で完了し、
+    ほかのワードはそのときキューを離れます。すでに起こされたベクタのほかのワードを見つけた起床は、
+    そのワードを数え、そのときまでキューに残します。
+  - 起床は futex2 の `futex_wake` と同じく起こし、数が 0 なら何も起こしません。
+  - `IORING_OP_ASYNC_CANCEL` は、ファイルを待つ要求のあと、タイムアウトの前に待ちを探します。
+    起床がすでに取ったものは探しません。取り消した待ちは `ECANCELED` で完了しますが、リンクは
+    失敗させないので、リンクは続き、`IOSQE_CQE_SKIP_SUCCESS` があれば完了は入りません。
+    スレッドの `execve` や終了も、スレッドだけでもプロセスごとでも、その待ちを同じく取り消します。
 
 - `IORING_REGISTER_BUFFERS` は、Linux の `io_sqe_buffers_register` と同じくリングの
   バッファーを登録します。調べる順は次のとおりです。
