@@ -1397,12 +1397,9 @@ verified.
   `CONFIG_HZ`.
   Capabilities are not checked here, so the options that need
   `CAP_NET_ADMIN` (`SO_DEBUG`, `SO_SNDBUFFORCE`, …) are set as for root.
-- **Signals ignored at the start**: the first program starts with the
-  signals the emulator was started with ignored still ignored, but for
-  `SIGPIPE`, which starts at its default. Rust's runtime ignores `SIGPIPE`
-  in the emulator itself, so whether it came ignored can't be told. On Linux
-  a program started with `SIGPIPE` ignored keeps it ignored. In WebAssembly
-  no signal starts ignored.
+- **Signals ignored at the start**: in WebAssembly and on a Windows host no
+  signal starts ignored, where Linux's `execve` keeps the ones the program
+  was started with ignored.
 - **Notification pipes**: there are no watch queues, so `pipe2` and
   io_uring's `IORING_OP_PIPE` with `O_NOTIFICATION_PIPE` give `EINVAL`,
   where Linux built with `CONFIG_WATCH_QUEUE` makes a pipe that key and
