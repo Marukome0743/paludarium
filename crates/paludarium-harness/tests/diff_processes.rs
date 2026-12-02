@@ -569,6 +569,8 @@ mod linux {
         ip_options => ("ip-options", "ip-options", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         ip_pktinfo => ("ip-pktinfo", "ip-options", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        ip_recverr => ("ip-recverr", "ip-options", root),
         ip_ttl => ("ip-ttl", "ip-options", root),
         // Sets up keyrings as root and becomes other users.
         keys_calls => ("keys-calls", "keys", root),
@@ -1403,6 +1405,8 @@ mod linux {
         veth_neigh => ("veth-neigh", "veth-neigh", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_pktinfo => ("veth-pktinfo", "veth-icmp-hop", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        veth_recverr => ("veth-recverr", "veth-icmp-hop", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_traffic => ("veth-traffic", "veth-traffic", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
