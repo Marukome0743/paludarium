@@ -1832,16 +1832,16 @@ verified.
   message queues and the POSIX message queues of an IPC namespace and the
   mounts of a mount namespace: there are no control groups, so
   `/proc/<pid>/cgroup` shows every task in the root of one hierarchy whatever
-  cgroup namespace it is in. A time namespace's offsets
-  (`/proc/<pid>/timens_offsets`) move the clocks its tasks read, but no
-  wait yet: an absolute time on the monotonic or boot-time clock, for
-  `clock_nanosleep`, `timer_settime`, `timerfd_settime` or a `futex` wait,
-  is taken on the first namespace's clocks, where Linux takes it on the
-  waiter's. The monotonic and boot-time clocks start near 0 when the
+  cgroup namespace it is in. In a time namespace with offsets
+  (`/proc/<pid>/timens_offsets`), the monotonic and boot-time clocks start near 0 when the
   emulator starts (in WebAssembly, when the page or worker running it
   started), where Linux's count from the machine's boot, so a negative
   offset larger than the time since then moves a clock below 0 and is
-  `ERANGE`, where Linux takes it. The first PID namespace's `pid_max` starts at 4194304,
+  `ERANGE`, where Linux takes it. An absolute io_uring timeout
+  (`IORING_TIMEOUT_ABS`, and `IORING_ENTER_ABS_TIMER` for `io_uring_enter`)
+  takes no offset, as in Linux 7.0, where Linux master
+  (since 9cc6bac1bebf and 45d2b37a37ab) takes it on the waiter's clock.
+  The first PID namespace's `pid_max` starts at 4194304,
   Linux's highest, whatever the host's is; a task's number that a socket's
   credentials (`SCM_CREDENTIALS`, `SO_PEERCRED`) or a fanotify event kept
   reads 0 in a nested namespace once the task is gone, or that of a task
