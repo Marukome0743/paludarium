@@ -47,6 +47,7 @@
 #define NLM_F_REQUEST 1
 #define NLM_F_ACK 4
 #define NLM_F_EXCL 0x200
+#define NLM_F_REPLACE 0x100
 #define NLM_F_CREATE 0x400
 #define IFLA_ADDRESS 1
 #define IFLA_IFNAME 3
@@ -61,6 +62,7 @@
 #define IFA_FLAGS 8
 #define IFA_F_NODAD 0x02
 #define RTM_NEWNEIGH 28
+#define RTM_DELNEIGH 29
 #define NDA_DST 1
 #define NDA_LLADDR 2
 #define NUD_PERMANENT 0x80
@@ -570,7 +572,9 @@ static int hoplimit_rows(void) {
    address unreachable comes back from this namespace itself for each
    datagram that waited (ndisc_error_report), queued for a socket that asked
    for IPV6_RECVERR (__udp6_lib_err). An IPv4 socket's IP_RECVERR is not
-   that. */
+   that. A neighbour resolved while datagrams wait sends them then, with no
+   error, even if it is deleted before neighbour discovery would have given
+   up. */
 struct sock_extended_err {
     unsigned int ee_errno;
     unsigned char ee_origin, ee_type, ee_code, ee_pad;
@@ -631,6 +635,71 @@ static void unreached(int s, const char *label) {
                e.ee_code, e.ee_info, e.ee_data, o.sin6_family, a, ntohs(o.sin6_port), o.sin6_scope_id);
     }
 }
+/* Makes `ip`, which may wait to be resolved, a permanent neighbour of the
+   device of `index`, at the link address 02:00:00:00:00:`last`. */
+static void resolve6(int fd, int index, const char *ip, unsigned char last, const char *label) {
+    struct body b = {0};
+    unsigned char m[12] = {AF_INET6, 0, 0, 0, (unsigned char)index, (unsigned char)(index >> 8), 0, 0,
+                           NUD_PERMANENT, 0, 0, 0};
+    const unsigned char mac[6] = {2, 0, 0, 0, 0, last};
+    unsigned char in[16];
+    inet_pton(AF_INET6, ip, in);
+    raw(&b, m, sizeof m);
+    put(&b, NDA_DST, in, 16);
+    put(&b, NDA_LLADDR, mac, 6);
+    request(fd, RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE, &b, label);
+}
+/* Waits, for up to 2 seconds, until the namespace of `fd` routes `ip` as
+   its own: Linux inserts a new address's host route from its work queue
+   once duplicate address detection, skipped or not, is done
+   (addrconf_dad_work, __ipv6_ifa_notify), and drops what comes for it
+   before. */
+static void await_local6(int fd, const char *ip, const char *label) {
+    unsigned char in[16];
+    inet_pton(AF_INET6, ip, in);
+    for (int tries = 0; tries < 200; tries++) {
+        struct body b = {0};
+        const unsigned char m[12] = {AF_INET6, 128};
+        raw(&b, m, sizeof m);
+        put(&b, 1, in, 16);
+        unsigned char buf[4096] = {0};
+        struct nl_header *h = (void *)buf;
+        h->len = sizeof *h + b.len;
+        h->type = RTM_GETROUTE;
+        h->flags = NLM_F_REQUEST;
+        h->seq = ++seq;
+        memcpy(buf + sizeof *h, b.bytes, b.len);
+        struct nl_address kernel = {.family = AF_NETLINK};
+        sendto(fd, buf, h->len, 0, (void *)&kernel, sizeof kernel);
+        struct pollfd ready = {.fd = fd, .events = POLLIN};
+        long n = poll(&ready, 1, 2000) > 0 ? recv(fd, buf, sizeof buf, 0) : -1;
+        /* RTM_NEWROUTE's rtmsg, whose type is its eighth byte: RTN_LOCAL. */
+        if (n >= (long)sizeof *h + 12 && h->type == 24 && buf[sizeof *h + 7] == 2) {
+            printf("%s: local\n", label);
+            return;
+        }
+        struct timespec pause = {0, 10 * 1000 * 1000};
+        nanosleep(&pause, NULL);
+    }
+    printf("%s: not local\n", label);
+}
+/* Deletes the neighbour `ip` of the device of `index`. */
+static void forget6(int fd, int index, const char *ip, const char *label) {
+    struct body b = {0};
+    const unsigned char m[12] = {AF_INET6, 0, 0, 0, (unsigned char)index, (unsigned char)(index >> 8)};
+    unsigned char in[16];
+    inet_pton(AF_INET6, ip, in);
+    raw(&b, m, sizeof m);
+    put(&b, NDA_DST, in, 16);
+    request(fd, RTM_DELNEIGH, 0, &b, label);
+}
+/* What comes to `t` within 2 seconds. */
+static void arrived(int t, const char *label) {
+    struct pollfd p = {t, POLLIN, 0};
+    char data[16];
+    long n = poll(&p, 1, 2000) > 0 ? result(recv(t, data, sizeof data, MSG_DONTWAIT)) : -1;
+    printf("%s: recv=%ld\n", label, n);
+}
 static int unreachable_rows(void) {
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     int ctl = route_socket(0);
@@ -649,6 +718,7 @@ static int unreachable_rows(void) {
     wait_carrier(VA, 1, "va's carrier");
     address6(ctl, VA, "2001:db8::1", 64, "add va's address");
     address6(far, VB, "2001:db8::2", 64, "add vb's address");
+    int t = socket(AF_INET6, SOCK_DGRAM, 0);
     printf("setns=%ld\n", result(setns(home, CLONE_NEWNET)));
     const int on = 1;
 
@@ -666,6 +736,21 @@ static int unreachable_rows(void) {
     pending_error(s);
     unreached(s, "MSG_ERRQUEUE");
     pending_error(s);
+    /* Resolved as va is given vb's link address for an address vb has
+       meanwhile, it comes there then; deleted after, it has gone, and
+       nothing comes back. */
+    datagram(s, "2001:db8::3", 1, "to 2001:db8::3");
+    address6(far, VB, "2001:db8::3", 64, "add 2001:db8::3 to vb");
+    await_local6(far, "2001:db8::3", "  vb's 2001:db8::3");
+    struct sockaddr_in6 three = {.sin6_family = AF_INET6, .sin6_port = htons(9)};
+    inet_pton(AF_INET6, "2001:db8::3", &three.sin6_addr);
+    printf("bind to [2001:db8::3]:9=%ld\n", result(bind(t, (struct sockaddr *)&three, sizeof three)));
+    resolve6(ctl, VA, "2001:db8::3", 0x0b, "2001:db8::3 at vb's address meanwhile");
+    arrived(t, "  at 2001:db8::3");
+    forget6(ctl, VA, "2001:db8::3", "delete 2001:db8::3 then");
+    waited(s, "then");
+    pending_error(s);
+    unreached(s, "MSG_ERRQUEUE");
 
     int v4 = socket(AF_INET6, SOCK_DGRAM, 0);
     printf("IP_RECVERR alone=%ld\n", result(setsockopt(v4, IPPROTO_IP, IP_RECVERR, &on, sizeof on)));
