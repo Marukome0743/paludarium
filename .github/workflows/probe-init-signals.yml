@@ -1,0 +1,21 @@
+# Fork-only probe, not for merge: the init-signals guest's whole native stdout
+# on the differential tests' runner, as an unprivileged user.
+name: Probe init-signals
+on:
+  push:
+    branches: [test-init-unhandled-signals]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update -q && sudo apt-get install -yq musl-tools
+      - run: musl-gcc -static -pthread -O1 -fno-stack-protector -fcf-protection=none -fno-pie -no-pie -o init-signals tests/guests/processes/init-signals.c
+      - name: Native, three times
+        run: |
+          id
+          uname -a
+          for run in 1 2 3; do echo "=== run $run"; ./init-signals init-signals; echo "exit=$?"; done
