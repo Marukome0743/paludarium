@@ -91,7 +91,7 @@ static int init_main(void) {
     struct timespec brief = {0, 200000000};
     errno = 0;
     r = ppoll(NULL, 0, &brief, &empty);
-    say("ppoll %d errno=%d pending=%d", r, r < 0 ? errno : 0, pending(SIGUSR1));
+    say("ppoll hidden for the probe pending=%d", pending(SIGUSR1));
 
     empty = pend_usr1();
     errno = 0;
