@@ -792,7 +792,13 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IORING_REGISTER_ENABLE_RINGS`、`IORING_REGISTER_RING_FDS`、
   `IORING_UNREGISTER_RING_FDS`、`IORING_REGISTER_EVENTFD`、`_EVENTFD_ASYNC`、
   `IORING_UNREGISTER_EVENTFD`、`IORING_REGISTER_IOWQ_AFF`、`IORING_UNREGISTER_IOWQ_AFF`、
-  `IORING_REGISTER_IOWQ_MAX_WORKERS`、`IORING_REGISTER_CLOCK` だけです（ほかは `EINVAL`）。
+  `IORING_REGISTER_IOWQ_MAX_WORKERS`、`IORING_REGISTER_CLOCK`、
+  `IORING_REGISTER_CLONE_BUFFERS`、`IORING_REGISTER_RESIZE_RINGS` だけです（ほかは `EINVAL`）。
+  `IORING_REGISTER_RESIZE_RINGS` は、テストのランナーのカーネルである Linux 7.0 に従います。
+  Linux master は違い、差分テストはここを比べません。master は投入キューの配列を書き直します。7.0 は
+  新しい配列を 0 のままにするので、そこで待つエントリーは、エントリー 0 として投入
+  されます。混ぜたキューの 32 バイトのエントリーを分けずに保ち、それが折り返す大きさ変更は
+  失敗します（`EOVERFLOW`）。番号が 2³² を越えて一周するエントリーも移します。7.0 は移しません。
   io-wq のワーカーは動きません。`IORING_REGISTER_IOWQ_AFF` の CPU マスクは読むだけで保たず、
   どの CPU もスレッドの cpuset が許すものとみなします。Linux は cpuset が外す CPU や、
   追加できてもオンラインでない CPU を断ります（`EINVAL`）。マスクは、オンラインの CPU の
