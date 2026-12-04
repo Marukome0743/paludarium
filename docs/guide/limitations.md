@@ -780,9 +780,9 @@ verified.
   with many branches may reach the limits sooner. A lookup's result
   may be null until a 64-bit `BPF_JEQ` or `BPF_JNE` with the
   immediate 0, or with a value's or a map's pointer it equals,
-  tells, or an array's key is one the stack holds ([System
-  calls](./features#system-calls)). Linux 7.0 also learns it from
-  equality with the stack's or the context's pointer, and
+  tells, or an array's key is one the stack holds
+  ([System calls](./features#system-calls)). Linux 7.0 also learns it
+  from equality with the stack's or the context's pointer, and
   master from equality with a register it knows is 0; where the two
   decide differently it refuses, so neither tells here. A read of the
   stack is known where Linux knows it (zeros stored, a scalar spilled

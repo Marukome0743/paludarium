@@ -189,7 +189,8 @@ impl Bits {
 /// hold, which forgets every interval). An operation that writes it makes
 /// them again: a 32-bit one as its result's, a 4-byte load of the value
 /// as its low half's, a 64-bit one as [`Scalar::half_of`] has them; any
-/// other forgets them.
+/// other forgets them, so that only what the 64-bit facts tell is left
+/// (see [`Scalar::low`]), as in Linux.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 struct Half {
     umin: u32,
