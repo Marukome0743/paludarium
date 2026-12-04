@@ -7407,11 +7407,8 @@ fn flag(s: &mut State, name: u64) -> &mut bool {
 /// other option is `ENOPROTOOPT`.
 fn get_option(c: &mut Context<'_>, socket: &NetlinkSocket, a: [u64; 6]) -> Result<u64, Errno> {
     let (level, name, at, len_at) = (a[1], a[2], a[3], a[4]);
-    let mut raw = [0; 4];
-    c.mem
-        .read(GuestAddr(len_at), &mut raw)
-        .map_err(|_| Errno::EFAULT)?;
-    let room = usize::try_from(i32::from_le_bytes(raw)).map_err(|_| Errno::EINVAL)?;
+    let room =
+        usize::try_from(crate::sockets::option_length(c, len_at)?).map_err(|_| Errno::EINVAL)?;
     if (level, name) == (SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS) {
         // Each whole word that has room, and the length of them all.
         let words = socket.lock().groups.to_le_bytes();
@@ -7420,10 +7417,7 @@ fn get_option(c: &mut Context<'_>, socket: &NetlinkSocket, a: [u64; 6]) -> Resul
         c.mem
             .write(GuestAddr(at), &words[..n.min(all)])
             .map_err(|_| Errno::EFAULT)?;
-        c.mem
-            .write(GuestAddr(len_at), &(all as u32).to_le_bytes())
-            .map_err(|_| Errno::EFAULT)?;
-        return Ok(0);
+        return crate::sockets::put_length(c, len_at, all as u32);
     }
     let value: Vec<u8> = {
         let mut s = socket.lock();
@@ -7458,10 +7452,7 @@ fn get_option(c: &mut Context<'_>, socket: &NetlinkSocket, a: [u64; 6]) -> Resul
     c.mem
         .write(GuestAddr(at), &value[..n])
         .map_err(|_| Errno::EFAULT)?;
-    c.mem
-        .write(GuestAddr(len_at), &(n as u32).to_le_bytes())
-        .map_err(|_| Errno::EFAULT)?;
-    Ok(0)
+    crate::sockets::put_length(c, len_at, n as u32)
 }
 
 #[cfg(test)]

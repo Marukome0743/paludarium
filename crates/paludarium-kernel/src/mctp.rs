@@ -1016,11 +1016,7 @@ fn set_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u
 /// `int` exactly (`EINVAL`) and writes no length, as `mctp_getsockopt`.
 fn get_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u64, Errno> {
     let (level, name, at, len_at) = (a[1] as u32 as u64, a[2] as u32 as u64, a[3], a[4]);
-    let mut raw = [0; 4];
-    c.mem
-        .read(GuestAddr(len_at), &mut raw)
-        .map_err(|_| Errno::EFAULT)?;
-    let len = i32::from_le_bytes(raw);
+    let len = crate::sockets::option_length(c, len_at)?;
     if level == SOL_MCTP {
         if name != MCTP_OPT_ADDR_EXT {
             return Err(ENOPROTOOPT);
@@ -1054,10 +1050,7 @@ fn get_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u
     c.mem
         .write(GuestAddr(at), &value[..n])
         .map_err(|_| Errno::EFAULT)?;
-    c.mem
-        .write(GuestAddr(len_at), &(n as u32).to_le_bytes())
-        .map_err(|_| Errno::EFAULT)?;
-    Ok(0)
+    crate::sockets::put_length(c, len_at, n as u32)
 }
 
 /// An `ioctl` of an MCTP socket, as `mctp_ioctl`: the tag requests, and

@@ -730,7 +730,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `_STATX`、`_FALLOCATE`、`_FADVISE`、`_MADVISE`、`_RENAMEAT`、`_UNLINKAT`、`_MKDIRAT`、`_SYMLINKAT`、
   `_LINKAT`、`_FTRUNCATE`、`_PIPE`、`_SYNC_FILE_RANGE`、`_FSETXATTR`、`_SETXATTR`、`_FGETXATTR`、`_GETXATTR`、
   `_FIXED_FD_INSTALL`、`IORING_OP_MSG_RING`、`IORING_OP_SPLICE`、`_TEE`、それにソケットの要求 `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、
-  `_SEND_ZC`、`_SENDMSG_ZC`、futex の要求 `IORING_OP_FUTEX_WAIT`、`_FUTEX_WAKE`、`_FUTEX_WAITV`、`IORING_OP_WAITID` だけです。ほかの操作は、Linux 7.0 の `IORING_OP_URING_CMD128` まで `EOPNOTSUPP` で完了します。
+  `_SEND_ZC`、`_SENDMSG_ZC`、futex の要求 `IORING_OP_FUTEX_WAIT`、`_FUTEX_WAKE`、`_FUTEX_WAITV`、`IORING_OP_WAITID`、コマンド `IORING_OP_URING_CMD` と `_URING_CMD128` だけです。Linux 7.0 のほかの操作は `EOPNOTSUPP` で完了します。
+  コマンドを受け取るのはソケットだけです。Linux でコマンドを受け取るデバイス（NVMe、ublk、FUSE）は
+  どれもここにないからです。32 バイトの完了でのソケットの `SOCKET_URING_OP_TX_TIMESTAMP` は
+  `EOPNOTSUPP` です。Linux 7.0 はソケットのエラーキューにある送信のタイムスタンプを書きます。
+  `IORING_URING_CMD_MULTISHOT` のソケットのコマンドが成功すると、その結果で完了します。
+  Linux 7.0 は何も書かず、要求を持ったままにします。差分テストはどちらも
+  比べません。ゼロコピー受信もありません。`IORING_OP_RECV_ZC` は `EOPNOTSUPP`、
+  `IORING_REGISTER_ZCRX_IFQ` と `_ZCRX_CTRL` は `EINVAL` です。Linux 7.0 は、ヘッダーを分ける
+  ネットワークデバイスのキューから、プログラムのメモリーへ受信します。
   `MSG_WAITALL` の受信が、`IOU_PBUF_RING_INC` のリングのバッファーや、リングの複数のバッファーの
   バンドル（`IORING_RECVSEND_BUNDLE`）を一部だけ埋めたときは、Linux 7.0 と
   同じく残りを埋めるまで待ち、そのあいだリングはヘッドが越えていない分をまた渡してしまいます。

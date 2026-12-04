@@ -6049,13 +6049,15 @@ mod io_uring {
             .unwrap();
         assert_eq!(f.ret(426, &[r.fd, 3, 0, 0, 0, 0]), 3);
         assert_eq!(reap(&mut f, &r), [(8, 0), (10, 0)]);
-        // `IORING_OP_URING_CMD128` takes two as well, though it does not
-        // run here; its failure ends the submission, which counts both.
+        // `IORING_OP_URING_CMD128` takes two as well; its failed
+        // preparation (`__pad1`) ends the submission, which counts both.
         let r = ring_of(&mut f, 1 << 19);
-        push_at(&mut f, &r, 0, 64, &sqe(64, 6), 2);
+        let mut wide = sqe(64, 6);
+        wide[12] = 1;
+        push_at(&mut f, &r, 0, 64, &wide, 2);
         push_at(&mut f, &r, 2, 64, &sqe(0, 7), 1);
         assert_eq!(f.ret(426, &[r.fd, 3, 0, 0, 0, 0]), 2);
-        assert_eq!(reap(&mut f, &r), [(6, -95)]);
+        assert_eq!(reap(&mut f, &r), [(6, -22)]);
     }
 
     #[test]
@@ -6295,10 +6297,10 @@ mod io_uring {
     fn a_failed_preparation_ends_the_submission_and_links_cancel() {
         let mut f = fixture();
         let r = ring(&mut f);
-        // An operation 6.12 lacks, then one it has but is not implemented:
-        // each ends the submission after itself.
+        // An operation Linux 7.0 lacks, then one it has that does not run
+        // here (`IORING_OP_RECV_ZC`): each ends the submission after itself.
         push(&mut f, &r, 0, &sqe(200, 1));
-        push(&mut f, &r, 1, &sqe(46, 2));
+        push(&mut f, &r, 1, &sqe(58, 2));
         push(&mut f, &r, 2, &sqe(0, 3));
         assert_eq!(f.ret(426, &[r.fd, 3, 0, 0]), 1);
         assert_eq!(f.ret(426, &[r.fd, 2, 0, 0]), 1);
@@ -6418,7 +6420,7 @@ mod io_uring {
             [
                 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
                 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
-                44, 45, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 59, 60, 61, 62, 63
+                44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 59, 60, 61, 62, 63, 64
             ]
         );
         // A probe that is not zeroed, buffers without an argument, another
@@ -10043,6 +10045,143 @@ mod io_uring {
         // An unregistration stops the tracking, which adding needs.
         assert_eq!(f.ret(427, &[r.fd, UNREGISTER_NAPI, 0, 1]), 0);
         assert_eq!(napi(&mut f, 1, 0x10_0000), einval);
+    }
+
+    /// An `IORING_OP_URING_CMD` of socket command `op` on `fd`, with
+    /// `level`/`optname` (or `addr`), `optval` (or `addr3`) and `optlen`.
+    fn uring_cmd(fd: u64, op: u32, addr: u64, optval: u64, optlen: u32) -> [u8; 64] {
+        let mut e = sqe(46, 1);
+        e[4..8].copy_from_slice(&(fd as i32).to_le_bytes());
+        e[8..12].copy_from_slice(&op.to_le_bytes());
+        e[16..24].copy_from_slice(&addr.to_le_bytes());
+        e[44..48].copy_from_slice(&optlen.to_le_bytes());
+        e[48..56].copy_from_slice(&optval.to_le_bytes());
+        e
+    }
+
+    /// `level` and `optname` as a command's `addr` holds them.
+    fn option(level: u32, optname: u32) -> u64 {
+        u64::from(level) | u64::from(optname) << 32
+    }
+
+    #[test]
+    fn uring_cmd_is_prepared_and_dispatched_as_linux_7_0_does() {
+        const BUFFER_SELECT: u8 = 1 << 5;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (a, _) = unix_pair(&mut f, 1);
+        let einval = -22;
+        // `__pad1`, an unknown flag, FIXED with MULTISHOT, and MULTISHOT
+        // without a selected buffer or one without MULTISHOT.
+        let e = uring_cmd(a, 0, 0, 0, 0);
+        assert_eq!(one(&mut f, &r, &with(e, 12, &[1])), einval);
+        assert_eq!(one(&mut f, &r, &with(e, 28, &[4])), einval);
+        let mut both = with(e, 28, &[3]);
+        both[1] = BUFFER_SELECT;
+        assert_eq!(one(&mut f, &r, &both), einval);
+        assert_eq!(one(&mut f, &r, &with(e, 28, &[2])), einval);
+        let mut select = e;
+        select[1] = BUFFER_SELECT;
+        assert_eq!(one(&mut f, &r, &select), einval);
+        // No descriptor, then a file with no commands.
+        assert_eq!(one(&mut f, &r, &uring_cmd(900, 0, 0, 0, 0)), -9);
+        let fds = DATA + 0x700;
+        assert_eq!(f.ret(22, &[fds]), 0);
+        let pipe = u64::from(u32_at(&f, fds));
+        assert_eq!(one(&mut f, &r, &uring_cmd(pipe, 2, 0, 0, 0)), -95);
+        // A command Linux 7.0 does not know; an AF_UNIX socket's protocol
+        // answers no SIOCINQ or SIOCOUTQ, whatever the priority.
+        assert_eq!(one(&mut f, &r, &uring_cmd(a, 6, 0, 0, 0)), -95);
+        assert_eq!(one(&mut f, &r, &with(e, 2, &[1])), -95);
+        assert_eq!(one(&mut f, &r, &uring_cmd(a, 1, 0, 0, 0)), -95);
+        // TX_TIMESTAMP wants 32-byte completions, and gives none here.
+        assert_eq!(one(&mut f, &r, &uring_cmd(a, 4, 0, 0, 0)), einval);
+        let wide = ring_with(&mut f, 1 << 11);
+        assert_eq!(one(&mut f, &wide, &uring_cmd(a, 4, 0, 0, 0)), -95);
+    }
+
+    #[test]
+    fn uring_cmd_socket_options_and_names_as_linux_7_0_gives_them() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (a, _) = unix_pair(&mut f, 1);
+        let at = DATA + 0x700;
+        let get = |f: &mut Fixture, name: u32, len: u32| {
+            f.mem.write(GuestAddr(at), &[0xee; 8]).unwrap();
+            one(f, &r, &uring_cmd(a, 2, option(1, name), at, len))
+        };
+        // SO_TYPE: the length left is the result, the value cut to it.
+        assert_eq!(get(&mut f, 3, 4), 4);
+        assert_eq!(bytes(&f, at, 5), [1, 0, 0, 0, 0xee]);
+        assert_eq!(get(&mut f, 3, 2), 2);
+        assert_eq!(bytes(&f, at, 3), [1, 0, 0xee]);
+        assert_eq!(get(&mut f, 3, 8), 4);
+        assert_eq!(get(&mut f, 3, u32::MAX), -22);
+        assert_eq!(get(&mut f, 9999, 4), -92);
+        // Only the socket level.
+        let e = uring_cmd(a, 2, option(0, 3), at, 4);
+        assert_eq!(one(&mut f, &r, &e), -95);
+        // SETSOCKOPT, at any level: SO_PASSCRED on, then read back.
+        f.mem.write(GuestAddr(at + 8), &1u32.to_le_bytes()).unwrap();
+        let set = uring_cmd(a, 3, option(1, 16), at + 8, 4);
+        assert_eq!(one(&mut f, &r, &set), 0);
+        assert_eq!(get(&mut f, 16, 4), 4);
+        assert_eq!(u32_at(&f, at), 1);
+        let e = uring_cmd(a, 3, option(1, 16), at + 8, 2);
+        assert_eq!(one(&mut f, &r, &e), -22);
+        // GETSOCKNAME: an unnamed socket's family, and its peer's with
+        // `optlen` 1.
+        let len_at = DATA + 0x780;
+        for peer in [0, 1] {
+            f.mem
+                .write(GuestAddr(len_at), &16u32.to_le_bytes())
+                .unwrap();
+            let e = uring_cmd(a, 5, at, len_at, peer);
+            assert_eq!(one(&mut f, &r, &e), 0);
+            assert_eq!(u32_at(&f, len_at), 2);
+            assert_eq!(bytes(&f, at, 2), [1, 0]);
+        }
+        let e = uring_cmd(a, 5, at, len_at, 0);
+        for bad in [
+            uring_cmd(a, 5, at, len_at, 2),
+            with(e, 2, &[1]),
+            with(e, 24, &[1]),
+            with(e, 28, &[1]),
+        ] {
+            assert_eq!(one(&mut f, &r, &bad), -22);
+        }
+        assert_eq!(one(&mut f, &r, &uring_cmd(a, 5, at, 0, 0)), -14);
+    }
+
+    #[test]
+    fn uring_cmd_queues_of_inet_sockets_as_linux_7_0_gives_them() {
+        let mut f = fixture();
+        f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+        let r = ring(&mut f);
+        let (to, put) = (DATA + 0x100, DATA + 0x200);
+        // A UDP socket bound on loopback, and a datagram of 4 bytes to it.
+        let a = f.ret(41, &[2, 2, 0]);
+        let mut name = [0; 16];
+        name[0] = 2;
+        name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        f.mem.write(GuestAddr(to), &name).unwrap();
+        assert_eq!(f.ret(49, &[a, to, 16]), 0);
+        f.mem.write(GuestAddr(put), &16u32.to_le_bytes()).unwrap();
+        assert_eq!(f.ret(51, &[a, to, put]), 0);
+        assert_eq!(one(&mut f, &r, &uring_cmd(a, 0, 0, 0, 0)), 0);
+        let b = f.ret(41, &[2, 2, 0]);
+        f.mem.write(GuestAddr(put), b"four").unwrap();
+        assert_eq!(f.ret(44, &[b, put, 4, 0, to, 16]), 4);
+        assert_eq!(one(&mut f, &r, &uring_cmd(a, 0, 0, 0, 0)), 4);
+        assert_eq!(one(&mut f, &r, &uring_cmd(b, 1, 0, 0, 0)), 0);
+        // A TCP listener has neither queue.
+        let l = f.ret(41, &[2, 1, 0]);
+        assert_eq!(f.ret(50, &[l, 1]), 0);
+        assert_eq!(one(&mut f, &r, &uring_cmd(l, 0, 0, 0, 0)), -22);
+        assert_eq!(one(&mut f, &r, &uring_cmd(l, 1, 0, 0, 0)), -22);
+        // A netlink socket's protocol answers neither.
+        let n = f.ret(41, &[16, 3, 0]);
+        assert_eq!(one(&mut f, &r, &uring_cmd(n, 0, 0, 0, 0)), -95);
     }
 
     /// An `IORING_OP_POLL_ADD` of `events` on `fd`.

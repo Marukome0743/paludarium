@@ -8328,11 +8328,8 @@ fn size_buffers(stream: &Stream, options: &Options) {
 /// ENOPROTOOPT.
 fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u64, Errno> {
     let (level, name, at, len_at) = (a[1], a[2], a[3], a[4]);
-    let mut raw = [0; 4];
-    c.mem
-        .read(GuestAddr(len_at), &mut raw)
-        .map_err(|_| Errno::EFAULT)?;
-    let room = usize::try_from(i32::from_le_bytes(raw)).map_err(|_| Errno::EINVAL)?;
+    let room =
+        usize::try_from(crate::sockets::option_length(c, len_at)?).map_err(|_| Errno::EINVAL)?;
     let options = *socket.options();
     let tcp = !socket.datagram;
     // A level the protocol does not have goes on to IPv4's, which refuses it
@@ -8511,11 +8508,7 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
     // TCP's getsockopt write it first, so one that cannot be written leaves
     // the value unwritten.
     let n = room.min(value.len());
-    let put_length = |c: &Context<'_>| {
-        c.mem
-            .write(GuestAddr(len_at), &(n as u32).to_le_bytes())
-            .map_err(|_| Errno::EFAULT)
-    };
+    let put_length = |c: &Context<'_>| crate::sockets::put_length(c, len_at, n as u32);
     if level != 1 {
         put_length(c)?;
     }

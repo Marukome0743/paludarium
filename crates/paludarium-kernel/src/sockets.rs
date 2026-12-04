@@ -1272,8 +1272,8 @@ pub(crate) fn route_file(
             socket.shutdown(a[1])?;
             Ok(0)
         }
-        54 => set_option(c, a),
-        55 => get_option(c, a),
+        54 => set_option_on(c, a, file),
+        55 => get_option_on(c, a, file),
         44 => send_to_file(c, file, a),
         45 => receive_from_file(c, file, a),
         46 => send_message_file(c, file, a),
@@ -3007,7 +3007,15 @@ pub(crate) fn buffer_size(value: i32, forced: bool, least: i32) -> i32 {
 /// that need `CAP_NET_ADMIN` are set as for root.
 fn set_option(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let file = socket(c, a[0])?;
-    let socket = as_socket(&file)?;
+    set_option_on(c, a, &file)
+}
+/// [`set_option`] on `file`, the socket of `a[0]` or an io_uring request's.
+fn set_option_on(
+    c: &mut Context<'_>,
+    a: [u64; 6],
+    file: &Arc<dyn FileHandle>,
+) -> Result<u64, Errno> {
+    let socket = as_socket(file)?;
     if a[1] as u32 != SOL_SOCKET {
         return Err(Errno(95));
     }
@@ -3259,15 +3267,19 @@ pub(crate) fn get_filter(
 /// negative length, ENOPROTOOPT for an unknown name).
 fn get_option(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let file = socket(c, a[0])?;
-    let socket = as_socket(&file)?;
+    get_option_on(c, a, &file)
+}
+/// [`get_option`] on `file`, the socket of `a[0]` or an io_uring request's.
+fn get_option_on(
+    c: &mut Context<'_>,
+    a: [u64; 6],
+    file: &Arc<dyn FileHandle>,
+) -> Result<u64, Errno> {
+    let socket = as_socket(file)?;
     if a[1] as u32 != SOL_SOCKET {
         return Err(Errno(95));
     }
-    let len = i32::from_le_bytes(
-        read_words(c, a[4], 4)?
-            .try_into()
-            .map_err(|_| Errno::EFAULT)?,
-    );
+    let len = option_length(c, a[4])?;
     if len < 0 {
         return Err(Errno::EINVAL);
     }
@@ -3370,8 +3382,46 @@ fn get_option(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     }
     done
 }
-/// `getsockopt`'s `*len` set to `len` (EFAULT).
-fn put_length(c: &Context<'_>, at: u64, len: u32) -> Result<u64, Errno> {
+thread_local! {
+    /// The `getsockopt` length an io_uring socket command keeps in the
+    /// kernel (`KERNEL_SOCKPTR(&optlen)`), which is read and written in
+    /// place of the caller's memory while [`with_option_length`] runs.
+    static OPTION_LENGTH: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+/// Runs `f`, a `getsockopt`, with its length `len` kept here rather than
+/// in the caller's memory, and gives the length it left there.
+pub(crate) fn with_option_length<T>(len: i32, f: impl FnOnce() -> T) -> (T, i32) {
+    struct Restore(Option<i32>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OPTION_LENGTH.set(self.0);
+        }
+    }
+    let restore = Restore(OPTION_LENGTH.replace(Some(len)));
+    let out = f();
+    let left = OPTION_LENGTH.get().unwrap_or(len);
+    drop(restore);
+    (out, left)
+}
+/// `getsockopt`'s `*len` at `at` (EFAULT), or the length
+/// [`with_option_length`] keeps.
+pub(crate) fn option_length(c: &Context<'_>, at: u64) -> Result<i32, Errno> {
+    if let Some(len) = OPTION_LENGTH.get() {
+        return Ok(len);
+    }
+    let mut raw = [0; 4];
+    c.mem
+        .read(GuestAddr(at), &mut raw)
+        .map_err(|_| Errno::EFAULT)?;
+    Ok(i32::from_le_bytes(raw))
+}
+/// `getsockopt`'s `*len` set to `len` (EFAULT), or the length
+/// [`with_option_length`] keeps.
+pub(crate) fn put_length(c: &Context<'_>, at: u64, len: u32) -> Result<u64, Errno> {
+    if OPTION_LENGTH.get().is_some() {
+        OPTION_LENGTH.set(Some(len.cast_signed()));
+        return Ok(0);
+    }
     c.mem
         .write(GuestAddr(at), &len.to_le_bytes())
         .map_err(|_| Errno::EFAULT)?;

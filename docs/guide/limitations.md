@@ -906,8 +906,19 @@ verified.
   requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
   `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG`, `_RECVMSG`, `_SEND_ZC` and
   `_SENDMSG_ZC`, the futex requests `IORING_OP_FUTEX_WAIT`,
-  `_FUTEX_WAKE` and `_FUTEX_WAITV`, and `IORING_OP_WAITID` run; the other operations, up to
-  Linux 7.0's `IORING_OP_URING_CMD128`, complete with `EOPNOTSUPP`. A
+  `_FUTEX_WAKE` and `_FUTEX_WAITV`, `IORING_OP_WAITID`, and the commands
+  `IORING_OP_URING_CMD` and `_URING_CMD128` run; Linux 7.0's other
+  operations complete with `EOPNOTSUPP`. Only a socket takes a command, as
+  none of the devices that do on Linux (NVMe, ublk, FUSE) is here. A
+  socket's `SOCKET_URING_OP_TX_TIMESTAMP` with 32-byte completions is
+  `EOPNOTSUPP`, where Linux 7.0 posts the transmit timestamps of the
+  socket's error queue. A socket command with `IORING_URING_CMD_MULTISHOT`
+  that succeeds completes with its result, where Linux 7.0 posts nothing
+  and keeps the request. The differential tests
+  compare neither. Zero-copy receive is not here either:
+  `IORING_OP_RECV_ZC` is `EOPNOTSUPP`, and `IORING_REGISTER_ZCRX_IFQ` and
+  `_ZCRX_CTRL` are `EINVAL`, where Linux 7.0 receives into the program's
+  memory from the queue of a network device that splits headers. A
   receive with `MSG_WAITALL` that filled in part a buffer of a ring with
   `IOU_PBUF_RING_INC`, or a bundle (`IORING_RECVSEND_BUNDLE`) of several of
   a ring's buffers, waits to fill the rest, as Linux 7.0 does, while the
