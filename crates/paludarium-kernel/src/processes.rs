@@ -149,6 +149,9 @@ struct Entry {
     /// pseudo-terminal of the emulator: inherited on fork, kept across
     /// exec, and lost by `setsid`.
     terminal: Option<Arc<crate::pty::Terminal>>,
+    /// Its autogroup (Linux's `signal->autogroup`): shared with the
+    /// processes it forks, kept across exec, and new after `setsid`.
+    autogroup: Arc<Autogroup>,
     /// The task the process counts as until it is reaped, as its leader does
     /// in Linux's pids controller even as a zombie.
     _task: TaskCharge,
@@ -167,6 +170,42 @@ impl Entry {
         let mut limits = self.limits;
         limits[RLIMIT_CPU].0 = self.group.cpu_soft_limit();
         limits
+    }
+}
+
+/// A process's autogroup, as Linux's `struct autogroup`: numbered from 1 in
+/// the order the machine made them ([`Autogroups`]), of nice 0 until its
+/// `/proc/<pid>/autogroup` is written. A process's first one is its own, as a program a service
+/// manager's `setsid` started has.
+pub(crate) struct Autogroup {
+    pub(crate) id: u64,
+    nice: std::sync::atomic::AtomicI32,
+}
+impl Autogroup {
+    pub(crate) fn nice(&self) -> i32 {
+        self.nice.load(Ordering::SeqCst)
+    }
+    pub(crate) fn set_nice(&self, nice: i32) {
+        self.nice.store(nice, Ordering::SeqCst);
+    }
+}
+
+/// The machine's autogroups: how many it has made, which numbers the next,
+/// and when a write to a `/proc/<pid>/autogroup` last changed a nice value
+/// (Linux's `next` in `proc_sched_autogroup_set_nice`, less a tenth of a
+/// second), on the host's monotonic clock.
+#[derive(Default)]
+pub(crate) struct Autogroups {
+    made: AtomicU64,
+    pub(crate) last_change: Mutex<Option<u64>>,
+}
+impl Autogroups {
+    /// A new autogroup, numbered after the last one made.
+    fn make(&self) -> Arc<Autogroup> {
+        Arc::new(Autogroup {
+            id: self.made.fetch_add(1, Ordering::Relaxed) + 1,
+            nice: std::sync::atomic::AtomicI32::new(0),
+        })
     }
 }
 
@@ -232,7 +271,7 @@ const DEFAULT_LIMITS: [(u64, u64); RLIMITS] = [
     (INFINITY, INFINITY), // RTTIME
 ];
 const RLIMIT_CPU: usize = 0;
-const RLIMIT_NICE: usize = 13;
+pub(crate) const RLIMIT_NICE: usize = 13;
 const RLIMIT_RTPRIO: usize = 14;
 /// Linux's TASK_UNMAPPED_BASE on x86-64: a third of TASK_SIZE, page-aligned.
 const TASK_UNMAPPED_BASE: u64 = (((1 << 47) - 4096) / 3 + 4095) & !4095;
@@ -407,6 +446,8 @@ pub struct Processes {
     reaped_times: Mutex<crate::proc::CpuTimes>,
     /// The same of what they counted on each CPU ([`crate::CpuCounts`]).
     reaped_counts: Mutex<Vec<crate::Counts>>,
+    /// The machine's autogroups.
+    pub(crate) autogroups: Autogroups,
 }
 impl Processes {
     pub(crate) fn new(group: Arc<ThreadGroup>) -> Self {
@@ -415,8 +456,11 @@ impl Processes {
             live: AtomicU64::new(1),
             max: AtomicU64::new(u64::MAX),
         });
+        let autogroups = Autogroups::default();
+        let first_autogroup = autogroups.make();
         Self {
             first: Arc::clone(&space),
+            autogroups,
             open_file_ceiling: AtomicU64::new(u64::MAX),
             serials: Arc::new(Mutex::new({
                 let mut serials = Serials {
@@ -478,6 +522,7 @@ impl Processes {
                     oom: (0, 0),
                     vfork: None,
                     terminal: None,
+                    autogroup: first_autogroup,
                     _task: TaskCharge(Arc::clone(&tasks)),
                     space,
                     held: false,
@@ -701,16 +746,18 @@ impl Processes {
         space: Arc<Namespace>,
     ) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let (pgid, sid, limits, (dumpable, exec_user), oom, terminal) =
-            entries.get(&parent).map_or(
-                (
-                    pid,
-                    0,
-                    DEFAULT_LIMITS,
-                    (Dumpable::User, Default::default()),
-                    (0, 0),
-                    None,
-                ),
+        let (pgid, sid, limits, (dumpable, exec_user), oom, (terminal, autogroup)) =
+            entries.get(&parent).map_or_else(
+                || {
+                    (
+                        pid,
+                        0,
+                        DEFAULT_LIMITS,
+                        (Dumpable::User, Default::default()),
+                        (0, 0),
+                        (None, self.autogroups.make()),
+                    )
+                },
                 |p| {
                     (
                         p.pgid,
@@ -718,7 +765,7 @@ impl Processes {
                         p.limits(),
                         (p.dumpable, p.exec_user.clone()),
                         p.oom,
-                        p.terminal.clone(),
+                        (p.terminal.clone(), Arc::clone(&p.autogroup)),
                     )
                 },
             );
@@ -759,6 +806,7 @@ impl Processes {
                 oom,
                 vfork,
                 terminal,
+                autogroup,
                 _task: task,
                 space,
                 held: false,
@@ -829,6 +877,11 @@ impl Processes {
             .collect();
         children.sort_unstable();
         children.into_iter().map(|(_, child)| child).collect()
+    }
+    /// The autogroup of process `pid`, until it is reaped.
+    pub(crate) fn autogroup(&self, pid: u32) -> Option<Arc<Autogroup>> {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.get(&pid).map(|entry| Arc::clone(&entry.autogroup))
     }
     /// The `oom_score_adj` of process `pid`, and whether it is a `vfork`
     /// child that has neither exec'd nor exited (Linux's `in_vfork`).
@@ -1095,6 +1148,7 @@ impl Processes {
         let old = [entry.sid, entry.pgid];
         (entry.sid, entry.pgid) = (caller, caller);
         entry.terminal = None;
+        entry.autogroup = self.autogroups.make();
         self.free_unused(&entries, &old);
         Ok(caller)
     }
