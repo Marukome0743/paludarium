@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -759,6 +760,99 @@ static int case_proc(void) {
     return 0;
 }
 
+/* keys-proc-threads: the session keyring's usage in /proc/keys counts the
+   credentials that hold it. Threads share their maker's until one changes
+   its own (setuid or a capability prctl that sets something does; a
+   setresuid that changes nothing or a prctl that only reads does not),
+   and a thread with a thread keyring gives each thread it makes
+   credentials of their own. No step frees credentials, whose
+   keys Linux lets go of only after an RCU grace period. */
+struct pt_worker {
+    int command[2], done[2];
+    pthread_t thread;
+};
+static struct pt_worker pt_workers[4];
+static long pt_session;
+static void *pt_work(void *arg);
+static void pt_start(struct pt_worker *w) {
+    if (pipe(w->command) || pipe(w->done) || pthread_create(&w->thread, NULL, pt_work, w)) {
+        printf("start failed\n");
+        exit(1);
+    }
+}
+static void *pt_work(void *arg) {
+    struct pt_worker *w = arg;
+    char c;
+    while (read(w->command[0], &c, 1) == 1 && c != 'q') {
+        long r = 0;
+        if (c == 'n')
+            /* setresuid that changes nothing is a no-op. The raw calls
+               change only this thread; glibc's wrappers change all. */
+            r = e(syscall(SYS_setresuid, -1, -1, -1));
+        else if (c == 's')
+            /* setuid commits credentials even when the ID stays. */
+            r = e(syscall(SYS_setuid, getuid()));
+        else if (c == 't')
+            r = id_of(THREAD, 1) > 0 ? 0 : -1;
+        else if (c == 'c')
+            pt_start(&pt_workers[2]);
+        else if (c == 'i')
+            /* PR_CAP_AMBIENT_IS_SET only reads. */
+            r = e(prctl(47, 1, 0, 0, 0)) < 0 ? -1 : 0;
+        else if (c == 'k')
+            /* PR_SET_KEEPCAPS commits credentials. */
+            r = e(prctl(8, 0, 0, 0, 0));
+        if (write(w->done[1], r ? "e" : "o", 1) != 1) break;
+    }
+    return NULL;
+}
+static void pt_ask(const char *label, struct pt_worker *w, char command) {
+    char c = 0;
+    if (write(w->command[1], &command, 1) != 1 || read(w->done[0], &c, 1) != 1) c = 'x';
+    printf("%s: %s\n", label, c == 'o' ? "ok" : "failed");
+}
+static void pt_usage(const char *label) {
+    static char text[1 << 20];
+    int fd = open("/proc/keys", O_RDONLY | O_CLOEXEC);
+    long n = 0, r;
+    while (fd >= 0 && (r = read(fd, text + n, sizeof text - 1 - n)) > 0) n += r;
+    if (fd >= 0) close(fd);
+    text[n] = 0;
+    for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n"))
+        if (strtoul(line, NULL, 16) == (unsigned long)pt_session && strlen(line) > 22) {
+            printf("%s: usage %.5s\n", label, line + 17);
+            return;
+        }
+    printf("%s: none\n", label);
+}
+static int case_proc_threads(void) {
+    start_session();
+    pt_session = id_of(SESSION, 0);
+    pt_usage("alone");
+    pt_start(&pt_workers[0]);
+    pt_start(&pt_workers[1]);
+    pt_usage("two threads");
+    pt_ask("a setresuid no-op", &pt_workers[0], 'n');
+    pt_usage("a shares");
+    pt_ask("a setuid", &pt_workers[0], 's');
+    pt_usage("a own");
+    pt_ask("b thread keyring", &pt_workers[1], 't');
+    pt_usage("b own");
+    pt_ask("b makes c", &pt_workers[1], 'c');
+    pt_usage("c own");
+    pt_start(&pt_workers[3]);
+    pt_usage("d shares");
+    pt_ask("d ambient is set", &pt_workers[3], 'i');
+    pt_usage("d reads");
+    pt_ask("d keepcaps", &pt_workers[3], 'k');
+    pt_usage("d own");
+    for (int k = 3; k >= 0; k--) {
+        if (write(pt_workers[k].command[1], "q", 1) != 1) return 1;
+        pthread_join(pt_workers[k].thread, NULL);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     self = argc > 2 ? argv[2] : "/keys";
@@ -773,6 +867,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "keys-copy-out")) return case_copy_out();
     if (!strcmp(mode, "keys-sysctl")) return case_sysctl();
     if (!strcmp(mode, "keys-proc")) return case_proc();
+    if (!strcmp(mode, "keys-proc-threads")) return case_proc_threads();
     printf("unknown mode %s\n", mode);
     return 2;
 }

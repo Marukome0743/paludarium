@@ -1818,9 +1818,17 @@ kernel.
   (a user or logon key's length, a keyring's links or `empty`). The
   reader views a key as its possessor when the key gives its possessor
   view and a search of the reader's keyrings finds it, as Linux does, and
-  else as its owner, group or other. Revoking a key ends its life then,
-  as the CI runners' kernel does: `/proc/keys` shows it `expd`, and the
-  collector unlinks it `gc_delay` seconds later. `keyctl` takes every option of a kernel built without big keys,
+  else as its owner, group or other. The usage counts what holds the key:
+  the keyrings that link it and the credentials whose keyrings it is. As
+  in Linux, a new thread shares its maker's credentials unless the maker
+  has a thread keyring, and a thread that changes its credentials
+  (`setuid`, `capset`, the capability `prctl`s, a keyring of its own and
+  the like) gets credentials of its own; a `setresuid` or `setresgid`
+  that changes nothing changes no credentials. Revoking a key ends its life then,
+  as Linux, whose `revoked_at` shares the expiry's storage, does:
+  `/proc/keys` shows it `expd`, and the collector unlinks it `gc_delay`
+  seconds later.
+  `keyctl` takes every option of a kernel built without big keys,
   Diffie-Hellman, asymmetric keys and notifications: `GET_KEYRING_ID`,
   `JOIN_SESSION_KEYRING` (named sessions too), `UPDATE`, `REVOKE`, `CHOWN`,
   `SETPERM`, `DESCRIBE`, `CLEAR`, `LINK`, `UNLINK`, `SEARCH`, `READ`,
