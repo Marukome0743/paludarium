@@ -1343,6 +1343,7 @@ impl Kernel {
         let mut files = files::Files::with_host(Arc::clone(&host));
         let group = Arc::new(ThreadGroup::default());
         group.watch(&files.readiness.deadlines);
+        files.opener = files::Opener::new(&group, 1);
         let processes = Arc::new(Processes::new(group.clone()));
         // Every descriptor table grows as the machine's `fs.nr_open` lets it.
         files.nr_open = Arc::clone(&processes.sysctls.nr_open);
@@ -1680,6 +1681,7 @@ impl Kernel {
         number: u64,
         notify: &seccomp::Notify,
     ) -> seccomp::Reply {
+        self.files.opener.tid = thread.tid;
         memfd::enter(self.group.memlock());
         fanotify::machine(&self.processes);
         fanotify::enter(thread.state.pid, thread.tid);
@@ -1735,6 +1737,7 @@ impl Kernel {
         context: u64,
         access: userfaultfd::Access,
     ) -> Next {
+        self.files.opener.tid = thread.tid;
         memfd::enter(self.group.memlock());
         fanotify::machine(&self.processes);
         fanotify::enter(thread.state.pid, thread.tid);
@@ -2793,6 +2796,7 @@ impl Kernel {
         next
     }
     fn system_call(&mut self, thread: &mut Thread, mem: &AddressSpace) -> Next {
+        self.files.opener.tid = thread.tid;
         // Each call starts on the kernel's own `/proc` ([`proc_mounts`]).
         proc_mounts::reset();
         self.sync_actions(thread);

@@ -867,6 +867,33 @@ static int case_proc_threads(void) {
     return 0;
 }
 
+/* keys-proc-files: an open file keeps the credentials that opened it, and
+   with them their keyrings, until its last close: a setuid while it is
+   open leaves the old ones counted, a copy of its descriptor shares them,
+   and a file opened after the change holds the new ones. */
+static int case_proc_files(void) {
+    start_session();
+    pt_session = id_of(SESSION, 0);
+    pt_usage("alone");
+    int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    int copy = fd < 0 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    printf("open and dup: %s\n", copy >= 0 ? "ok" : "failed");
+    pt_usage("open");
+    /* setuid commits credentials even when the ID stays. */
+    printf("setuid: %s\n", e(syscall(SYS_setuid, getuid())) ? "failed" : "ok");
+    pt_usage("after setuid");
+    int later = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    printf("open again: %s\n", later >= 0 ? "ok" : "failed");
+    pt_usage("opened again");
+    close(fd);
+    pt_usage("first closed");
+    close(copy);
+    pt_settled("copy closed", 1);
+    close(later);
+    pt_settled("all closed", 1);
+    return 0;
+}
+
 /* keys-proc-landlock: a Landlock domain restricted with
    LANDLOCK_RESTRICT_SELF_TSYNC gives every thread of the process new
    credentials before the call returns: the threads that shared the
@@ -1031,6 +1058,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "keys-copy-out")) return case_copy_out();
     if (!strcmp(mode, "keys-sysctl")) return case_sysctl();
     if (!strcmp(mode, "keys-proc")) return case_proc();
+    if (!strcmp(mode, "keys-proc-files")) return case_proc_files();
     if (!strcmp(mode, "keys-proc-threads")) return case_proc_threads();
     if (!strcmp(mode, "keys-proc-landlock")) return case_proc_landlock();
     if (!strcmp(mode, "keys-proc-userns")) return case_proc_userns();

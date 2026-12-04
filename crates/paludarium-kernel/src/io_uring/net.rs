@@ -815,7 +815,11 @@ fn socket(
         Err(e) => return -e.0,
     };
     if slot != 0 {
-        return install_fixed(ring, Descriptor::unnamed(socket, false), slot);
+        return install_fixed(
+            ring,
+            c.files.stamped(Descriptor::unnamed(socket, false)),
+            slot,
+        );
     }
     to_res(
         c.files
@@ -914,7 +918,11 @@ fn accept(
                         .fill(fd, crate::files::Descriptor::unnamed(child, cloexec));
                     fd as i32
                 }
-                None => install_fixed(ring, Descriptor::unnamed(child, false), slot),
+                None => install_fixed(
+                    ring,
+                    c.files.stamped(Descriptor::unnamed(child, false)),
+                    slot,
+                ),
             };
             Issued::Done(res, cflags, res < 0)
         }

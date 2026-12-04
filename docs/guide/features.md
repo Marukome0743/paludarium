@@ -1824,8 +1824,10 @@ kernel.
   has a thread keyring, and a thread that changes its credentials
   (`setuid`, `capset`, the capability `prctl`s, a keyring of its own and
   the like) gets credentials of its own; a `setresuid` or `setresgid`
-  that changes nothing changes no credentials. A
-  `LANDLOCK_RESTRICT_SELF_TSYNC` gives every thread new credentials before
+  that changes nothing changes no credentials. An open file keeps the
+  credentials that opened it, and with them their keyrings, until its
+  last close, as Linux's `f_cred` does; a copy of its descriptor (`dup`,
+  `SCM_RIGHTS`) shares them. A `LANDLOCK_RESTRICT_SELF_TSYNC` gives every thread new credentials before
   it returns, as Linux's task works do: the threads that shared the
   caller's share its new ones. Revoking a key ends its
   life then, as Linux, whose `revoked_at` shares the expiry's storage,
