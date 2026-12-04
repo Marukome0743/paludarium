@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 mod arrival;
 pub(crate) mod frames;
+pub(crate) mod icmp_limit;
 mod sources;
 use crate::multicast::{Member4, Member6, Membership, Membership6, Mode};
 use crate::sockets::Filtered;
@@ -317,6 +318,12 @@ fn source4(from: Option<IpAddr>) -> Option<Ipv4Addr> {
 }
 /// An IPv4 address that an IPv6 socket names as `::ffff:a.b.c.d` is that
 /// IPv4 address.
+/// `N` random bytes from `host`.
+fn random<const N: usize>(host: &dyn paludarium_host::Host) -> [u8; N] {
+    let mut b = [0; N];
+    let _ = host.random_bytes(&mut b);
+    b
+}
 fn plain(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
@@ -348,6 +355,9 @@ pub(crate) struct Network {
     /// in the order they went, until it resolves or gives up. Taken out
     /// before any socket's state is locked.
     unreached: Mutex<Vec<Unreached>>,
+    /// How many ICMP errors it sends ([`icmp_limit`]), and its settings of
+    /// that.
+    pub(crate) icmp_limits: Mutex<icmp_limit::Limits>,
     /// A nested network namespace's, which has nothing but its loopback
     /// and veth ends: no route to the host, and no
     /// DNS stub.
@@ -413,6 +423,7 @@ impl Network {
             syns: Mutex::default(),
             fails: Mutex::default(),
             unreached: Mutex::default(),
+            icmp_limits: Mutex::default(),
             isolated: false,
             up: AtomicBool::new(true),
             ever_up: AtomicBool::new(true),
@@ -1728,7 +1739,9 @@ impl Network {
                     now,
                 );
                 // One whose neighbour is unresolved again waits again.
-                if let Some(Unsent::Waits(at, hop, out)) = self.unicast_out(u.out, reach, now) {
+                let draw = u32::from_le_bytes(random(&*u.host));
+                if let Some(Unsent::Waits(at, hop, out)) = self.unicast_out(u.out, reach, now, draw)
+                {
                     self.wait_for_neighbour(Unreached {
                         neighbour: (out.index, hop),
                         at,
@@ -1799,9 +1812,11 @@ impl Network {
     /// datagram `out` as `reach` finds its neighbour: one dropped where it
     /// comes, or as it goes without the carrier, is counted as sent; else
     /// it comes to the socket that takes it there, or ICMP's port
-    /// unreachable comes back where answers come. What its socket is told
-    /// of is left to it: that it waits, and that the port was refused.
-    fn unicast_out(&self, out: Out, reach: Reach, now: Option<u64>) -> Option<Unsent> {
+    /// unreachable comes back where answers come, as many as the
+    /// destination's limits let go ([`Self::icmp_allowed`], with `draw`).
+    /// What its socket is told of is left to it: that it waits, and that
+    /// the port was refused.
+    fn unicast_out(&self, out: Out, reach: Reach, now: Option<u64>, draw: u32) -> Option<Unsent> {
         // One whose first fragments were dropped as it waited sends the
         // rest, which the destination never puts together.
         if out.lost > 0 {
@@ -1846,10 +1861,24 @@ impl Network {
         // ICMP's port unreachable comes back, where answers come, through
         // the peer's neighbour of `from`, out through the end its route
         // takes, routed with the datagram it tells of
-        // (`icmp_route_lookup`, `icmp6_send`).
-        if receiver.is_none()
-            && let Some(answer) = &answer
-        {
+        // (`icmp_route_lookup`, `icmp6_send`), unless the peer's limits
+        // hold it back: its address's bucket too, of the address as IPv4
+        // has it where it is mapped, unless `from` is the peer's own and
+        // so its route goes through its loopback.
+        let sender = plain(from.ip());
+        let refused = receiver.is_none()
+            && answer.is_some()
+            && there.icmp_allowed(
+                icmp_limit::Error {
+                    v6,
+                    kind: if v6 { 1 } else { 3 },
+                    code: if v6 { 4 } else { 3 },
+                    peer: (!there.is_local(sender, now)).then_some(sender),
+                },
+                now,
+                draw,
+            );
+        if refused && let Some(answer) = &answer {
             let keys = crate::multipath::Flow {
                 packet: true,
                 socket_hash: flow.socket_hash,
@@ -1870,10 +1899,32 @@ impl Network {
                 };
                 receiver.deliver_on(from, bytes, peer_index, sent, way);
             }
-            None if answer.is_some() => return Some(Unsent::Refused(out)),
+            None if refused => return Some(Unsent::Refused(out)),
             None => {}
         }
         None
+    }
+    /// Whether an ICMP error it sends out through a veth end at the host's
+    /// monotonic `now` goes, as its limits let it
+    /// ([`icmp_limit::Limits::allow`]); any does while the time is
+    /// unknown. One that tells of a packet that came in through the
+    /// loopback is never limited, and so never asks. `draw` is a random
+    /// number, which says how many credits it takes.
+    fn icmp_allowed(&self, error: icmp_limit::Error, now: Option<u64>, draw: u32) -> bool {
+        let Some(now) = now else { return true };
+        self.icmp_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .allow(error, now / 1_000_000, draw)
+    }
+    /// Whether `ip` is one of its own addresses at the host's monotonic
+    /// `now`, which a route takes through its loopback.
+    fn is_local(&self, ip: IpAddr, now: Option<u64>) -> bool {
+        let addresses = self.addresses_at(now);
+        match plain(ip) {
+            IpAddr::V4(ip) => addresses.local4(ip),
+            IpAddr::V6(ip) => addresses.local6(ip),
+        }
     }
     /// A packet goes out through the loopback to `to` at the host's
     /// monotonic `now` ([`crate::interface::Addresses::output`]).
@@ -3230,9 +3281,7 @@ impl InetSocket {
     }
     /// Random bytes from the host.
     fn random<const N: usize>(&self) -> [u8; N] {
-        let mut b = [0; N];
-        let _ = self.host.random_bytes(&mut b);
-        b
+        random(&*self.host)
     }
     /// The network it was made in.
     pub(crate) fn network(&self) -> &Arc<Network> {
@@ -3392,7 +3441,8 @@ impl InetSocket {
     /// ([`Self::wait_for_neighbour`]), and ICMP's port unreachable comes
     /// back to this socket for one no socket takes where answers come.
     fn unicast_out(&self, out: Out, reach: Reach) {
-        match self.network.unicast_out(out, reach, self.now()) {
+        let draw = u32::from_le_bytes(self.random());
+        match self.network.unicast_out(out, reach, self.now(), draw) {
             Some(Unsent::Waits(at, hop, out)) => {
                 if self.now().is_some() {
                     self.wait_for_neighbour(at, (out.index, hop), out);
@@ -3442,8 +3492,12 @@ impl InetSocket {
     /// The datagrams whose neighbour has given up are dropped, each in the
     /// order they went with ICMP's host unreachable back to its socket
     /// from this namespace, through its loopback (`ipv4_link_failure`,
-    /// `ndisc_error_report`): with the loopback down it never comes. Run
-    /// at their times ([`Due`]), with no socket's state locked.
+    /// `ndisc_error_report`): with the loopback down it never comes, nor
+    /// where the namespace's limit holds it back
+    /// ([`Network::icmp_allowed`]). Each of an IPv6 datagram's fragments
+    /// still waiting sends one, which takes from that limit, while IPv4
+    /// sends one only for a first fragment (`icmp_send`). Run at their
+    /// times ([`Due`]), with no socket's state locked.
     fn deliver_unreached(&self) {
         let Some(now) = self.now() else { return };
         let failed: Vec<Unreached> = self
@@ -3455,9 +3509,28 @@ impl InetSocket {
             .collect();
         let back = self.network.is_up();
         for u in failed {
+            let v6 = u.out.v6;
+            let error = icmp_limit::Error {
+                v6,
+                kind: if v6 { 1 } else { 3 },
+                code: if v6 { 3 } else { 1 },
+                peer: None,
+            };
+            let errors = if v6 {
+                u.sizes.len().saturating_sub(u.out.lost).max(1)
+            } else {
+                usize::from(u.out.lost == 0)
+            };
+            let mut told = false;
+            for at in 0..errors {
+                let draw = u32::from_le_bytes(self.random());
+                let allowed = self.network.icmp_allowed(error, Some(now), draw);
+                told |= at == 0 && allowed;
+            }
             // Without its first fragment, the error tells of no datagram
             // (`icmp_send`, and `__udp6_lib_err` finds no socket).
             if back
+                && told
                 && u.out.lost == 0
                 && let Some(socket) = u.socket.upgrade()
             {
