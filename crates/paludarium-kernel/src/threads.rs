@@ -2097,23 +2097,44 @@ impl ThreadGroup {
         drop(tasks);
         drop(old);
     }
-    /// `LANDLOCK_RESTRICT_SELF_TSYNC`: every thread takes `domain`, which
-    /// is what acting on them looks at from now on. Returns the number the
-    /// caller, which takes it itself, records as taken.
-    pub(crate) fn sync_landlock(&self, domain: &crate::landlock::Landlock) -> u64 {
+    /// `LANDLOCK_RESTRICT_SELF_TSYNC` of thread `tid`: every thread takes
+    /// `domain`, which is what acting on them looks at from now on, in new
+    /// credentials. Returns the number the caller, which takes it itself,
+    /// records as taken.
+    pub(crate) fn sync_landlock(&self, tid: u32, domain: &crate::landlock::Landlock) -> u64 {
         let mut sync = self
             .landlock_sync
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         *sync = domain.clone();
-        for ids in self
-            .tasks()
+        // Every thread commits new credentials before the call returns, as
+        // Linux's task works do: a thread that shared the caller's takes the
+        // caller's new ones, and any other a copy of its own.
+        let mut tasks = self.tasks();
+        let callers = tasks
             .by_tid
-            .values_mut()
-            .filter_map(|task| task.ids.as_mut())
-        {
-            ids.landlock = domain.clone();
+            .get(&tid)
+            .and_then(|task| task.keyrings.clone());
+        let new = callers.as_ref().map(crate::keys::Keyrings::own);
+        let mut old = Vec::new();
+        for (&each, task) in &mut tasks.by_tid {
+            if let Some(ids) = task.ids.as_mut() {
+                ids.landlock = domain.clone();
+            }
+            let shared = each == tid
+                || callers
+                    .as_ref()
+                    .zip(task.keyrings.as_ref())
+                    .is_some_and(|(callers, its)| callers.same(its));
+            let next = match (&new, &task.keyrings) {
+                (Some(new), Some(_)) if shared => Some(new.clone()),
+                (_, its) => its.as_ref().map(crate::keys::Keyrings::own),
+            };
+            old.extend(next.and_then(|next| task.keyrings.replace(next)));
         }
+        drop(tasks);
+        drop(callers);
+        drop(old);
         self.landlock_syncs.fetch_add(1, Ordering::SeqCst) + 1
     }
     /// A TSYNC (seccomp's or Landlock's) of a thread with
@@ -2131,14 +2152,9 @@ impl ThreadGroup {
     /// A thread entering the kernel takes the domain of a
     /// `LANDLOCK_RESTRICT_SELF_TSYNC` it has not taken yet, as Linux's task
     /// work does before it returns to the thread.
-    pub(crate) fn take_landlock(
-        &self,
-        tid: u32,
-        credentials: &mut crate::credentials::Credentials,
-    ) {
+    pub(crate) fn take_landlock(&self, credentials: &mut crate::credentials::Credentials) {
         let syncs = self.landlock_syncs.load(Ordering::SeqCst);
         if syncs != credentials.landlock_sync {
-            self.own_keyrings(tid);
             let sync = self
                 .landlock_sync
                 .lock()

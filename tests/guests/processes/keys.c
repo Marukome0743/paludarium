@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -811,7 +812,8 @@ static void pt_ask(const char *label, struct pt_worker *w, char command) {
     if (write(w->command[1], &command, 1) != 1 || read(w->done[0], &c, 1) != 1) c = 'x';
     printf("%s: %s\n", label, c == 'o' ? "ok" : "failed");
 }
-static void pt_usage(const char *label) {
+/* The session keyring's usage, or -1 if /proc/keys does not list it. */
+static long pt_count(void) {
     static char text[1 << 20];
     int fd = open("/proc/keys", O_RDONLY | O_CLOEXEC);
     long n = 0, r;
@@ -819,11 +821,23 @@ static void pt_usage(const char *label) {
     if (fd >= 0) close(fd);
     text[n] = 0;
     for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n"))
-        if (strtoul(line, NULL, 16) == (unsigned long)pt_session && strlen(line) > 22) {
-            printf("%s: usage %.5s\n", label, line + 17);
-            return;
-        }
-    printf("%s: none\n", label);
+        if (strtoul(line, NULL, 16) == (unsigned long)pt_session && strlen(line) > 22)
+            return strtol(line + 17, NULL, 10);
+    return -1;
+}
+static void pt_usage(const char *label) {
+    long usage = pt_count();
+    if (usage < 0)
+        printf("%s: none\n", label);
+    else
+        printf("%s: usage %5ld\n", label, usage);
+}
+/* After a step that frees credentials: Linux lets go of their keys only
+   after an RCU grace period, so wait up to three seconds for the usage to
+   come down to what the credentials still alive hold. */
+static void pt_settled(const char *label, long want) {
+    for (int k = 0; k < 300 && pt_count() != want; k++) usleep(10000);
+    pt_usage(label);
 }
 static int case_proc_threads(void) {
     start_session();
@@ -853,6 +867,156 @@ static int case_proc_threads(void) {
     return 0;
 }
 
+/* keys-proc-landlock: a Landlock domain restricted with
+   LANDLOCK_RESTRICT_SELF_TSYNC gives every thread of the process new
+   credentials before the call returns: the threads that shared the
+   caller's share its new ones, and any other gets its own. An open file
+   keeps the credentials that opened it in Linux, so these threads wait on
+   a condition variable, not a pipe made with the credentials TSYNC
+   replaces. */
+struct cv_worker {
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    char command, result;
+};
+static struct cv_worker cv_workers[2];
+static void *cv_work(void *arg) {
+    struct cv_worker *w = arg;
+    for (;;) {
+        pthread_mutex_lock(&w->lock);
+        while (!w->command) pthread_cond_wait(&w->changed, &w->lock);
+        char c = w->command;
+        pthread_mutex_unlock(&w->lock);
+        if (c == 'q') return NULL;
+        /* setuid commits credentials even when the ID stays. */
+        long r = c == 's' ? e(syscall(SYS_setuid, getuid())) : -1;
+        pthread_mutex_lock(&w->lock);
+        w->command = 0;
+        w->result = r ? 'e' : 'o';
+        pthread_cond_broadcast(&w->changed);
+        pthread_mutex_unlock(&w->lock);
+    }
+}
+static void cv_start(struct cv_worker *w) {
+    pthread_mutex_init(&w->lock, NULL);
+    pthread_cond_init(&w->changed, NULL);
+    if (pthread_create(&w->thread, NULL, cv_work, w)) {
+        printf("start failed\n");
+        exit(1);
+    }
+}
+static void cv_ask(const char *label, struct cv_worker *w, char command) {
+    pthread_mutex_lock(&w->lock);
+    w->command = command;
+    w->result = 0;
+    pthread_cond_broadcast(&w->changed);
+    while (command != 'q' && !w->result) pthread_cond_wait(&w->changed, &w->lock);
+    char c = w->result;
+    pthread_mutex_unlock(&w->lock);
+    if (label) printf("%s: %s\n", label, c == 'o' ? "ok" : "failed");
+}
+static long pl_restrict(void) {
+    unsigned long long handled[3] = {1ULL << 2, 0, 0}; /* LANDLOCK_ACCESS_FS_READ_FILE */
+    long ruleset = syscall(444, handled, sizeof handled, 0L);
+    if (ruleset < 0) return -2;
+    int root = (int)syscall(SYS_open, "/", O_PATH);
+    struct __attribute__((packed)) {
+        unsigned long long allowed;
+        int parent;
+    } beneath = {1ULL << 2, root};
+    long r = syscall(445, ruleset, 1L /* LANDLOCK_RULE_PATH_BENEATH */, &beneath, 0L);
+    if (r == 0) r = syscall(446, ruleset, 1L << 3 /* LANDLOCK_RESTRICT_SELF_TSYNC */);
+    close(root);
+    close((int)ruleset);
+    return r < 0 ? -errno : 0;
+}
+static int case_proc_landlock(void) {
+    start_session();
+    pt_session = id_of(SESSION, 0);
+    cv_start(&cv_workers[0]);
+    cv_start(&cv_workers[1]);
+    pt_usage("three threads");
+    cv_ask("b setuid", &cv_workers[1], 's');
+    pt_usage("b own");
+    long r = pl_restrict();
+    printf("restrict with tsync: %s\n", r ? "failed" : "ok");
+    /* The caller and a share new credentials, b has its own. */
+    pt_settled("after tsync", 2);
+    for (int k = 1; k >= 0; k--) {
+        cv_ask(NULL, &cv_workers[k], 'q');
+        pthread_join(cv_workers[k].thread, NULL);
+    }
+    return 0;
+}
+
+/* keys-proc-userns: setns and unshare into a user namespace give the
+   caller new credentials. Both need a single thread, so the old ones are
+   freed (no file made with them stays open); a thread made after shares
+   the new ones until it changes its own. The helper leaves the session
+   keyring before it makes the namespace the case joins, so it holds the
+   keyring no more. */
+static int write_self(const char *file, const char *text) {
+    char path[64];
+    snprintf(path, sizeof path, "/proc/self/%s", file);
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    long r = fd < 0 ? -1 : write(fd, text, strlen(text));
+    if (fd >= 0) close(fd);
+    return r == (long)strlen(text) ? 0 : -1;
+}
+static int map_own_uid(void) { return write_self("uid_map", "0 0 1"); }
+static int case_proc_userns(void) {
+    start_session();
+    pt_session = id_of(SESSION, 0);
+    pt_usage("alone");
+    int ready[2], hold[2];
+    if (pipe(ready) || pipe(hold)) return 1;
+    fflush(stdout);
+    pid_t helper = fork();
+    if (helper == 0) {
+        close(ready[0]);
+        close(hold[1]);
+        /* gid 0 mapped too, which an unshare of a user namespace in the
+           namespace needs. */
+        char ok = keyctl(1, 0, 0, 0, 0) > 0 && unshare(CLONE_NEWUSER) == 0 &&
+                          map_own_uid() == 0 && write_self("setgroups", "deny") == 0 &&
+                          write_self("gid_map", "0 0 1") == 0
+                      ? 'o'
+                      : 'e';
+        if (write(ready[1], &ok, 1) != 1) _exit(1);
+        char c;
+        while (read(hold[0], &c, 1) > 0) {
+        }
+        _exit(0);
+    }
+    close(ready[1]);
+    close(hold[0]);
+    char ok = 0;
+    if (read(ready[0], &ok, 1) != 1) ok = 'x';
+    printf("helper's namespace: %s\n", ok == 'o' ? "ok" : "failed");
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/ns/user", helper);
+    int ns = open(path, O_RDONLY | O_CLOEXEC);
+    /* The pipes keep the credentials that made them in Linux; let the
+       helper go before setns replaces them. */
+    close(ready[0]);
+    close(hold[1]);
+    waitpid(helper, NULL, 0);
+    printf("setns: %s\n", ns >= 0 && setns(ns, CLONE_NEWUSER) == 0 ? "ok" : "failed");
+    if (ns >= 0) close(ns);
+    pt_settled("after setns", 1);
+    printf("unshare: %s\n", unshare(CLONE_NEWUSER) == 0 ? "ok" : "failed");
+    printf("uid_map: %s\n", map_own_uid() == 0 ? "ok" : "failed");
+    pt_settled("after unshare", 1);
+    pt_start(&pt_workers[0]);
+    pt_usage("a shares");
+    pt_ask("a setuid", &pt_workers[0], 's');
+    pt_usage("a own");
+    if (write(pt_workers[0].command[1], "q", 1) != 1) return 1;
+    pthread_join(pt_workers[0].thread, NULL);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     self = argc > 2 ? argv[2] : "/keys";
@@ -868,6 +1032,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "keys-sysctl")) return case_sysctl();
     if (!strcmp(mode, "keys-proc")) return case_proc();
     if (!strcmp(mode, "keys-proc-threads")) return case_proc_threads();
+    if (!strcmp(mode, "keys-proc-landlock")) return case_proc_landlock();
+    if (!strcmp(mode, "keys-proc-userns")) return case_proc_userns();
     printf("unknown mode %s\n", mode);
     return 2;
 }
