@@ -147,6 +147,9 @@ impl Limits {
         if self.credit > 0 {
             return true;
         }
+        // An error of an earlier time, settled late, counts as one of the
+        // last fill's.
+        let now = self.filled.map_or(now, |filled| now.max(filled));
         let since = self
             .filled
             .map_or(SECOND, |filled| now.wrapping_sub(filled).min(SECOND));
@@ -249,6 +252,19 @@ mod tests {
         // Two each: 25 go.
         let mut limits = Limits::default();
         assert_eq!((0..100).filter(|_| limits.allow(error, 0, 2)).count(), 25);
+    }
+
+    #[test]
+    fn an_error_of_an_earlier_time_refills_nothing() {
+        let mut limits = Limits::default();
+        let error = port_unreachable(false, None);
+        assert_eq!(
+            (0..100).filter(|_| limits.allow(error, 5000, 2)).count(),
+            25
+        );
+        // Settled late, at a time before the last fill: no time has gone.
+        assert!(!limits.allow(error, 4000, 2));
+        assert!(limits.allow(error, 5020, 2));
     }
 
     #[test]

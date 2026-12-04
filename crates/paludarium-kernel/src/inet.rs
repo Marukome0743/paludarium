@@ -1757,7 +1757,8 @@ impl Network {
     /// for that neighbour are dropped, with no error, past
     /// [`UNRESOLVED_BYTES`] of them, each counted as its packets'
     /// `truesize` ([`Out::truesize`], `__neigh_event_send`), and those of
-    /// sockets gone whose neighbour has given up are forgotten.
+    /// sockets gone whose neighbour has given up are forgotten
+    /// ([`Self::settle_unreached`]).
     fn wait_for_neighbour(&self, mut u: Unreached) {
         let neighbour = u.neighbour;
         let now = u
@@ -1765,11 +1766,11 @@ impl Network {
             .clock(paludarium_host::ClockId::Monotonic)
             .unwrap_or(0);
         u.sizes = u.out.truesizes();
+        self.settle_unreached(now);
         let mut unreached = self
             .unreached
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        unreached.retain(|u| u.socket.strong_count() > 0 || now < u.at);
         let mut waiting: usize = unreached
             .iter()
             .filter(|u| u.neighbour == neighbour)
@@ -1909,13 +1910,69 @@ impl Network {
     /// ([`icmp_limit::Limits::allow`]); any does while the time is
     /// unknown. One that tells of a packet that came in through the
     /// loopback is never limited, and so never asks. `draw` is a random
-    /// number, which says how many credits it takes.
+    /// number, which says how many credits it takes. The errors of closed
+    /// sockets' datagrams whose neighbour gave up before go first
+    /// ([`Self::settle_unreached`]).
     fn icmp_allowed(&self, error: icmp_limit::Error, now: Option<u64>, draw: u32) -> bool {
         let Some(now) = now else { return true };
+        self.settle_unreached(now);
+        self.icmp_allow(error, now, draw)
+    }
+    /// Whether `error` goes at the host's monotonic `now`, as the limits
+    /// let it, with nothing settled before.
+    fn icmp_allow(&self, error: icmp_limit::Error, now: u64, draw: u32) -> bool {
         self.icmp_limits
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .allow(error, now / 1_000_000, draw)
+    }
+    /// The datagrams of closed sockets whose neighbour has given up by the
+    /// host's monotonic `now` are forgotten, and their host unreachable
+    /// errors take from the namespace's limits at the times it gave up, in
+    /// that order, as Linux's still go then, though no socket hears of
+    /// them (`neigh_invalidate`, `icmp_send`, `icmp_global_consume`).
+    fn settle_unreached(&self, now: u64) {
+        self.settle_unreached_drawing(now, |u| u32::from_le_bytes(random(&*u.host)));
+    }
+    /// [`Self::settle_unreached`], with `draw` giving each error's random
+    /// number.
+    fn settle_unreached_drawing(&self, now: u64, mut draw: impl FnMut(&Unreached) -> u32) {
+        let mut gone: Vec<Unreached> = self
+            .unreached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extract_if(.., |u| u.socket.strong_count() == 0 && u.at <= now)
+            .collect();
+        gone.sort_by_key(|u| u.at);
+        for u in &gone {
+            self.unreached_errors(u, &mut draw);
+        }
+    }
+    /// The host unreachable errors of `u`, whose neighbour has given up,
+    /// at the time it did: one for each of an IPv6 datagram's packets that
+    /// still waited, and one for an IPv4 datagram's first fragment alone
+    /// (`icmp_send`). Whether the first went. They go to an address of the
+    /// namespace's own, through its loopback, so no address's bucket limits
+    /// them ([`icmp_limit::Error::peer`]).
+    fn unreached_errors(&self, u: &Unreached, draw: &mut impl FnMut(&Unreached) -> u32) -> bool {
+        let v6 = u.out.v6;
+        let error = icmp_limit::Error {
+            v6,
+            kind: if v6 { 1 } else { 3 },
+            code: if v6 { 3 } else { 1 },
+            peer: None,
+        };
+        let errors = if v6 {
+            u.sizes.len().saturating_sub(u.out.lost).max(1)
+        } else {
+            usize::from(u.out.lost == 0)
+        };
+        let mut first = false;
+        for at in 0..errors {
+            let allowed = self.icmp_allow(error, u.at, draw(u));
+            first |= at == 0 && allowed;
+        }
+        first
     }
     /// Whether `ip` is one of its own addresses at the host's monotonic
     /// `now`, which a route takes through its loopback.
@@ -3494,39 +3551,24 @@ impl InetSocket {
     /// from this namespace, through its loopback (`ipv4_link_failure`,
     /// `ndisc_error_report`): with the loopback down it never comes, nor
     /// where the namespace's limit holds it back
-    /// ([`Network::icmp_allowed`]). Each of an IPv6 datagram's fragments
-    /// still waiting sends one, which takes from that limit, while IPv4
-    /// sends one only for a first fragment (`icmp_send`). Run at their
+    /// ([`Network::unreached_errors`]), which they take from at the times
+    /// their neighbours gave up, those of closed sockets too. Run at their
     /// times ([`Due`]), with no socket's state locked.
     fn deliver_unreached(&self) {
         let Some(now) = self.now() else { return };
-        let failed: Vec<Unreached> = self
+        let mut failed: Vec<Unreached> = self
             .network
             .unreached
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .extract_if(.., |u| u.at <= now)
             .collect();
+        failed.sort_by_key(|u| u.at);
         let back = self.network.is_up();
         for u in failed {
-            let v6 = u.out.v6;
-            let error = icmp_limit::Error {
-                v6,
-                kind: if v6 { 1 } else { 3 },
-                code: if v6 { 3 } else { 1 },
-                peer: None,
-            };
-            let errors = if v6 {
-                u.sizes.len().saturating_sub(u.out.lost).max(1)
-            } else {
-                usize::from(u.out.lost == 0)
-            };
-            let mut told = false;
-            for at in 0..errors {
-                let draw = u32::from_le_bytes(self.random());
-                let allowed = self.network.icmp_allowed(error, Some(now), draw);
-                told |= at == 0 && allowed;
-            }
+            let told = self
+                .network
+                .unreached_errors(&u, &mut |_| u32::from_le_bytes(self.random()));
             // Without its first fragment, the error tells of no datagram
             // (`icmp_send`, and `__udp6_lib_err` finds no socket).
             if back
@@ -8794,6 +8836,65 @@ mod tests {
         m.extend(data);
         m.resize((16 + data.len()).next_multiple_of(8), 0);
         m
+    }
+    #[test]
+    fn a_closed_socket_s_host_unreachable_takes_credits_when_its_neighbour_gave_up() {
+        const MS: u64 = 1_000_000;
+        let network = Network::isolated(crate::users::first());
+        network
+            .icmp_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .burst = 2;
+        let host: Arc<dyn paludarium_host::Host> =
+            Arc::new(paludarium_host::testing::RecordingHost::new());
+        let from: SocketAddr = "10.0.0.1:7000".parse().unwrap();
+        let to: SocketAddr = "10.0.0.2:7000".parse().unwrap();
+        network.unreached.lock().unwrap().push(Unreached {
+            socket: Weak::new(),
+            host,
+            at: 5000 * MS,
+            neighbour: (2, to.ip()),
+            out: Out {
+                index: 2,
+                from,
+                to,
+                bytes: vec![0; 10],
+                flow: Flow {
+                    src: None,
+                    oif: 0,
+                    proto: FLOW_UDP,
+                    sport: 7000,
+                    dport: 7000,
+                    own_port: 7000,
+                    bound: 0,
+                    port: None,
+                    packet: false,
+                    socket_hash: 0,
+                    label: 0,
+                },
+                sent: arrival::Sent::new(from, to, 0, None, 0, 0, (0, 0)),
+                own_mac: [0; 6],
+                mtu: 1500,
+                v6: false,
+                lost: 0,
+            },
+            sizes: vec![768],
+        });
+        // Before its neighbour gives up, it waits and takes nothing.
+        network.settle_unreached_drawing(4999 * MS, |_| 2);
+        assert_eq!(network.unreached.lock().unwrap().len(), 1);
+        // Found later, its error took both credits when it gave up.
+        network.settle_unreached_drawing(6000 * MS, |_| 2);
+        assert!(network.unreached.lock().unwrap().is_empty());
+        let error = icmp_limit::Error {
+            v6: false,
+            kind: 3,
+            code: 3,
+            peer: None,
+        };
+        assert!(!network.icmp_allow(error, 5019 * MS, 0));
+        assert!(network.icmp_allow(error, 5020 * MS, 0));
     }
     #[test]
     fn a_queued_error_is_given_as_linux_gives_it() {

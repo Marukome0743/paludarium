@@ -5879,7 +5879,8 @@ kernel.
     port unreachable of a datagram to a closed port, and the host
     unreachable (ICMPv6's address unreachable) of one whose neighbour gave
     up, which IPv6 sends for each fragment still waiting and IPv4 for a
-    first one alone. Once the namespace's credits run out, a fiftieth of a
+    first one alone, at the time it gave up, its socket closed meanwhile or
+    not. Once the namespace's credits run out, a fiftieth of a
     second on they are filled at `icmp_msgs_per_sec` (1000) a second, for a
     second at most, up to `icmp_msgs_burst` (50), and each error that goes
     takes none, one or two of them at random (`icmp_global_allow`,

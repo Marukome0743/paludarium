@@ -4966,7 +4966,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   - ICMP の制限は、名前空間が veth の端から送るエラーのうち、マスクが示す種類のものを抑えます
     （`icmp_send`、`icmp6_send`）。閉じたポートへのデータグラムへの port unreachable と、近隣が
     あきらめたデータグラムへの host unreachable（ICMPv6 では address unreachable）です。後者を
-    IPv6 はまだ待っている断片ごとに、IPv4 は最初の断片にだけ送ります。名前空間のクレジットが
+    IPv6 はまだ待っている断片ごとに、IPv4 は最初の断片にだけ、近隣があきらめた時点で送ります。
+    その間にソケットが閉じられていても同じです。名前空間のクレジットが
     尽きると、50 分の 1 秒たってから、たった時間（1 秒まで）の分だけ毎秒 `icmp_msgs_per_sec`
     （1000）の割合で `icmp_msgs_burst`（50）まで足し、送るエラーはそれぞれ乱数で 0、1、2 を
     使います（`icmp_global_allow`、`icmp_global_consume`）。名前空間自身のものでないアドレスへの

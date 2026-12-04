@@ -1396,9 +1396,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   エニーキャストのアドレスの経路（`RTN_ANYCAST`）を飛ばしますが、Linux は見つけます。その
   アドレスの検索（`RTM_GETROUTE`）はその接頭辞の経路を返し、そこへのパケットはその経路の
   とおりに出ていきますが、Linux は受け取ります。Linux の master のリンク層のグループ
-  （`AF_PACKET`、`dev_mc_dump`）の `RTM_GETMULTICAST` は `EOPNOTSUPP` です。近隣を待つ間に
-  ソケットが閉じられ、その近隣があきらめたデータグラムの host unreachable は、名前空間の ICMP の
-  クレジットを使いません（`icmp_global_consume`）。Linux はそれでも送り、使います。
+  （`AF_PACKET`、`dev_mc_dump`）の `RTM_GETMULTICAST` は `EOPNOTSUPP` です。
   組を通る接続は、端が
   落ちても、消えても、移っても、使っていたアドレスや経路が消えても続きます。Linux では
   パケットが止まります。ARP にも近隣探索にも誰も答えないアドレスへの接続は、connect
