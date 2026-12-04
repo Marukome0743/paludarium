@@ -10327,17 +10327,26 @@ fn into_generated(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<Vec<u8>>
     }
     None
 }
-/// The path that still names the file of `d` (its recorded path resolved),
-/// or `None` once nothing does.
+/// The path that still names the file of `d`, or `None` once nothing does:
+/// where its description's place is now, which every rename of it or of a
+/// directory above it moves, in whichever process, as Linux's `d_move`
+/// moves the dentry (a place the path was opened through a symbolic link
+/// to included), else its recorded path resolved.
 fn current_path(files: &Files, d: &Descriptor, inode: u64) -> Option<Vec<u8>> {
     current_path_in(&*files.fs(), d, inode)
 }
 /// [`current_path`] in the file system `fs`.
 fn current_path_in(fs: &dyn FileSystem, d: &Descriptor, inode: u64) -> Option<Vec<u8>> {
-    let path = resolved_in(fs, &d.path)?;
-    fs.metadata(&path, false)
-        .is_ok_and(|s| s.inode == inode)
-        .then_some(path)
+    let names = |path: &[u8]| {
+        let path = resolved_in(fs, path)?;
+        fs.metadata(&path, false)
+            .is_ok_and(|s| s.inode == inode)
+            .then_some(path)
+    };
+    d.file
+        .guest_path_hint()
+        .and_then(|p| names(&p))
+        .or_else(|| names(&d.path))
 }
 /// Where a call that follows a link in `/proc/self/fd` (or one of `/dev`'s
 /// links to it) gets to: Linux's link is a "magic link", which leads to the
