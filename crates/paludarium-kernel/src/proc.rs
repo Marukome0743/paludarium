@@ -558,6 +558,8 @@ pub(crate) enum SystemEntry {
     Locks,
     /// `/proc/key-users` ([`crate::keys::proc_key_users`]).
     KeyUsers,
+    /// `/proc/keys` ([`crate::keys::proc_keys`]).
+    Keys,
     Meminfo,
     Stat,
     Uptime,
@@ -579,6 +581,7 @@ pub(crate) fn system_entry(path: &[u8]) -> Option<SystemEntry> {
         b"/proc/loadavg" => Some(SystemEntry::Loadavg),
         b"/proc/locks" => Some(SystemEntry::Locks),
         b"/proc/key-users" => Some(SystemEntry::KeyUsers),
+        b"/proc/keys" => Some(SystemEntry::Keys),
         b"/proc/meminfo" => Some(SystemEntry::Meminfo),
         b"/proc/stat" => Some(SystemEntry::Stat),
         b"/proc/uptime" => Some(SystemEntry::Uptime),
@@ -4672,6 +4675,11 @@ mod generated_tests {
         assert_eq!(entry(b"/proc/8/stat"), None);
         assert_eq!(system_entry(b"/proc/cpuinfo"), Some(SystemEntry::Cpuinfo));
         assert_eq!(system_entry(b"/proc/loadavg"), Some(SystemEntry::Loadavg));
+        assert_eq!(
+            system_entry(b"/proc/key-users"),
+            Some(SystemEntry::KeyUsers)
+        );
+        assert_eq!(system_entry(b"/proc/keys"), Some(SystemEntry::Keys));
         assert_eq!(system_entry(b"/proc/locks"), Some(SystemEntry::Locks));
         assert_eq!(system_entry(b"/proc/meminfo"), Some(SystemEntry::Meminfo));
         assert_eq!(system_entry(b"/proc/stat"), Some(SystemEntry::Stat));
