@@ -8742,6 +8742,12 @@ one only with an `--allow-net`.
   reports `PTRACE_EVENT_STOP` again. `PTRACE_ARCH_PRCTL` reads and sets the
   `fs` and `gs` bases as `arch_prctl` does, and
   `PTRACE_GET_RSEQ_CONFIGURATION` shows the tracee's `rseq` registration.
+  `PTRACE_SECCOMP_GET_FILTER` gives the instructions of the tracee's filter
+  that the address names, counted from the oldest, as they were given (only
+  their number for a null buffer), and `PTRACE_SECCOMP_GET_METADATA` gives
+  its index and whether it was set with `SECCOMP_FILTER_FLAG_LOG`. Both need
+  a tracer with `CAP_SYS_ADMIN` and no seccomp mode of its own (`EACCES`), a
+  tracee in filter mode (`EINVAL`) and a filter it has (`ENOENT`).
 - After `execve`, a task traced without `PTRACE_SEIZE` or
   `PTRACE_O_TRACEEXEC` gets `SIGTRAP` from itself. A thread other than the
   leader that runs `execve` is traced by the leader's number after it. A
@@ -8816,6 +8822,10 @@ one only with an `--allow-net`.
   `epoll_pwait2` and `io_uring_enter` give `EINTR`. One sent while a wait's
   mask stands in for the thread's own meets that mask: one the own mask blocks
   and the wait's lets through is dropped, and the wait goes on to its timeout.
+  `rt_sigtimedwait` keeps the own mask for this: one it waits for is kept and
+  given if the own mask blocks it, and otherwise dropped, the wait going on
+  to its timeout; one it does not wait for that the own mask blocks stays
+  pending.
   `SIGCONT` takes the pending stop signals away, and a stop signal the pending
   `SIGCONT`, even one that is then dropped.
 - A signal sent to a process goes to the thread Linux's `complete_signal`

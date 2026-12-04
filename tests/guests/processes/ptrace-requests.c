@@ -1,8 +1,9 @@
 /* More ptrace requests, compared with native Linux on x86-64: the pending
  * signals and the mask of a stopped tracee, PTRACE_LISTEN, the stops
- * SECCOMP_RET_TRACE makes, and PTRACE_ARCH_PRCTL and the rseq
- * registration, the requests' copy-outs into a buffer that runs into
- * an unmapped page, and the signals a traced nested init keeps. No address or PID is printed, only whether it is the
+ * SECCOMP_RET_TRACE makes, PTRACE_ARCH_PRCTL and the rseq registration,
+ * the requests' copy-outs into a buffer that runs into an unmapped page,
+ * the signals a traced nested init keeps, and a tracee's seccomp filters
+ * and their flags. No address or PID is printed, only whether it is the
  * one expected. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -840,6 +841,130 @@ static int init_signals_case(void) {
     return 0;
 }
 
+/* --- ptrace-seccomp-dump ---------------------------------------------- */
+
+#define REQ_SECCOMP_GET_FILTER 0x420c
+#define REQ_SECCOMP_GET_METADATA 0x420d
+#define SECCOMP_FILTER_FLAG_LOG 2
+
+/* A tracee stopped with two filters on, or none: the older loads the
+ * call's number with an absolute load, which Linux rewrites to run it, and
+ * allows all; the newer, set with SECCOMP_FILTER_FLAG_LOG, only allows. */
+static pid_t filtered_tracee(int filters) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (pt(PTRACE_TRACEME, 0, 0, 0)) _exit(90);
+        if (filters) {
+            struct sock_filter older[] = {BPF_STMT(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_NR),
+                                          BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)};
+            struct sock_filter newer[] = {BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)};
+            struct sock_fprog first = {2, older};
+            struct sock_fprog second = {1, newer};
+            if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
+                syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &first) ||
+                syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_LOG, &second))
+                _exit(91);
+        }
+        syscall(SYS_tkill, syscall(SYS_gettid), SIGSTOP);
+        _exit(0);
+    }
+    wait_status(child, 0);
+    return child;
+}
+
+/* Filter `index` of `child`, newest first: its length without a buffer,
+ * then what it copies. */
+static void filter_row(pid_t child, unsigned long index) {
+    struct sock_filter code[4];
+    memset(code, 0xaa, sizeof code);
+    long length = pt(REQ_SECCOMP_GET_FILTER, child, index, 0);
+    long r = pt(REQ_SECCOMP_GET_FILTER, child, index, (unsigned long)code);
+    printf("filter %ld: length=%ld %ld", (long)index, length, r);
+    for (long i = 0; i < r && i < 4; i++)
+        printf(" %04x,%u,%u,%08x", code[i].code, code[i].jt, code[i].jf, code[i].k);
+    printf("\n");
+}
+
+/* struct seccomp_metadata of `size` bytes: the filter's index in, its
+ * flags out; and the word after it. */
+static void metadata_row(pid_t child, unsigned long size, uint64_t index) {
+    uint64_t meta[3] = {index, 0x5555555555555555ULL, 0x5555555555555555ULL};
+    long r = pt(REQ_SECCOMP_GET_METADATA, child, size, (unsigned long)meta);
+    printf("metadata %ld size=%lu: %ld index=%llx flags=%llx after=%llx\n", (long)index, size, r,
+           (unsigned long long)meta[0], (unsigned long long)meta[1], (unsigned long long)meta[2]);
+}
+
+/* A tracer that is not root, or runs under a filter of its own, may not
+ * read a tracee's filters. */
+static void refused_row(const char *name, int nobody) {
+    fflush(stdout);
+    pid_t helper = fork();
+    if (helper == 0) {
+        struct sock_filter allow[] = {BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)};
+        struct sock_fprog own = {1, allow};
+        if (nobody ? setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)
+                   : prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
+                         syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &own))
+            _exit(80);
+        pid_t inner = filtered_tracee(1);
+        printf("%s: ", name);
+        filter_row(inner, 0);
+        printf("%s: ", name);
+        metadata_row(inner, 16, 0);
+        kill(inner, SIGKILL);
+        wait_status(inner, 0);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = wait_status(helper, 0);
+    printf("%s exit=%d\n", name, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+}
+
+static int seccomp_dump_case(void) {
+    pid_t child = filtered_tracee(1);
+    filter_row(child, 0);
+    filter_row(child, 1);
+    filter_row(child, 2);
+    filter_row(child, -1UL);
+    metadata_row(child, 16, 0);
+    metadata_row(child, 16, 1);
+    metadata_row(child, 16, 2);
+    metadata_row(child, 24, 0);
+    metadata_row(child, 8, 1);
+    metadata_row(child, 7, 0);
+    metadata_row(child, 0, 0);
+    printf("metadata null: %ld\n", pt(REQ_SECCOMP_GET_METADATA, child, 16, 0));
+    /* Into a buffer that runs into an unmapped page: copy_to_user. */
+    long page = sysconf(_SC_PAGESIZE);
+    unsigned char *two =
+        mmap(NULL, 2 * (size_t)page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (two == MAP_FAILED || munmap(two + page, (size_t)page)) return 80;
+    copy_edge = two + page;
+    copy_row("seccomp-filter", child, REQ_SECCOMP_GET_FILTER, 0, 12, 0);
+    unsigned char *at = copy_edge - 12;
+    uint64_t newer = 1;
+    memset(at, 0xaa, 12);
+    memcpy(at, &newer, 8);
+    long r = pt(REQ_SECCOMP_GET_METADATA, child, 16, (unsigned long)at);
+    uint32_t low;
+    memcpy(&low, at + 8, 4);
+    printf("metadata edge: %ld flags-low=%x\n", r, low);
+    kill(child, SIGKILL);
+    wait_status(child, 0);
+    child = filtered_tracee(0);
+    filter_row(child, 0);
+    metadata_row(child, 16, 0);
+    kill(child, SIGKILL);
+    wait_status(child, 0);
+    uint64_t meta[2] = {0, 0};
+    printf("untraced: %ld %ld\n", pt(REQ_SECCOMP_GET_FILTER, getppid(), 0, 0),
+           pt(REQ_SECCOMP_GET_METADATA, getppid(), 16, (unsigned long)meta));
+    refused_row("nobody", 1);
+    refused_row("filtered", 0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) return 99;
     const char *mode = argv[1];
@@ -857,6 +982,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "ptrace-suspend-seccomp")) code = suspend_seccomp_case();
     if (!strcmp(mode, "ptrace-copy-out")) code = copy_out_case();
     if (!strcmp(mode, "ptrace-init-signals")) code = init_signals_case();
+    if (!strcmp(mode, "ptrace-seccomp-dump")) code = seccomp_dump_case();
     fflush(stdout);
     return code;
 }
