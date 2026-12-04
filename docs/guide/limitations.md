@@ -749,8 +749,8 @@ verified.
   them, as Linux does, since its low half takes bits of the upper half,
   and so do a 64-bit division, remainder and sign extension and a byte
   swap that moves the bytes, as in Linux, which makes them again only
-  from the 64-bit facts there. Any other operation forgets them,
-  where Linux may work out new ones, and so does a 64-bit
+  from the 64-bit facts there. Any other write makes them again from
+  the 64-bit facts alone, as Linux does, and so does a 64-bit
   `BPF_JSET` that does not hold, which forgets the register's bounds;
   otherwise it derives them from the 64-bit ones. What such a jump tells
   also narrows the register as Linux 7.0 carries it over (the low bits,
@@ -777,11 +777,12 @@ verified.
   master (7.0 makes one whenever the value fits). It also prunes no
   states: a path that reaches a state another was in is not walked
   again, but its instructions are counted all the same, so a program
-  with many branches may reach the limits sooner. A lookup's result may be null until a
-  64-bit `BPF_JEQ` or `BPF_JNE` with the immediate 0, or with a value's
-  or a map's pointer it equals, tells, or an array's key is one the
-  stack holds ([System calls](./features#system-calls)). Linux 7.0 also
-  learns it from equality with the stack's or the context's pointer, and
+  with many branches may reach the limits sooner. A lookup's result
+  may be null until a 64-bit `BPF_JEQ` or `BPF_JNE` with the
+  immediate 0, or with a value's or a map's pointer it equals,
+  tells, or an array's key is one the stack holds ([System
+  calls](./features#system-calls)). Linux 7.0 also learns it from
+  equality with the stack's or the context's pointer, and
   master from equality with a register it knows is 0; where the two
   decide differently it refuses, so neither tells here. A read of the
   stack is known where Linux knows it (zeros stored, a scalar spilled
