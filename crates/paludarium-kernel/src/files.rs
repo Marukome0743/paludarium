@@ -1982,6 +1982,7 @@ fn lookup(
             .map_or(p, |(file, _)| file),
         false => p,
     };
+    let p = generated_dots(c, &p)?;
     generated_directories_on_the_way(c, &p, true)?;
     let found = crate::permissions::search(c.files, &c.process.credentials, dir, &raw, follow)?;
     Ok((p, found))
@@ -2496,6 +2497,7 @@ fn child_of(dir: &[u8], name: &[u8]) -> Vec<u8> {
 fn read_link(c: &mut Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
     // `/proc/self` is a link to this process's directory, and each
     // entry of its `fd` to a descriptor's file.
+    let p = generated_dots(c, &p)?;
     let p = crate::devices::through_link(&p).unwrap_or(p);
     generated_directories_on_the_way(c, &p, true)?;
     Ok(if p == b"/proc/self" {
@@ -9228,6 +9230,10 @@ fn open_path(
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
     const O_CREAT: u32 = 0o100;
     const O_NOFOLLOW: u32 = 0o400000;
+    let dotted = generated_dots(c, p)?;
+    if dotted != p {
+        return open_path(c, &dotted, flags, mode);
+    }
     if let Some(target) = crate::devices::through_link(p) {
         return open_path(c, &target, flags, mode);
     }
@@ -10405,7 +10411,7 @@ pub(crate) fn exec_jumped(
     // first, as the walk of any call is.
     let through = through_magic_links(c, raw.to_vec())?;
     let mut jumped = through != raw;
-    let mut p = c.files.path(dir, through)?;
+    let mut p = generated_dots(c, &c.files.path(dir, through)?)?;
     generated_directories_on_the_way(c, &p, true)?;
     for _ in 0..40 {
         if !Generated::of(&p).kernels() {
@@ -10970,6 +10976,7 @@ fn generated_stat(
     path: &[u8],
     follow: bool,
 ) -> Result<Option<(FileStat, u64, u32)>, Errno> {
+    let path = &generated_dots(c, path)?;
     generated_directories_on_the_way(c, path, true)?;
     let stat = generated_stat_of_last(c, path, follow)?;
     let fs = c.files.fs();
@@ -10983,6 +10990,106 @@ fn proc_device(fs: &dyn FileSystem, device: u64) -> u64 {
         Some(view) if device == fs.device(b"/proc") => view.device,
         _ => device,
     }
+}
+/// `path` with each `.` and `..` taken as Linux's walk takes it, when it
+/// goes through `/proc` or `/dev`, where no file system holds the names to
+/// look at: a `.` stays and a `..` goes up, from a directory each, and at
+/// the root a `..` stays. In the generated files a link before it is
+/// followed first (a `..` after `/proc/thread-self` or `/dev/fd` goes up
+/// from where it leads), a name on the way that is not there is `ENOENT`
+/// and one that is no directory `ENOTDIR`. On the file system a `.` or
+/// `..` is taken there only after a directory that is no symbolic link
+/// (`/tmp/../dev/./null`); after anything else the path is left as it is,
+/// for the file system's walk, and so is a path that never reaches
+/// `/proc` or `/dev`.
+fn generated_dots(c: &Context<'_>, path: &[u8]) -> Result<Vec<u8>, Errno> {
+    const DIRECTORY: u32 = 0o040000;
+    let dot = |name: &[u8]| name == b"." || name == b"..";
+    let names: Vec<&[u8]> = path
+        .split(|&b| b == b'/')
+        .filter(|name| !name.is_empty())
+        .collect();
+    if path.first() != Some(&b'/') || !names.iter().any(|name| dot(name)) {
+        return Ok(path.to_vec());
+    }
+    let root = c.files.root();
+    let fs = c.files.fs();
+    let mut at = b"/".to_vec();
+    let mut reached = false;
+    for name in &names {
+        let generated = Generated::of(&at).kernels();
+        reached |= generated;
+        if !dot(name) {
+            at = child_of(&at, name);
+            continue;
+        }
+        if generated {
+            at = generated_directory(c, &at, 0)?;
+        } else if at != root
+            && at != b"/"
+            && !fs
+                .metadata(&at, false)
+                .is_ok_and(|stat| stat.mode & 0o170000 == DIRECTORY)
+        {
+            // A link or what is not there: the file system's walk.
+            return Ok(path.to_vec());
+        }
+        if *name == b".." && at != root && at != b"/" {
+            let parent = at.iter().rposition(|&b| b == b'/').unwrap_or(0);
+            at.truncate(parent.max(1));
+        }
+    }
+    if !(reached || Generated::of(&at).kernels()) {
+        return Ok(path.to_vec());
+    }
+    if path.ends_with(b"/") && at != b"/" {
+        at.push(b'/');
+    }
+    Ok(at)
+}
+/// The directory the generated path `at` names, a link at its end
+/// followed (`depth` links so far), for [`generated_dots`]: `ENOENT` when
+/// it is not there, `ENOTDIR` when it is no directory, `ELOOP` past 40
+/// links.
+fn generated_directory(c: &Context<'_>, at: &[u8], depth: u32) -> Result<Vec<u8>, Errno> {
+    const DIRECTORY: u32 = 0o040000;
+    if depth > 40 {
+        return Err(Errno(40)); // ELOOP
+    }
+    generated_directories_on_the_way(c, at, false)?;
+    if let Some(target) = magic_link_directory(c, at) {
+        return target;
+    }
+    let own = own_proc(c, at);
+    if own != at {
+        return generated_directory(c, &own, depth + 1);
+    }
+    if let Some(target) = crate::devices::through_link(at) {
+        return generated_directory(c, &target, depth + 1);
+    }
+    if let Some(crate::devices::Entry::Link(target)) = crate::devices::entry(at) {
+        let target = if target.first() == Some(&b'/') {
+            target.to_vec()
+        } else {
+            let parent = at.iter().rposition(|&b| b == b'/').unwrap_or(0);
+            child_of(&at[..parent.max(1)], target)
+        };
+        return generated_directory(c, &target, depth + 1);
+    }
+    // `/proc/net` and `/proc/mounts` lead to the reader's own (`self/net`).
+    if let Some(name) = at.strip_prefix(b"/proc/")
+        && (name == b"net" || name == b"mounts")
+    {
+        let own = child_of(&own_proc(c, b"/proc/self"), name);
+        return generated_directory(c, &own, depth + 1);
+    }
+    // Another link (`ns`, `map_files`) leads to a file that is no
+    // directory.
+    let (stat, ..) = named(c, at, true)?;
+    if stat.mode & 0o170000 != DIRECTORY {
+        return Err(Errno::ENOTDIR);
+    }
+    Ok(at.to_vec())
 }
 /// `ENOTDIR` when a name before `path`'s last one is a file paludarium
 /// makes that is not a directory, its link followed as the walk to the
