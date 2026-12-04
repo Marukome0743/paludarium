@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -28,9 +29,12 @@
  * signal, to show it is sent at all, and kernel-init-pdeath-blocked blocks it
  * with none, to see it kept pending as the others are. Mode kernel-init-sigurg
  * does the same with the SIGURG of a loopback TCP connection's urgent byte,
- * the init named its owner by its own PID 1, in a network namespace of its
- * own whose loopback it brings up. The init is a child's child, in a user
- * and PID namespace of its own, so no root is needed. */
+ * with the init as the socket's owner by its own PID 1, in a network
+ * namespace of its own whose loopback it brings up. Mode kernel-init-traced
+ * has the init traced by its parent and sent SIGPIPE, unblocked and then
+ * blocked: the tracer sees a stop for the one it does not block. The init is
+ * a child's child, in a user and PID namespace of its own, so no root is
+ * needed. */
 
 static void say(const char *format, ...) {
     va_list list;
@@ -220,10 +224,24 @@ static int sigurg(int done) {
     return 7;
 }
 
+/* Traced by its parent, which resumes it with each signal it stops for. */
+static int traced(int done) {
+    say("init is 1 %d", getpid() == 1);
+    if (ptrace(PTRACE_TRACEME, 0, 0, 0)) say("traceme %d", errno);
+    int t = trigger("pipe");
+    say("pipe traced trigger=%d pending=%d", t, pending(SIGPIPE));
+    block(SIGPIPE, SIG_BLOCK);
+    t = trigger("pipe");
+    say("pipe traced blocked trigger=%d pending=%d", t, pending(SIGPIPE));
+    close(done);
+    return 7;
+}
+
 static int init_main(int done, int kind) {
     if (kind == 1) return pdeath_handled(done);
     if (kind == 2) return pdeath_blocked(done);
     if (kind == 3) return sigurg(done);
+    if (kind == 4) return traced(done);
     say("init is 1 %d", getpid() == 1);
     probe("pipe", SIGPIPE, 300);
 
@@ -262,6 +280,7 @@ int main(int argc, char **argv) {
     int kind = !strcmp(mode, "kernel-init-pdeath-handled") ? 1
                : !strcmp(mode, "kernel-init-pdeath-blocked") ? 2
                : !strcmp(mode, "kernel-init-sigurg")         ? 3
+               : !strcmp(mode, "kernel-init-traced")         ? 4
                                                              : 0;
     if (!kind && strcmp(mode, "kernel-init-signals")) return 2;
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -277,6 +296,20 @@ int main(int argc, char **argv) {
         if (init == 0) _exit(init_main(done[1], kind));
         close(done[1]);
         close(ready[1]);
+        if (kind == 4) {
+            for (;;) {
+                int status = 0;
+                if (waitpid(init, &status, 0) != init) _exit(93);
+                if (WIFSTOPPED(status)) {
+                    say("stop %d", WSTOPSIG(status));
+                    ptrace(PTRACE_CONT, init, 0, WSTOPSIG(status));
+                    continue;
+                }
+                say("init %s %d", WIFEXITED(status) ? "exited" : "killed",
+                    WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status));
+                _exit(0);
+            }
+        }
         /* Leaves once the init waits for the parent death signal. */
         char c;
         if (read(ready[0], &c, 1) != 1) {
