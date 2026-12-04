@@ -1719,10 +1719,7 @@ verified.
   (`RTM_GETROUTE`) gives the route of its prefix, and a packet to one
   goes out as that route takes it, where Linux takes it in.
   `RTM_GETMULTICAST` of Linux master's
-  link-layer groups (`AF_PACKET`, `dev_mc_dump`) is `EOPNOTSUPP`. The host
-  unreachable of a datagram whose socket was closed while it waited for a
-  neighbour that then gave up takes nothing from the namespace's ICMP
-  credits (`icmp_global_consume`), where Linux's, sent all the same, does.
+  link-layer groups (`AF_PACKET`, `dev_mc_dump`) is `EOPNOTSUPP`.
   A connection across a pair goes on after an end goes down, goes or moves,
   or the address or route it took goes, where Linux's packets stop. A connection to an address nobody answers ARP or neighbour discovery for fails
   3 seconds after each connect, where Linux's attempts made while the
