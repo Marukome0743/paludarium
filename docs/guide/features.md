@@ -2089,8 +2089,9 @@ kernel.
   requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
   `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG`, `_RECVMSG`, `_SEND_ZC` and
   `_SENDMSG_ZC`, the futex requests `IORING_OP_FUTEX_WAIT`,
-  `_FUTEX_WAKE` and `_FUTEX_WAITV`, and `IORING_OP_WAITID`. The other operations, up to Linux
-  7.0's `IORING_OP_URING_CMD128`, complete with `EOPNOTSUPP`, as on a Linux
+  `_FUTEX_WAKE` and `_FUTEX_WAITV`, `IORING_OP_WAITID`, and the socket
+  commands `IORING_OP_URING_CMD` and `_URING_CMD128`. The other operations
+  of Linux 7.0 complete with `EOPNOTSUPP`, as on a Linux
   built without them, and `IORING_REGISTER_PROBE` reports only these. The
   rings are the sizes, offsets and features Linux gives, and `mmap` of the
   descriptor shows them. The descriptor is an anonymous inode of its own,
@@ -2250,8 +2251,8 @@ kernel.
     them (`EINVAL`), and a mixed queue of one entry is `EOVERFLOW`.
   - With `_CQE32`, Linux doubles the size of all of `struct io_rings`, its
     head too, so the submission queue's array moves after that.
-  - A 128-byte operation (`IORING_OP_NOP128`, or `_URING_CMD128`, which does
-    not run here) in a queue of 64-byte entries is `EINVAL`, unless the
+  - A 128-byte operation (`IORING_OP_NOP128` or `_URING_CMD128`) in a
+    queue of 64-byte entries is `EINVAL`, unless the
     queue has `_SQE_MIXED`. There it takes its entry and the next, so the
     submission must still have both and the first must not be the last
     entry. The submission counts both.
@@ -2506,6 +2507,28 @@ kernel.
   - A thread's `execve`, or its process's exit, cancels its requests so
     too. A thread that exits alone leaves them waiting, as Linux 7.0 does
     not track them as inflight.
+
+- `IORING_OP_URING_CMD` and `_URING_CMD128` run a socket's commands as
+  Linux 7.0's `io_uring_cmd` and `io_uring_cmd_sock` do (see the
+  [limitations](./limitations)):
+  - As it is prepared, `__pad1` set, a flag other than
+    `IORING_URING_CMD_FIXED` and `_MULTISHOT`, both of them, or
+    `_MULTISHOT` with no selected buffer (`IOSQE_BUFFER_SELECT`) or a
+    selected buffer without it, is `EINVAL`, as is an `ioprio`, which no
+    operation without a use for it takes (`io_init_req`).
+  - A file that is no socket has no commands (`EOPNOTSUPP`), nor has a
+    socket a command 7.0 does not know.
+  - `SOCKET_URING_OP_SIOCINQ` and `_SIOCOUTQ` give what `ioctl`'s
+    `SIOCINQ` and `SIOCOUTQ` give on a TCP or UDP socket. The protocol of
+    an `AF_UNIX`, netlink or MCTP socket answers neither (`EOPNOTSUPP`).
+  - `_GETSOCKOPT` takes only the socket level (`EOPNOTSUPP`). `optlen` is
+    the room for the value, not where the length is, and the length the
+    option leaves is the result.
+  - `_SETSOCKOPT` sets an option of any level, as `setsockopt` does.
+  - `_GETSOCKNAME` gives the socket's name, or with `optlen` 1 its
+    peer's, into `addr`, with the length at `addr3`, as `getsockname` and
+    `getpeername` do. A greater `optlen`, or `len` or a flag, is `EINVAL`.
+  - `_TX_TIMESTAMP` needs 32-byte completions (`EINVAL`).
 
 - `IORING_REGISTER_BUFFERS` registers a ring's buffers as Linux's
   `io_sqe_buffers_register` does. It checks in this order:

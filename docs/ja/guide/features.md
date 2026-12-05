@@ -1819,7 +1819,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   `_RENAMEAT`、`_UNLINKAT`、`_MKDIRAT`、`_SYMLINKAT`、`_LINKAT`、`_FTRUNCATE`、`_PIPE`、`_SYNC_FILE_RANGE`、
   `_FSETXATTR`、`_SETXATTR`、`_FGETXATTR`、`_GETXATTR`、`_FIXED_FD_INSTALL`、`IORING_OP_MSG_RING`、`IORING_OP_SPLICE` と
   `_TEE`、それにソケットの要求
-  `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、`_SEND_ZC`、`_SENDMSG_ZC`、futex の要求 `IORING_OP_FUTEX_WAIT`、`_FUTEX_WAKE`、`_FUTEX_WAITV`、`IORING_OP_WAITID` です。ほかの操作は、Linux 7.0 の `IORING_OP_URING_CMD128` まで、それらなしでビルドした Linux と同じく
+  `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、`_SEND_ZC`、`_SENDMSG_ZC`、futex の要求 `IORING_OP_FUTEX_WAIT`、`_FUTEX_WAKE`、`_FUTEX_WAITV`、`IORING_OP_WAITID`、ソケットのコマンド `IORING_OP_URING_CMD` と `_URING_CMD128` です。Linux 7.0 のほかの操作は、それらなしでビルドした Linux と同じく
   `EOPNOTSUPP` で完了し、`IORING_REGISTER_PROBE` はこれらだけを報告します。リングの大きさ、オフセット、機能は Linux が返すものと同じで、記述子の `mmap` で
   見えます。記述子は `anon_inode_create_getfile` が作るのと同じく自分だけの無名 inode で、
   `fstat` は新しい inode 番号、ファイルの型のないモード 0600、作ったスレッドの `fsuid` と
@@ -1950,7 +1950,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     エントリーが一つの混在キューは `EOVERFLOW` です。
   - `_CQE32` では、Linux は `struct io_rings` 全体を、先頭も含めて 2 倍の大きさにするので、
     送信キューの配列はその後ろに移ります。
-  - 64 バイトのエントリーのキューでは、128 バイトの操作（`IORING_OP_NOP128`、ここでは実行しない
+  - 64 バイトのエントリーのキューでは、128 バイトの操作（`IORING_OP_NOP128`、
     `_URING_CMD128`）は `EINVAL` です。ただしキューに `_SQE_MIXED` があれば、自分のエントリーと
     次のエントリーを使います。そのため送信にその二つが残っていて、最初のものが最後のエントリーで
     あってはいけません。送信は二つと数えます。
@@ -2140,6 +2140,26 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     リンクを失敗させます。
   - スレッドの `execve` やプロセスの終了も、その要求を同じく取り消します。スレッドだけが終わるときは
     待たせたままにします。Linux 7.0 はこれを実行中の要求として数えないからです。
+
+- `IORING_OP_URING_CMD` と `_URING_CMD128` は、Linux 7.0 の `io_uring_cmd` と
+  `io_uring_cmd_sock` と同じく、ソケットのコマンドを実行します（[制限](./limitations)を
+  見てください）。
+  - 準備するとき、`__pad1` があるもの、`IORING_URING_CMD_FIXED` と `_MULTISHOT` のほかの
+    フラグ、その両方、選んだバッファー（`IOSQE_BUFFER_SELECT`）のない `_MULTISHOT`、
+    `_MULTISHOT` のない選んだバッファーは `EINVAL` です。`ioprio` も、使わない操作はどれも
+    取らないので `EINVAL` です（`io_init_req`）。
+  - ソケットでないファイルにはコマンドがありません（`EOPNOTSUPP`）。7.0 の知らないコマンドも
+    同じです。
+  - `SOCKET_URING_OP_SIOCINQ` と `_SIOCOUTQ` は、TCP と UDP のソケットで `ioctl` の
+    `SIOCINQ` と `SIOCOUTQ` が返すものを返します。`AF_UNIX`、netlink、MCTP のソケットの
+    プロトコルはどちらにも答えません（`EOPNOTSUPP`）。
+  - `_GETSOCKOPT` はソケットのレベルだけを取ります（`EOPNOTSUPP`）。`optlen` は値の場所の
+    大きさで、長さのある場所ではありません。オプションが残した長さが結果です。
+  - `_SETSOCKOPT` は、`setsockopt` と同じく、どのレベルのオプションも設定します。
+  - `_GETSOCKNAME` は、`getsockname` と `getpeername` と同じく、ソケットの名前を、`optlen`
+    が 1 なら相手の名前を、`addr` に、長さを `addr3` に書きます。それより大きい `optlen`、
+    `len`、フラグは `EINVAL` です。
+  - `_TX_TIMESTAMP` には 32 バイトの完了が要ります（`EINVAL`）。
 
 - `IORING_REGISTER_BUFFERS` は、Linux の `io_sqe_buffers_register` と同じくリングの
   バッファーを登録します。調べる順は次のとおりです。

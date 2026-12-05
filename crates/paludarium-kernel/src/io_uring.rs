@@ -66,6 +66,7 @@ use paludarium_types::{Errno, GuestAddr};
 use crate::syscalls::{Context, Outcome, err, ok};
 
 mod clone;
+mod cmd;
 mod fs;
 mod futex;
 mod msg_ring;
@@ -212,7 +213,7 @@ const OP_EPOLL_WAIT: u8 = 59;
 const OP_READV_FIXED: u8 = 60;
 const OP_WRITEV_FIXED: u8 = 61;
 /// The operations implemented.
-const OPS: [u8; 42] = [
+const OPS: [u8; 44] = [
     OP_NOP,
     OP_NOP128,
     OP_READV,
@@ -255,6 +256,8 @@ const OPS: [u8; 42] = [
     futex::OP_FUTEX_WAKE,
     futex::OP_FUTEX_WAITV,
     waitid::OP_WAITID,
+    cmd::OP_URING_CMD,
+    OP_URING_CMD128,
 ];
 /// Whether operation `opcode` runs.
 fn supported(opcode: u8) -> bool {
@@ -262,8 +265,8 @@ fn supported(opcode: u8) -> bool {
 }
 /// `IORING_OP_NOP128`: `IORING_OP_NOP` in a 128-byte entry.
 const OP_NOP128: u8 = 63;
-/// `IORING_OP_URING_CMD128`, which does not run here, but takes a 128-byte
-/// entry as `IORING_OP_NOP128` does.
+/// `IORING_OP_URING_CMD128`: `IORING_OP_URING_CMD` ([`cmd`]) in a 128-byte
+/// entry, as `IORING_OP_NOP128` takes one.
 const OP_URING_CMD128: u8 = 64;
 /// `IORING_OP_LAST` of Linux 7.0, after `IORING_OP_URING_CMD128`.
 const OP_LAST: u8 = 65;
@@ -1140,6 +1143,8 @@ enum Work {
     Futex(Box<futex::Futex>),
     /// `IORING_OP_WAITID` ([`waitid`]).
     Waitid(Box<waitid::Wait>),
+    /// `IORING_OP_URING_CMD` and `_URING_CMD128` ([`cmd`]).
+    Cmd(Box<cmd::Cmd>),
     /// `IORING_OP_ASYNC_CANCEL`: what it looks for, and whether its `fd` is
     /// a registered one (`IOSQE_FIXED_FILE`).
     Cancel {
@@ -1587,8 +1592,7 @@ impl Ring {
                 return fail(request, Errno::EINVAL);
             }
             // Only the reads, sends and receives, but no `IORING_OP_SENDMSG`,
-            // select a buffer
-            // (`buffer_select`).
+            // and the commands select a buffer (`buffer_select`).
             if flags & IOSQE_BUFFER_SELECT != 0
                 && !matches!(
                     opcode,
@@ -1598,6 +1602,8 @@ impl Ring {
                         | net::OP_SEND
                         | net::OP_RECV
                         | net::OP_RECVMSG
+                        | cmd::OP_URING_CMD
+                        | OP_URING_CMD128
                 )
             {
                 return fail(request, EOPNOTSUPP);
@@ -1859,6 +1865,10 @@ impl Ring {
                     Err(e) => return fail(request, e),
                 }
             }
+            cmd::OP_URING_CMD | OP_URING_CMD128 => match cmd::prepare(flags, sqe) {
+                Ok(work) => work,
+                Err(e) => return fail(request, e),
+            },
             _ => return fail(request, EOPNOTSUPP),
         };
         request
@@ -2629,6 +2639,7 @@ fn run(c: &mut Context<'_>, ring: &Ring, work: &mut Work) -> (i32, u32, bool, Op
     match work {
         Work::Net(net) => return net::run(c, ring, net),
         Work::Splice(splice) => return splice::run(c, ring, splice),
+        Work::Cmd(cmd) => return cmd::run(c, ring, cmd),
         &mut Work::EpollWait {
             fd,
             fixed,
@@ -2732,6 +2743,7 @@ fn run(c: &mut Context<'_>, ring: &Ring, work: &mut Work) -> (i32, u32, bool, Op
         Work::Fs(_)
         | Work::Msg(_)
         | Work::Splice(_)
+        | Work::Cmd(_)
         | Work::EpollWait { .. }
         | Work::Fsync { .. }
         | Work::Transfer(_)

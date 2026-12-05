@@ -1364,6 +1364,8 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         udp_disconnect => ("udp-disconnect", "udp-disconnect", root),
         uring_bind_listen => ("uring-bind-listen", "uring-files"),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        uring_cmd => ("uring-cmd", "uring-cmd", root),
         uring_eventfd => ("uring-eventfd", "uring-eventfd"),
         uring_eventfd_defer => ("uring-eventfd-defer", "uring-eventfd"),
         uring_futex => ("uring-futex", "uring-futex"),
