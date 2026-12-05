@@ -929,6 +929,7 @@ mod linux {
         processes_kernel_init_pdeath_handled => ("kernel-init-pdeath-handled", "kernel-init-signals"),
         processes_kernel_init_signals => ("kernel-init-signals", "kernel-init-signals"),
         processes_kernel_init_sigurg => ("kernel-init-sigurg", "kernel-init-signals"),
+        processes_kernel_init_traced => ("kernel-init-traced", "kernel-init-signals"),
         processes_kernel_sysctl => ("kernel-sysctl", "process", root),
         processes_kill_before_sleep => ("kill-before-sleep", "process"),
         processes_kill_group => ("kill-group", "process"),
