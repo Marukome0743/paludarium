@@ -4401,7 +4401,7 @@ impl Kernel {
             crate::namespaces::user_for(&own, &parent.state.credentials, namespaces, msgqueue)?;
         // copy_files, before copy_mm: a copy of the table fails when
         // `fs.nr_open` no longer lets one hold its numbers (`EMFILE`).
-        let files = self
+        let mut files = self
             .files
             .for_clone(flags & 0x400 != 0, flags & 0x200 != 0)?;
         // copy_mm, before copy_namespaces: `dup_mm` fails with `ENOMEM` when a
@@ -4550,6 +4550,7 @@ impl Kernel {
             task,
             space,
         );
+        files.opener = crate::files::Opener::new(&group, pid);
         let mut child = Kernel {
             host: self.host.clone(),
             process: crate::Process { pid },

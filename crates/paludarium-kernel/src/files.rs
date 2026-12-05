@@ -53,6 +53,12 @@ pub(crate) struct Descriptor {
     /// until its last close: a mount of a file system whose files the
     /// kernel makes, which hold none themselves.
     pub(crate) keeps: Option<Arc<paludarium_vfs::MountPin>>,
+    /// The keyrings of the credentials its open file description was opened
+    /// with, which it keeps until its last close as Linux's `f_cred` keeps
+    /// them: a thread that changes its credentials meanwhile leaves the old
+    /// ones counted in `/proc/keys`. None until a table takes it
+    /// ([`Files::stamp`]).
+    pub(crate) opener: Option<crate::keys::Keyrings>,
 }
 /// The names a directory's position has passed, in the order they came. The
 /// position counts these and not places in the listing, which a later call
@@ -111,6 +117,7 @@ impl Descriptor {
             shown: None,
             proc_view: None,
             keeps: None,
+            opener: None,
         }
     }
     /// The descriptor a process gets for this one's open file over
@@ -182,6 +189,31 @@ pub struct Files {
     /// The host whose realtime clock times the files of the tmpfs on
     /// `/dev/shm`; none for the epoch.
     host: Option<Arc<dyn paludarium_host::Host>>,
+    /// The thread these files make open file descriptions for.
+    pub(crate) opener: Opener,
+}
+/// The thread whose credentials the open file descriptions it makes take,
+/// as Linux's `alloc_file` takes `current_cred()`: its group, and its ID,
+/// which each call sets.
+#[derive(Clone, Default)]
+pub(crate) struct Opener {
+    group: std::sync::Weak<crate::ThreadGroup>,
+    pub(crate) tid: u32,
+}
+impl Opener {
+    pub(crate) fn new(group: &Arc<crate::ThreadGroup>, tid: u32) -> Self {
+        Self {
+            group: Arc::downgrade(group),
+            tid,
+        }
+    }
+    /// The thread's keyrings; none for a group that is gone.
+    fn keyrings(&self) -> crate::keys::Keyrings {
+        self.group
+            .upgrade()
+            .map(|group| group.keyrings(self.tid))
+            .unwrap_or_default()
+    }
 }
 /// The file system that holds the names root adds to `/dev`, empty, its
 /// root devtmpfs's (`0755`, root's), its files' times from `host`'s
@@ -362,6 +394,7 @@ impl Default for Files {
             root_pin: Arc::default(),
             caches,
             host: None,
+            opener: Opener::default(),
         }
     }
 }
@@ -943,6 +976,7 @@ impl Files {
                 shown: None,
                 proc_view: None,
                 keeps: None,
+                opener: None,
                 file,
                 path: Vec::new(),
                 cloexec,
@@ -968,6 +1002,7 @@ impl Files {
                 shown: None,
                 proc_view: None,
                 keeps: None,
+                opener: None,
                 file,
                 path,
                 cloexec,
@@ -1001,6 +1036,7 @@ impl Files {
         Ok(n)
     }
     pub(crate) fn fill(&self, n: u32, d: Descriptor) {
+        let d = self.stamped(d);
         let mut fds = self.fds.lock().unwrap_or_else(PoisonError::into_inner);
         fds.insert(n, d);
         self.unreserve(n);
@@ -1019,6 +1055,7 @@ impl Files {
                 shown: None,
                 proc_view: None,
                 keeps: None,
+                opener: None,
                 file,
                 path,
                 cloexec,
@@ -1027,6 +1064,15 @@ impl Files {
                 landlock: crate::landlock::FS,
             },
         );
+    }
+    /// `d`, with the keyrings of the thread these files are if it is a new
+    /// open file description ([`Descriptor::opener`]); a copy of one keeps
+    /// its opener's.
+    pub(crate) fn stamped(&self, mut d: Descriptor) -> Descriptor {
+        if d.opener.is_none() {
+            d.opener = Some(self.opener.keyrings());
+        }
+        d
     }
     pub(crate) fn unreserve(&self, n: u32) {
         self.reserved
@@ -1095,6 +1141,7 @@ impl Files {
     /// limit; one the table has no room for grows it, or is `EMFILE`
     /// ([`Self::room_for`]).
     pub(crate) fn replace(&self, n: u32, d: Descriptor) -> Result<Option<Descriptor>, Errno> {
+        let d = self.stamped(d);
         let mut fds = self.fds.lock().unwrap_or_else(PoisonError::into_inner);
         self.make_room(n)?;
         let reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1127,6 +1174,9 @@ impl Files {
                         shown: None,
                         proc_view: None,
                         keeps: None,
+                        // Opened before the session, by credentials that
+                        // hold none of its keyrings.
+                        opener: Some(crate::keys::Keyrings::default()),
                         file: Arc::new(StandardFile::new(&host, channel)),
                         path: Vec::new(),
                         cloexec: false,
@@ -1150,6 +1200,7 @@ impl Files {
     /// Gives `d` the lowest free number from `min`, which must be below the
     /// RLIMIT_NOFILE soft limit `limit` (EMFILE).
     pub(crate) fn allocate(&mut self, d: Descriptor, min: u32, limit: u64) -> Result<u32, Errno> {
+        let d = self.stamped(d);
         let mut fds = self.fds.lock().unwrap_or_else(PoisonError::into_inner);
         let reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
         let n = lowest_free(&fds, &reserved, min, limit)?;
@@ -6561,6 +6612,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         shown: None,
                         proc_view: None,
                         keeps: None,
+                        opener: None,
                         file,
                         path: Vec::new(),
                         cloexec,
@@ -8483,6 +8535,7 @@ mod files_tests {
             shown: None,
             proc_view: None,
             keeps: None,
+            opener: None,
             file: fs.open(p, 66, 0o600).unwrap(),
             path: p.to_vec(),
             cloexec: false,
@@ -8735,6 +8788,7 @@ pub(crate) fn open_with(
                         shown: None,
                         proc_view: None,
                         keeps: None,
+                        opener: None,
                         file,
                         path: end.path,
                         cloexec: flags & 0x80000 != 0,
@@ -8849,6 +8903,7 @@ pub(crate) fn open_with(
                     proc_view: crate::proc_mounts::current()
                         .filter(|_| Generated::of(&path).kernels()),
                     keeps: None,
+                    opener: None,
                     file,
                     path,
                     cloexec,
@@ -10825,6 +10880,7 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
             shown: None,
             proc_view: None,
             keeps: None,
+            opener: None,
             file: Arc::new(crate::mqueue::MountedRoot::new(c)),
             path: b"/dev/mqueue".to_vec(),
             cloexec: false,
@@ -10841,6 +10897,7 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
         shown: None,
         proc_view: None,
         keeps: None,
+        opener: None,
         file,
         path: p.to_vec(),
         cloexec: false,

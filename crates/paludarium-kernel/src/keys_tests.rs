@@ -781,3 +781,36 @@ fn a_landlock_tsync_gives_the_callers_sharers_its_new_credentials() {
     drop((one, two, three, before));
     assert_eq!(usage(&mut f), 2);
 }
+
+/// An open file keeps the credentials that opened it, and with them their
+/// keyrings, until its last close, as Linux's `f_cred` does: a copy of its
+/// descriptor shares them, and a file opened after a change takes the new
+/// ones.
+#[test]
+fn an_open_file_keeps_its_openers_keyrings_until_its_last_close() {
+    let mut f = fixture();
+    let session = f.join(Some("s"));
+    let usage = |f: &mut Fixture| {
+        let text = f.read_file("/proc/keys");
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(&format!("{session:08x} ")))
+            .unwrap_or_else(|| panic!("{text}"))
+            .to_owned();
+        line[17..22].trim().parse::<u32>().unwrap()
+    };
+    let fd = f.open("/proc/keys", 0);
+    let copy = f.ret(32, &[fd]);
+    assert!(serial(fd + 1) && serial(copy + 1), "{fd:#x} {copy:#x}");
+    assert_eq!(usage(&mut f), 1);
+    f.kernel.group.own_keyrings(1);
+    assert_eq!(usage(&mut f), 2);
+    let later = f.open("/proc/keys", 0);
+    assert_eq!(usage(&mut f), 2);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert_eq!(usage(&mut f), 2);
+    assert_eq!(f.ret(3, &[copy]), 0);
+    assert_eq!(usage(&mut f), 1);
+    assert_eq!(f.ret(3, &[later]), 0);
+    assert_eq!(usage(&mut f), 1);
+}

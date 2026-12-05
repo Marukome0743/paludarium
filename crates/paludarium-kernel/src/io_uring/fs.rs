@@ -585,7 +585,7 @@ fn open(
             c.files.fill(fd, opened);
             fd as i32
         }
-        Ok((None, opened)) => super::net::install_fixed(ring, opened, slot),
+        Ok((None, opened)) => super::net::install_fixed(ring, c.files.stamped(opened), slot),
         Err(e) => -e.0,
     }
 }
@@ -654,7 +654,11 @@ fn pipe(c: &mut Context<'_>, ring: &Ring, at: u64, flags: u32, slot: u32) -> Res
     }
     let alloc = slot == super::FILE_INDEX_ALLOC;
     let installed = |file, slot: u32| {
-        let index = super::net::install_fixed(ring, Descriptor::unnamed(file, false), slot);
+        let index = super::net::install_fixed(
+            ring,
+            c.files.stamped(Descriptor::unnamed(file, false)),
+            slot,
+        );
         match index {
             ..0 => Err(Errno(-index)),
             _ if alloc => Ok(index as u32),
