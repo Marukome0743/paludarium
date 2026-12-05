@@ -5049,6 +5049,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
     `/proc/partitions` の見出しの行も最初のディスクの前にしか出力しません。
   - `/proc/execdomains` は、Linux が唯一持つ自分の実行ドメインを示す固定の 1 行
     （`0-0`、`Linux`、`[kernel]`）です。
+  - `/proc/consoles` は空です。コンソールを登録するドライバーはなく（`/dev/console` も
+    ありません）、Linux は登録されたコンソールごとにしか行を出力しません。
 
 - `/proc/stat` は Linux の `show_stat` と同じ形式です。
   - `cpu` の行と、`sched_getaffinity` が返す CPU ごとの行は、すべてのスレッドが使った CPU 時間を

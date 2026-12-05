@@ -541,6 +541,11 @@ pub(crate) enum SystemEntry {
     Cgroups,
     /// `/proc/cmdline` ([`CMDLINE`]).
     Cmdline,
+    /// `/proc/consoles`, which Linux's `show_console_dev` fills with a line
+    /// for every console registered. No console driver registers one here
+    /// (there is no `/dev/console`), so it is empty, as Linux's is with
+    /// none.
+    Consoles,
     /// `/proc/devices` ([`render_devices`]).
     Devices,
     /// `/proc/diskstats`, which Linux's `diskstats_show` fills with a line
@@ -584,6 +589,7 @@ pub(crate) fn system_entry(path: &[u8]) -> Option<SystemEntry> {
         b"/proc/cgroups" => Some(SystemEntry::Cgroups),
         b"/proc/cmdline" => Some(SystemEntry::Cmdline),
         b"/proc/cpuinfo" => Some(SystemEntry::Cpuinfo),
+        b"/proc/consoles" => Some(SystemEntry::Consoles),
         b"/proc/devices" => Some(SystemEntry::Devices),
         b"/proc/diskstats" => Some(SystemEntry::Diskstats),
         b"/proc/execdomains" => Some(SystemEntry::Execdomains),
@@ -4720,6 +4726,7 @@ mod generated_tests {
         assert_eq!(system_entry(b"/proc/self/partitions"), None);
         assert_eq!(system_entry(b"/proc/misc"), Some(SystemEntry::Misc));
         assert_eq!(system_entry(b"/proc/swaps"), Some(SystemEntry::Swaps));
+        assert_eq!(system_entry(b"/proc/consoles"), Some(SystemEntry::Consoles));
         assert_eq!(
             system_entry(b"/proc/execdomains"),
             Some(SystemEntry::Execdomains)

@@ -5979,6 +5979,9 @@ kernel.
     and Linux prints even the partitions' header only before a first one.
   - `/proc/execdomains` is Linux's fixed line for its own execution domain,
     the only one it has: `0-0`, `Linux` and `[kernel]`.
+  - `/proc/consoles` is empty: no console driver registers a console (there
+    is no `/dev/console`), and Linux prints a line only for each one that
+    is registered.
 
 - `/proc/stat` is in the format of Linux's `show_stat`.
   - A `cpu` line and one for each CPU `sched_getaffinity` reports give, in

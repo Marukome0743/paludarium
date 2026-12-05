@@ -2241,13 +2241,14 @@ pub(super) fn entries(task: &Task, entry: TaskEntry) -> Vec<DirectoryEntry> {
 }
 
 /// The names /proc generates at its top, with their types.
-const ROOT_NAMES: [(&[u8], u8); 24] = [
+const ROOT_NAMES: [(&[u8], u8); 25] = [
     (b"self", DT_LNK),
     (b"thread-self", DT_LNK),
     (b"mounts", DT_LNK),
     (b"net", DT_LNK),
     (b"cgroups", DT_REG),
     (b"cmdline", DT_REG),
+    (b"consoles", DT_REG),
     (b"cpuinfo", DT_REG),
     (b"devices", DT_REG),
     (b"diskstats", DT_REG),
