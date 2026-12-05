@@ -2144,7 +2144,8 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   見てください）。
   - 準備するとき、`__pad1` があるもの、`IORING_URING_CMD_FIXED` と `_MULTISHOT` のほかの
     フラグ、その両方、選んだバッファー（`IOSQE_BUFFER_SELECT`）のない `_MULTISHOT`、
-    `_MULTISHOT` のない選んだバッファーは `EINVAL` です。
+    `_MULTISHOT` のない選んだバッファーは `EINVAL` です。`ioprio` も、使わない操作はどれも
+    取らないので `EINVAL` です（`io_init_req`）。
   - ソケットでないファイルにはコマンドがありません（`EOPNOTSUPP`）。7.0 の知らないコマンドも
     同じです。
   - `SOCKET_URING_OP_SIOCINQ` と `_SIOCOUTQ` は、TCP と UDP のソケットで `ioctl` の
@@ -2155,7 +2156,7 @@ paludarium が目指すのは、実際のプログラムを本物の Linux と�
   - `_SETSOCKOPT` は、`setsockopt` と同じく、どのレベルのオプションも設定します。
   - `_GETSOCKNAME` は、`getsockname` と `getpeername` と同じく、ソケットの名前を、`optlen`
     が 1 なら相手の名前を、`addr` に、長さを `addr3` に書きます。それより大きい `optlen`、
-    `ioprio`、`len`、フラグは `EINVAL` です。
+    `len`、フラグは `EINVAL` です。
   - `_TX_TIMESTAMP` には 32 バイトの完了が要ります（`EINVAL`）。
 
 - `IORING_REGISTER_BUFFERS` は、Linux の `io_sqe_buffers_register` と同じくリングの

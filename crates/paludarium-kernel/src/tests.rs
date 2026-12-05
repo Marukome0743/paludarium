@@ -10089,10 +10089,11 @@ mod io_uring {
         assert_eq!(f.ret(22, &[fds]), 0);
         let pipe = u64::from(u32_at(&f, fds));
         assert_eq!(one(&mut f, &r, &uring_cmd(pipe, 2, 0, 0, 0)), -95);
-        // A command Linux 7.0 does not know; an AF_UNIX socket's protocol
-        // answers no SIOCINQ or SIOCOUTQ, whatever the priority.
+        // A priority, which no command takes; a command Linux 7.0 does not
+        // know; an AF_UNIX socket's protocol answers no SIOCINQ or SIOCOUTQ.
+        assert_eq!(one(&mut f, &r, &with(e, 2, &[1])), einval);
         assert_eq!(one(&mut f, &r, &uring_cmd(a, 6, 0, 0, 0)), -95);
-        assert_eq!(one(&mut f, &r, &with(e, 2, &[1])), -95);
+        assert_eq!(one(&mut f, &r, &e), -95);
         assert_eq!(one(&mut f, &r, &uring_cmd(a, 1, 0, 0, 0)), -95);
         // TX_TIMESTAMP wants 32-byte completions, and gives none here.
         assert_eq!(one(&mut f, &r, &uring_cmd(a, 4, 0, 0, 0)), einval);

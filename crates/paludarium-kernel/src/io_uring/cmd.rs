@@ -35,7 +35,6 @@ pub(super) struct Cmd {
     fd: i32,
     fixed: bool,
     op: u32,
-    ioprio: u16,
     /// `addr`, whose halves are also `level` and `optname`.
     addr: u64,
     len: u32,
@@ -64,7 +63,6 @@ pub(super) fn prepare(flags: u8, sqe: &[u8]) -> Result<Work, Errno> {
         fd: int_at(sqe, 4),
         fixed: flags & IOSQE_FIXED_FILE != 0,
         op: u32_at(sqe, 8),
-        ioprio: u16::from_le_bytes([sqe[2], sqe[3]]),
         addr: u64_at(sqe, 16),
         len: u32_at(sqe, 24),
         flags: cmd_flags,
@@ -86,7 +84,7 @@ pub(super) fn prepare(flags: u8, sqe: &[u8]) -> Result<Work, Errno> {
 ///   room, not where it is.
 /// - `_SETSOCKOPT` is `setsockopt` of `level`, `optname`, `optval` and
 ///   `optlen`.
-/// - `_GETSOCKNAME` takes no `ioprio`, `len` or flags (`EINVAL`), and
+/// - `_GETSOCKNAME` takes no `len` or flags (`EINVAL`), and
 ///   gives the socket's name, or its peer's with `optlen` 1 (more is
 ///   `EINVAL`), into `addr`, with its length at `addr3`, as
 ///   `getsockname` and `getpeername` do.
@@ -146,7 +144,8 @@ fn socket_command(
             Err(EOPNOTSUPP)
         }
         GETSOCKNAME => {
-            if cmd.ioprio != 0 || cmd.len != 0 || cmd.flags != 0 || cmd.optlen > 1 {
+            // Its `ioprio` is 0: no command takes one (`io_init_req`).
+            if cmd.len != 0 || cmd.flags != 0 || cmd.optlen > 1 {
                 return Err(Errno::EINVAL);
             }
             let number = 51 + u64::from(cmd.optlen);

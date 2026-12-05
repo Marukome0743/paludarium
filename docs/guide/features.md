@@ -2512,7 +2512,8 @@ kernel.
   - As it is prepared, `__pad1` set, a flag other than
     `IORING_URING_CMD_FIXED` and `_MULTISHOT`, both of them, or
     `_MULTISHOT` with no selected buffer (`IOSQE_BUFFER_SELECT`) or a
-    selected buffer without it, is `EINVAL`.
+    selected buffer without it, is `EINVAL`, as is an `ioprio`, which no
+    operation without a use for it takes (`io_init_req`).
   - A file that is no socket has no commands (`EOPNOTSUPP`), nor has a
     socket a command 7.0 does not know.
   - `SOCKET_URING_OP_SIOCINQ` and `_SIOCOUTQ` give what `ioctl`'s
@@ -2524,8 +2525,7 @@ kernel.
   - `_SETSOCKOPT` sets an option of any level, as `setsockopt` does.
   - `_GETSOCKNAME` gives the socket's name, or with `optlen` 1 its
     peer's, into `addr`, with the length at `addr3`, as `getsockname` and
-    `getpeername` do. A greater `optlen`, or `ioprio`, `len` or a flag, is
-    `EINVAL`.
+    `getpeername` do. A greater `optlen`, or `len` or a flag, is `EINVAL`.
   - `_TX_TIMESTAMP` needs 32-byte completions (`EINVAL`).
 
 - `IORING_REGISTER_BUFFERS` registers a ring's buffers as Linux's

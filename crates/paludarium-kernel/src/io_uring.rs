@@ -1631,8 +1631,7 @@ impl Ring {
                 | OP_WRITEV_FIXED
         );
         // Only the transfers take a priority, and an accept, a send and a
-        // receive their flags there (`ioprio`); a command reads it as it
-        // runs.
+        // receive their flags there (`ioprio`).
         let takes_ioprio = transfer
             || matches!(
                 opcode,
@@ -1643,8 +1642,6 @@ impl Ring {
                     | net::OP_RECVMSG
                     | net::OP_SEND_ZC
                     | net::OP_SENDMSG_ZC
-                    | cmd::OP_URING_CMD
-                    | OP_URING_CMD128
             );
         if supported(opcode) && !takes_ioprio && u16::from_le_bytes([sqe[2], sqe[3]]) != 0 {
             return fail(request, Errno::EINVAL);

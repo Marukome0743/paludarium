@@ -170,7 +170,8 @@ static void prepared(int unix_socket) {
     show("unknown-op", cmd(unix_socket, 999));
     e = cmd(unix_socket, SIOCINQ_OP);
     e.ioprio = 1;
-    show("unix-siocinq", e);
+    show("ioprio", e);
+    show("unix-siocinq", cmd(unix_socket, SIOCINQ_OP));
     show("unix-siocoutq", cmd(unix_socket, SIOCOUTQ_OP));
     show("tx-timestamp-cqe16", cmd(unix_socket, TX_TIMESTAMP_OP));
 }
