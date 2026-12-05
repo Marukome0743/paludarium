@@ -2525,8 +2525,9 @@ fn proc_fd_links_resolve_at_most_forty_symbolic_links() {
         b
     };
     assert_eq!(link(&mut f), b"/t");
-    // One link more: the path no longer resolves, so it shows as deleted,
-    // but the link still opens its file again, as Linux's does.
+    // One link more, so the path written no longer resolves: the link
+    // still names the file itself, which no link leads to, as Linux's
+    // `d_path` does, and opens it again.
     put(&mut f, name, "/l40");
     assert_eq!(f.ret(87, &[name]), 0);
     put(&mut f, name, "/l41");
@@ -2535,7 +2536,7 @@ fn proc_fd_links_resolve_at_most_forty_symbolic_links() {
     put(&mut f, name, "/t");
     put(&mut f, name + 0x200, "/l41");
     assert_eq!(f.ret(88, &[name, name + 0x200]), 0);
-    assert_eq!(link(&mut f), b"/l1 (deleted)");
+    assert_eq!(link(&mut f), b"/t");
     assert!(f.ret(2, &[name + 0x100, 0]) < 1 << 31);
 }
 /// `fstatfs` of a fifo opened by its name is its file system's, the same
@@ -18519,6 +18520,85 @@ fn a_directory_opened_is_named_as_the_walk_ends() {
             let mut cwd = read(&mut f, n);
             cwd.pop();
             assert_eq!(cwd, at, "getcwd {name}");
+            assert_eq!(f.ret(80, &[home]), 0);
+        }
+        f.ret(3, &[fd]);
+    }
+}
+/// A directory a descriptor holds is named where a rename moved it, by
+/// itself or with the directory above it, as Linux's `d_move` moves its
+/// dentry: the descriptor's `/proc/self/fd` link and `getcwd` after
+/// `fchdir` name the new place.
+#[test]
+fn a_directory_opened_is_named_where_a_rename_moved_it() {
+    let s = |f: &mut Fixture, text: &[u8]| -> u64 {
+        let mut bytes = text.to_vec();
+        bytes.push(0);
+        f.mem.write(GuestAddr(DATA), &bytes).unwrap();
+        DATA
+    };
+    let read = |f: &mut Fixture, n: u64| -> Vec<u8> {
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+        out
+    };
+    let rename = |f: &mut Fixture, from: &[u8], to: &[u8]| {
+        let mut bytes = to.to_vec();
+        bytes.push(0);
+        f.mem.write(GuestAddr(DATA + 0x800), &bytes).unwrap();
+        let p = s(f, from);
+        assert_eq!(f.ret(82, &[p, DATA + 0x800]), 0);
+    };
+    let mut f = fixture();
+    for dir in [&b"/tmp/r-a"[..], b"/tmp/r-a/b"] {
+        let p = s(&mut f, dir);
+        assert_eq!(f.ret(83, &[p, 0o755]), 0);
+    }
+    let open = |f: &mut Fixture, path: &[u8], flags: u64| -> u64 {
+        let p = s(f, path);
+        let fd = f.ret(2, &[p, flags, 0]);
+        assert!((fd as i64) >= 0, "open: {}", fd as i64);
+        fd
+    };
+    let dir = open(&mut f, b"/tmp/r-a", 0o200_000);
+    let below = open(&mut f, b"/tmp/r-a/b", 0o200_000);
+    let path = open(&mut f, b"/tmp/r-a/b", 0o10_000_000);
+    let dots = open(&mut f, b"/tmp/r-a/b/..", 0o200_000);
+    let p = s(&mut f, b"/tmp/r-a/b");
+    assert_eq!(f.ret(80, &[p]), 0);
+    let link = s(&mut f, b"/tmp/r-a");
+    f.mem.write(GuestAddr(DATA + 0x800), b"/tmp/r-l\0").unwrap();
+    assert_eq!(f.ret(88, &[link, DATA + 0x800]), 0);
+    let linked = open(&mut f, b"/tmp/r-l", 0o200_000);
+    rename(&mut f, b"/tmp/r-a", b"/tmp/r-c");
+    let n = f.ret(79, &[DATA + 0x1000, 256]);
+    let mut cwd = read(&mut f, n);
+    cwd.pop();
+    assert_eq!(cwd, b"/tmp/r-c/b", "getcwd after the rename");
+    rename(&mut f, b"/tmp/r-c/b", b"/tmp/r-c/d");
+    let home = s(&mut f, b"/tmp");
+    assert_eq!(f.ret(80, &[home]), 0);
+    for (fd, at, chdir) in [
+        (dir, &b"/tmp/r-c"[..], true),
+        (below, b"/tmp/r-c/d", true),
+        (path, b"/tmp/r-c/d", false),
+        (dots, b"/tmp/r-c", true),
+        (linked, b"/tmp/r-c", true),
+    ] {
+        let link = format!("/proc/self/fd/{fd}");
+        let l = s(&mut f, link.as_bytes());
+        let n = f.ret(89, &[l, DATA + 0x1000, 256]);
+        assert_eq!(read(&mut f, n), at, "readlink {fd}");
+        let l = s(&mut f, format!("{link}/..").as_bytes());
+        let n = f.ret(4, &[l, DATA + 0x1000]);
+        assert_eq!(n, 0, "stat {link}/..");
+        if chdir {
+            assert_eq!(f.ret(81, &[fd]), 0, "fchdir {fd}");
+            let n = f.ret(79, &[DATA + 0x1000, 256]);
+            let mut cwd = read(&mut f, n);
+            cwd.pop();
+            assert_eq!(cwd, at, "getcwd {fd}");
+            let home = s(&mut f, b"/tmp");
             assert_eq!(f.ret(80, &[home]), 0);
         }
         f.ret(3, &[fd]);

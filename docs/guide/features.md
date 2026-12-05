@@ -5245,7 +5245,9 @@ kernel.
   directory itself, as `getcwd` gives it. So is one on the file system:
   `chdir`, and `fchdir` of a directory opened by a path, keep the
   directory its walk ends at, its `.`, `..` and symbolic links taken
-  (`/tmp/..` is `/`, as is `/proc/self/cwd/..` from `/`).
+  (`/tmp/..` is `/`, as is `/proc/self/cwd/..` from `/`), and `fchdir`
+  goes where a rename has moved the directory since, as its
+  `/proc/self/fd` link names it.
 
 - `/proc` lists the files above, and nothing the filesystem has there (with
   `--mount /:/`, none of the host's own entries), and then a directory for every process of the guest, zombies included, as
@@ -6295,7 +6297,9 @@ kernel.
   descriptor, named by its number as Linux reads one (no leading zero). Each
   link's `lstat` shows the descriptor's access in its user bits (none for `O_PATH`) and size 64,
   and `stat` follows it to the file. `readlink` gives Linux's names: the
-  file's path with `.`, `..` and symbolic links resolved (`/proc/<pid>/…`
+  file's path with `.`, `..` and symbolic links resolved, where renames of
+  it or of a directory above it, by any process, have moved it (`d_move`),
+  also when it was opened through a symbolic link (`/proc/<pid>/…`
   for this process's entries, `/proc` for procfs's root), followed by a space and `(deleted)` once
   nothing names it, `pipe:[<inode>]`, `socket:[<inode>]`,
   `anon_inode:[eventfd]`, `[eventpoll]`, `[timerfd]`, `[signalfd]`, `[perf_event]` or `[pidfd]` (an
