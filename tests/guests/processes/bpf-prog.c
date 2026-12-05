@@ -3783,6 +3783,8 @@ static int case_ranges(void) {
          ALWAYS(0x75, 2, 0, 1, -255));
     LOAD("32-bit negation below 2^32", MOV(0, 0), BYTE, I(0x84, 2, 0, 0, 0), TWO32,
          ALWAYS(0xad, 2, 3, 1, 0));
+    LOAD("32-bit negation of a word below 2^32", MOV(0, 0), WORD, I(0x84, 2, 0, 0, 0), TWO32,
+         ALWAYS(0xad, 2, 3, 1, 0));
     /* != at a bound's edge moves the bound; a set bit alone is known set;
        bits not set are known clear. */
     LOAD("not 0, at least 1", MOV(0, 0), BYTE, I(0x15, 2, 0, 2, 0), ALWAYS(0x35, 2, 0, 1, 1));
@@ -3905,6 +3907,8 @@ static int case_ranges(void) {
          I(0x26, 2, 0, 5, 100), I(0x67, 2, 0, 0, 32), NEVER(0x26, 2, 0, 1, 0), EXIT());
     LOAD("64-bit negation of a word's bounded low half", MOV(0, 0), WORD, I(0x26, 2, 0, 5, 100),
          I(0x87, 2, 0, 0, 0), NEVER(0x66, 2, 0, 1, 0), EXIT());
+    LOAD("32-bit negation of a word's bounded low half", MOV(0, 0), WORD, I(0x26, 2, 0, 5, 100),
+         I(0x84, 2, 0, 0, 0), NEVER(0xc6, 2, 0, 1, -100), EXIT());
     LOAD("conversion to little-endian of 32 bits of a word's bounded low half", MOV(0, 0), WORD,
          I(0x26, 2, 0, 5, 100), I(0xd4, 2, 0, 0, 32), NEVER(0x25, 2, 0, 1, 100), EXIT());
 
@@ -3918,6 +3922,8 @@ static int case_ranges(void) {
          ALWAYS(0xb6, 2, 0, 1, 0x7fffffff));
     LOAD("not equal tells nothing", MOV(0, 0), BYTE, I(0x15, 2, 0, 2, 5), ALWAYS(0x55, 2, 0, 1, 5));
     LOAD("negated word compared", MOV(0, 0), WORD, I(0x87, 2, 0, 0, 0), ALWAYS(0xd5, 2, 0, 1, 0));
+    LOAD("32-bit negation of a word compared", MOV(0, 0), WORD, I(0x84, 2, 0, 0, 0),
+         ALWAYS(0xd5, 2, 0, 1, 0));
     LOAD("negated byte may be -255", MOV(0, 0), BYTE, I(0x87, 2, 0, 0, 0),
          ALWAYS(0x75, 2, 0, 1, -254));
     LOAD("two bits, one set tells nothing", MOV(0, 0), MARK, I(0x45, 2, 0, 1, 6), EXIT(),
@@ -3956,6 +3962,8 @@ static int case_ranges(void) {
          I(0x26, 2, 0, 5, 100), I(0x67, 2, 0, 0, 2), NEVER(0x26, 2, 0, 1, 399), EXIT());
     LOAD("64-bit negation of a word's bounded low half, one less", MOV(0, 0), WORD,
          I(0x26, 2, 0, 5, 100), I(0x87, 2, 0, 0, 0), NEVER(0x66, 2, 0, 1, -1), EXIT());
+    LOAD("32-bit negation of a word's bounded low half, one less", MOV(0, 0), WORD,
+         I(0x26, 2, 0, 5, 100), I(0x84, 2, 0, 0, 0), NEVER(0xc6, 2, 0, 1, -99), EXIT());
     LOAD("64-bit division of a word's bounded low half", MOV(0, 0), WORD, I(0x26, 2, 0, 5, 100),
          I(0x37, 2, 0, 0, 2), NEVER(0x26, 2, 0, 1, 50), EXIT());
     LOAD("64-bit sign-extending move of a byte beyond its range", MOV(0, 0), WORD,

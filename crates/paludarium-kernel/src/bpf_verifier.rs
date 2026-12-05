@@ -4050,7 +4050,25 @@ mod tests {
     #[test]
     fn a_negation_is_zero_minus_the_value() {
         let byte = || ldx(0x10, 2, 10, -8);
+        let word = || ldx(0x18, 2, 10, -8);
         let trap = || ldx(0x10, 0, 2, 0);
+        // A 32-bit jump bounds R2's low half to [0, 100], then a 32-bit
+        // negation makes it [-100, 0] signed (its known bits alone would
+        // allow -127): the read is reached only if the signed 32-bit jump
+        // below `imm` is taken.
+        let low_half = |imm: i32| {
+            vec![
+                mov(0, 0),
+                word(),
+                i(0x26, 2, 0, 5, 100),
+                i(0x84, 2, 0, 0, 0),
+                i(0xc6, 2, 0, 1, imm),
+                exit(),
+                trap(),
+                exit(),
+                exit(),
+            ]
+        };
         let taken: Vec<(&str, Vec<Insn>)> = vec![
             (
                 "negated byte at most 0",
@@ -4087,6 +4105,23 @@ mod tests {
                     exit(),
                 ],
             ),
+            (
+                "32-bit negation of a word below 2^32",
+                vec![
+                    mov(0, 0),
+                    word(),
+                    i(0x84, 2, 0, 0, 0),
+                    mov(3, 1),
+                    i(0x67, 3, 0, 0, 32),
+                    i(0xad, 2, 3, 1, 0),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "32-bit negation of a word's bounded low half",
+                low_half(-100),
+            ),
         ];
         for (name, program) in &taken {
             let got = verify(program, Options::default());
@@ -4103,6 +4138,21 @@ mod tests {
                     trap(),
                     exit(),
                 ],
+            ),
+            (
+                "32-bit negation of a word compared",
+                vec![
+                    mov(0, 0),
+                    word(),
+                    i(0x84, 2, 0, 0, 0),
+                    i(0xd5, 2, 0, 1, 0),
+                    trap(),
+                    exit(),
+                ],
+            ),
+            (
+                "32-bit negation of a word's bounded low half, one less",
+                low_half(-99),
             ),
             (
                 "negated byte may be -255",

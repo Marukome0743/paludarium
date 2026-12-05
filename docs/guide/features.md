@@ -7214,8 +7214,8 @@ kernel.
   stack whole and filled whole, the value of a load of the stack where
   Linux knows it (zeros stored, or a scalar spilled, read from its start
   and no wider than the spill, which the load zero- or sign-extends), a
-  load through a scalar ("R%d invalid mem
-  access 'scalar'", `EACCES`) and the exit's R0, which may be any value.
+  load through a scalar ("R%d invalid mem access 'scalar'", `EACCES`)
+  and the exit's R0, which may be any value.
   Of a scalar it knows which bits are known and the unsigned and signed
   bounds, as Linux keeps them: after a narrow load, zero- or
   sign-extending; after an addition, a subtraction, a product, an AND,
