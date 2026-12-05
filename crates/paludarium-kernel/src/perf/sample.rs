@@ -20,8 +20,9 @@
 //! ([`crate::Usage`]), so the samples are taken there too ([`overflow`]),
 //! of the thread as it makes the call: its registers, its stack and the
 //! frames its `rbp` chain leads to. While a clock samples a thread, the
-//! thread's runs end about when the clock is to fire ([`clock_due`]), so
-//! that its checkpoints take about one sample each. An occurrence in the
+//! thread's runs end about halfway to when the clock is to fire
+//! ([`clock_due`]), so that its checkpoints take at most about one sample
+//! each. An occurrence in the
 //! thread's own code and the passing of its time are samples of user mode;
 //! a fault in a system call, a switch and a migration are of the kernel,
 //! whose address and frames are not known here (0, and no frames after
