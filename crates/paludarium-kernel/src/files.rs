@@ -11815,7 +11815,9 @@ fn system_file(
         crate::proc::SystemEntry::Misc => crate::proc::render_misc(),
         crate::proc::SystemEntry::Swaps => crate::proc::SWAPS.to_vec(),
         crate::proc::SystemEntry::Execdomains => crate::proc::EXECDOMAINS.to_vec(),
-        crate::proc::SystemEntry::Diskstats | crate::proc::SystemEntry::Partitions => Vec::new(),
+        crate::proc::SystemEntry::Consoles
+        | crate::proc::SystemEntry::Diskstats
+        | crate::proc::SystemEntry::Partitions => Vec::new(),
         crate::proc::SystemEntry::Version => crate::proc::render_version(),
         // The boot-time clock, in the opener's time namespace.
         crate::proc::SystemEntry::Uptime => crate::proc::render_uptime(

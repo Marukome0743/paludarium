@@ -25918,11 +25918,11 @@ static int proc_oom_case(void) {
 }
 
 /* The proc-system case: /proc's version, cmdline, filesystems, devices,
-   misc, swaps, cgroups, partitions, diskstats and execdomains. What they
-   hold differs from machine to machine, so their format is checked, and
-   what other calls say of the same things: uname's names in version,
-   sysfs's types in filesystems, /dev's devices' numbers in devices and
-   misc. execdomains is a fixed line, checked whole. */
+   misc, swaps, cgroups, partitions, diskstats, execdomains and consoles.
+   What they hold differs from machine to machine, so their format is
+   checked, and what other calls say of the same things: uname's names in
+   version, sysfs's types in filesystems, /dev's devices' numbers in
+   devices and misc. execdomains is a fixed line, checked whole. */
 static char psys_text[65536];
 static void psys_stat(const char *path, long n) {
     struct stat st = {0}, opened = {0};
@@ -25989,6 +25989,28 @@ static int psys_disks(char *text, int stats) {
             if (*rest) return 0;
         } else if (sscanf(line, "%4u  %7u %10llu %63s%n", &major, &minor, &numbers[0], name, &used) != 4 ||
                    line[4] != ' ' || line[5] != ' ' || line[used]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+/* Whether `text` is lines of consoles, empty with none: the name and
+   index padded to 20 columns and a space, R or -, W or -, U or -, a space
+   and 7 flag letters or spaces in parentheses, then the device's major in
+   4 columns and its minor if it has one. */
+static int psys_consoles(char *text) {
+    for (char *line = text, *end; *line; line = end + 1) {
+        if (!(end = strchr(line, '\n'))) return 0;
+        *end = 0;
+        char *open = strrchr(line, '(');
+        if (!open || open - line < 25 || open[-1] != ' ' || open[-5] != ' ') return 0;
+        if (!strchr("R-", open[-4]) || !strchr("W-", open[-3]) || !strchr("U-", open[-2])) return 0;
+        if (strlen(open) < 9 || open[8] != ')') return 0;
+        const char *device = open + 9;
+        unsigned major, minor;
+        int used = 0;
+        if (*device && (sscanf(device, " %4u:%u%n", &major, &minor, &used) != 2 || device[used] ||
+                        device[0] != ' ' || strlen(device) < 7)) {
             return 0;
         }
     }
@@ -26082,15 +26104,21 @@ static int proc_system_case(void) {
     psys_stat("/proc/diskstats", n);
     /* execdomains: Linux's own domain, the only one. */
     n = proc_read("/proc/execdomains", psys_text, sizeof psys_text);
-    printf("execdomains n=%ld same=%d\n", n, !strcmp(psys_text, "0-0\tLinux           \t[kernel]\n"));
+    int whole = !strcmp(psys_text, "0-0\tLinux           \t[kernel]\n");
+    printf("execdomains n=%ld same=%d\n", n, whole);
     psys_stat("/proc/execdomains", n);
+    /* consoles: a line for each console registered, if any. */
+    n = proc_read("/proc/consoles", psys_text, sizeof psys_text);
+    printf("consoles formed=%d\n", n >= 0 && psys_consoles(psys_text));
+    psys_stat("/proc/consoles", n);
     /* /proc lists them all, as regular files. */
-    const char *names_[] = {"cgroups", "cmdline", "cpuinfo",    "devices", "diskstats", "execdomains",
-                            "filesystems", "misc", "partitions", "swaps", "version"};
+    const char *names_[] = {"cgroups",   "cmdline",     "consoles",    "cpuinfo",
+                            "devices",   "diskstats",   "execdomains", "filesystems",
+                            "misc",      "partitions",  "swaps",       "version"};
     int listed = 0;
     DIR *proc = opendir("/proc");
     for (struct dirent *e; proc && (e = readdir(proc));)
-        for (int i = 0; i < 11; i++) listed += !strcmp(e->d_name, names_[i]) && e->d_type == DT_REG;
+        for (int i = 0; i < 12; i++) listed += !strcmp(e->d_name, names_[i]) && e->d_type == DT_REG;
     if (proc) closedir(proc);
     printf("listed=%d\n", listed);
     /* Past one, as past any file. An open for writing is checked against
