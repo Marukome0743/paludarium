@@ -1316,6 +1316,8 @@ mod linux {
         ptrace_regs => ("ptrace-regs", "ptrace"),
         ptrace_restart_codes => ("ptrace-restart-codes", "ptrace-requests"),
         ptrace_seccomp => ("ptrace-seccomp", "ptrace-requests"),
+        // Reading a tracee's filters needs CAP_SYS_ADMIN.
+        ptrace_seccomp_dump => ("ptrace-seccomp-dump", "ptrace-requests", root),
         ptrace_seize => ("ptrace-seize", "ptrace"),
         ptrace_selectors => ("ptrace-selectors", "ptrace-requests"),
         ptrace_sibling => ("ptrace-sibling", "ptrace"),

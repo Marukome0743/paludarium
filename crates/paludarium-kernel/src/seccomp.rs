@@ -109,9 +109,12 @@ enum Op {
 #[derive(Debug)]
 pub(crate) struct Filter {
     program: Box<[Op]>,
+    /// The program as it was given, which `PTRACE_SECCOMP_GET_FILTER` gives
+    /// back.
+    insns: Box<[SockFilter]>,
     prev: Option<Arc<Filter>>,
-    /// `SECCOMP_FILTER_FLAG_LOG`, which only changes what is logged.
-    #[allow(dead_code)]
+    /// `SECCOMP_FILTER_FLAG_LOG`, which only changes what is logged and
+    /// what `PTRACE_SECCOMP_GET_METADATA` shows.
     log: bool,
     /// Linux's `users`: the threads whose list has this filter on top, and
     /// the filters on top of it that have users themselves. At 0 no thread
@@ -135,6 +138,7 @@ impl Filter {
         }
         Self {
             program,
+            insns: Box::default(),
             prev,
             log,
             users: AtomicUsize::new(0),
@@ -224,6 +228,32 @@ impl Seccomp {
             walker = filter.prev.as_ref();
         }
         (ret, matched)
+    }
+    /// Filter `index` of the list, counted from the oldest, as
+    /// `PTRACE_SECCOMP_GET_FILTER` and `PTRACE_SECCOMP_GET_METADATA` name
+    /// it: its program as it was given, 8 bytes an instruction, and whether
+    /// it was set with `SECCOMP_FILTER_FLAG_LOG`. `EINVAL` for a thread
+    /// not in filter mode, `ENOENT` past the list.
+    pub(crate) fn nth_filter(&self, index: u64) -> Result<(Vec<u8>, bool), Errno> {
+        if self.mode != MODE_FILTER {
+            return Err(Errno::EINVAL);
+        }
+        let count = u64::from(self.filters());
+        if index >= count {
+            return Err(Errno::ENOENT);
+        }
+        let mut walker = self.filter.as_deref();
+        for _ in index + 1..count {
+            walker = walker.and_then(|filter| filter.prev.as_deref());
+        }
+        let filter = walker.ok_or(Errno::ENOENT)?;
+        let mut bytes = Vec::with_capacity(filter.insns.len() * 8);
+        for insn in &filter.insns {
+            bytes.extend_from_slice(&insn.code.to_le_bytes());
+            bytes.extend_from_slice(&[insn.jt, insn.jf]);
+            bytes.extend_from_slice(&insn.k.to_le_bytes());
+        }
+        Ok((bytes, filter.log))
     }
     /// Whether `ancestor` is this list or one it was built on
     /// (`is_ancestor`); no filter is everyone's.
@@ -637,7 +667,7 @@ fn set_filter(c: &mut Caller<'_>, flags: u32, args: u64) -> Result<u64, Errno> {
     } else {
         None
     };
-    let result = attach(c, flags, program);
+    let result = attach(c, flags, program, insns.into_boxed_slice());
     let (Some(fd), Some((files, _))) = (listener, c.files.as_mut()) else {
         return result.map(|attached| attached.0);
     };
@@ -661,13 +691,14 @@ fn set_filter(c: &mut Caller<'_>, flags: u32, args: u64) -> Result<u64, Errno> {
     }
 }
 
-/// The rest of `seccomp_set_mode_filter`: `program` goes on top of the
-/// thread's filters, and with TSYNC every other thread's. Gives 0 and the
-/// new filter, or the thread TSYNC cannot change.
+/// The rest of `seccomp_set_mode_filter`: `program`, given as `insns`,
+/// goes on top of the thread's filters, and with TSYNC every other
+/// thread's. Gives 0 and the new filter, or the thread TSYNC cannot change.
 fn attach(
     c: &mut Caller<'_>,
     flags: u32,
     program: Box<[Op]>,
+    insns: Box<[SockFilter]>,
 ) -> Result<(u64, Option<Arc<Filter>>), Errno> {
     let mut threads = c.group.seccomp_threads();
     crate::ThreadGroup::refresh_seccomp(&threads, c.tid, c.state);
@@ -706,6 +737,7 @@ fn attach(
         return Ok((u64::from(c.group.namespaces(c.tid).pid.number(tid)), None));
     }
     let mut filter = Filter::new(program, own.filter.clone(), flags & FLAG_LOG != 0);
+    filter.insns = insns;
     if flags & FLAG_NEW_LISTENER != 0
         && let Some((files, host)) = c.files.as_ref()
     {
@@ -1560,6 +1592,37 @@ mod tests {
         };
         assert_eq!(check(&strict, 15, [0; 6], 0), Verdict::Allow);
         assert_eq!(check(&strict, 231, [0; 6], 0), Verdict::Strict);
+    }
+
+    #[test]
+    fn a_tracer_reads_filters_oldest_first_as_given() {
+        let make = |insns: &[SockFilter], prev: Option<Arc<Filter>>, log: bool| {
+            let mut filter = Filter::new(prepare(insns).unwrap(), prev, log);
+            filter.insns = insns.into();
+            Some(Arc::new(filter))
+        };
+        let older = make(
+            &[insn(0x20, 0, 0, 0), insn(0x06, 0, 0, RET_ALLOW)],
+            None,
+            false,
+        );
+        let state = Seccomp {
+            mode: MODE_FILTER,
+            filter: make(&[insn(0x06, 0, 0, RET_ALLOW)], older, true),
+        };
+        let (bytes, log) = state.nth_filter(0).unwrap();
+        assert!(!log);
+        assert_eq!(
+            bytes,
+            [0x20, 0, 0, 0, 0, 0, 0, 0, 0x06, 0, 0, 0, 0, 0, 0xff, 0x7f]
+        );
+        assert_eq!(
+            state.nth_filter(1),
+            Ok((vec![0x06, 0, 0, 0, 0, 0, 0xff, 0x7f], true))
+        );
+        assert_eq!(state.nth_filter(2), Err(Errno::ENOENT));
+        assert_eq!(state.nth_filter(u64::MAX), Err(Errno::ENOENT));
+        assert_eq!(Seccomp::default().nth_filter(0), Err(Errno::EINVAL));
     }
 
     #[test]

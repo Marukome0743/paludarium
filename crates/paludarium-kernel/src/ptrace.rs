@@ -55,6 +55,10 @@ const PTRACE_LISTEN: i64 = 0x4208;
 const PTRACE_PEEKSIGINFO: i64 = 0x4209;
 const PTRACE_GETSIGMASK: i64 = 0x420a;
 const PTRACE_SETSIGMASK: i64 = 0x420b;
+const PTRACE_SECCOMP_GET_FILTER: i64 = 0x420c;
+const PTRACE_SECCOMP_GET_METADATA: i64 = 0x420d;
+/// `SECCOMP_FILTER_FLAG_LOG`, the one flag `struct seccomp_metadata` shows.
+const SECCOMP_FILTER_FLAG_LOG: u64 = 2;
 const PTRACE_GET_RSEQ_CONFIGURATION: i64 = 0x420f;
 /// `PTRACE_PEEKSIGINFO_SHARED`: the process's queue, not the thread's.
 const PTRACE_PEEKSIGINFO_SHARED: u32 = 1;
@@ -413,6 +417,8 @@ struct Stop {
     shared: Vec<[u8; 128]>,
     /// Its `rseq` registration (`PTRACE_GET_RSEQ_CONFIGURATION`).
     rseq: Option<crate::rseq::Registration>,
+    /// Its seccomp mode and filters (`PTRACE_SECCOMP_GET_FILTER`).
+    seccomp: crate::seccomp::Seccomp,
     /// `JOBCTL_LISTENING`: after `PTRACE_LISTEN`, it stays stopped but is
     /// not in a stop a wait or a request sees, until the group stop it was
     /// in (`group_stopped`) changes or an interrupt comes, when it traps
@@ -974,6 +980,7 @@ impl Kernel {
                 queued,
                 shared,
                 rseq: thread.state.rseq,
+                seccomp: thread.state.seccomp.clone(),
                 listening: false,
                 group_stopped: self.group.is_stopped(),
                 forced_tf: thread.state.ptrace.forced_tf,
@@ -2142,6 +2149,45 @@ impl Kernel {
                 }
                 Ok(conf.len() as u64)
             }
+            PTRACE_SECCOMP_GET_FILTER | PTRACE_SECCOMP_GET_METADATA => {
+                // Only a tracer with CAP_SYS_ADMIN and no seccomp mode of
+                // its own reads a tracee's filters.
+                if !thread
+                    .state
+                    .credentials
+                    .capable(crate::credentials::CAP_SYS_ADMIN)
+                    || thread.state.seccomp.mode != 0
+                {
+                    return Err(Errno::EACCES);
+                }
+                if request == PTRACE_SECCOMP_GET_FILTER {
+                    // addr names the filter; data takes its instructions,
+                    // or nothing when null. Either way, their number.
+                    let (insns, _) = traces.stopped(tid, |stop| stop.seccomp.nth_filter(addr))?;
+                    if data != 0 {
+                        copy(data, &insns)?;
+                    }
+                    return Ok(insns.len() as u64 / 8);
+                }
+                // struct seccomp_metadata, of addr bytes at most: the
+                // filter's index in, then the index and its flags out.
+                let size = usize::try_from(addr).unwrap_or(usize::MAX).min(16);
+                if size < 8 {
+                    return Err(Errno::EINVAL);
+                }
+                let mut index = [0u8; 8];
+                get(data, &mut index)?;
+                let (_, log) = traces.stopped(tid, |stop| {
+                    stop.seccomp.nth_filter(u64::from_le_bytes(index))
+                })?;
+                let mut metadata = [0u8; 16];
+                metadata[..8].copy_from_slice(&index);
+                if log {
+                    metadata[8..].copy_from_slice(&SECCOMP_FILTER_FLAG_LOG.to_le_bytes());
+                }
+                copy(data, &metadata[..size])?;
+                Ok(size as u64)
+            }
             PTRACE_ARCH_PRCTL => match data {
                 ARCH_SET_FS | ARCH_SET_GS => {
                     if addr >= TASK_SIZE_MAX {
@@ -2565,6 +2611,7 @@ mod tests {
             queued: Vec::new(),
             shared: Vec::new(),
             rseq: None,
+            seccomp: crate::seccomp::Seccomp::default(),
             listening: false,
             group_stopped: false,
             forced_tf: false,
