@@ -2129,10 +2129,16 @@ kernel.
 - A transfer that would wait for its file waits, as Linux's
   `io_arm_poll_handler` makes it: a read of a pipe, a socket or an eventfd
   with nothing to read, or a write to a full pipe, even with `O_NONBLOCK`.
-  `RWF_NOWAIT` ends it with `EAGAIN` instead. The rest of its link waits
-  for it. As with any transfer, one that moves fewer bytes than it asked
-  for fails its link (`__io_complete_rw_common`), though its completion
-  has the count.
+  `RWF_NOWAIT` ends it with `EAGAIN` instead. A pseudo-terminal, which has
+  no `FMODE_NOWAIT`, is polled first, and its read or write waits unless
+  the terminal is ready (`io_file_supports_nowait`): a canonical read waits
+  for a whole line. A poll that reports only an error or a hang-up lets
+  the transfer go on, so a master's read after its slave closed ends with
+  `EIO`. `O_NONBLOCK` does not stop it from waiting (`io_file_get_flags`),
+  and `RWF_NOWAIT` is `EOPNOTSUPP`. The rest of a waiting transfer's link
+  waits for it. As with any transfer, one that moves fewer bytes than it
+  asked for fails its link (`__io_complete_rw_common`), though its
+  completion has the count.
   - Once the file is ready, the request runs again as task work of the
     thread that submitted it (`io_poll_task_func`), even when a thread of
     another process made the file ready. If that thread made it ready
