@@ -431,8 +431,9 @@ pub struct Processes {
     /// `user_struct`).
     pub(crate) secret_pages: Arc<crate::memfd::SecretPages>,
     /// The pages that shared anonymous memory and System V shared memory
-    /// charge against overcommit while they live, which `Committed_AS`
-    /// counts.
+    /// charge against overcommit while they live, and those the files of
+    /// tmpfs and memfds hold ([`crate::shmem_account`]), which
+    /// `Committed_AS` counts.
     pub(crate) shmem_charges: paludarium_mmu::ShmemCharges,
     /// The machine's keys and keyrings.
     pub(crate) keys: crate::keys::Keys,
@@ -640,13 +641,19 @@ impl Processes {
             _ => Overcommit::Guess { pages: ram },
         }
     }
-    /// The pages charged against overcommit (`Committed_AS`): those of the
-    /// address spaces' private writable memory
-    /// ([`crate::proc::committed_pages`]) and those that shared memory
-    /// keeps while it lives ([`Self::shmem_charges`]).
+    /// The pages charged against overcommit (`Committed_AS`) now
+    /// ([`Self::committed_pages_of`] of every address space).
     pub(crate) fn committed_pages(&self) -> u64 {
-        let (memories, _) = self.memories();
-        crate::proc::committed_pages(&memories).saturating_add(self.shmem_charges.pages())
+        self.committed_pages_of(&self.memories().0)
+    }
+    /// The pages charged against overcommit (`Committed_AS`) with the
+    /// address spaces `memories`, each once ([`Self::memories`]): those of
+    /// their private writable memory ([`crate::proc::committed_pages`])
+    /// and those of shared memory and of tmpfs and memfd files
+    /// ([`Self::shmem_charges`]). Both `/proc/meminfo` and a strict
+    /// overcommit ([`Self::overcommit`]) count with it.
+    pub(crate) fn committed_pages_of(&self, memories: &[paludarium_mmu::MemoryView]) -> u64 {
+        crate::proc::committed_pages(memories).saturating_add(self.shmem_charges.pages())
     }
     /// The IDs handed out in turn, the first process's included, for
     /// `/proc/stat`'s `processes`.
