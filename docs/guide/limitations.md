@@ -44,17 +44,23 @@ verified.
   has not been compared with a real CPU.
 - **`/proc/self/maps`, in part**: the stack's VMA has its full size from the
   start, where Linux's grows as it is used.
-  A rename does not move the names of files that were opened in another
-  mount namespace, or by a process that entered this one apart (`unshare`
-  and `setns` each begin anew), in the maps, a core's `NT_FILE` note and
-  `/proc/<pid>/exe`, where Linux's `d_move` moves them in each.
-- **A working directory moved out of its mount's root**: a rename moves
-  every process's working directory (and root) at or below any path where
-  a mount, in any mount namespace, shows the renamed file. One reached
-  through a mount whose root the new name is not under (a bind mount, or
-  the mount in another mount namespace) stays at the old path for `getcwd`, `/proc/<pid>/cwd` and lookups from it, where
-  Linux's `d_move` moves it out of that mount too. Open descriptors move
-  for every process.
+- **A working directory or a file's name moved out of its mount's root**:
+  a rename moves every process's working directory (and root), and the
+  names of open and mapped files (in the maps, a core's `NT_FILE` note and
+  `/proc/<pid>/exe`), at or below any path where a mount, in any mount
+  namespace, shows the renamed file. One reached through a mount whose
+  root the new name is not under (a bind mount, or the mount in another
+  mount namespace) stays at the old path, for `getcwd`, `/proc/<pid>/cwd`
+  and lookups from it and in those names, where Linux's `d_move` moves it
+  out of that mount too.
+- **A file's name removed through another path**: an `unlink` or `rmdir`
+  marks `(deleted)` on the names of open and mapped files (in
+  `/proc/<pid>/fd`, the maps, a core's `NT_FILE` note and
+  `/proc/<pid>/exe`) only where they are the removed path as the removing
+  process's mount namespace shows it. One opened through a bind mount or in
+  another mount namespace shows `(deleted)` only once nothing links the
+  file, where Linux's `d_delete` marks the dentry they share with the
+  removed name, even while another hard link remains.
 - **The vDSO, in part**: its functions make their system calls, as Linux's
   vDSO does only when no clock can be read from user space, so a seccomp
   filter, a ptrace tracer's syscall stops and syscall counts see a call
