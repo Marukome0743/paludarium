@@ -44,15 +44,26 @@ verified.
   has not been compared with a real CPU.
 - **`/proc/self/maps`, in part**: the stack's VMA has its full size from the
   start, where Linux's grows as it is used.
-- **A working directory or a file's name moved out of its mount's root**:
-  a rename moves every process's working directory (and root), and the
-  names of open and mapped files (in the maps, a core's `NT_FILE` note and
-  `/proc/<pid>/exe`), at or below any path where a mount, in any mount
-  namespace, shows the renamed file. One reached through a mount whose
-  root the new name is not under (a bind mount, or the mount in another
-  mount namespace) stays at the old path, for `getcwd`, `/proc/<pid>/cwd`
-  and lookups from it and in those names, where Linux's `d_move` moves it
-  out of that mount too.
+- **A working directory moved out of its mount's root**: a rename moves
+  every process's working directory (and root) at or below any path where
+  a mount, in any mount namespace, shows the renamed file. One reached
+  through a mount whose root the new name is not under (a bind mount, or
+  the mount in another mount namespace) stays at the old path, for
+  `getcwd`, `/proc/<pid>/cwd` and lookups from it, where Linux's `d_move`
+  moves it out of that mount too.
+- **A file out of its mount's root coming back under it**: a file a rename
+  moved out of the root of the mount it was opened through is named `/`
+  until a rename brings it back under that root, which is followed by its
+  path where a mount shows it. Where no mount in the namespace shows the
+  mount's root (a rename moved it out of every mount there), or none shows
+  the root and the file together, a file that comes back under it keeps the
+  name `/`, where Linux's `d_path` names it from the mount again.
+- **Names through a mount namespace its last process left**: once the last
+  process leaves a mount namespace (and nothing else holds it), Linux frees
+  it and detaches its mounts, so a file still open or mapped through one is
+  named from that mount's root (`/again` for `/alias/again` through a bind
+  mount at `/alias`). Here the mounts stay attached, and the file keeps its
+  full path.
 - **The vDSO, in part**: its functions make their system calls, as Linux's
   vDSO does only when no clock can be read from user space, so a seccomp
   filter, a ptrace tracer's syscall stops and syscall counts see a call
