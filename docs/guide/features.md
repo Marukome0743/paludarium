@@ -7458,8 +7458,12 @@ kernel.
   stack pointer cannot be passed into helper function; var_off=%s off=%d
   size=%d" (`EACCES`), with 7.0's offset, the fixed part and the
   instruction's; master counts the fixed part in `var_off` and adds lines
-  after it. A store through such a pointer over a spill is not verified
-  yet.
+  after it. A store through such a pointer over a spill makes the whole
+  slot bytes the program does not know, its zeros too, as master and the
+  test machines' Linux (Ubuntu's 7.0, which has master's fix) do, unless
+  it stores 0 over a spill of 0, which keeps the spill. The v7.0 tag
+  leaves the spill's bytes the store cannot reach as they were, with no
+  register in them, and refuses reads of them.
 
 - `BPF_ATOMIC`'s read-modify-write operations change 4 or 8 bytes of the
   stack or of a map's value in one step, as Linux's `check_atomic` checks

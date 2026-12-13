@@ -53,19 +53,16 @@
 //!   ..."; a helper call's starts "unknown func", which tells libbpf and
 //!   bpftool the helper is not there): the helpers a socket filter may
 //!   call other than the map helpers (push, pop and peek too),
-//!   `bpf_skb_load_bytes`,
-//!   `bpf_skb_load_bytes_relative`, `bpf_get_socket_cookie`,
-//!   `bpf_get_socket_uid`, `bpf_get_netns_cookie` and those of no
-//!   arguments (the clocks, `bpf_get_prandom_u32`, the processor and NUMA
-//!   node, the current task's IDs), lookups in maps of maps,
-//!   `bpf_get_netns_cookie` of a scalar
-//!   not known to be 0, kfuncs, the context's socket pointer
-//!   (`__sk_buff.sk`) and a map's own fields (`struct bpf_map`), maps from
-//!   `fd_array` and maps made with `excl_prog_hash`, BTF IDs and functions
-//!   in `BPF_LD_IMM64` (and so callbacks), `may_goto`, indirect jumps, a
-//!   back-edge (Linux takes a bounded loop from a privileged loader), a
-//!   stack's pointer with a variable offset stored through over a spill,
-//!   and
+//!   `bpf_skb_load_bytes`, `bpf_skb_load_bytes_relative`,
+//!   `bpf_get_socket_cookie`, `bpf_get_socket_uid`, `bpf_get_netns_cookie`
+//!   and those of no arguments (the clocks, `bpf_get_prandom_u32`, the
+//!   processor and NUMA node, the current task's IDs), lookups in maps of
+//!   maps, `bpf_get_netns_cookie` of a scalar not known to be 0, kfuncs,
+//!   the context's socket pointer (`__sk_buff.sk`) and a map's own fields
+//!   (`struct bpf_map`), maps from `fd_array` and maps made with
+//!   `excl_prog_hash`, BTF IDs and functions in `BPF_LD_IMM64` (and so
+//!   callbacks), `may_goto`, indirect jumps, a back-edge (Linux takes a
+//!   bounded loop from a privileged loader), and
 //!   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump.
 //! - The loader has `CAP_BPF` and `CAP_PERFMON` ([`crate::bpf_prog`]
 //!   refuses others), so the verifier allows what Linux allows them:
@@ -2086,7 +2083,7 @@ impl Walk {
                 self.deepen(subprog, -least);
                 match value {
                     Some(value) => {
-                        stack_write_var(stack, least, end, value)?;
+                        stack_write_var(stack, least, end, value);
                         Ok(Reg::NotInit)
                     }
                     None => Ok(stack_read_var(stack, least, end)),
@@ -3111,25 +3108,27 @@ fn stack_clobber(stack: &mut Stack, least: i64, end: i64) {
 
 /// `check_stack_write_var_off` of the bytes from `least` to `end`, any of
 /// which the store may write, for a privileged loader, which may write
-/// over bytes never written. Each is left a byte the program does not
-/// know (`STACK_MISC`), or one of 0 if it was and the store writes 0.
-/// 7.0 leaves the rest of a spill it writes over a spill with no register
-/// in it, where master makes them bytes; a store over a spill is not
-/// verified yet.
-fn stack_write_var(stack: &mut Stack, least: i64, end: i64, value: Store) -> Checked<()> {
+/// over bytes never written and spills. Each is left a byte the program
+/// does not know (`STACK_MISC`), or one of 0 if it was and the store
+/// writes 0. A spill of 0 keeps the bytes of it 0 is written over; a spill
+/// written over otherwise is scrubbed whole first, its `STACK_ZERO` bytes
+/// too, as master and the runners' kernel (Ubuntu's 7.0) do. The v7.0 tag
+/// leaves its other bytes `STACK_SPILL` with no register in them.
+fn stack_write_var(stack: &mut Stack, least: i64, end: i64, value: Store) {
     let zero = matches!(value, Store::Reg(reg) if is_zero(reg)) || matches!(value, Store::Imm(0));
     for at in least..end {
+        let byte = slot_byte(at);
         let slot = &mut stack[((-at - 1) / 8) as usize];
-        match slot {
-            Slot::Bytes(zeros) => {
-                if !zero {
-                    *zeros &= !slot_byte(at);
-                }
-            }
-            _ => return gap("stores at a variable offset over a spilled register"),
-        }
+        let spill_of_zero = match *slot {
+            Slot::Spill(Reg::Scalar(v, _)) | Slot::Narrow { value: v, .. } => v.known() == Some(0),
+            _ => false,
+        };
+        *slot = match *slot {
+            Slot::Bytes(zeros) => Slot::Bytes(if zero { zeros } else { zeros & !byte }),
+            old if zero && spill_of_zero && old.spilled() & byte != 0 => old,
+            _ => Slot::Bytes(0),
+        };
     }
-    Ok(())
 }
 
 /// `check_stack_read_var_off` of the bytes from `least` to `end`, for a
@@ -7942,7 +7941,6 @@ mod tests {
         let byte = [ldx(size::B, 0, 6, 0), exit()];
         let einval = |line: &str| (Errno::EINVAL, line.to_string());
         let eacces = |line: &str| (EACCES, line.to_string());
-        let gap = |what: &str| einval(&format!("paludarium: {what} are not verified yet"));
         // A privileged loader may read bytes never written, and write any.
         ok(&moved(-16, &[and(7)], &byte));
         ok(&moved(
@@ -8066,21 +8064,47 @@ mod tests {
         let mut fp = atomic(8, 0, 0x01);
         fp[6] = i(0xdb, 6, 10, 0, 0x01);
         assert_eq!(refused(&fp), eacces("frame pointer is read only"));
-        // What is not verified yet: a store over a spill.
-        let over = moved(
+        // A store over a spill: `spill` at fp-16, then a byte stored at
+        // fp`fixed` plus an index of `mask`, then `then`.
+        let over = |spill: Insn, fixed: i32, mask: i32, imm: i32, then: &[Insn]| {
+            let mut p = moved(fixed, &[and(mask)], &[spill, i(0x72, 6, 0, 0, imm)]);
+            p.extend_from_slice(then);
+            p.extend([mov(0, 0), exit()]);
+            p
+        };
+        let pointer = i(0x7b, 10, 6, -16, 0);
+        let fill = |width: u8, off: i16| ldx(width, 0, 10, off);
+        // A spill written over is scrubbed whole, as master and the
+        // runners' kernel do: every byte of it is one the program does not
+        // know, whichever bytes the store reaches.
+        for (fixed, mask) in [(-16, 7), (-16, 3), (-12, 3)] {
+            for then in [fill(size::DW, -16), fill(size::W, -16), fill(size::W, -12)] {
+                ok(&over(pointer, fixed, mask, 1, &[then]));
+            }
+        }
+        ok(&over(
+            pointer,
             -16,
-            &[and(7)],
-            &[
-                i(0x7b, 10, 6, -16, 0),
-                i(0x72, 6, 0, 0, 1),
-                mov(0, 0),
-                exit(),
-            ],
-        );
-        assert_eq!(
-            refused(&over),
-            gap("stores at a variable offset over a spilled register")
-        );
+            3,
+            1,
+            &[i(0x07, 6, 0, 0, 4), ldx(size::B, 0, 6, 0)],
+        ));
+        // A spill of 0 keeps the bytes 0 is stored over, but not a narrower
+        // one with a byte past it written.
+        ok(&over(
+            i(0x7a, 10, 0, -16, 0),
+            -16,
+            7,
+            0,
+            &[fill(size::DW, -16)],
+        ));
+        ok(&over(
+            i(0x62, 10, 0, -16, 0),
+            -16,
+            7,
+            0,
+            &[fill(size::W, -16)],
+        ));
     }
 
     #[test]

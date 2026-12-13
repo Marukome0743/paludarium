@@ -26,8 +26,9 @@
    index the verifier knows only the bounds of, and the stack's passed so
    to the map helpers and bpf_skb_load_bytes, which leaves every byte it
    may write unknown; the stack's so moved given to an atomic operation,
-   which is refused; a queue's, a stack's and a bloom filter's push, pop
-   and peek, and the helpers their types refuse; and the bounds and
+   which is refused, and stored through over a spill, which scrubs the
+   slot whole as master does; a queue's, a stack's and a bloom filter's
+   push, pop and peek, and the helpers their types refuse; and the bounds and
    access (BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG) of a value. Rows of
    refusals whose log 7.0 and master print differently give the errno
    alone.
@@ -601,6 +602,20 @@ static int case_maps(void) {
     LOAD_MAPS("stack key at an index", STACK_INDEXED(-16, 7), MOV_REG(2, 6), LD_MAP(1, hash),
               CALL(LOOKUP), MOV(0, 0), EXIT());
     LOAD_MAPS("stack bytes loaded at an index", STACK_LOADED(7), MOV(0, 0), EXIT());
+    /* A store at an index over a spill of the context scrubs the slot
+       whole, as master does (7.0 leaves the bytes it does not reach with
+       no register, and refuses a read of them): a fill of the slot, or of
+       any half of it, is a scalar. One of 0 over a spill of 0 keeps it. */
+    LOAD_MAPS("stack store at an index over a spill", STX_DW(10, 1, -16), STACK_INDEXED(-16, 7),
+              ST_B(6, 0, 1), LDX_DW(0, 10, -16), EXIT());
+    LOAD_MAPS("stack store at an index over half a spill", STX_DW(10, 1, -16), STACK_INDEXED(-16, 3),
+              ST_B(6, 0, 1), LDX_W(0, 10, -16), EXIT());
+    LOAD_MAPS("stack zero at an index over a spill of 0", ST_DW(10, -16, 0), STACK_INDEXED(-16, 7),
+              ST_B(6, 0, 0), LDX_DW(0, 10, -16), EXIT());
+    LOAD_MAPS("stack fill of a spill stored over at an index", STX_DW(10, 1, -16),
+              STACK_INDEXED(-12, 3), ST_B(6, 0, 1), LDX_W(0, 10, -16), EXIT());
+    LOAD_MAPS("stack read of a spill stored over at an index", STX_DW(10, 1, -16),
+              STACK_INDEXED(-16, 3), ST_B(6, 0, 1), LDX_DW(0, 10, -16), EXIT());
     LOAD_MAPS("stack zero kept past bytes loaded at an index", STACK_LOADED(3), ZERO_AT(-12));
     /* The context's pointer moved so, which nothing then takes. */
 #define CTX_INDEXED MOV_REG(6, 1), CALL(7), I(0x57, 0, 0, 0, 7), I(0x0f, 6, 0, 0, 0)
