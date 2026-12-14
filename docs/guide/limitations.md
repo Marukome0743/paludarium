@@ -59,12 +59,21 @@ verified.
   mount's root (a rename moved it out of every mount there), or none shows
   the root and the file together, a file that comes back under it keeps the
   name `/`, where Linux's `d_path` names it from the mount again.
-- **Names through a mount namespace its last process left**: once the last
-  process leaves a mount namespace (and nothing else holds it), Linux frees
-  it and detaches its mounts, so a file still open or mapped through one is
-  named from that mount's root (`/again` for `/alias/again` through a bind
-  mount at `/alias`). Here the mounts stay attached, and the file keeps its
-  full path.
+- **Walks through a mount namespace that ended**: once the last process
+  leaves a mount namespace (and nothing else holds it), a file still open
+  or mapped through one of its mounts is named from that mount's root, as
+  on Linux. Walks from such a descriptor are unchanged: `..` at the
+  mount's root goes up, and a walk enters the mounts that were on it, where
+  Linux's detached mount stays at its root and shows what is below them.
+  A file such a walk opens after the namespace ended keeps its full name,
+  where Linux names it from the mount's root too.
+- **Locked mounts of a mount namespace that ended**: a mount copied into
+  the namespace of another user namespace (locked) is detached like the
+  others when the namespace ends, as on the kernel the comparisons run on
+  and Linux master (01cbebb42070). A walk from its parent into its mount
+  point enters it, where Linux finds knullfs's empty file or directory
+  there. Linux 7.0's `umount_tree` leaves it on its parent
+  (`disconnect_mount`), keeping the full name of a file open through it.
 - **The vDSO, in part**: its functions make their system calls, as Linux's
   vDSO does only when no clock can be read from user space, so a seccomp
   filter, a ptrace tracer's syscall stops and syscall counts see a call
