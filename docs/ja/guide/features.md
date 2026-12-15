@@ -645,6 +645,15 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `may_create_in_sticky` と同じです。デバイスとソケットは、ほかのユーザーが書ける場合、
   値が 0 でも何でもこのように断ります。どのケーパビリティがあっても、root でも開けません。
 
+- `/proc/sys/fs/protected_symlinks`（0 か 1、最初は 0）も同じ形のファイルです。1 なら、
+  ほかのユーザーが書ける sticky なディレクトリにあってパスの最後に来るシンボリックリンクを
+  たどれるのは、その持ち主だけです。ディレクトリの持ち主が作ったリンクは誰でもたどれ、
+  ほかは root でも `EACCES` です。Linux の `may_follow_link` と同じです。そのリンク先の
+  最後に来るリンクも同じく確かめ、ほかの名前へ行く途中のリンクは確かめません。
+  リンク先を引くより前、`nosymfollow` のマウントと `openat2` の `RESOLVE_NO_SYMLINKS` の
+  `ELOOP` より前に確かめます。`connect`、`execve`、スクリプトのインタープリターも含めて、
+  リンクをたどるすべての呼び出しで同じです。
+
 - `/proc/sys/fs/pipe-user-pages-soft`（最初は 16384）と
   `/proc/sys/fs/pipe-user-pages-hard`（0 で制限なし）はマシン全体のもので、
   `unsigned long` を受け取る root のモード 0644 のファイルです（`proc_doulongvec_minmax`）。
@@ -4980,7 +4989,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `/proc/sys/fs` にあるのはこれらと `dir-notify-enable`、`fanotify`、`inotify`、
   `lease-break-time`、`leases-enable`、`mqueue`、`nr_open`、`pipe-max-size`、
   `pipe-user-pages-hard`、`pipe-user-pages-soft`、`protected_fifos`、
-  `protected_hardlinks`、`protected_regular`、`suid_dumpable` だけです。
+  `protected_hardlinks`、`protected_regular`、`protected_symlinks`、
+  `suid_dumpable` だけです。
 
 - `/proc/sys/fs/inotify` はマシンの inotify の上限で、root の持つモード 0644 の
   通常のファイルです。書くために開けるのは root（どのユーザー名前空間の外でも
