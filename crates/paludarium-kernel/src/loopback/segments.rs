@@ -1110,10 +1110,25 @@ impl Flows {
             self.count(side, Tcp::OutRsts, 1);
             self.cut_off(side);
         }
-        let heard = self.passes(&mut packet, true);
+        let mut heard = self.passes(&mut packet, true);
         self.stop(side);
-        if heard {
-            if side == 0 && matches!(self.request, Request::Waits { .. }) {
+        let waits = side == 0 && matches!(self.request, Request::Waits { .. });
+        if heard && waits && packet.end != self.sides[1].came {
+            // Past what the request expects, as data it has not had went
+            // before: it acknowledges the reset, as Linux master's does
+            // since a28c4fcbf774 (`tcp_check_req`), and the client, which is
+            // closed, answers with one that drops it.
+            self.dead[0] = true;
+            self.taps[0] = None;
+            self.short[0] = false;
+            let packet = self.bare(1);
+            self.goes(&packet);
+            self.count(1, Tcp::OutSegs, 1);
+            self.wire.push_back(packet);
+            self.deliver();
+            heard = self.request == Request::Dropped;
+        } else if heard {
+            if waits {
                 self.count(1, Tcp::AttemptFails, 1);
                 self.forget(false);
             } else {
@@ -1356,6 +1371,9 @@ impl Flows {
         s.trim(at);
         let first = s.in_flight[at];
         let window = s.edge.saturating_sub(first.start);
+        // Each has its own pointer to an urgent byte not yet acknowledged,
+        // as Linux master sends them since ce2b807f42ed.
+        let segments = if s.urgent > s.una { 1 } else { segments };
         let mut len = segments.saturating_mul(s.mss);
         if window == 0 {
             len = len.min(s.mss);
@@ -1463,7 +1481,9 @@ impl Flows {
             }
             let timeless = self.timeless;
             let quota = room.min((s.cwnd / 2).max(1)).min(WINDOW / 2 / s.mss).max(1);
-            let quota = if probe { 1 } else { quota };
+            // Urgent data goes one segment to a packet (`tcp_write_xmit`).
+            let urgent = s.urgent > s.una;
+            let quota = if probe || urgent { 1 } else { quota };
             let mut len = data.min(u64::from(quota) * u64::from(s.mss)) as u32;
             if u64::from(len) > window {
                 len = window as u32;
@@ -1471,7 +1491,6 @@ impl Flows {
             }
             let last = u64::from(len) == data;
             let part = len % s.mss;
-            let urgent = s.urgent > s.una;
             let holds = match nagle {
                 Nagle::Push => false,
                 Nagle::Cork => true,
