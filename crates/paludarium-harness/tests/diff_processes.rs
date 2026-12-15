@@ -1366,6 +1366,7 @@ mod linux {
         processes_unix_datagram => ("unix-datagram", "process"),
         processes_unix_dgram_disconnect => ("unix-dgram-disconnect", "process"),
         processes_unix_dgram_sndbuf => ("unix-dgram-sndbuf", "process"),
+        processes_unix_embryo_credentials => ("unix-embryo-credentials", "process"),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_unix_interfaces => ("unix-interfaces", "process", root),
         processes_unix_path => ("unix-path", "process"),
@@ -1373,6 +1374,8 @@ mod linux {
         // unshare(CLONE_NEWPID) needs CAP_SYS_ADMIN.
         processes_unix_pid_namespace => ("unix-pid-namespace", "process", root),
         processes_unix_pidfd_reaped => ("unix-pidfd-reaped", "process"),
+        // SCM_CREDENTIALS that names a thread needs CAP_SYS_ADMIN.
+        processes_unix_pidfd_thread => ("unix-pidfd-thread", "process", root),
         processes_unix_socketpair => ("unix-socketpair", "process"),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_unshare => ("unshare", "process", root),

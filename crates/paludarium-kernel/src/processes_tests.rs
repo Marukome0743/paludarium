@@ -5266,6 +5266,51 @@ mod socket_credentials {
             Errno::EAGAIN.to_syscall_return()
         );
     }
+    /// What is sent to a connection not accepted yet carries its sender's
+    /// credentials though neither end passes them, and what is sent once it
+    /// is accepted does not.
+    #[test]
+    fn what_a_connection_not_accepted_yet_gets_carries_credentials() {
+        let (mut k, mut t, m) = setup();
+        let pid = syscall(&mut k, &mut t, &m, 39, [0; 6]) as u32;
+        let address = DATA + 940;
+        m.write_u64(GuestAddr(DATA + 920), 1).unwrap();
+        for (kind, name) in [(1, b"\x01\0\0emb1"), (5, b"\x01\0\0emb5")] {
+            let listener = syscall(&mut k, &mut t, &m, 41, [1, kind, 0, 0, 0, 0]);
+            let client = syscall(&mut k, &mut t, &m, 41, [1, kind, 0, 0, 0, 0]);
+            m.write(GuestAddr(address), name).unwrap();
+            for (number, a) in [
+                (49, [listener, address, 7]),
+                (50, [listener, 1, 0]),
+                (42, [client, address, 7]),
+            ] {
+                let a = [a[0], a[1], a[2], 0, 0, 0];
+                assert_eq!(syscall(&mut k, &mut t, &m, number, a), 0);
+            }
+            let byte = [client, DATA + 64, 1, 0, 0, 0];
+            assert_eq!(syscall(&mut k, &mut t, &m, 1, byte), 1);
+            // A stream's out-of-band byte too.
+            let urgent = [client, DATA + 64, 1, 1, 0, 0];
+            if kind == 1 {
+                assert_eq!(syscall(&mut k, &mut t, &m, 44, urgent), 1);
+            }
+            let accepted = syscall(&mut k, &mut t, &m, 43, [listener, 0, 0, 0, 0, 0]);
+            assert!(accepted < 1 << 12);
+            assert_eq!(syscall(&mut k, &mut t, &m, 1, byte), 1);
+            // SO_PASSCRED, and SO_OOBINLINE to read the urgent byte in place.
+            for option in [16, 10] {
+                let on = [accepted, 1, option, DATA + 920, 4, 0];
+                assert_eq!(syscall(&mut k, &mut t, &m, 54, on), 0);
+            }
+            for _ in 0..if kind == 1 { 2 } else { 1 } {
+                assert_eq!(receive(&mut k, &mut t, &m, accepted), (1, [pid, 0, 0]));
+            }
+            assert_eq!(
+                receive(&mut k, &mut t, &m, accepted),
+                (1, [0, 65534, 65534])
+            );
+        }
+    }
     #[test]
     fn a_stream_does_not_read_writes_of_other_credentials_together() {
         let (mut k, mut t, m) = setup();
@@ -11199,6 +11244,72 @@ mod pidfd_info {
             assert_eq!(
                 (result, u64_at(&got, 0), u32_at(&got, 60)),
                 (0, 0xc, 7 << 8)
+            );
+        }
+    }
+    /// `SCM_CREDENTIALS` may name a thread that leads no group, and the
+    /// receiver's pidfd is of that thread, with its own exit once it ends,
+    /// as `PIDFD_STALE` skips the check that gives `ENOENT`.
+    #[test]
+    fn a_socket_gives_a_pidfd_of_a_thread_named_as_the_sender() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        syscall(&mut c, &mut ct, &cm, 56, [0x10900, 0, 0, 0, 0, 0]);
+        let (mut other, mut ot) = c.take_child().unwrap();
+        let pair = DATA + 900;
+        assert_eq!(syscall(&mut k, &mut t, &m, 53, [1, 2, 0, pair, 0, 0]), 0);
+        let ends = m.read_u64(GuestAddr(pair)).unwrap();
+        let (near, far) = (ends & 0xffff_ffff, ends >> 32);
+        // SO_PASSPIDFD.
+        m.write_u64(GuestAddr(DATA + 920), 1).unwrap();
+        let on = [far, 1, 76, DATA + 920, 4, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 54, on), 0);
+        let (header, iov, control) = (DATA + 1024, DATA + 1152, DATA + 1280);
+        m.write_u64(GuestAddr(iov), DATA + 1536).unwrap();
+        m.write_u64(GuestAddr(iov + 8), 1).unwrap();
+        let message = |room: u64| {
+            for (at, word) in [0, 0, iov, 1, control, room, 0].into_iter().enumerate() {
+                m.write_u64(GuestAddr(header + 8 * at as u64), word)
+                    .unwrap();
+            }
+        };
+        // Two messages name the thread; the second is read once it ended.
+        for _ in 0..2 {
+            // SOL_SOCKET, SCM_CREDENTIALS, then the thread, as user 0.
+            for (at, word) in [28, 2 << 32 | 1, u64::from(ot.tid), 0]
+                .into_iter()
+                .enumerate()
+            {
+                m.write_u64(GuestAddr(control + 8 * at as u64), word)
+                    .unwrap();
+            }
+            message(32);
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 46, [near, header, 0, 0, 0, 0]),
+                1
+            );
+        }
+        let receive = |k: &mut Kernel, t: &mut Thread| {
+            message(64);
+            assert_eq!(syscall(k, t, &m, 47, [far, header, 0, 0, 0, 0]), 1);
+            // SOL_SOCKET, SCM_PIDFD.
+            assert_eq!(m.read_u64(GuestAddr(control + 8)).unwrap(), 4 << 32 | 1);
+            let pidfd = m.read_u64(GuestAddr(control + 16)).unwrap() as i32;
+            assert!(pidfd >= 0, "{pidfd}");
+            pidfd as u64
+        };
+        let early = receive(&mut k, &mut t);
+        let (result, got) = info(&mut k, &mut t, &m, early, 80, 1 << 3);
+        assert_eq!((result, u64_at(&got, 0)), (0, 7));
+        assert_eq!((u32_at(&got, 16), u32_at(&got, 20)), (ot.tid, ct.tid));
+        syscall(&mut other, &mut ot, &cm, 60, [5, 0, 0, 0, 0, 0]);
+        other.finish_thread(&ot, &cm);
+        let late = receive(&mut k, &mut t);
+        for pidfd in [early, late] {
+            let (result, got) = info(&mut k, &mut t, &m, pidfd, 80, 1 << 3);
+            assert_eq!(
+                (result, u64_at(&got, 0), u32_at(&got, 60)),
+                (0, 0xc, 5 << 8)
             );
         }
     }
