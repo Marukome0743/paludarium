@@ -3452,10 +3452,12 @@ fn new_name_free(c: &Context<'_>, dir: u64, raw: &[u8], new: &[u8]) -> Result<()
 /// path ends in, and a link in `/proc/self/fd` to the descriptor's file, and
 /// `AT_EMPTY_PATH` with an empty old path links the file `olddir` holds
 /// (the working directory's, a directory, is EPERM). The old name is looked
-/// up, the new one must not be there (EEXIST) and be on the same filesystem
-/// (EXDEV), which the link finds, before `may_create`. A file no path names
-/// any more is ENOENT, as Linux's `vfs_link` finds it with no links, and a
-/// memfd, a pipe or a socket is on a filesystem of its own (EXDEV).
+/// up, the new one must not be there (EEXIST) and be on the same mount
+/// (EXDEV), then `fs.protected_hardlinks` asks whose file it is
+/// ([`crate::permissions::may_link`]), all before `may_create`. A file no
+/// path names any more is ENOENT, as Linux's `vfs_link` finds it with no
+/// links, and a memfd, a pipe or a socket is on a filesystem of its own
+/// (EXDEV).
 fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     const AT_SYMLINK_FOLLOW: u64 = 0x400;
     let ((old_dir, old_ptr), (new_dir, new_ptr), flags) = if n == 86 {
@@ -3548,6 +3550,9 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
                     .as_any()
                     .is_none_or(|v| !v.is::<crate::memfd::Memfd>());
             if named && device(c, &d.path) == device(c, &new) {
+                if c.processes.sysctls.protected_hardlinks() {
+                    crate::permissions::may_link(&c.process.credentials, &d.file.stat()?)?;
+                }
                 return Err(Errno::ENOENT);
             }
             return Err(EXDEV);
@@ -3566,13 +3571,29 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     // `filename_create`'s EROFS comes before EXDEV.
     crate::permissions::want_write_new(c.files, new_dir, &new_raw, false)?;
     let source = c.files.fs().metadata(&old, false).ok();
-    if source.is_some() && device(c, &old) == device(c, &new) {
+    // `EXDEV`, which the link finds below, is another mount's, a bind mount
+    // of the same files too. It comes after `filename_create`'s walk to the
+    // new name, which is not there, and before `may_linkat`'s check, which
+    // comes before `vfs_link`'s permission to write the directory.
+    let new_name = crate::permissions::trimmed(&new);
+    let one_mount = c.files.fs().mount_id(&old) == c.files.fs().mount_id(new_name);
+    let protected = c.processes.sysctls.protected_hardlinks();
+    if let Some(source) = &source
+        && (protected || !one_mount)
+    {
+        new_name_free(c, new_dir, &new_raw, new_name)?;
+        parent_there(c, &new)?;
+        if one_mount {
+            crate::permissions::may_link(&c.process.credentials, source)?;
+        }
+    }
+    if source.is_some() && one_mount {
         crate::permissions::create(c.files, &c.process.credentials, new_dir, &new_raw, false)?;
     }
     // Landlock's check (`hook_path_link`) of a new name on the same
     // filesystem, whatever the permission walk found.
     if c.process.credentials.landlock != Default::default()
-        && device(c, &old) == device(c, &new)
+        && one_mount
         && let (Some((old_path, Some(_))), Some((new_path, None))) =
             (landlock_named(c, &old), landlock_named(c, &new))
     {
@@ -3580,7 +3601,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     }
     // `vfs_link`: no link to an append-only or immutable file (EPERM).
     if let Some(source) = &source
-        && device(c, &old) == device(c, &new)
+        && one_mount
     {
         attributes::unchangeable(source)?;
     }
@@ -9477,6 +9498,7 @@ pub(crate) fn open_with(
     let credentials = &c.process.credentials;
     let opened = match crate::bpf_fs::lookup(c, &p)
         .and_then(|()| made.map_or(Ok(()), Err))
+        .and_then(|()| create_in_sticky(c, &p, flags))
         .and_then(|()| crate::permissions::open(c.files, credentials, dir, &raw, flags))
     {
         Ok(created) => landlock_before_open(c, &p, flags).and_then(|landlock| {
@@ -9547,6 +9569,59 @@ pub(crate) fn open_with(
             }
             Err(error)
         }
+    }
+}
+/// `do_open`'s check of an `O_CREAT` open of a file that is there already
+/// ([`crate::permissions::may_create_in_sticky`]), by the directory that
+/// holds the file the path `p` leads to. Root is checked as anyone is. With
+/// `O_EXCL` the file is `EEXIST` first, which the open finds, as it finds a
+/// directory's `EISDIR` and the `ELOOP` of a symbolic link not followed.
+/// The kernel's own files are in no sticky directory but `/dev/mqueue`.
+fn create_in_sticky(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errno> {
+    const O_CREAT: u32 = 0o100;
+    const O_EXCL: u32 = 0o200;
+    const O_NOFOLLOW: u32 = 0o400000;
+    if flags & (O_CREAT | O_EXCL) != O_CREAT {
+        return Ok(());
+    }
+    let credentials = &c.process.credentials;
+    let protected = c.processes.sysctls.protected_creates();
+    let check = |parent: &FileStat, file: &FileStat| {
+        crate::permissions::may_create_in_sticky(credentials, protected, parent, file)
+    };
+    // A walk that fails, the open reports.
+    let Ok(p) = through_magic_links(c, p.to_vec()) else {
+        return Ok(());
+    };
+    if let Some(name) = queue_name(&p) {
+        return match crate::mqueue::mounted_stat(c, &name) {
+            Ok(file) => check(&crate::mqueue::mounted_root_stat(c), &file),
+            Err(_) => Ok(()),
+        };
+    }
+    let fs = c.files.fs();
+    let Ok(file) = fs.metadata(&p, flags & O_NOFOLLOW == 0) else {
+        return Ok(());
+    };
+    let unprotected = match file.mode & 0o170000 {
+        0o040000 | 0o120000 => true,
+        0o100000 => protected.regular == 0,
+        0o010000 => protected.fifos == 0,
+        _ => false,
+    };
+    if unprotected {
+        return Ok(());
+    }
+    let Some(target) = resolved(c.files, &p).filter(|target| !generated(target)) else {
+        return Ok(());
+    };
+    let parent = match target.iter().rposition(|&b| b == b'/') {
+        Some(0) | None => b"/".as_slice(),
+        Some(at) => &target[..at],
+    };
+    match fs.metadata(parent, false) {
+        Ok(parent) => check(&parent, &file),
+        Err(_) => Ok(()),
     }
 }
 /// An open of `end`, a directory of a task that is gone that the walk
@@ -11469,8 +11544,12 @@ fn link_queue(
     let (Some(old_name), Some(new_name)) = (old_name, new_name) else {
         return Err(EXDEV);
     };
-    // Landlock's check (`hook_path_link`) within the root.
     let old_stat = crate::mqueue::mounted_stat(c, &old_name)?;
+    // `may_linkat`.
+    if c.processes.sysctls.protected_hardlinks() {
+        crate::permissions::may_link(&c.process.credentials, &old_stat)?;
+    }
+    // Landlock's check (`hook_path_link`) within the root.
     crate::landlock::refer_stated(
         c,
         (&queue_path(&old_name), &queue_path(&new_name)),
