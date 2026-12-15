@@ -22506,6 +22506,110 @@ fn a_copy_checked_before_it_is_made_counts_its_fault() {
     assert_eq!(faults(&mut f, 1, &[file, DATA, 16]), (16, 0));
 }
 
+#[test]
+fn a_writev_with_an_empty_first_buffer_writes_the_rest() {
+    // musl's stdio writes its buffer, empty or not, then the new bytes.
+    let mut f = fixture();
+    let path = put(&mut f, 0, b"/tmp/stdio");
+    let file = f.ret(2, &[path, 0o102, 0o600]);
+    f.mem.write(GuestAddr(DATA + 0x40), b"hello").unwrap();
+    let iov = DATA + 0x100;
+    for (i, (base, length)) in [(DATA + 0x80, 0u64), (DATA + 0x40, 5)]
+        .into_iter()
+        .enumerate()
+    {
+        let at = iov + 16 * i as u64;
+        f.mem.write(GuestAddr(at), &base.to_le_bytes()).unwrap();
+        f.mem
+            .write(GuestAddr(at + 8), &length.to_le_bytes())
+            .unwrap();
+    }
+    assert_eq!(f.ret(20, &[file, iov, 2]), 5);
+    assert_eq!(f.ret(296, &[file, iov, 2, 5]), 5);
+    assert_eq!(f.ret(8, &[file, 0, 2]), 10);
+}
+
+#[test]
+fn a_regular_file_write_takes_the_bytes_before_the_fault() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut f = fixture();
+    let faults = |f: &mut Fixture, n: u64, a: &[u64]| {
+        let counted = |f: &Fixture| {
+            f.thread
+                .state
+                .cpu
+                .used
+                .unfinished_kernel_faults
+                .load(SeqCst)
+        };
+        let before = counted(f);
+        let got = f.ret(n, a);
+        (got, counted(f) - before)
+    };
+    // The page at `end` is not mapped: a buffer that runs into it is
+    // written up to it, as Linux's `generic_perform_write` copies until
+    // the copy stops short, and its fault in of what is left counts once.
+    let end = DATA + 0x2000;
+    let efault = errno(Errno::EFAULT);
+    f.mem
+        .write(GuestAddr(end - 16), b"0123456789abcdef")
+        .unwrap();
+    let path = put(&mut f, 0, b"/tmp/written");
+    let file = f.ret(2, &[path, 0o102, 0o600]);
+    let size = |f: &mut Fixture| f.ret(8, &[file, 0, 2]);
+    assert_eq!(faults(&mut f, 1, &[file, end - 16, 32]), (16, 1));
+    assert_eq!(size(&mut f), 16);
+    // pwrite64 at an offset, from 8 bytes before the fault.
+    assert_eq!(faults(&mut f, 18, &[file, end - 8, 64, 16]), (8, 1));
+    assert_eq!(size(&mut f), 24);
+    let mut got = [0; 24];
+    assert_eq!(f.ret(17, &[file, DATA + 0x300, 24, 0]), 24);
+    f.mem.read(GuestAddr(DATA + 0x300), &mut got).unwrap();
+    assert_eq!(&got, b"0123456789abcdef89abcdef");
+    // writev and pwritev: the buffers before the one that faults, then
+    // what of that one comes before the fault.
+    let iov = DATA + 0x100;
+    for (i, (base, length)) in [(end - 16, 4u64), (end - 4, 16), (end - 16, 4)]
+        .into_iter()
+        .enumerate()
+    {
+        let at = iov + 16 * i as u64;
+        f.mem.write(GuestAddr(at), &base.to_le_bytes()).unwrap();
+        f.mem
+            .write(GuestAddr(at + 8), &length.to_le_bytes())
+            .unwrap();
+    }
+    assert_eq!(faults(&mut f, 8, &[file, 0, 0]), (0, 0));
+    assert_eq!(faults(&mut f, 20, &[file, iov, 3]), (8, 1));
+    // Past the end, Linux master faults the first page's worth in before
+    // the copy as well (76e1b20670b5): a second fault when the copy stops
+    // within it.
+    assert_eq!(faults(&mut f, 296, &[file, iov, 3, 100]), (8, 2));
+    assert_eq!(size(&mut f), 108);
+    // Nothing before the fault: EFAULT, and nothing written.
+    assert_eq!(faults(&mut f, 1, &[file, end, 16]), (efault, 1));
+    assert_eq!(faults(&mut f, 18, &[file, end, 16, 200]), (efault, 1));
+    assert_eq!(size(&mut f), 108);
+    // An O_APPEND file's pwrite64 writes at the end whatever its offset, so
+    // it does not start past the end: one fault. pwritev2's RWF_NOAPPEND
+    // writes at the offset, past the end: two.
+    let appended = put(&mut f, 0x40, b"/tmp/appended");
+    let appended = f.ret(2, &[appended, 0o2102, 0o600]);
+    assert_eq!(faults(&mut f, 18, &[appended, end - 8, 16, 100]), (8, 1));
+    assert_eq!(f.ret(8, &[appended, 0, 2]), 8);
+    f.mem
+        .write(GuestAddr(iov), &(end - 8).to_le_bytes())
+        .unwrap();
+    f.mem
+        .write(GuestAddr(iov + 8), &16u64.to_le_bytes())
+        .unwrap();
+    assert_eq!(
+        faults(&mut f, 328, &[appended, iov, 1, 100, 0, 0x20]),
+        (8, 2)
+    );
+    assert_eq!(f.ret(8, &[appended, 0, 2]), 108);
+}
+
 mod transmit_stamps {
     use super::*;
     const SO_TIMESTAMPING: u64 = 37;
