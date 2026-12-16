@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -45,7 +46,7 @@ static void calls(const char *p, int root) {
     mode_t old = held.st_mode & 07777;
     out("chmod", chmod(p, 0700)); fstat(fd_, &st); out("its mode", st.st_mode & 07777); chmod(p, old);
     out("fchmodat2 NOFOLLOW", syscall(452, AT_FDCWD, p, 0700, AT_SYMLINK_NOFOLLOW));
-    out("chown", chown(p, getuid(), getgid())); out("lchown", lchown(p, getuid(), getgid())); out("fchownat", fchownat(AT_FDCWD, p, -1, -1, 0)); if (!root) out("chown to root", chown(p, 0, 0));
+    out("chown", chown(p, getuid(), getgid())); out("lchown", lchown(p, getuid(), getgid())); out("fchownat", fchownat(AT_FDCWD, p, -1, -1, 0)); if (!root) out("chown to root", chown(p, 0, 0)); else { out("chown to another", chown(p, 1234, 1235)); fstat(fd_, &st); out("its owner", st.st_uid); out("its group", st.st_gid); out("fchownat to another", fchownat(AT_FDCWD, p, 1236, -1, 0)); fstat(fd_, &st); out("its owner then", st.st_uid); fchownat(AT_FDCWD, p, held.st_uid, held.st_gid, 0); }
     struct timespec t[2] = { { 5, 0 }, { 6, 0 } }; struct timeval tv[2] = { { 7, 0 }, { 8, 0 } }; struct utimbuf ub = { 9, 10 };
     out("utimensat", syscall(SYS_utimensat, AT_FDCWD, p, t, 0)); fstat(fd_, &st); out("its mtime", st.st_mtime < 100 ? st.st_mtime : 999);
     out("utimensat NOFOLLOW", syscall(SYS_utimensat, AT_FDCWD, p, t, AT_SYMLINK_NOFOLLOW)); out("utimes", utimes(p, tv)); out("utime", utime(p, &ub)); fstat(fd_, &st); out("its mtime then", st.st_mtime < 100 ? st.st_mtime : 999);
@@ -62,13 +63,13 @@ static void calls(const char *p, int root) {
 }
 static char names[16][200]; static int at_;
 static const char *nm(const char *f, long a, long b) { char *n = names[at_++ % 16]; snprintf(n, 200, f, a, b); return n; }
-static pid_t other; // holds the same descriptors
+static pid_t other, hidden; // holds the same descriptors
 static void all(const char *o, int fd) {
     int root = !getuid(); object = o; fd_ = fd;
     struct { const char *w, *p; } ways[] = {
         { "self", nm("/proc/self/fd/%ld", fd, 0) }, { "pid", nm("/proc/%ld/fd/%ld", getpid(), fd) }, { "dev", nm("/dev/fd/%ld", fd, 0) },
         { "thread-self", nm("/proc/thread-self/fd/%ld", fd, 0) }, { "task", nm("/proc/self/task/%ld/fd/%ld", getpid(), fd) }, { "other", nm("/proc/%ld/fd/%ld", other, fd) },
-        { "symlink", "to-link" }, { "symlink to other", "to-other" } };
+        { "hidden", nm("/proc/%ld/fd/%ld", hidden, fd) }, { "symlink", "to-link" }, { "symlink to other", "to-other" } };
     unlink("to-link"); unlink("to-other"); need(symlink(ways[0].p, "to-link"), "symlink"); need(symlink(ways[5].p, "to-other"), "symlink");
     for (unsigned i = 0; i < sizeof ways / sizeof *ways; i++) { struct stat st; if (lstat("to-link", &st)) symlink(ways[0].p, "to-link"); if (lstat("to-other", &st)) symlink(ways[5].p, "to-other"); if (lstat("other", &st)) close(open("other", O_CREAT | O_RDWR, 0600)); if (lstat("renamed", &st) == 0) unlink("renamed"); way = ways[i].w; calls(ways[i].p, root); }
 }
@@ -77,8 +78,10 @@ int main(void) { alarm(100);
     need(mkdtemp(top) ? 0 : -1, "mkdtemp"); need(chdir(top), "chdir");
     int file = open("file", O_CREAT | O_RDWR, 0644), gone = open("gone", O_CREAT | O_RDWR, 0644), path = open("file", O_PATH); need(mkdir("dir", 0755), "mkdir"); int dir = open("dir", O_RDONLY), mem = memfd_create("m", 0), p[2]; need(pipe(p), "pipe"); need(mkfifo("fifo", 0600), "mkfifo"); int fifo = open("fifo", O_PATH); need(symlink("file", "sl"), "symlink"); int sl = open("sl", O_PATH | O_NOFOLLOW); need(sl, "sl"); int sock = socket(AF_UNIX, SOCK_STREAM, 0), null = open("/dev/null", O_RDWR), closed = 90;
     unlink("gone"); close(open("other", O_CREAT | O_RDWR, 0600));
+    int status = open("/proc/self/status", O_RDONLY); need(status, "status");
     other = fork(); if (!other) { pause(); _exit(0); }
-    all("file", file); all("O_PATH file", path); all("directory", dir); all("removed file", gone); all("memfd", mem); all("pipe", p[1]); all("fifo", fifo); all("link itself", sl); all("socket", sock); all("/dev/null", null); all("closed", closed);
-    kill(other, 9); waitpid(other, 0, 0); way = "ended process"; object = "file"; struct stat st; out("stat", stat(nm("/proc/%ld/fd/%ld", other, file), &st));
+    int told[2]; need(pipe(told), "pipe"); hidden = fork(); if (!hidden) { prctl(PR_SET_DUMPABLE, 0); write(told[1], "x", 1); pause(); _exit(0); } char x; read(told[0], &x, 1);
+    all("file", file); all("O_PATH file", path); all("directory", dir); all("removed file", gone); all("memfd", mem); all("pipe", p[1]); all("fifo", fifo); all("link itself", sl); all("socket", sock); all("/dev/null", null); all("/proc file", status); all("closed", closed);
+    kill(hidden, 9); waitpid(hidden, 0, 0); kill(other, 9); waitpid(other, 0, 0); way = "ended process"; object = "file"; struct stat st; out("stat", stat(nm("/proc/%ld/fd/%ld", other, file), &st));
     fflush(stdout); return 0;
 }
