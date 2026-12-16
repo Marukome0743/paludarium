@@ -12,7 +12,7 @@ jobs:
       - run: |
           sudo apt-get update && sudo apt-get install -y musl-tools
           uname -r
-          musl-gcc -static -O1 -fno-pie -no-pie -o /tmp/guest ci/trial/interpreter-links.c
+          musl-gcc -static -O1 -fno-pie -no-pie -w -o /tmp/guest ci/trial/link-calls.c
           echo "@@ runner"; /tmp/guest
           echo "@@ root"; sudo /tmp/guest
           echo "@@ end"
