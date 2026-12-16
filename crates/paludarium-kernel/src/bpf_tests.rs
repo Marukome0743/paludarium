@@ -10,6 +10,7 @@ use paludarium_mmu::{MappingKind, Prot};
 use paludarium_types::{Errno, Error, GuestAddr, PAGE_SIZE};
 
 mod batches;
+mod making;
 
 const DATA: u64 = 0x600000;
 /// Where the tests put a `union bpf_attr`.
