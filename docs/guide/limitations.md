@@ -1815,6 +1815,10 @@ still follow 7.0 and are moving to master
   (`FAN_MARK_MOUNT`); once that path no longer leads to the file's file
   system (renamed or replaced since), the event is the first mount's of
   that file system.
+- **`close_range`, where Linux 7.0 differs**: the CI runners' Linux 7.0
+  gives `EINVAL` for `CLOSE_RANGE_EXCEPT` and `CLOSE_RANGE_CLOEXEC_ONLY`, which
+  Linux master has (6939539684ce, 06074fbbf092). Unit tests cover them, not
+  the differential tests.
 - **Extended attributes, where Linux 7.0 differs**: as in Linux master,
   sockets keep `user.*` attributes (dc0876b9846d, edc664da652c), where the
   CI runners' Linux 7.0 gives `EPERM` and `ENODATA`, and an empty

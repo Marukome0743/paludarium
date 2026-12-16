@@ -1445,6 +1445,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   マウントも同じです。そのパスがもうそのファイルのファイルシステムに届かない（その後に
   名前が変わった、置き換わった）とき、イベントはそのファイルシステムの最初のマウントの
   ものになります。
+- **`close_range` の、Linux 7.0 と違うところ**：CI の Linux 7.0 は、Linux master にある
+  `CLOSE_RANGE_EXCEPT` と `CLOSE_RANGE_CLOEXEC_ONLY`（6939539684ce、06074fbbf092）を
+  `EINVAL` にします。差分テストではなく単体テストで確かめています。
 - **拡張属性で Linux 7.0 と違うところ**：Linux master と同じく、ソケットは `user.*` の属性を
   持ちます（dc0876b9846d、edc664da652c）。CI のランナーの Linux 7.0 では `EPERM` と
   `ENODATA` です。空の `security.capability` は `EINVAL` です（0f4a9e682f7f）。7.0 は
