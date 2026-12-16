@@ -7438,14 +7438,14 @@ kernel.
   `prog_tags` gets if asked. Bytes past `attach_btf_id` that are not 0 are
   `E2BIG`, as master and the test machines' kernel check, and a record
   size other than Linux's `EINVAL`; without `CAP_BPF` the lengths and
-  counts of what could be dumped are 0. A map takes the memory the x86-64
-  test machines' kernel, Ubuntu's Linux 7.0, gives it on x86-64: an array
-  its 312-byte header and
+  counts of what could be dumped are 0. A map takes the memory Linux
+  master gives it on x86-64: an array its 304-byte header and
   every value rounded up to 8 bytes (a mappable one each page-aligned), a
-  hash its 896-byte header, 16 bytes a bucket (as many as `max_entries`
+  hash its 832-byte header, 16 bytes a bucket (as many as `max_entries`
   rounded up to a power of two; more than 2^31 entries, or buckets past
-  4 GiB, are `E2BIG`) and its elements, 48 bytes and the key and value
-  each rounded up to 8: every one and a spare a CPU, with 8 bytes a CPU
+  4 GiB, are `E2BIG`) and its elements, 16 bytes (24 with a key longer
+  than 8 bytes, 48 in an LRU hash) and the key and value each rounded up
+  to 8: every one and a spare a CPU, with 8 bytes a CPU
   for it, when preallocated, or those it holds and 8 bytes each with
   `BPF_F_NO_PREALLOC`. A map whose memory is more than the machine's
   (`sysinfo`'s 4 GiB), checked as `vmalloc` checks it, is `ENOMEM`. Its
@@ -7486,7 +7486,7 @@ kernel.
   `EINVAL` and the batch commands `ENOTSUPP`. They need `CAP_BPF`, take
   only `BPF_F_NUMA_NODE` and the access flags, and refuse a value past
   4 MiB or `max_entries` times the value size past 32 bits (`E2BIG`, as
-  Linux master). One takes a 312-byte header and `max_entries + 1` value
+  Linux master). One takes a 304-byte header and `max_entries + 1` value
   slots. A `BPF_MAP_TYPE_BLOOM_FILTER` takes values without keys too, as
   Linux's `bloom_filter.c`: `UPDATE_ELEM` (`BPF_ANY` alone) sets a bit for
   each of its hashes (`map_extra`'s low four bits, 5 for 0; more bits are
@@ -7498,7 +7498,7 @@ kernel.
   Linux. The bits are `max_entries` times the hashes,
   times 7 / 5, a power of two of at least 64 (2^32 past 2^31). `DELETE_ELEM`
   and `GET_NEXT_KEY` are `EOPNOTSUPP`, `LOOKUP_AND_DELETE_ELEM` and the batch
-  commands `ENOTSUPP`; it needs `CAP_BPF`, and takes a 312-byte header and
+  commands `ENOTSUPP`; it needs `CAP_BPF`, and takes a 304-byte header and
   its bits in 8-byte words. `map_extra` is in its fdinfo and
   `bpf_map_info`. A `BPF_MAP_TYPE_LPM_TRIE` holds prefixes, as Linux's
   `lpm_trie.c`: a key is a prefix length (a `u32`) and 1 to 256 bytes of
@@ -7679,9 +7679,7 @@ kernel.
   struct ("R%d is %s invalid negative access: off=%d"), past the end of a
   number ("access beyond the end of member %s (mend:%u) in struct %s with
   off %u size %u") or of part of a pointer ("cannot access ptr member %s
-  with moff %u in struct %s with off %u size %u") is `EACCES`, one of a
-  hole between members `EINVAL` ("struct %s doesn't have field at offset
-  %d"), and a store or an atomic operation is "only read from %s is
+  with moff %u in struct %s with off %u size %u") is `EACCES`, and a store or an atomic operation is "only read from %s is
   supported" (`EACCES`). The same two loads may name the map by its index
   in the loader's `fd_array` (`BPF_PSEUDO_MAP_IDX`,
   `BPF_PSEUDO_MAP_IDX_VALUE`): the descriptor there is read as the
