@@ -7514,7 +7514,7 @@ kernel.
   `BPF_MAP_CREATE` makes a `BPF_MAP_TYPE_ARRAY` (4-byte keys, every
   element there and zero from the start) or a `BPF_MAP_TYPE_HASH`, in the
   order of Linux's checks: BTF type IDs, `map_extra`, the NUMA node (there
-  is one), the type, the type's own sizes and flags (`EINVAL`, too large a
+  is one, 0; -1 asks for any), the type, the type's own sizes and flags (`EINVAL`, too large a
   hash element `E2BIG`, `BPF_F_ZERO_SEED` without `CAP_SYS_ADMIN`
   `EPERM`), the machine's `kernel.unprivileged_bpf_disabled` (2, Linux's
   default, until root writes it), with which, unless it is 0, a map needs
@@ -7612,7 +7612,8 @@ kernel.
   where any user may make maps (`EPERM`), is always preallocated
   (`BPF_F_NO_PREALLOC` is `ENOTSUPP`), and with `BPF_F_NO_COMMON_LRU` keeps
   lists for each CPU (`max_entries` rounded up to a multiple of the CPUs,
-  as many for each; with `BPF_F_NUMA_NODE` `EINVAL`). It takes the memory
+  as many for each; with `BPF_F_NUMA_NODE` and a node other than -1
+  `EINVAL`). It takes the memory
   of its elements alone, with no spares. `BPF_MAP_TYPE_QUEUE` and
   `BPF_MAP_TYPE_STACK` hold values without keys (`key_size` 0, and a key
   pointer that is not null is `EINVAL`), as Linux's `queue_stack_maps.c`:
@@ -7692,7 +7693,8 @@ kernel.
   `delegate_maps`, `delegate_progs` and `delegate_attachs` take names of
   Linux master's UAPI enums (in any case, without their `BPF_`,
   `BPF_MAP_TYPE_` or `BPF_PROG_TYPE_` prefix), numbers (`EINVAL`, `ERANGE`)
-  or `any`, joined by `:`, and need `CAP_SYS_ADMIN` (`EPERM`); mountinfo
+  or `any`, joined by `:`, each adding its bits, and need `CAP_SYS_ADMIN`
+  (`EPERM`); mountinfo
   shows them as `bpf_show_options` does, by name, `any` or in hex, after
   the mount root's owner and mode as they are now (a `chmod` or `chown` of
   it shows). Its

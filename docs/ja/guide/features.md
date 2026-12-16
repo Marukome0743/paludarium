@@ -6322,7 +6322,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   バイトより先に 0 でないバイトがあれば `E2BIG`）と、コマンド自身のフィールドより先
   （`CHECK_ATTR`、`EINVAL`）を確かめます。`BPF_MAP_CREATE` は `BPF_MAP_TYPE_ARRAY`
   （4 バイトのキーで、どの要素も初めからあって 0）か `BPF_MAP_TYPE_HASH` を、Linux の検査の
-  順に作ります。BTF の型 ID、`map_extra`、NUMA ノード（一つです）、型、型ごとのサイズと
+  順に作ります。BTF の型 ID、`map_extra`、NUMA ノード（0 の一つです。-1 はどれでもよいという意味です）、型、型ごとのサイズと
   フラグ（`EINVAL`。大きすぎるハッシュの要素は `E2BIG`、`CAP_SYS_ADMIN` なしの
   `BPF_F_ZERO_SEED` は `EPERM`）、マシンの `kernel.unprivileged_bpf_disabled`
   （root が書くまでは Linux の既定の 2。0 でなければマップには `CAP_BPF` か
@@ -6401,8 +6401,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   キーを置き換えたとき（どちらも先に要素を取ります）も Linux と同じです。どのユーザーでも
   マップを作れる設定でも `CAP_BPF` が要り（`EPERM`）、いつも事前に確保され
   （`BPF_F_NO_PREALLOC` は `ENOTSUPP`）、`BPF_F_NO_COMMON_LRU` では CPU ごとにリストを持ちます
-  （`max_entries` を CPU の数の倍数に切り上げ、どの CPU も同じ数です。`BPF_F_NUMA_NODE` と
-  一緒なら `EINVAL`）。メモリは予備のない要素だけを数えます。`BPF_MAP_TYPE_QUEUE` と
+  （`max_entries` を CPU の数の倍数に切り上げ、どの CPU も同じ数です。`BPF_F_NUMA_NODE` で
+  -1 でないノードを選ぶと `EINVAL`）。メモリは予備のない要素だけを数えます。`BPF_MAP_TYPE_QUEUE` と
   `BPF_MAP_TYPE_STACK` は、Linux の `queue_stack_maps.c` と同じく、キーのない値を持ちます
   （`key_size` は 0 で、null でないキーのポインタは `EINVAL`）。`UPDATE_ELEM` は積み
   （いっぱいなら `E2BIG`。`BPF_EXIST` ならいちばん古い値を手放して場所を空けます。
@@ -6470,7 +6470,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `delegate_cmds`、`delegate_maps`、`delegate_progs`、`delegate_attachs` は、Linux master の
   UAPI の列挙の名前（大文字小文字を問わず、`BPF_`、`BPF_MAP_TYPE_`、`BPF_PROG_TYPE_` の
   接頭辞を除いたもの）、数（`EINVAL`、`ERANGE`）、`any` を `:` でつないで受け取り、
-  `CAP_SYS_ADMIN` を求めます（`EPERM`）。mountinfo は `bpf_show_options` と同じく、マウントの
+  それぞれのビットを足し合わせます。`CAP_SYS_ADMIN` を求めます（`EPERM`）。mountinfo は `bpf_show_options` と同じく、マウントの
   ルートの今の所有者とモード（`chmod` や `chown` のあとのもの）に続けて、名前、`any`、16 進数で
   見せます。`statfs` は `BPF_FS_MAGIC` で、大きさも inode もなく、
   マウントし直しはスーパーブロックのフラグだけを変えます。どちらのコマンドも自分のフラグ
