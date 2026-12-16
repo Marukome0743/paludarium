@@ -1,0 +1,195 @@
+# Measurement only, for a fork's branch, never merged: the two commits that keep decoded
+# instructions, against their base, over shuffled layouts (the criteria were written before).
+name: Decoded code, shuffled layouts
+
+on:
+  push:
+    branches: ['decode-keep-measure']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # The same steps with two layouts and one round, so that a failure shows before the long jobs.
+  try:
+    strategy:
+      matrix:
+        include:
+          - { mode: jit, part: most, run: 9, layouts: 2, minutes: 1 }
+          - { mode: no-jit, part: postgresql, run: 8, layouts: 2, minutes: 1 }
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    steps: &steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/guest-toolchain
+        with:
+          packages: musl-tools cmake perl make pkg-config lld
+      - uses: ./.github/actions/rust-toolchain
+      - run: bash scripts/rustup-retry.sh target add x86_64-unknown-linux-musl --toolchain "$RUST_TOOLCHAIN"
+      - name: Build the layouts
+        env:
+          MODE: ${{ matrix.mode }}
+          RUN: ${{ matrix.run }}
+          LAYOUTS: ${{ matrix.layouts }}
+        run: |
+          lscpu | grep -E 'Model name|^CPU'
+          git fetch --no-tags https://github.com/aletheia-works/paludarium.git main
+          base=$(git merge-base HEAD FETCH_HEAD)
+          mapfile -t commits < <(git rev-list --reverse "$base..HEAD")
+          mkdir -p bin
+          git worktree add ../old "$base"; git worktree add ../a "${commits[0]}"; git worktree add ../new "${commits[1]}"
+          for v in old a new; do git -C ../$v log -1 --format="$v %H %s"; done
+          from=$((RUN * 1000))
+          build() {
+            (cd ../$1 && OUT="$GITHUB_WORKSPACE/bin/$1" SEEDS="$2" \
+              RUSTFLAGS="-C linker=$GITHUB_WORKSPACE/ci/keep-trial/shuffle.sh -C linker-flavor=gcc" \
+              cargo build --locked --release --target x86_64-unknown-linux-musl -p paludarium --target-dir "$GITHUB_WORKSPACE/target-$1")
+            rm -rf "target-$1"
+          }
+          seeds() { seq -s ' ' $((from + $1 + 1)) $((from + $1 + LAYOUTS)); }
+          build old "$(seeds 100) $(seeds 200)"
+          for s in $(seeds 200); do mv bin/old-$s.bin bin/same-$s.bin; done
+          build a "$(seeds 300)"
+          build new "$(seeds 400)"
+          [ "$(sha256sum bin/*.bin | awk '{print $1}' | sort -u | wc -l)" -eq $((LAYOUTS * 4)) ] || { echo 'the layouts are not all different'; exit 1; }
+          strip -g bin/*.bin
+          for b in bin/*.bin; do
+            v=$(basename "$b" .bin)
+            printf '#!/bin/sh\nexec "$(dirname "$0")/%s.bin" --%s "$@"\n' "$v" "$MODE" > bin/$v
+          done
+          chmod +x bin/*; du -sh bin; df -h .
+      - run: docker build --pull -t paludarium-distro tests/guests/distro
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        if: matrix.part == 'most'
+        with:
+          install_args: cargo-deny
+          cache: false
+      - name: Build aube
+        run: |
+          mkdir -p guests
+          if [ "$PART" = most ]; then
+            python3 tests/guests/programs/build.py target/guests/programs
+            cp target/guests/programs/aube guests/
+          fi
+          cp -r tests/guests/programs/fixtures guests/
+        env:
+          PART: ${{ matrix.part }}
+      - name: Time
+        env:
+          MINUTES: ${{ matrix.minutes }}
+          RUN: ${{ matrix.run }}
+          PART: ${{ matrix.part }}
+        run: |
+          docker run --rm -v "$PWD/tests/guests/distro:/distro:ro" -v "$PWD/bin:/bin2:ro" -v "$PWD/ci/keep-trial:/trial:ro" -v "$PWD/guests:/guests:ro" \
+            paludarium-distro python3 -B /trial/time.py /bin2 "$MINUTES" "$RUN" "$PART" /guests > times.txt
+          tail -1 times.txt
+          lscpu | grep 'Model name' | tee cpu.txt
+          ! grep -m 5 'False$' times.txt
+      - name: Compare this job alone
+        if: always()
+        run: python3 ci/keep-trial/judge.py ${{ matrix.mode }} times.txt | tee summary.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: keep-${{ matrix.mode }}-${{ matrix.part }}-${{ matrix.run }}
+          path: |
+            times.txt
+            summary.txt
+            cpu.txt
+  time:
+    needs: [try, try-wasm]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { mode: jit, part: most, run: 1, layouts: 16, minutes: 270 }
+          - { mode: jit, part: most, run: 2, layouts: 16, minutes: 270 }
+          - { mode: no-jit, part: most, run: 3, layouts: 16, minutes: 270 }
+          - { mode: no-jit, part: most, run: 4, layouts: 16, minutes: 270 }
+          - { mode: jit, part: postgresql, run: 5, layouts: 16, minutes: 270 }
+          - { mode: no-jit, part: postgresql, run: 6, layouts: 16, minutes: 270 }
+    runs-on: ubuntu-26.04
+    timeout-minutes: 355
+    steps: *steps
+
+  # WebAssembly has no layouts to shuffle: the arms take turns in Node.
+  try-wasm:
+    strategy:
+      matrix:
+        include:
+          - { mode: jit, rounds: 2, name: try-wasm }
+    runs-on: ubuntu-26.04
+    timeout-minutes: 355
+    steps: &wasm-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/rust-toolchain
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          install_args: cargo-deny
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: latest
+          check-latest: true
+      - name: Build the arms
+        run: |
+          lscpu | grep 'Model name' | tee cpu.txt; node --version
+          git fetch --no-tags https://github.com/aletheia-works/paludarium.git main
+          base=$(git merge-base HEAD FETCH_HEAD)
+          mapfile -t commits < <(git rev-list --reverse "$base..HEAD")
+          mkdir -p arms
+          git worktree add --detach ../arm "$base"
+          build() {
+            git -C ../arm checkout -q --detach "$2"; git -C ../arm log -1 --format="$1 %H %s"
+            rm -rf ../arm/target/wasm32-unknown-unknown
+            (cd ../arm && bash mise-tasks/wasm/build.sh)
+            cp -r ../arm/packages/paludarium-wasm "arms/wasm-$1"
+          }
+          build old "$base"; build same "$base"; build a "${commits[0]}"; build new "${commits[1]}"
+          sha256sum arms/*/paludarium.wasm
+          cmp arms/wasm-old/paludarium.wasm arms/wasm-same/paludarium.wasm
+      - name: The programs of the Debian image
+        run: |
+          docker build --pull -t paludarium-distro tests/guests/distro
+          mkdir root; id=$(docker create paludarium-distro)
+          docker export "$id" | tar -x -C root --exclude='dev/*' --no-same-owner
+      - name: Time
+        run: |
+          node ci/keep-trial/wasm-time.mjs arms root "$ROUNDS" "$SEED" "$MODE" old same a new > times.txt
+          ! grep -m 5 'False$' times.txt
+        env:
+          MODE: ${{ matrix.mode }}
+          SEED: 2026
+          ROUNDS: ${{ matrix.rounds }}
+      - name: Compare
+        if: always()
+        run: python3 ci/keep-trial/wasm-judge.py times.txt | tee summary.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: keep-${{ matrix.name }}-${{ matrix.mode }}
+          path: |
+            times.txt
+            summary.txt
+            cpu.txt
+  wasm:
+    needs: [try, try-wasm]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { mode: jit, rounds: 20, name: wasm }
+          - { mode: no-jit, rounds: 20, name: wasm }
+    runs-on: ubuntu-26.04
+    timeout-minutes: 355
+    steps: *wasm-steps
