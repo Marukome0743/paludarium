@@ -5434,7 +5434,7 @@ kernel.
   effective user and group, or by root once it is not dumpable (after a
   change of its IDs, until `PR_SET_DUMPABLE`), as Linux's `task_dump_owner`
   gives them: root of the user namespace its program runs in, or the first
-  one's where that namespace maps no root; the directory, `task` and `fdinfo` (0555) are the process's
+  one's where that namespace maps no root, also once it has ended; the directory, `task` and `fdinfo` (0555) are the process's
   either way, and `/proc/self` itself is root's. `stat` shows that owner and
   the mode, 0400 for `environ`, `auxv`, `pagemap`, `io`, `personality` and `syscall`, 0644 for `comm`, 0600 for
   `mem`, 0200 for `clear_refs` and 0444 for the other files.
@@ -5597,9 +5597,9 @@ kernel.
   or namespaces but its PID and user ones, in `/proc/<pid>` and `/proc/self`
   as in `task/<pid>`. Its `fd` and `fdinfo` list nothing, so `execveat`
   through `/proc/self/fd/<n>` or `/dev/fd/<n>` is `ENOENT`; `maps`, `smaps` and
-  `cmdline` read nothing; its files but its directory are root's, as a
-  zombie's are (see limitations), so `environ`, `auxv`, `pagemap` and `mem` are
-  `EACCES`, and `ESRCH` for root; `smaps_rollup` is `ESRCH` for any reader
+  `cmdline` read nothing; its files stay its own, as a zombie's do (see
+  limitations), so `environ`, `auxv`, `pagemap` and `mem` are `ESRCH` for its
+  user and root, and `EACCES` for others; `smaps_rollup` is `ESRCH` for any reader
   (`smaps_rollup_open`); `exe`, `cwd`, `root` and its other `ns` links are `ENOENT`; `mounts`,
   `mountinfo` and `mountstats` are `EINVAL`; `statm` is zeros; `status` has no `Vm` lines or `Umask` and an
   `FDSize` of 0; and `stat` has no sizes or addresses. A zombie process keeps
@@ -5664,9 +5664,9 @@ kernel.
   their mode lets), as Linux's `__mem_open` and `pagemap_open` refuse a
   process with no memory before they check the reader, nor does its
   `smaps_rollup` (`ESRCH` for any reader, `smaps_rollup_open`), as for a
-  leader that ended before its other threads. Its files but its
-  directory are root's, as on the CI runners' kernel (see limitations), so
-  their mode lets only root open them, and any other reader gets `EACCES`.
+  leader that ended before its other threads. Its files stay its
+  own, as in Linux master (see limitations), or root's if it was not dumpable,
+  and a reader their mode does not let open them gets `EACCES`.
 
 - `personality` of a process or of a thread, 0400 and of size 0, is the
   thread's execution domain and flags in 8 hex digits and a newline, as
@@ -6334,7 +6334,9 @@ kernel.
   `name_to_handle_at` gives with `AT_HANDLE_FID`. A pidfd's adds `Pid:` and
   `NSpid:`, as `pidfd_show_fdinfo`: the number of its process (or thread) in
   the first PID namespace, that of `/proc`, a zombie's too, or -1 once it is
-  reaped, then its numbers in each namespace below down to its own. The other kinds add Linux's lines
+  reaped, then its numbers in each namespace below down to its own. A perf
+  event's adds the type it was opened with, its PMU's and its configurations,
+  as `perf_show_fdinfo`. The other kinds add Linux's lines
   too. After the first four come `lock:` lines (`show_fd_locks`): the
   description's `flock` lock, then each record lock set through it that the
   process's table or the description owns, in the file's order (each owner's

@@ -4591,7 +4591,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   があります。これらの持ち主は、Linux の `task_dump_owner` と同じく
   プロセスの実効ユーザーとグループで、ダンプできなくなると（ID を変えてから
   `PR_SET_DUMPABLE` まで）root です。この root は、そのプログラムが動くユーザー名前空間の
-  root で、その名前空間が root を対応づけていなければ最初の名前空間の root です。ディレクトリ、`task`、`fdinfo`（0555）はどちらでも
+  root で、その名前空間が root を対応づけていなければ最初の名前空間の root です。終わったタスクでも同じです。ディレクトリ、`task`、`fdinfo`（0555）はどちらでも
   プロセスのもので、`/proc/self` そのものは root のものです。`stat` は
   その持ち主とモード（`environ`、`auxv`、`pagemap`、`io`、`personality`、`syscall` は 0400、`comm` は 0644、`mem` は 0600、
   `clear_refs` は 0200、ほかのファイルは 0444）を示します。
@@ -4722,9 +4722,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ディレクトリー、PID とユーザー以外の名前空間がありません。これは `task/<pid>` でも
   `/proc/<pid>` と `/proc/self` でも同じです。`fd` と `fdinfo` は何も並べないので、
   `/proc/self/fd/<n>` や `/dev/fd/<n>` を通した `execveat` は `ENOENT` です。`maps`、`smaps`、
-  `cmdline` は何も読めず、ディレクトリー以外のファイルはゾンビのものと同じく root の
-  もの（制限事項を参照）なので、`environ`、`auxv`、`pagemap`、`mem` は `EACCES`（root には
-  `ESRCH`）です。`smaps_rollup` は、Linux の `smaps_rollup_open` と同じく、どの読み手にも
+  `cmdline` は何も読めず、ファイルはゾンビのものと同じく自分のもののまま
+  （制限事項を参照）なので、`environ`、`auxv`、`pagemap`、`mem` は、そのユーザーと root には
+  `ESRCH`、ほかの読み手には `EACCES` です。`smaps_rollup` は、Linux の `smaps_rollup_open` と同じく、どの読み手にも
   `ESRCH` です。`exe`、`cwd`、`root` と
   ほかの `ns` のリンクは `ENOENT`、`mounts`、`mountinfo`、`mountstats` は `EINVAL` です。`statm` はすべて 0、
   `status` には `Vm` の行も `Umask` もなく `FDSize` は 0 で、`stat` には大きさもアドレスも
@@ -4779,9 +4779,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `environ`、`auxv`、`pagemap`、`mem` は、モードが許すどの読み手にも開けません（`ESRCH`）。
   ゾンビの `smaps_rollup` も、Linux の `smaps_rollup_open` と同じく、どの読み手にも開けません
   （`ESRCH`）。ほかのスレッドより先に終わったリーダーも同じです。
-  ゾンビのディレクトリー以外のファイルは、CI ランナーのカーネルと同じく root のもの
-  （制限事項を参照）なので、モードが開くのを許すのは root だけで、ほかの読み手には
-  `EACCES` です。
+  ゾンビのファイルは、Linux の master と同じく自分のもののままです（制限事項を参照。
+  dumpable でなかったものは root のものです）。モードが開くのを許さない読み手には `EACCES` です。
 
 - プロセスやスレッドの `personality` は 0400 で大きさは 0 で、Linux の
   `proc_pid_personality` と同じく、読んだときにスレッドの実行ドメインとフラグを 16 進数 8 桁と
@@ -5344,7 +5343,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `AT_HANDLE_FID` の `name_to_handle_at` が返す識別子です。pidfd では、`pidfd_show_fdinfo` と
   同じく `Pid:` と `NSpid:` が加わります。そのプロセス（またはスレッド）の、`/proc` の PID
   名前空間である最初の名前空間での番号（ゾンビでも同じで、回収されると -1）と、その下の
-  名前空間それぞれでの自分の名前空間までの番号です。ほかの種類のファイルも Linux と同じ行を加えます。
+  名前空間それぞれでの自分の名前空間までの番号です。perf のイベントでは、`perf_show_fdinfo` と
+  同じく、開いたときの種類、その PMU の種類、設定の値が加わります。ほかの種類のファイルも Linux と同じ行を加えます。
   最初の 4 行の後には `lock:` の行が続きます（`show_fd_locks`）。まずファイル記述の
   `flock` のロック、次にそのファイル記述を通して掛けたレコードロックのうちプロセスの表か
   ファイル記述が持つものがファイルでの順（同じ持ち主のものはまとめて始まりの順、持ち主は
