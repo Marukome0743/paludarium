@@ -2229,6 +2229,18 @@ kernel.
     thread that submitted it (`io_poll_task_func`), even when a thread of
     another process made the file ready. If that thread made it ready
     itself, the request is done as the call that did so returns.
+  - A file can be ready, but not for the request: an eventfd with room for a
+    smaller number, a socket whose datagram's destination or whose listener
+    has a full queue, or one with no data past `SO_PEEK_OFF`. The request is
+    tried 128 times (`APOLL_MAX_RETRY`), then waits as a blocking call does,
+    for something to change. What such a call does not wait for ends with
+    `EAGAIN` then: a receive with `MSG_ERRQUEUE` that finds only data, and a
+    read, a write or an accept of a nonblocking file.
+    While a write or a send waits for room, `POLLRDHUP` does not wake it: only
+    what waits to read asks for it (`io_poll_unmask`, as in Linux master).
+  - A send to an AF_UNIX datagram socket whose queue is full sends an empty
+    datagram once there is room, and completes with 0: the first try took
+    the data, as on Linux. An `IORING_OP_WRITE` sends it whole.
   - Work another thread adds ends that thread's interruptible wait as a
     signal would (`TIF_NOTIFY_SIGNAL`). With no signal to deliver, the call
     runs again as Linux's `arch_do_signal_or_restart` restarts it: a
