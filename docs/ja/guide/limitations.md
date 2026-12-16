@@ -730,14 +730,17 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   渡す `bpf_get_netns_cookie`、kfunc、コンテキストの
   ソケット（`__sk_buff.sk`）、マップ自身の構造体（`struct bpf_map`）のポインターと名前より
   後ろ、BTF ID と関数の `BPF_LD_IMM64`（そのため
-  コールバックも）、`may_goto`、間接ジャンプ、条件ジャンプのあるプログラムの
+  コールバックも）、`may_goto` と `unwind_goto`、間接ジャンプ、条件ジャンプのあるプログラムの
   `BPF_F_TEST_REG_INVARIANTS` です。後ろ向きの辺は Linux の行（"back-edge from insn %d to
   %d"）で断ります。Linux は特権のある読み込み手からの有限のループを受け入れます。断るのは形のほかの
-  検査が通ってからです。Linux はループの先でもそれらを確かめるためです。再帰呼び出しは、
-  master のように経路をたどる前に（"recursive call from %s() to %s()"、`EINVAL`）ではなく、
-  テストのマシンの 7.0 と同じく、たどる経路が 9 フレームの深さになったところで断ります（"the
-  call stack of 9 frames is too deep"、`E2BIG`）。差分テストはこの行をそのカーネルと比べるため
-  で、そのカーネルに master の確かめ方が入ったら、ここでもそうします。検証器が
+  検査が通ってからです。Linux はループの先でもそれらを確かめるためです。呼び出しと
+  スタックは、テストのマシンの 7.0 と違うところでは master に従うので、ユニットテストだけが
+  確かめます。再帰呼び出しは経路をたどる前に断り（"recursive call from () to ()"、`EINVAL`。7.0
+  はたどる経路が 9 フレームの深さになったところで `E2BIG`）、呼び出しの深さは 16 フレームまで
+  （7.0 は 8）、その連なりのスタックは master の x86-64 の JIT と同じく 2048 バイトまで（7.0 は
+  512）、exit のソースには master の `BPF_UNWIND_EXIT` を置けます（7.0 では "BPF_EXIT uses
+  reserved fields"）。足し算でも引き算でもないポインタの演算も同じで、ポインタを数にします
+  （7.0 は "R%d pointer arithmetic with %s operator prohibited" などの `EACCES` で断ります）。検証器が
   スカラーについて知ることは、Linux が知ること以上には決してならず、ところによっては少ないので、
   Linux なら一方へだけ進むとわかるジャンプの両方をたどることがあります。Linux と同じく、割り算と
   余りはわかっている値で割るときだけ追い（商は範囲の両端を割ったもの、余りは割る数より小さく
@@ -805,7 +808,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   配列のない数は `EINVAL`（"fd_array_cnt %u without fd_array is invalid"、7.0 では
   `EFAULT`）、4096 を超える数は `E2BIG`（"fd_array has too many entries (%u, max %u)"。7.0 は
   `U32_MAX / 4` まで受け取って読みます）、数以上の添字は `EINVAL`（"fd_idx %u out of bounds,
-  fd_array_cnt %u"。7.0 はそこの配列を読みます）です。BTF の要素への master の "fd_idx %u is
+  fd_array_cnt %u"。7.0 はそこの配列を読みます）です。`fd_array_cnt` で結び付ける要素や、
+  `BPF_LD_IMM64` の半分で終わる命令列のために断ったプログラムのログは、master と同じく理由だけで、
+  7.0 はそのあとに統計も書きます。BTF の要素への master の "fd_idx %u is
   not a map"（7.0 では "fd %d is not pointing to valid bpf_map"）は、ここに BTF のオブジェクトが
   ないので出ません。`excl_prog_hash` を付けて作ったマップのハッシュは、master（55f17779d649）と
   同じく、すべての命令のフィールドを確かめたあとに比べます。テスト機の 7.0 はマップを加えるたびに
