@@ -7694,7 +7694,7 @@ kernel.
   With `BPF_F_STRICT_ALIGNMENT`, and without `BPF_F_ANY_ALIGNMENT`, the
   verifier requires every access to be aligned to its size, as Linux's
   `check_ptr_alignment` does: through the context ("misaligned context
-  access off %s+%d+%d size %d"), a map's value ("misaligned value
+  access off %s+%d size %d"), a map's value ("misaligned value
   access ..."), a lookup's result before its null check, and a scalar
   ("misaligned access ...", checked before the access is refused), all
   `EACCES`. The stack, and every `BPF_ATOMIC`, is aligned whatever the
@@ -7854,7 +7854,7 @@ kernel.
   byte within the 512 bytes ("invalid variable-offset read from stack
   R%d var_off=%s off=%d size=%d", `EACCES`, or `EINVAL` past the frame
   pointer), and aligned by the offset's known bits ("misaligned stack
-  access off %s+%d+%d size %d", `EACCES`). Such a store leaves each of
+  access off %s+%d size %d", `EACCES`). Such a store leaves each of
   those bytes one the verifier does not know, or 0 where it was 0 and the
   store writes 0, and such a load is 0 where every byte was 0, and
   unknown if not. Master also takes a spilled 0 as zeros here, where 7.0
@@ -7974,9 +7974,8 @@ kernel.
   the walk, along every chain of calls, each function's stack depth,
   rounded up to 16 bytes as with the JIT, adds up to 512 bytes at most
   ("combined stack size of %d calls is %d. Too large", `EACCES`). With
-  `BPF_LOG_STATS` the log gives each function's stack depth and the most
-  a chain of calls takes ("stack depth %d+%d max %d", as the test
-  machines' 7.0 writes it).
+  `BPF_LOG_STATS` the log gives the most a chain of calls takes ("stack
+  depth max %d", as Linux master writes it).
 
 - After the walk, a program is as long as Linux's rewrites make it,
   though the interpreter runs the instructions as loaded. A conditional
@@ -8234,12 +8233,13 @@ kernel.
     Linux's `nla_find`, and give 0 for a message in pages.
 
 - The log (`log_level`, `log_buf`, `log_size`) gets the line that says
-  why a program was refused, in 7.0's words where the two kernels word it
-  differently, and the "processed %d insns" line, in a fixed
+  why a program was refused, in Linux master's words, and the "processed %d insns" line, in a fixed
   (`BPF_LOG_FIXED`) or rotating buffer; a log too small is `ENOSPC` and one
   that runs into an unmapped page `EFAULT`, with its text written from the
   start up to that page, in place of the load's result, and
-  `log_true_size` gives its length. A program loaded is a descriptor,
+  `log_true_size` gives its length. Master's `BPF_COMMON_ATTRS` gives such
+  a log in a `struct bpf_common_attr`, to `BPF_MAP_CREATE` too, which
+  writes which attribute is wrong. A program loaded is a descriptor,
   close-on-exec, of `anon_inode:bpf-prog`, whose fdinfo gives its type,
   its tag (the first 8 bytes of the SHA-256 of its instructions, with
   maps' descriptors taken out, as Linux's `bpf_prog_calc_tag`), its memory

@@ -6469,7 +6469,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   確かめます（`EINVAL`）。
   `BPF_F_STRICT_ALIGNMENT` があり `BPF_F_ANY_ALIGNMENT` がないとき、検証器は Linux の
   `check_ptr_alignment` と同じく、どのアクセスも大きさに揃っていることを求めます。
-  コンテキスト（"misaligned context access off %s+%d+%d size %d"）、マップの値
+  コンテキスト（"misaligned context access off %s+%d size %d"）、マップの値
   （"misaligned value access ..."）、null を確かめる前のルックアップの結果、スカラー
   （"misaligned access ..."。アクセスを断る前に確かめます）を通したアクセスで、どれも
   `EACCES` です。スタックと `BPF_ATOMIC` は、フラグにかかわらず揃っていなければなりません。
@@ -6593,7 +6593,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   read from stack R%d"、または "write to"）、どのバイトも 512 バイトに収まり（"invalid
   variable-offset read from stack R%d var_off=%s off=%d size=%d"、`EACCES`。フレームポインタを
   越えると `EINVAL`）、オフセットのわかっているビットで揃っていなければなりません
-  （"misaligned stack access off %s+%d+%d size %d"、`EACCES`）。そうしたストアは、届きうる
+  （"misaligned stack access off %s+%d size %d"、`EACCES`）。そうしたストアは、届きうる
   どのバイトも検証器の知らないものにします。0 だったバイトに 0 を書くときは 0 のままです。
   そうしたロードは、どのバイトも 0 なら 0、そうでなければわからない値です。master はここで
   スピルした 0 もゼロとして扱いますが、7.0 は扱いません。検証器は断るほうのカーネルである 7.0 に
@@ -6689,8 +6689,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   %s() to %s()" で断ります。テストのマシンのカーネルにこれが入ったら、ここでもそうします）。経路を
   たどった後、呼び出しの連なりのどれでも、各関数のスタックの深さを JIT と同じく 16 バイトに
   切り上げた和は 512 バイトまでです（"combined stack size of %d calls is %d. Too large"、
-  `EACCES`）。`BPF_LOG_STATS` では、ログに関数ごとのスタックの深さと、呼び出しの連なりが使う
-  最大の深さが出ます（テストのマシンの 7.0 と同じく "stack depth %d+%d max %d"）。
+  `EACCES`）。`BPF_LOG_STATS` では、ログに呼び出しの連なりが使う最大の深さが出ます（Linux master と同じく
+  "stack depth max %d"）。
 
 - 経路をたどった後のプログラムの長さは、Linux の書き換えが作る長さです。ただしインタープリタは
   読み込んだままの命令を動かします。片側をどの経路も通らなかった条件ジャンプはジャンプになり、
@@ -6892,10 +6892,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     ハードウェアの種類は、デバイスがないので、アキュムレータをそのまま返します。netlink の
     属性の検索は Linux の `nla_find` と同じで、ページにあるメッセージには 0 を返します。
 
-- ログ（`log_level`、`log_buf`、`log_size`）には、プログラムを断った理由の行（二つの
-  カーネルで言い方が違うときは 7.0 の言い方）と "processed %d insns" の行を、固定
+- ログ（`log_level`、`log_buf`、`log_size`）には、プログラムを断った理由の行（Linux
+  master の言い方）と "processed %d insns" の行を、固定
   （`BPF_LOG_FIXED`）か回転するバッファに書きます。小さすぎるログは `ENOSPC`、マップされていない
-  ページにかかるログは、はじめからそのページの前までを書いて `EFAULT` で、読み込みの結果に代わります。`log_true_size` はログの長さです。読み込んだ
+  ページにかかるログは、はじめからそのページの前までを書いて `EFAULT` で、読み込みの結果に代わります。`log_true_size` はログの長さです。
+  master の `BPF_COMMON_ATTRS` では、このログを `struct bpf_common_attr` で渡せます。
+  `BPF_MAP_CREATE` にも渡せ、どの属性が誤りかを書きます。読み込んだ
   プログラムは `anon_inode:bpf-prog` の close-on-exec のディスクリプタです。その fdinfo は、
   型、タグ（Linux の `bpf_prog_calc_tag` と同じく、マップのディスクリプタを除いた命令の
   SHA-256 の先頭 8 バイト）、メモリ（96 バイトのヘッダーと命令をページで。書き換えで命令が増えれば、その数で）、ID（マップとは
