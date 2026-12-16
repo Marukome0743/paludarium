@@ -40,7 +40,7 @@ static void calls(const char *p, int root) {
     r = readlink(p, b, sizeof b - 1); if (r > 0) { b[r] = 0; char *c = strstr(b, top); out("readlink, in the directory", c != 0 || 0); } else out("readlink", r);
     int f;
 #define OPEN(n, e) f = (e); out(n, f < 0 ? f : 0); if (f >= 0) close(f);
-    OPEN("open R", open(p, O_RDONLY | O_NONBLOCK)) OPEN("open W", open(p, O_WRONLY | O_NONBLOCK)) OPEN("open PATH", open(p, O_PATH)) OPEN("open PATH NOFOLLOW", open(p, O_PATH | O_NOFOLLOW)) OPEN("open NOFOLLOW", open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) OPEN("open DIRECTORY", open(p, O_RDONLY | O_DIRECTORY)) OPEN("open CREAT", open(p, O_RDWR | O_CREAT | O_NONBLOCK, 0600)) OPEN("open CREAT EXCL", open(p, O_RDWR | O_CREAT | O_EXCL, 0600)) OPEN("open TRUNC", open(p, O_WRONLY | O_TRUNC | O_NONBLOCK)) OPEN("open TMPFILE", open(p, O_TMPFILE | O_RDWR, 0600)) OPEN("creat", creat(p, 0600))
+    OPEN("open R", open(p, O_RDONLY | O_NONBLOCK)) OPEN("open W", open(p, O_WRONLY | O_NONBLOCK)) OPEN("open PATH", open(p, O_PATH)) OPEN("open PATH NOFOLLOW", open(p, O_PATH | O_NOFOLLOW)) OPEN("open NOFOLLOW", open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) OPEN("open DIRECTORY", open(p, O_RDONLY | O_DIRECTORY)) OPEN("open CREAT", open(p, O_RDWR | O_CREAT | O_NONBLOCK, 0600)) OPEN("open CREAT EXCL", open(p, O_RDWR | O_CREAT | O_EXCL, 0600)) OPEN("open TRUNC", open(p, O_WRONLY | O_TRUNC | O_NONBLOCK)) OPEN("open TMPFILE", open(p, O_TMPFILE | O_RDWR, 0600)) if (!S_ISFIFO(held.st_mode)) { OPEN("creat", creat(p, 0600)) }
     struct open_how how = { .flags = O_PATH }; OPEN("openat2", syscall(437, AT_FDCWD, p, &how, sizeof how)) how.resolve = RESOLVE_NO_MAGICLINKS; OPEN("openat2 NO_MAGICLINKS", syscall(437, AT_FDCWD, p, &how, sizeof how)) how.resolve = RESOLVE_NO_SYMLINKS; OPEN("openat2 NO_SYMLINKS", syscall(437, AT_FDCWD, p, &how, sizeof how)) how.resolve = RESOLVE_NO_XDEV; OPEN("openat2 NO_XDEV", syscall(437, AT_FDCWD, p, &how, sizeof how))
     mode_t old = held.st_mode & 07777;
     out("chmod", chmod(p, 0700)); fstat(fd_, &st); out("its mode", st.st_mode & 07777); chmod(p, old);
@@ -72,7 +72,7 @@ static void all(const char *o, int fd) {
     unlink("to-link"); unlink("to-other"); need(symlink(ways[0].p, "to-link"), "symlink"); need(symlink(ways[5].p, "to-other"), "symlink");
     for (unsigned i = 0; i < sizeof ways / sizeof *ways; i++) { struct stat st; if (lstat("to-link", &st)) symlink(ways[0].p, "to-link"); if (lstat("to-other", &st)) symlink(ways[5].p, "to-other"); if (lstat("other", &st)) close(open("other", O_CREAT | O_RDWR, 0600)); if (lstat("renamed", &st) == 0) unlink("renamed"); way = ways[i].w; calls(ways[i].p, root); }
 }
-int main(void) {
+int main(void) { alarm(100);
     setvbuf(stdout, 0, _IOFBF, 1 << 16); umask(0);
     need(mkdtemp(top) ? 0 : -1, "mkdtemp"); need(chdir(top), "chdir");
     int file = open("file", O_CREAT | O_RDWR, 0644), gone = open("gone", O_CREAT | O_RDWR, 0644), path = open("file", O_PATH); need(mkdir("dir", 0755), "mkdir"); int dir = open("dir", O_RDONLY), mem = memfd_create("m", 0), p[2]; need(pipe(p), "pipe"); need(mkfifo("fifo", 0600), "mkfifo"); int fifo = open("fifo", O_PATH); need(symlink("file", "sl"), "symlink"); int sl = open("sl", O_PATH | O_NOFOLLOW); need(sl, "sl"); int sock = socket(AF_UNIX, SOCK_STREAM, 0), null = open("/dev/null", O_RDWR), closed = 90;
