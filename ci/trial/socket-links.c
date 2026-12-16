@@ -46,6 +46,9 @@ static int bound(int type, const char *path) {
     return s;
 }
 
+// The bound datagram socket, which every process here has.
+static int datagram;
+
 // What each call says of a stream and of a datagram socket named `path`.
 static void use(const char *what, const char *path) {
     struct sockaddr_un a;
@@ -64,6 +67,12 @@ static void use(const char *what, const char *path) {
     show("sendmmsg", sendmmsg(d, &mm, 1, MSG_DONTWAIT));
     close(s);
     close(d);
+    // What reached it, which also keeps its queue from filling up.
+    char b[8];
+    int received = 0;
+    while (recv(datagram, b, sizeof b, MSG_DONTWAIT) > 0)
+        received++;
+    printf("  received: %d\n", received);
 }
 
 static void make(const char *what, const char *path, const char *real) {
@@ -106,10 +115,7 @@ int main(void) {
     need(mkdir("dir", 0755), "mkdir");
     umask(0);
     int stream = bound(SOCK_STREAM, "dir/s");
-    int datagram = bound(SOCK_DGRAM, "dir/d");
-    int flags = 0;
-    need(setsockopt(datagram, SOL_SOCKET, SO_RCVBUF, &(int){1 << 20}, 4), "SO_RCVBUF");
-    (void)flags;
+    datagram = bound(SOCK_DGRAM, "dir/d");
     close(open("dir/file", O_CREAT | O_RDWR, 0666));
     int s = open("dir/s", O_PATH), d = open("dir/d", O_PATH), dir = open("dir", O_RDONLY);
     int pdir = open("dir", O_PATH), file = open("dir/file", O_RDWR);
@@ -153,7 +159,7 @@ int main(void) {
         use("another process's fd, datagram", f(f("/proc/%ld/fd/%%ld", getppid()), d));
         use("another process's directory", f(f("/proc/%ld/fd/%%ld/s", getppid()), dir));
         use("another process's cwd", f("/proc/%ld/cwd/dir/d", getppid()));
-        use("a closed one of its own", f("/proc/self/fd/%ld", s));
+        use("the calling socket's own descriptor", f("/proc/self/fd/%ld", s));
         exit(0);
     }
     int status;
@@ -173,7 +179,7 @@ int main(void) {
     need(pipe(p), "pipe");
     use("a pipe", f("/proc/self/fd/%ld", p[1]));
     use("/dev/null", "/dev/null");
-    use("/proc/self/fd", "/proc/self/cwd");
+    use("/proc/self/cwd", "/proc/self/cwd");
 
     make("in a descriptor's directory", f("/proc/self/fd/%ld/new", dir), "dir/new");
     make("in an O_PATH descriptor's", f("/proc/self/fd/%ld/new", pdir), "dir/new");
