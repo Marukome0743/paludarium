@@ -12,11 +12,7 @@ jobs:
       - run: |
           sudo apt-get update && sudo apt-get install -y musl-tools
           uname -r
-          musl-gcc -static -O1 -o /tmp/guest ci/trial/socket-links.c
+          musl-gcc -static -O1 -fno-pie -no-pie -o /tmp/guest ci/trial/interpreter-links.c
           echo "@@ runner"; /tmp/guest
           echo "@@ root"; sudo /tmp/guest
-          echo "@@ interp"
-          musl-gcc -w -static -O1 -o /tmp/interp-guest ci/trial/interp.c
-          /tmp/interp-guest
-          echo "@@ interp root"; sudo /tmp/interp-guest
           echo "@@ end"
