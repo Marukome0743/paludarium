@@ -1745,9 +1745,7 @@ still follow 7.0 and are moving to master
 - **Extended attributes**: a mounted host directory behaves as a file system
   without them, so reading finds none (`ENODATA`) and writing gives `EOPNOTSUPP`.
   In memory, a file's `system.*` attributes do not exist (`EOPNOTSUPP`), so it
-  has no POSIX ACLs (`system.posix_acl_access`) where tmpfs has them. A
-  socket file has no `user.*` attributes (writing gives `EPERM`), as on the CI runners'
-  Linux 7.0, where Linux master gives them to sockets too.
+  has no POSIX ACLs (`system.posix_acl_access`) where tmpfs has them.
 - **Rename flags**: on a Windows host, `renameat2` in a mounted directory
   takes neither `RENAME_NOREPLACE` nor `RENAME_EXCHANGE` (`EINVAL`), as a
   Linux filesystem without them.
@@ -1907,6 +1905,12 @@ still follow 7.0 and are moving to master
   (`FAN_MARK_MOUNT`); once that path no longer leads to the file's file
   system (renamed or replaced since), the event is the first mount's of
   that file system.
+- **A poll of `mountinfo` and `mounts`, where Linux 7.0 differs**: as in
+  Linux master (0ae44a20835e), a propagation type that `mount` gives and a
+  peer group that `MOVE_MOUNT_SET_GROUP` gives are changes it tells of. Some
+  of the CI runners' 7.0 kernels have that change too (7.0.0-1021-aws), and
+  others tell only of a type `mount_setattr` gives (7.0.0-1018-aws), so unit
+  tests cover them, not the differential tests.
 - **`close_range`, where Linux 7.0 differs**: the CI runners' Linux 7.0
   gives `EINVAL` for `CLOSE_RANGE_EXCEPT` and `CLOSE_RANGE_CLOEXEC_ONLY`, which
   Linux master has (6939539684ce, 06074fbbf092). Unit tests cover them, not
