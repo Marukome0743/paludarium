@@ -834,6 +834,9 @@ mod linux {
         link_groups => ("link-groups", "link-groups", root, latest),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         mapped_source => ("mapped-source", "mapped-source", root),
+        // Linux master sends from an MCTP interface with no address (8af20defc4ed);
+        // makes a network namespace (CAP_SYS_ADMIN).
+        mctp_no_address => ("mctp-no-address", "mctp-no-address", root, latest),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         mount_poll => ("mount-poll", "mount-poll", root),
         // Mounts as mount-poll does. Master tells a poll of the mounts of a
@@ -1643,6 +1646,11 @@ mod linux {
         pty_termios => ("pty-termios", "pty"),
         // Needs root's capabilities.
         pty_vhangup => ("pty-vhangup", "pty", root),
+        // Linux master keeps to the hop found through the device named (d25e7e9d8a6c);
+        // makes a network namespace with a veth pair (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        route6_named_device => ("route6-named-device", "route6-named-device", root, latest),
+        // Makes a network namespace with two veth pairs (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        route6_source_device => ("route6-source-device", "route6-source-device", root),
         signalfd_calls => ("signalfd-calls", "signalfd"),
         signalfd_child => ("signalfd-child", "signalfd"),
         signalfd_edges => ("signalfd-edges", "signalfd"),
@@ -1652,6 +1660,8 @@ mod linux {
         signalfd_interrupt => ("signalfd-interrupt", "signalfd"),
         signalfd_shared_locks => ("signalfd-shared-locks", "signalfd"),
         signalfd_threads => ("signalfd-threads", "signalfd"),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        tcp_ack_time => ("tcp-ack-time", "tcp-ack-time", root),
         // Linux master's idiag_timer 5, the delayed acknowledgement's (c698f5cc940d);
         // makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         tcp_ack_timer => ("tcp-ack-timer", "tcp-ack-timer", root, latest),
