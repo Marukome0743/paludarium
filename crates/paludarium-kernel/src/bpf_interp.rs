@@ -588,7 +588,6 @@ impl Machine<'_, '_> {
                 0x20 => d.wrapping_mul(s),
                 0x30 if signed => match s as i64 {
                     0 => 0,
-                    -1 => d.wrapping_neg(),
                     s => (d as i64).wrapping_div(s) as u64,
                 },
                 0x30 => d.checked_div(s).unwrap_or(0),
@@ -599,7 +598,6 @@ impl Machine<'_, '_> {
                 0x80 => d.wrapping_neg(),
                 0x90 if signed => match s as i64 {
                     0 => d,
-                    -1 => 0,
                     s => (d as i64).wrapping_rem(s) as u64,
                 },
                 0x90 => d.checked_rem(s).unwrap_or(d),
@@ -623,8 +621,7 @@ impl Machine<'_, '_> {
                 0x20 => d32.wrapping_mul(s32),
                 0x30 if signed => match s32 as i32 {
                     0 => 0,
-                    -1 => d32.wrapping_neg(),
-                    _ => signed32(d32, s32, true),
+                    s => (d32 as i32).wrapping_div(s) as u32,
                 },
                 0x30 => d32.checked_div(s32).unwrap_or(0),
                 0x40 => d32 | s32,
@@ -634,8 +631,7 @@ impl Machine<'_, '_> {
                 0x80 => d32.wrapping_neg(),
                 0x90 if signed => match s32 as i32 {
                     0 => d32,
-                    -1 => 0,
-                    _ => signed32(d32, s32, false),
+                    s => (d32 as i32).wrapping_rem(s) as u32,
                 },
                 0x90 => d32.checked_rem(s32).unwrap_or(d32),
                 0xa0 => d32 ^ s32,
@@ -1142,20 +1138,6 @@ fn condition(op: u8, a: u64, b: u64, narrow: bool) -> Option<bool> {
     })
 }
 
-/// A 32-bit signed division or remainder, as the interpreter does it on
-/// magnitudes (`abs_s32` and `do_div`), for a divisor neither 0 nor -1.
-fn signed32(d: u32, s: u32, divide: bool) -> u32 {
-    let (dn, sn) = ((d as i32) < 0, (s as i32) < 0);
-    let (a, b) = ((d as i32).unsigned_abs(), (s as i32).unsigned_abs());
-    if divide {
-        let q = a / b;
-        if dn == sn { q } else { q.wrapping_neg() }
-    } else {
-        let r = a % b;
-        if dn { r.wrapping_neg() } else { r }
-    }
-}
-
 /// `__swab16`, `__swab32` and `__swab64`, by `imm`.
 fn swap(v: u64, imm: i32) -> u64 {
     match imm {
@@ -1285,6 +1267,53 @@ pub(crate) mod tests {
         // Unsigned 64-bit by an immediate takes it sign-extended.
         let p = [i(0xb7, 0, 0, 0, -1), i(0x37, 0, 0, 0, -2), exit()];
         assert_eq!(run_on(&p, &[]), Ok(1));
+    }
+
+    /// A quotient is the exact one with its fraction dropped, modulo the
+    /// width, and a remainder has the dividend's sign: every pair of values
+    /// at the edges, worked out in 128 bits. By 0 the quotient is 0 and the
+    /// remainder the dividend.
+    #[test]
+    fn a_signed_quotient_drops_its_fraction_whatever_the_signs() {
+        let edges = |min: i64, max: i64| {
+            let near = [
+                min,
+                min / 2,
+                -8,
+                -7,
+                -3,
+                -2,
+                -1,
+                0,
+                1,
+                2,
+                3,
+                7,
+                8,
+                max / 2,
+                max,
+            ];
+            near.into_iter().chain([min + 1, max - 1])
+        };
+        for (div, rem, min, max, mask) in [
+            (0x37, 0x97, i64::MIN, i64::MAX, u64::MAX),
+            (
+                0x34,
+                0x94,
+                i64::from(i32::MIN),
+                i64::from(i32::MAX),
+                0xffff_ffff,
+            ),
+        ] {
+            for (d, s) in edges(min, max).flat_map(|d| edges(min, max).map(move |s| (d, s))) {
+                let (wide, by) = (i128::from(d), i128::from(s));
+                let quotient = wide.checked_div(by).unwrap_or(0) as u64 & mask;
+                let remainder = wide.checked_rem(by).unwrap_or(wide) as u64 & mask;
+                let got = |code| alu(code, 1, d as u64, s as u64);
+                assert_eq!(got(div), quotient, "{d} / {s}");
+                assert_eq!(got(rem), remainder, "{d} % {s}");
+            }
+        }
     }
 
     #[test]
