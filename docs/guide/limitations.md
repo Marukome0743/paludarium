@@ -746,6 +746,13 @@ still follow 7.0 and are moving to master
   (fa827805a629), where 7.0 makes the pidfd and gives part of its number;
   `SIOCATMARK` on a datagram or packet socket is `EOPNOTSUPP`
   (d119775f2bad), where 7.0.0 answers 0.
+- **The thread pidfds of AF_UNIX sockets**: `SO_PASSPIDFD_THREAD`,
+  `SCM_PIDFD_THREAD` and `SO_PEERPIDFD_THREAD` follow Linux master
+  (be3a5e06b9a1, e10899b2a0); Linux 7.0, the CI runners' kernel, has none
+  of them and refuses the options with `ENOPROTOOPT`, nor does it keep apart
+  stream data that different threads wrote. The differential tests compare them only
+  on the latest kernel's job (`unix-thread-pidfds`), not on 7.0, and unit
+  tests check them.
 - **The out-of-band byte of a blocking AF_UNIX stream send**: once a
   `MSG_OOB` send's data has gone, Linux's `queue_oob` waits for room in the
   send buffer before it takes the last byte. Here the byte does not wait:
@@ -1651,11 +1658,7 @@ still follow 7.0 and are moving to master
     there even for a directory with `O_DIRECTORY`, where Linux 6.10 and
     later let one with `CAP_SYS_ADMIN` over the mount in. A namespace file
     has no nsfs handle (`EOPNOTSUPP`, where Linux 6.18 gives one of type
-    `FILEID_NSFS`), so nothing decodes on nsfs (`ESTALE`). A pidfs handle
-    of a thread that does not lead its process gives `ESTALE` when only an
-    AF_UNIX socket's credentials named it (its peer's, or a write's that
-    passes them): Linux master takes the calling thread's `struct pid`
-    there as well as its process's, and the emulator only the process's.
+    `FILEID_NSFS`), so nothing decodes on nsfs (`ESTALE`).
   - A process the first process makes with `CLONE_PARENT` has its parent
     outside the emulator (`getppid` gives 0), and is gone as it exits; on
     Linux that parent gets the signal of its exit and waits for it.
