@@ -46,7 +46,7 @@ jobs:
           mkdir -p bin
           git worktree add ../old "$base"; git worktree add ../a "${commits[0]}"; git worktree add ../new "${commits[1]}"
           for v in old a new; do git -C ../$v log -1 --format="$v %H %s"; done
-          from=$((RUN * 1000))
+          from=$((RUN * 1000 + 50000))
           build() {
             (cd ../$1 && OUT="$GITHUB_WORKSPACE/bin/$1" SEEDS="$2" \
               RUSTFLAGS="-C linker=$GITHUB_WORKSPACE/ci/keep-trial/shuffle.sh -C linker-flavor=gcc" \
@@ -88,7 +88,7 @@ jobs:
           PART: ${{ matrix.part }}
         run: |
           docker run --rm -v "$PWD/tests/guests/distro:/distro:ro" -v "$PWD/bin:/bin2:ro" -v "$PWD/ci/keep-trial:/trial:ro" -v "$PWD/guests:/guests:ro" \
-            paludarium-distro python3 -B /trial/time.py /bin2 "$MINUTES" "$RUN" "$PART" /guests > times.txt
+            paludarium-distro python3 -B /trial/time.py /bin2 "$MINUTES" "$((RUN + 50))" "$PART" /guests > times.txt
           tail -1 times.txt
           lscpu | grep 'Model name' | tee cpu.txt
           ! grep -m 5 'False$' times.txt
@@ -169,7 +169,7 @@ jobs:
           ! grep -m 5 'False$' times.txt
         env:
           MODE: ${{ matrix.mode }}
-          SEED: 2026
+          SEED: 2027
           ROUNDS: ${{ matrix.rounds }}
       - name: Compare
         if: always()
