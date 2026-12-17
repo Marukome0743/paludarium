@@ -1,419 +1,78 @@
-// The calls that take a path, of a link in a process's `fd` directory by
-// each of its names: the caller's own, its thread's, /dev/fd's, another
-// process's, one's that does not let itself be looked at, and a symbolic
-// link to one. Each call has one line for the first name, and one for each
-// other name whose result is another. As root, then as a user.
+/* The modification time of a pipe and of a FIFO: an anonymous pipe takes
+ * the time it is made, and its reads and writes leave it, while a write
+ * that puts bytes in a FIFO stamps it, on the FIFO's file too, as the file
+ * is the pipe's inode. Access and change times are left out, as no file
+ * keeps them here (see limitations). */
 #define _GNU_SOURCE
-#include <errno.h>
 #include <fcntl.h>
-#include <grp.h>
-#include <signal.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <sys/inotify.h>
-#include <sys/mman.h>
-#include <sys/prctl.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/statfs.h>
-#include <sys/syscall.h>
-#include <sys/time.h>
-#include <sys/wait.h>
-#include <sys/xattr.h>
+#include <time.h>
 #include <unistd.h>
-#include <utime.h>
 
-static void need(long r, const char *what) {
-    if (r < 0) {
-        printf("SETUP %s: errno %d\n", what, errno);
-        exit(1);
-    }
+/* t before (<), equal to (=) or after (>) r, or 0 when it is zero. */
+static char rel(struct timespec t, struct timespec r) {
+    if (t.tv_sec == 0 && t.tv_nsec == 0) return '0';
+    if (t.tv_sec != r.tv_sec) return t.tv_sec < r.tv_sec ? '<' : '>';
+    if (t.tv_nsec != r.tv_nsec) return t.tv_nsec < r.tv_nsec ? '<' : '>';
+    return '=';
 }
 
-enum { NAMES = 9, CALLS = 120 };
-static const char *const NAME[NAMES] = {
-    "self", "pid", "dev", "thread-self", "task", "other", "hidden", "symlink", "symlink to other",
-};
-static struct {
-    const char *call;
-    long result[NAMES];
-} rows[CALLS];
-static int row, name;
+static struct timespec start, last;
 
-// Keeps the result `r` of `call`, -errno for -1.
-static void out(const char *call, long r) {
-    if (row == CALLS) {
-        printf("SETUP: too many calls\n");
-        exit(1);
-    }
-    rows[row].call = call;
-    rows[row++].result[name] = r < 0 ? -errno : r;
+static void show(const char *what, int fd) {
+    struct stat s;
+    fstat(fd, &s);
+    char from_start = rel(s.st_mtim, start), from_last = rel(s.st_mtim, last);
+    printf("%s: mtime vs start %c, vs last %c\n", what, from_start, from_last);
+    last = s.st_mtim;
 }
 
-static void print(const char *object, const char *call, const char *of, long r) {
-    printf("%s, %s%s: ", object, call, of);
-    if (r < 0)
-        printf("errno %ld\n", -r);
-    else
-        printf("%ld\n", r);
-}
-
-// Keeps whether `fd` is one, and closes it.
-static void opened(const char *call, int fd) {
-    out(call, fd < 0 ? fd : 0);
-    if (fd >= 0)
-        close(fd);
-}
-
-struct how {
-    uint64_t flags, mode, resolve;
-};
-static int open2(const char *p, uint64_t resolve) {
-    struct how how = {.flags = O_PATH, .resolve = resolve};
-    return syscall(437, AT_FDCWD, p, &how, sizeof how);
-}
-
-// What the file of the link is, for the calls left out of some.
-enum { FILE_, REMOVED, DIRECTORY, MEMFD, PIPE, FIFO, LINK, SOCKET, DEVICE, CLOSED };
-
-static void reads(const char *p, int fd, int kind) {
-    struct stat st, held = {0};
-    struct statfs fs;
-    struct statx sx;
-    char b[256];
-    int r = stat(p, &st);
-    out("stat", r < 0 ? r : (int)(st.st_mode >> 12));
-    if (kind != CLOSED) {
-        need(fstat(fd, &held), "fstat");
-        out("stat, the same file", r == 0 && st.st_ino == held.st_ino && st.st_dev == held.st_dev);
-    }
-    r = lstat(p, &st);
-    out("lstat", r < 0 ? r : (int)(st.st_mode >> 12));
-    r = statx(AT_FDCWD, p, 0, STATX_TYPE, &sx);
-    out("statx", r < 0 ? r : sx.stx_mode >> 12);
-    r = statfs(p, &fs);
-    out("statfs, of /proc", r < 0 ? r : fs.f_type == 0x9fa0);
-    out("access R", access(p, R_OK));
-    out("access W", access(p, W_OK));
-    // A memfd is made without execute permission there.
-    if (kind != MEMFD)
-        out("access X", access(p, X_OK));
-    opened("open R", open(p, O_RDONLY | O_NONBLOCK));
-    opened("open W", open(p, O_WRONLY | O_NONBLOCK));
-    opened("open NOFOLLOW", open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK));
-    opened("open PATH NOFOLLOW", open(p, O_PATH | O_NOFOLLOW));
-    // The socket's is ENXIO here.
-    if (kind != SOCKET) {
-        opened("open PATH", open(p, O_PATH));
-        opened("openat2", open2(p, 0));
-    }
-    opened("openat2 NO_XDEV", open2(p, 1));
-    opened("openat2 NO_MAGICLINKS", open2(p, 2));
-    opened("openat2 NO_SYMLINKS", open2(p, 4));
-    int in = inotify_init();
-    r = inotify_add_watch(in, p, IN_OPEN);
-    out("inotify_add_watch", r < 0 ? r : 0);
-    r = inotify_add_watch(in, p, IN_OPEN | IN_ONLYDIR);
-    out("inotify_add_watch ONLYDIR", r < 0 ? r : 0);
-    close(in);
-    struct {
-        struct file_handle h;
-        char rest[128];
-    } handle = {.h.handle_bytes = 128};
-    int mount;
-    r = name_to_handle_at(AT_FDCWD, p, &handle.h, &mount, AT_SYMLINK_FOLLOW);
-    out("name_to_handle_at FOLLOW", r < 0 ? r : 0);
-    if (kind != MEMFD) {
-        r = listxattr(p, b, sizeof b);
-        out("listxattr", r < 0 ? r : 0);
-    }
-}
-
-static void changes(const char *p, int fd, int kind) {
-    struct stat st, held = {0};
-    fstat(fd, &held);
-    char b[256];
-    out("chmod", chmod(p, 0700));
-    out("fchmodat2 NOFOLLOW", syscall(452, AT_FDCWD, p, 0700, AT_SYMLINK_NOFOLLOW));
-    if (kind != CLOSED) {
-        fstat(fd, &st);
-        out("the mode", st.st_mode & 07777);
-    }
-    out("chown to itself", chown(p, getuid(), getgid()));
-    out("lchown to itself", lchown(p, getuid(), getgid()));
-    out("chown", chown(p, 1234, 1235));
-    // A symbolic link's own is as it was at its open here.
-    if (kind != CLOSED && kind != LINK) {
-        fstat(fd, &st);
-        out("the owner is another", st.st_uid == 1234 && st.st_gid == 1235);
-    }
-    out("fchownat", fchownat(AT_FDCWD, p, 1236, -1, 0));
-    if (kind != CLOSED && kind != LINK) {
-        fstat(fd, &st);
-        out("the owner is another again", st.st_uid == 1236);
-    }
-    out("chown back", chown(p, held.st_uid, held.st_gid));
-    // The times of a pipe's, a socket's and a link's own file are kept
-    // otherwise here.
-    if (kind != PIPE && kind != SOCKET && kind != LINK) {
-        struct timespec ts[2] = {{5, 0}, {6, 0}};
-        struct timeval tv[2] = {{7, 0}, {8, 0}};
-        struct utimbuf ut = {9, 10};
-        out("utimensat", utimensat(AT_FDCWD, p, ts, 0));
-        if (kind != CLOSED) {
-            fstat(fd, &st);
-            out("the time", st.st_mtime < 100 ? st.st_mtime : 100);
-        }
-        out("utimes", utimes(p, tv));
-        out("utime", utime(p, &ut));
-        if (kind != CLOSED) {
-            fstat(fd, &st);
-            out("the time again", st.st_mtime < 100 ? st.st_mtime : 100);
-        }
-        struct timespec now[2] = {{0, UTIME_NOW}, {0, UTIME_NOW}};
-        utimensat(AT_FDCWD, p, now, 0);
-        out("utimensat NOFOLLOW", utimensat(AT_FDCWD, p, ts, AT_SYMLINK_NOFOLLOW));
-    }
-    // A memfd's and a socket's attributes are others here.
-    if (kind != MEMFD && kind != SOCKET) {
-        out("setxattr", setxattr(p, "user.a", "xy", 2, 0));
-        out("getxattr", getxattr(p, "user.a", b, sizeof b));
-        out("removexattr", removexattr(p, "user.a"));
-    }
-    // A memfd's size stays here.
-    if (kind != MEMFD) {
-        out("truncate", truncate(p, 3));
-        if (kind == FILE_ || kind == REMOVED) {
-            fstat(fd, &st);
-            out("the size", st.st_size);
-        }
-    }
-    out("link", link(p, "linked"));
-    unlink("linked");
-    out("linkat FOLLOW", linkat(AT_FDCWD, p, AT_FDCWD, "linked", AT_SYMLINK_FOLLOW));
-    out("the same file", stat("linked", &st) == 0 && st.st_ino == held.st_ino);
-    unlink("linked");
-}
-
-static char own[NAMES][64];
-static pid_t other, hidden;
-
-static void all(const char *object, int fd, int kind) {
-    snprintf(own[0], 64, "/proc/self/fd/%d", fd);
-    snprintf(own[1], 64, "/proc/%d/fd/%d", getpid(), fd);
-    snprintf(own[2], 64, "/dev/fd/%d", fd);
-    snprintf(own[3], 64, "/proc/thread-self/fd/%d", fd);
-    snprintf(own[4], 64, "/proc/self/task/%d/fd/%d", getpid(), fd);
-    snprintf(own[5], 64, "/proc/%d/fd/%d", other, fd);
-    snprintf(own[6], 64, "/proc/%d/fd/%d", hidden, fd);
-    snprintf(own[7], 64, "to-self");
-    snprintf(own[8], 64, "to-other");
-    unlink("to-self");
-    unlink("to-other");
-    need(symlink(own[0], "to-self"), "symlink");
-    need(symlink(own[5], "to-other"), "symlink");
-    int here = open(".", O_PATH);
-    struct stat held;
-    fstat(fd, &held);
-    for (name = 0; name < NAMES; name++) {
-        row = 0;
-        reads(own[name], fd, kind);
-        out("chdir", chdir(own[name]));
-        need(fchdir(here), "fchdir");
-        changes(own[name], fd, kind);
-        // As it was, for the next name.
-        if (kind == FILE_ || kind == REMOVED)
-            truncate(own[0], 0);
-        if (kind != CLOSED && kind != LINK)
-            chmod(own[0], held.st_mode & 07777);
-    }
-    close(here);
-    for (int i = 0; i < row; i++) {
-        print(object, rows[i].call, "", rows[i].result[0]);
-        for (int n = 1; n < NAMES; n++)
-            if (rows[i].result[n] != rows[i].result[0]) {
-                char of[64];
-                snprintf(of, sizeof of, " by %s", NAME[n]);
-                print(object, rows[i].call, of, rows[i].result[n]);
-            }
-    }
-}
-
-static void run(void) {
-    char top[] = "/tmp/descriptor-links-XXXXXX";
-    need(mkdtemp(top) ? 0 : -1, "mkdtemp");
-    need(chdir(top), "chdir");
-    int file = open("file", O_CREAT | O_RDWR, 0644);
-    int path = open("file", O_PATH);
-    int removed = open("removed", O_CREAT | O_RDWR, 0644);
-    need(unlink("removed"), "unlink");
-    need(mkdir("directory", 0755), "mkdir");
-    int directory = open("directory", O_RDONLY);
-    int memfd = memfd_create("m", 0);
-    int ends[2], told[2];
-    need(pipe(ends), "pipe");
-    need(pipe(told), "pipe");
-    need(mkfifo("fifo", 0600), "mkfifo");
-    int fifo = open("fifo", O_PATH);
-    need(symlink("file", "link"), "symlink");
-    int link = open("link", O_PATH | O_NOFOLLOW);
-    int sock = socket(AF_UNIX, SOCK_STREAM, 0);
-    int null = open("/dev/null", O_RDWR);
-    need(file | path | removed | directory | memfd | fifo | link | sock | null, "open");
-    other = fork();
-    if (other == 0) {
-        pause();
-        _exit(0);
-    }
-    hidden = fork();
-    if (hidden == 0) {
-        prctl(PR_SET_DUMPABLE, 0);
-        write(told[1], "x", 1);
-        pause();
-        _exit(0);
-    }
-    char x;
-    need(read(told[0], &x, 1), "read");
-    all("file", file, FILE_);
-    all("O_PATH file", path, FILE_);
-    all("removed file", removed, REMOVED);
-    all("directory", directory, DIRECTORY);
-    all("memfd", memfd, MEMFD);
-    all("pipe", ends[1], PIPE);
-    all("FIFO", fifo, FIFO);
-    all("symbolic link", link, LINK);
-    all("socket", sock, SOCKET);
-    all("/dev/null", null, DEVICE);
-    all("no descriptor", 90, CLOSED);
-    kill(hidden, SIGKILL);
-    kill(other, SIGKILL);
-    need(waitpid(hidden, 0, 0), "waitpid");
-    need(waitpid(other, 0, 0), "waitpid");
-    struct stat st;
-    name = row = 0;
-    out("stat", stat(own[5], &st));
-    print("an ended process", "stat", "", rows[0].result[0]);
-    need(chdir("/"), "chdir");
-    static const char *const made[] = {"file", "fifo", "link", "to-self", "to-other"};
-    for (unsigned i = 0; i < sizeof made / sizeof *made; i++) {
-        char at[96];
-        snprintf(at, sizeof at, "%s/%s", top, made[i]);
-        unlink(at);
-    }
-    char at[96];
-    snprintf(at, sizeof at, "%s/directory", top);
-    rmdir(at);
-    rmdir(top);
-}
-
-// One call below a directory a descriptor holds, by `name`, as a user who
-// may not search the directory above it.
-static void below_one(const char *call, const char *name, long r) {
-    int e = errno;
-    printf("below, %s %s: ", call, name);
-    if (r < 0)
-        printf("errno %d\n", e);
-    else
-        printf("%ld\n", r);
-}
-
-// Below a directory a descriptor holds (`/proc/self/fd/3/name`), the walk
-// goes on from the directory itself: the one above it, which a user may not
-// search, is not searched, until `..` leads back into it.
-static void below(void) {
-    char top[] = "/tmp/descriptor-below-XXXXXX", d[64], f[80];
-    need(mkdtemp(top) ? 0 : -1, "mkdtemp");
-    snprintf(d, sizeof d, "%s/d", top);
-    snprintf(f, sizeof f, "%s/name", d);
-    need(mkdir(d, 0777), "mkdir");
-    int made = open(f, O_CREAT | O_WRONLY, 0666);
-    need(made, "open");
-    close(made);
-    int held[2] = {open(d, O_PATH | O_DIRECTORY), open(d, O_RDONLY | O_DIRECTORY)};
-    need(held[0] | held[1], "open");
-    fflush(stdout);
-    pid_t child = fork();
-    if (child == 0) {
-        need(setgroups(0, 0), "setgroups");
-        need(setresgid(65534, 65534, 65534), "setresgid");
-        need(setresuid(65534, 65534, 65534), "setresuid");
-        need(prctl(PR_SET_DUMPABLE, 1), "prctl");
-        struct stat st;
-        below_one("stat", "by its path", stat(f, &st));
-        static const char *const ways[] = {"/proc/self/fd/%d", "/proc/thread-self/fd/%d", "/dev/fd/%d",
-                                           "/proc/%d/fd/%d"};
-        for (int h = 0; h < 2; h++) {
-            for (unsigned w = 0; w < sizeof ways / sizeof *ways; w++) {
-                char at[64], name[96], other[96], label[64];
-                if (w == 3)
-                    snprintf(at, sizeof at, ways[w], getpid(), held[h]);
-                else
-                    snprintf(at, sizeof at, ways[w], held[h]);
-                snprintf(label, sizeof label, "%s %s", h ? "O_RDONLY" : "O_PATH", ways[w]);
-                snprintf(name, sizeof name, "%s/name", at);
-                below_one("stat", label, stat(name, &st));
-                below_one("access", label, access(name, R_OK | W_OK));
-                int fd = open(name, O_RDWR);
-                below_one("open", label, fd < 0 ? fd : 0);
-                if (fd >= 0)
-                    close(fd);
-                below_one("chmod", label, chmod(name, 0666));
-                below_one("truncate", label, truncate(name, 0));
-                snprintf(other, sizeof other, "%s/new", at);
-                below_one("mkdir", label, mkdir(other, 0755));
-                below_one("rmdir", label, rmdir(other));
-                below_one("symlink", label, symlink("name", other));
-                below_one("unlink", label, unlink(other));
-                below_one("rename", label, rename(name, other));
-                below_one("rename back", label, rename(other, name));
-                below_one("link", label, link(name, other));
-                below_one("unlink link", label, unlink(other));
-                // The other name of the call is plain: the same text as the
-                // first one has after the link, or another.
-                below_one("link to its path", label, link(name, f));
-                snprintf(other, sizeof other, "%s/other", d);
-                below_one("link to another path", label, link(name, other));
-                snprintf(other, sizeof other, "%s/name/", at);
-                below_one("stat with a slash", label, stat(other, &st));
-                snprintf(other, sizeof other, "%s/../d/name", at);
-                below_one("stat by ..", label, stat(other, &st));
-            }
-        }
-        fflush(stdout);
-        _exit(0);
-    }
-    int status;
-    need(waitpid(child, &status, 0), "waitpid");
-    printf("below ended %d\n", status);
-    close(held[0]);
-    close(held[1]);
-    unlink(f);
-    rmdir(d);
-    rmdir(top);
+/* Longer than the coarse clock's tick, so a new stamp is a later time. */
+static void pause_a_bit(void) {
+    struct timespec t = {0, 20000000};
+    nanosleep(&t, 0);
 }
 
 int main(void) {
-    umask(0);
-    printf("== as root\n");
-    run();
-    fflush(stdout);
-    pid_t child = fork();
-    if (child == 0) {
-        need(setgroups(0, 0), "setgroups");
-        need(setresgid(65534, 65534, 65534), "setresgid");
-        need(setresuid(65534, 65534, 65534), "setresuid");
-        // Its own files in /proc are root's otherwise.
-        need(prctl(PR_SET_DUMPABLE, 1), "prctl");
-        printf("== as a user\n");
-        run();
-        fflush(stdout);
-        _exit(0);
-    }
-    int status;
-    need(waitpid(child, &status, 0), "waitpid");
-    printf("ended %d\n", status);
-    below();
+    clock_gettime(CLOCK_REALTIME, &start);
+    start.tv_nsec = start.tv_nsec / 1000000 * 1000000;
+    pause_a_bit();
+    char buf[8];
+    int p[2];
+    if (pipe(p)) return 1;
+    show("pipe made", p[0]);
+    show("other end", p[1]);
+    pause_a_bit();
+    write(p[1], "x", 1);
+    show("pipe write", p[0]);
+    pause_a_bit();
+    read(p[0], buf, 1);
+    show("pipe read", p[0]);
+    char dir[] = "/tmp/pipe-times-XXXXXX";
+    if (!mkdtemp(dir)) return 1;
+    char path[64];
+    snprintf(path, sizeof path, "%s/fifo", dir);
+    mkfifo(path, 0600);
+    int f = open(path, O_RDWR);
+    show("fifo opened", f);
+    pause_a_bit();
+    write(f, "", 0);
+    show("fifo empty write", f);
+    pause_a_bit();
+    write(f, "x", 1);
+    show("fifo write", f);
+    struct stat node, end;
+    stat(path, &node);
+    fstat(f, &end);
+    char same = rel(node.st_mtim, end.st_mtim);
+    printf("fifo file vs end: %c\n", same);
+    pause_a_bit();
+    read(f, buf, 1);
+    show("fifo read", f);
+    close(f);
+    unlink(path);
+    rmdir(dir);
     return 0;
 }
