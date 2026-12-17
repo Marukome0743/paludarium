@@ -434,26 +434,8 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
     let cloexec = flags & O_CLOEXEC;
     if flags & OPEN_TREE_NAMESPACE != 0 {
         let found = found.ok_or(Errno::EOPNOTSUPP)?;
-        let owner = Arc::clone(&c.process.credentials.user.0);
-        let foreign = !std::ptr::eq(namespaces.mnt.owner(), &*owner);
-        let mut counted = None;
-        let table = c.files.namespaced().new_namespace(
-            &found,
-            follow,
-            (flags & AT_RECURSIVE != 0, foreign),
-            || {
-                counted = Some(namespaces.admit(Kind::Mnt, &owner, &c.process.credentials)?);
-                Ok(())
-            },
-        )?;
-        let counted = counted.ok_or(Errno::EINVAL)?;
-        let namespace = namespaces.new_mount(&owner, counted, Arc::clone(&table));
-        crate::files::mounts_to_fanotify(&table, &c.files.caches, namespace.inode);
-        let file = crate::namespaces::NamespaceFile::new(namespace, 0);
-        return c
-            .files
-            .install(Arc::new(file), cloexec != 0, c.group.nofile())
-            .map(u64::from);
+        let recurse = flags & AT_RECURSIVE != 0;
+        return namespace_from(c, (&found, follow), recurse, cloexec != 0).map(|(fd, ..)| fd);
     }
     if flags & OPEN_TREE_CLONE == 0 {
         // The file itself, as an `O_PATH` open of it.
@@ -495,6 +477,40 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
     Ok(fd)
 }
 
+/// A descriptor, closed on `execve` with `cloexec`, of a new mount namespace
+/// that the caller's user namespace owns and that counts for the caller
+/// there (`ENOSPC` at the limit) if its Landlock domain leaves it mount
+/// namespaces (`EPERM`, [`Namespaces::admit`]), which `setns` enters; and the ID of the
+/// mount at its root, a copy of the one at the resolved `source` (its last
+/// link followed if the flag with it says so), with `recurse` of those below
+/// too ([`paludarium_vfs::NamespacedFs::new_namespace`]); and its mount
+/// table.
+fn namespace_from(
+    c: &mut Context<'_>,
+    (source, follow): (&[u8], bool),
+    recurse: bool,
+    cloexec: bool,
+) -> Result<(u64, u64, Arc<paludarium_vfs::MountTable>), Errno> {
+    let namespaces = c.group.namespaces(c.tid);
+    let owner = Arc::clone(&c.process.credentials.user.0);
+    let foreign = !std::ptr::eq(namespaces.mnt.owner(), &*owner);
+    let mut counted = None;
+    let table = c
+        .files
+        .namespaced()
+        .new_namespace(source, follow, (recurse, foreign), || {
+            counted = Some(namespaces.admit(Kind::Mnt, &owner, &c.process.credentials)?);
+            Ok(())
+        })?;
+    let counted = counted.ok_or(Errno::EINVAL)?;
+    let root = table.root_mount().ok_or(Errno::EINVAL)?;
+    let namespace = namespaces.new_mount(&owner, counted, Arc::clone(&table));
+    crate::files::mounts_to_fanotify(&table, &c.files.caches, namespace.inode);
+    let file = crate::namespaces::NamespaceFile::new(namespace, 0);
+    let fd = c.files.install(Arc::new(file), cloexec, c.group.nofile())?;
+    Ok((u64::from(fd), root, table))
+}
+
 /// Counts a detached mount tree the caller makes, which Linux keeps in a
 /// mount namespace of its own: for the caller, in the user namespace that
 /// owns its mount namespace (`ENOSPC` at the limit), if its Landlock domain
@@ -511,8 +527,9 @@ fn count_detached(c: &Context<'_>) -> Result<Arc<crate::namespace_counts::Counte
 /// are looked up, each following its last link only with its
 /// `MOVE_MOUNT_*_SYMLINKS` and naming its descriptor itself when empty
 /// with its `MOVE_MOUNT_*_EMPTY_PATH`; a Landlock domain is `EPERM`
-/// (`hook_move_mount`). `MOVE_MOUNT_SET_GROUP` puts the target in the
-/// source's peer group ([`paludarium_vfs::NamespacedFs::set_group`]);
+/// (`hook_move_mount`). A source on an internal mount, such as a pipe or a
+/// namespace's descriptor, is `EINVAL`. `MOVE_MOUNT_SET_GROUP` puts the
+/// target in the source's peer group ([`paludarium_vfs::NamespacedFs::set_group`]);
 /// otherwise the source mount moves onto the target as `MS_MOVE` moves
 /// it, or a detached tree from `open_tree` is attached there; with
 /// `MOVE_MOUNT_BENEATH` it goes beneath the topmost mount there
@@ -537,9 +554,20 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let follow_from = flags & MOVE_MOUNT_F_SYMLINKS != 0;
     let empty_from = flags & MOVE_MOUNT_F_EMPTY_PATH != 0;
     let raw = maybe_empty(c, a[1], empty_from)?;
-    let from = crate::files::mount_at(c, a[0], raw, follow_from, empty_from)?;
+    let unmovable = raw.is_empty()
+        && empty_from
+        && a[0] as i32 != -100
+        && crate::files::on_internal_mount(c, a[0])?;
+    let from = if unmovable {
+        None
+    } else {
+        crate::files::mount_at(c, a[0], raw, follow_from, empty_from)?
+    };
     if c.process.credentials.landlock.handles_fs() {
         return Err(Errno::EPERM);
+    }
+    if unmovable {
+        return Err(Errno::EINVAL);
     }
     let namespaced = c.files.namespaced();
     if flags & MOVE_MOUNT_SET_GROUP == 0

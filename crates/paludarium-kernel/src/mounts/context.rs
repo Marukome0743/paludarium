@@ -85,8 +85,14 @@ enum Purpose {
         made: Option<Made>,
     },
     /// The superblock of mount `mount` (`FS_CONTEXT_FOR_RECONFIGURE`), and
-    /// the options asked of it.
-    Reconfigure { mount: u64, asked: Box<Tmpfs> },
+    /// the options asked of it. `held` is the mount table of the namespace
+    /// `FSMOUNT_NAMESPACE` made, where the mount is found after the
+    /// namespace has ended, as Linux's context holds the superblock.
+    Reconfigure {
+        mount: u64,
+        asked: Box<Tmpfs>,
+        held: Option<Arc<paludarium_vfs::MountTable>>,
+    },
 }
 
 /// A new superblock's options, by its type.
@@ -272,6 +278,7 @@ fn fspick(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64, Er
     let purpose = Purpose::Reconfigure {
         mount: target.id,
         asked: Box::new(Tmpfs::fresh(c, None)),
+        held: None,
     };
     let context = FsContext::new(purpose, Phase::ReconfParams, true);
     installed(c, context, flags & FSPICK_CLOEXEC != 0)
@@ -500,7 +507,7 @@ fn reconfigure(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
     if state.phase != Phase::ReconfParams {
         return Err(EBUSY);
     }
-    let Purpose::Reconfigure { mount, asked } = &state.purpose else {
+    let Purpose::Reconfigure { mount, asked, .. } = &state.purpose else {
         return Err(EBUSY);
     };
     let Some(found) = c.files.namespaced().target_of(*mount) else {
@@ -549,9 +556,11 @@ fn changed(c: &Context<'_>, found: &Target, asked: &Tmpfs) -> Result<(), Refused
 /// gives an `O_PATH` descriptor of the new mount, in a detached tree of its
 /// own, as `open_tree` gives one; the context then reconfigures it, also
 /// when the caller's Landlock domain does not leave it the mount namespace
-/// that tree is (`EPERM`).
-/// `FSMOUNT_NAMESPACE`, new in Linux master, is not supported
-/// (`EOPNOTSUPP`).
+/// that tree is (`EPERM`). With `FSMOUNT_NAMESPACE`, new in Linux master, it
+/// needs `CAP_SYS_ADMIN` in the caller's user namespace instead (`EPERM`),
+/// and gives a descriptor of a new mount namespace with the mount as its
+/// root, as `open_tree`'s `OPEN_TREE_NAMESPACE` gives one; a proc file
+/// system as the root is not supported (`EOPNOTSUPP`).
 fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, Errno> {
     if flags & !(FSMOUNT_CLOEXEC | FSMOUNT_NAMESPACE) != 0 {
         return Err(Errno::EINVAL);
@@ -600,12 +609,14 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
     if state.phase != Phase::AwaitingMount {
         return Err(EBUSY);
     }
-    if flags & FSMOUNT_NAMESPACE != 0 {
-        return Err(Errno::EOPNOTSUPP);
-    }
     let Purpose::Mount { made, .. } = &mut state.purpose else {
         return Err(EBUSY);
     };
+    let namespace = flags & FSMOUNT_NAMESPACE != 0;
+    if namespace && matches!(made, Some(Made::Proc(_))) {
+        Procfs::revealing(c, mount_flags)?;
+        return Err(Errno::EOPNOTSUPP);
+    }
     let Some(new) = made.take() else {
         return Err(EBUSY);
     };
@@ -634,17 +645,25 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
     state.purpose = Purpose::Reconfigure {
         mount: id,
         asked: Box::new(Tmpfs::fresh(c, None)),
+        held: None,
     };
     state.phase = Phase::AwaitingReconf;
+    let cloexec = flags & FSMOUNT_CLOEXEC != 0;
+    if namespace {
+        // The namespace has a copy of the mount, which then goes; the
+        // context reconfigures the copy's superblock, the same one.
+        let (fd, root, table) = super::namespace_from(c, (&point, false), false, cloexec)?;
+        if let Purpose::Reconfigure { mount, held, .. } = &mut state.purpose {
+            *mount = root;
+            *held = Some(table);
+        }
+        return Ok(fd);
+    }
     drop(state);
     // Refused only now (`ENOSPC`, `EPERM`), so the mount goes and the context is
     // cleaned then too.
     pin.keep_while_detached(super::count_detached(c)?);
-    let cloexec = if flags & FSMOUNT_CLOEXEC != 0 {
-        O_CLOEXEC
-    } else {
-        0
-    };
+    let cloexec = if cloexec { O_CLOEXEC } else { 0 };
     let opened = crate::files::open_at(c, AT_FDCWD, point, O_PATH | O_NOFOLLOW | cloexec, 0, 0);
     // A proc file system's files hold no pin on the mount: the descriptor
     // keeps it.

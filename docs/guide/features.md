@@ -3642,7 +3642,9 @@ kernel.
   `MOVE_MOUNT_BENEATH` with `MOVE_MOUNT_SET_GROUP`); it looks up the target
   and then the source, each following its last link only with its
   `MOVE_MOUNT_*_SYMLINKS` and naming its descriptor when empty with its
-  `MOVE_MOUNT_*_EMPTY_PATH`, and a Landlock domain is `EPERM`. It moves a
+  `MOVE_MOUNT_*_EMPTY_PATH`, and a Landlock domain is `EPERM`. A source on
+  one of the kernel's internal mounts, such as a pipe, a memfd or a
+  namespace's descriptor, is no mount's root (`EINVAL`). It moves a
   mount as `MS_MOVE` does, or attaches a tree from `open_tree`: only its
   root (`EINVAL`), not onto its own tree (`EINVAL`); a mount of the
   namespace goes onto no detached tree (`EINVAL`). With `MOVE_MOUNT_BENEATH`
@@ -3681,7 +3683,12 @@ kernel.
   one (`EINVAL` before the superblock is made, `EBUSY` once mounted), which
   `move_mount` attaches, a proc file system on the kernel's own `/proc`
   too (named by its path, or by a descriptor of it or the working
-  directory there with `MOVE_MOUNT_T_EMPTY_PATH`); the context then reconfigures it. A proc file system made so shows
+  directory there with `MOVE_MOUNT_T_EMPTY_PATH`); the context then reconfigures it.
+  With `FSMOUNT_NAMESPACE`, new in Linux master (0209e31659d6), it needs
+  `CAP_SYS_ADMIN` in the caller's user namespace instead (`EPERM`) and gives
+  a descriptor of a new mount namespace, as `open_tree`'s
+  `OPEN_TREE_NAMESPACE` does: its root is the new mount, locked with its
+  flags when another user namespace owns the caller's mount namespace. A proc file system made so shows
   the PID namespace of the process that made it, and its descriptor keeps
   the detached mount until its last close (`dissolve_on_fput`). `fspick` gives a context of a mount's superblock (at the
   mount's root, `EINVAL`), whose `FSCONFIG_CMD_RECONFIGURE` changes the

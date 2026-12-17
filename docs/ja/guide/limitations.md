@@ -1409,16 +1409,19 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （`hidepid`、`gid`、`subset`）、パスのないファイルへのディスクリプタのリンクの
   バインドマウントと `open_tree` の写し、`/proc` や `/dev` のリンク自身の `open_tree` の写し
   （`AT_SYMLINK_NOFOLLOW`）、`/proc` や `/dev` をルートにした名前空間
-  （`OPEN_TREE_NAMESPACE`）は
+  （`OPEN_TREE_NAMESPACE` と、proc ファイルシステムの `FSMOUNT_NAMESPACE`）は
   `EOPNOTSUPP` で、プログラムはできないことを知れます。`mount` で `/proc` に作った proc
   ファイルシステムの中へ、ほかのファイルシステムのファイルや tmpfs をマウントするのも同じです。
   ほかの場所に作ったものでは、そのマウントは見えます。ただし、呼び出し元自身のファイルに重ねたものは
   `self` や `thread-self` を通すと見えず、`pivot_root` や移動でそこが `/proc` になると見えなく
   なります。生成されるもののバインドマウントは、それを通して書き込み用に開いたファイルがあっても
-  読み取り専用にできます。Linux では `EBUSY` です。`EOPNOTSUPP` になるのは、ほかに `fsmount` の
-  `FSMOUNT_NAMESPACE`（Linux master で新しいもの）、`/proc` や `/dev` の `fspick`、ID を
+  読み取り専用にできます。Linux では `EBUSY` です。`EOPNOTSUPP` になるのは、ほかに
+  `/proc` や `/dev` の `fspick`、ID を
   マップしたマウント（`mount_setattr` と `open_tree_attr` の `MOUNT_ATTR_IDMAP`。その
-  ユーザー名前空間のディスクリプタを確かめたあと）も同じです。一意なマウントの ID と
+  ユーザー名前空間のディスクリプタを確かめたあと）も同じです。名前空間のルートへの
+  `MNT_DETACH` 付きの `umount2` は `EINVAL` です。Linux では、下にある空のマウントから外れます。
+  `FSMOUNT_NAMESPACE`（Linux master で新しいもの）の差分テストは、最新のカーネルでだけ動きます
+  （[最新のカーネル](../design/quality#the-latest-kernel)）。一意なマウントの ID と
   名前空間の ID は、このマシンの中だけで数えます。Linux ではホストのものと共通
   です（最初の名前空間の ID は Linux と同じ 1〜8）。`statmount` の `propagate_from` は、mountinfo の
   ものと同じく名前空間のルートから求めます。切り離された木のマウントへの
