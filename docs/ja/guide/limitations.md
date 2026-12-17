@@ -1351,8 +1351,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     （`PIDFD_COREDUMPED`、`coredump_signal`、`coredump_code`）を返しません。Linux がそれを記録するのは
     `core_pattern` がコアをプログラムかソケットに渡すときだけで、ここで書くファイル `core`
     では記録しません。後のカーネルがスレッドの pidfd にもプロセスのコアダンプの情報を返す
-    変更（3209535cd39e）もありません。`clone3` は後のカーネルの `CLONE_PIDFD_AUTOKILL` を
-    Linux 7.0 と同じく断ります（`EINVAL`。c8134b5f13ae）。
+    変更（3209535cd39e）もありません。`clone` と `clone3` は `CLONE_PIDFD` に
+    対応していません（`EINVAL`）。そのため、それが要る Linux master の
+    `CLONE_PIDFD_AUTOKILL`（a2900f5aa4e7）も `EINVAL` です。
   - System V IPC の `IPCMNI` は、起動オプション `ipcmni_extend` がないときと同じく、
     いつも 32768 です。
   - POSIX メッセージキューのファイルシステムは、ほかの場所にはマウントできません。
@@ -1567,6 +1568,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （7.0.0-1021-aws）と、`mount_setattr` による伝播の変化だけを知らせるもの（7.0.0-1018-aws）が
   あります。差分テストは最新のカーネルでこれを比べ、ランナーのカーネルでは一致しても
   かまいません（[最新のカーネル](../design/quality#the-latest-kernel)）。
+- **`clone3` の新しいフラグの、Linux 7.0 と違うところ**：CI のランナーの Linux 7.0 は、
+  Linux master にある `CLONE_AUTOREAP` と `CLONE_NNP`（a2900f5aa4e7）を断ります
+  （`EINVAL`）。差分テストは、最新のカーネルでだけこれを比べます
+  （[最新のカーネル](../design/quality#the-latest-kernel)）。
 - **空のマウント名前空間の、Linux 7.0 と違うところ**：CI のランナーの Linux 7.0 には、
   Linux master にある `UNSHARE_EMPTY_MNTNS` と `CLONE_EMPTY_MNTNS`（9d4e752a24f7）が
   なく（どちらも `EINVAL`）、名前空間のルートの上にあるマウントの下への

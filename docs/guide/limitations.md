@@ -1707,8 +1707,9 @@ still follow 7.0 and are moving to master
     Linux records only when `core_pattern` pipes the core to a program or a
     socket, not for the file `core` written here, and a thread's pidfd does
     not get its process's, as later kernels give it (3209535cd39e).
-    `clone3` refuses `CLONE_PIDFD_AUTOKILL` of later kernels (`EINVAL`, as
-    Linux 7.0 does; c8134b5f13ae).
+    `clone` and `clone3` do not support `CLONE_PIDFD` (`EINVAL`), so
+    `CLONE_PIDFD_AUTOKILL` of Linux master (a2900f5aa4e7), which needs it,
+    is `EINVAL` too.
   - System V IPC's `IPCMNI` is always 32768, as without the
     `ipcmni_extend` boot option.
   - The POSIX message queues' filesystem cannot be mounted anywhere else:
@@ -1965,6 +1966,10 @@ still follow 7.0 and are moving to master
   others tell only of a type `mount_setattr` gives (7.0.0-1018-aws). A
   differential test compares them on the latest kernel, and may match on the
   runners' kernels too ([The latest kernel](../design/quality#the-latest-kernel)).
+- **`clone3`'s new flags, where Linux 7.0 differs**: the CI runners'
+  Linux 7.0 refuses `CLONE_AUTOREAP` and `CLONE_NNP` (`EINVAL`), which
+  Linux master has (a2900f5aa4e7). A differential test compares them on the
+  latest kernel alone ([The latest kernel](../design/quality#the-latest-kernel)).
 - **Empty mount namespaces, where Linux 7.0 differs**: the CI runners'
   Linux 7.0 has no `UNSHARE_EMPTY_MNTNS` (`EINVAL`) or `CLONE_EMPTY_MNTNS`
   (`EINVAL`), which Linux master has (9d4e752a24f7), and refuses
