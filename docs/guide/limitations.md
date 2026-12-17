@@ -767,6 +767,11 @@ still follow 7.0 and are moving to master
   where 7.0, which has neither, gives `ENOPROTOOPT`. These follow Linux
   master, so unit tests check them; the differential tests compare only
   `SO_PEERPIDFD` with a length of 4 or more.
+- **`SO_RIGHTS_NOTRUNC` of AF_UNIX sockets**: it follows Linux master
+  (fd8756fa1487, de1c489b57c1); Linux 7.0, the CI runners' kernel, refuses
+  it with `ENOPROTOOPT`. The differential tests compare it only on the
+  latest kernel's job (`unix-rights-notrunc`), not on 7.0, and unit tests
+  check it.
 - **The thread pidfds of AF_UNIX sockets**: `SO_PASSPIDFD_THREAD`,
   `SCM_PIDFD_THREAD` and `SO_PEERPIDFD_THREAD` follow Linux master
   (be3a5e06b9a1, e10899b2a0); Linux 7.0, the CI runners' kernel, has none

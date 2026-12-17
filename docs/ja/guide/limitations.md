@@ -621,6 +621,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `SO_PASSPIDFD_THREAD` と `SO_PEERPIDFD_THREAD` は `EOPNOTSUPP` で断ります（be3a5e06b9a1、
   e10899b2a0）。どちらもない 7.0 は `ENOPROTOOPT` を返します。これらは Linux master に従うので、
   ユニットテストで確かめています。差分テストが比べるのは、長さが 4 以上の `SO_PEERPIDFD` だけです。
+- **AF_UNIX のソケットの `SO_RIGHTS_NOTRUNC`**：Linux master に従います（fd8756fa1487、
+  de1c489b57c1）。CI のランナーのカーネルの Linux 7.0 は `ENOPROTOOPT` で断ります。
+  差分テストは、これを 7.0 では比べず、最新のカーネルのジョブ（`unix-rights-notrunc`）で
+  だけ比べます。ユニットテストでも確かめています。
 - **AF_UNIX のソケットのスレッドの pidfd**：`SO_PASSPIDFD_THREAD`・`SCM_PIDFD_THREAD`・
   `SO_PEERPIDFD_THREAD` は Linux master に従います（be3a5e06b9a1、e10899b2a0）。CI の
   ランナーのカーネルの Linux 7.0 にはどれもなく、これらのオプションを `ENOPROTOOPT` で
