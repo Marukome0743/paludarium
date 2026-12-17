@@ -4586,7 +4586,6 @@ impl Kernel {
         a: [u64; 6],
     ) -> Result<u64, Errno> {
         use crate::namespaces::{self as ns, Kind};
-        const CAP_SYS_CHROOT: u64 = 1 << 18;
         let flags = a[1];
         let d = self.files.descriptor(a[0])?;
         let any = d.file.as_any();
@@ -4675,7 +4674,7 @@ impl Kernel {
                     credentials =
                         credentials.in_user_namespace(crate::users::UserNs(Arc::clone(&target)));
                 }
-                Kind::Mnt if !admin || credentials.effective & CAP_SYS_CHROOT == 0 => {
+                Kind::Mnt if !admin || !credentials.may_chroot() => {
                     return Err(Errno::EPERM);
                 }
                 Kind::Mnt if self.files.shares_fs() => {
