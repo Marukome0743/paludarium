@@ -12,6 +12,6 @@ jobs:
       - run: |
           sudo apt-get update && sudo apt-get install -y musl-tools
           uname -r
-          musl-gcc -static -pthread -O1 -fno-pie -no-pie -w -o /tmp/guest ci/trial/link-calls.c
-          for m in unix udp new-privs capabilities namespaces; do echo "@@ $m"; sudo /tmp/guest landlock-$m 2>/tmp/err; echo "exit $? stderr $(wc -c < /tmp/err)"; done
+          musl-gcc -static -pthread -O1 -fno-stack-protector -fcf-protection=none -fno-pie -no-pie -w -o /tmp/guest ci/trial/process.c
+          echo "@@ root"; sudo /tmp/guest xattr-privileges /tmp/guest; echo "exit $?"
           echo "@@ end"
