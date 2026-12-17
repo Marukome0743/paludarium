@@ -2227,6 +2227,58 @@ mod exec {
         assert!(k.take_exec_memory().is_none());
     }
     #[test]
+    fn an_interpreter_is_found_through_the_links_of_proc() {
+        let (mut k, mut t, m) = with_scripts(&[
+            ("/cwd", b"#!/proc/self/cwd/child\n"),
+            ("/link", b"#!/to/child\n"),
+            ("/fd", b"#!/proc/self/fd/90\n"),
+            ("/below", b"#!/proc/self/fd/90/x\n"),
+            ("/closed", b"#!/proc/self/fd/91\n"),
+            ("/null", b"#!/dev/null\n"),
+        ]);
+        k.files.fs().symlink(b"/proc/self/cwd", b"/to").unwrap();
+        m.write(GuestAddr(DATA), b"/child\0").unwrap();
+        // O_PATH, then dup2.
+        let fd = syscall(&mut k, &mut t, &m, 2, [DATA, 0o10000000, 0, 0, 0, 0]);
+        assert_eq!(syscall(&mut k, &mut t, &m, 33, [fd, 90, 0, 0, 0, 0]), 90);
+        let fail = |e: i32| Errno(e).to_syscall_return();
+        assert_eq!(run(&mut k, &mut t, &m, b"/below"), fail(20));
+        assert_eq!(run(&mut k, &mut t, &m, b"/closed"), fail(2));
+        assert_eq!(run(&mut k, &mut t, &m, b"/null"), fail(13));
+        for script in [&b"/cwd"[..], b"/link", b"/fd", b"/to/child"] {
+            let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+            assert_eq!(run(&mut c, &mut ct, &cm, script), 0, "{script:?}");
+        }
+        // The child's program is another process's link here.
+        let parent = k.process().pid;
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        let name = format!("/proc/{parent}/fd/90");
+        assert_eq!(run(&mut c, &mut ct, &cm, name.as_bytes()), 0);
+        // A removed file runs as the program and not as an interpreter.
+        k.files.fs().unlink(b"/child", false).unwrap();
+        assert_eq!(run(&mut k, &mut t, &m, b"/fd"), fail(2));
+        assert_eq!(run(&mut k, &mut t, &m, b"/proc/self/fd/90"), 0);
+    }
+    /// A link that `fs.protected_symlinks` refuses is refused even where it
+    /// leads to no file.
+    #[test]
+    fn an_interpreters_protected_link_is_refused_before_it_is_followed() {
+        let (mut k, mut t, m) = with_scripts(&[("/s", b"#!/sticky/link\n")]);
+        let fs = k.files.fs();
+        fs.mkdir(b"/sticky", 0o755).unwrap();
+        fs.set_mode(b"/sticky", 0o1777).unwrap();
+        fs.symlink(b"/proc/self/fd/91", b"/sticky/link").unwrap();
+        fs.set_owner(b"/sticky/link", false, Some(1000), None)
+            .unwrap();
+        for (protected, error) in [(0, 2), (1, 13)] {
+            k.files
+                .protected_symlinks
+                .store(protected, std::sync::atomic::Ordering::Relaxed);
+            let got = run(&mut k, &mut t, &m, b"/s");
+            assert_eq!(got, Errno(error).to_syscall_return(), "{protected}");
+        }
+    }
+    #[test]
     fn the_interpreters_set_id_bits_count_not_the_scripts() {
         let (mut k, mut t, m) = with_scripts(&[("/s", b"#!/child\n")]);
         k.files
