@@ -49641,6 +49641,43 @@ int main(int argc, char **argv) {
 #undef OPT_SET
         return 0;
     }
+    if (!strcmp(mode, "sockprotoname")) {
+        /* system.sockprotoname: the name of the protocol each socket was
+           made with, last in its list, which cannot be set. Its internet
+           sockets are made in a network namespace of its own. */
+        int unshared = unshare(CLONE_NEWNET) == 0 ? 0 : -errno;
+        printf("unshare=%d\n", unshared);
+        int sv[2];
+        static const int protocol_sockets[][3] = {
+            {AF_INET, SOCK_STREAM, 0},  {AF_INET, SOCK_DGRAM, 0}, {AF_INET6, SOCK_STREAM, 0},
+            {AF_INET6, SOCK_DGRAM, 0},  {AF_UNIX, SOCK_STREAM, 0}, {AF_UNIX, SOCK_DGRAM, 0},
+            {AF_UNIX, SOCK_SEQPACKET, 0}, {AF_NETLINK, SOCK_RAW, 0},
+        };
+        for (unsigned i = 0; i < sizeof protocol_sockets / sizeof protocol_sockets[0]; i++) {
+            int fd = socket(protocol_sockets[i][0], protocol_sockets[i][1], protocol_sockets[i][2]);
+            char value[32] = {0}, list[64] = {0};
+            long size = fgetxattr(fd, "system.sockprotoname", NULL, 0);
+            long got = fgetxattr(fd, "system.sockprotoname", value, sizeof value);
+            int got_errno = got < 0 ? errno : 0;
+            long small = fgetxattr(fd, "system.sockprotoname", value + 16, 2);
+            int small_errno = small < 0 ? errno : 0;
+            long listed = flistxattr(fd, list, sizeof list);
+            long set = fsetxattr(fd, "system.sockprotoname", "x", 1, 0);
+            int set_errno = set < 0 ? errno : 0;
+            printf("  %d/%d: size=%ld get=%ld/%d value=%s small=%ld/%d list=%ld:%s set=%ld/%d\n",
+                   protocol_sockets[i][0], protocol_sockets[i][1], size, got, got_errno, value, small, small_errno,
+                   listed, list, set, set_errno);
+            close(fd);
+        }
+        if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0) {
+            char value[32] = {0};
+            long got = fgetxattr(sv[0], "system.sockprotoname", value, sizeof value);
+            printf("  pair: get=%ld value=%s\n", got, value);
+            close(sv[0]);
+            close(sv[1]);
+        }
+        return 0;
+    }
     if (!strcmp(mode, "socket-pidfd")) {
         /* SO_PASSPIDFD, SCM_PIDFD and SO_PEERPIDFD on socket pairs, as
            Linux's af_unix and scm_pidfd_recv: a message to an end that
