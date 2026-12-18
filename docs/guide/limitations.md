@@ -287,8 +287,13 @@ still follow 7.0 and are moving to master
   order Linux registers them, and none of its others (raw, ping, packet,
   those of modules). Their `size` and `maxhdr` are those of Linux
   v7.0 for x86-64 as built for the CI runners (Ubuntu's 7.0.0-1020-azure
-  and 7.0.0-1018-aws give the same), whatever the host's kernel; TCP's and
-  UDP's `memory` is 0, as no socket here takes memory of its protocol's,
+  and 7.0.0-1018-aws give the same), read there, whatever the host's
+  kernel. Linux master's sizes differ, as `struct sock`, which each of
+  these sockets holds, and `tcp_sock`, `udp_sock` and `unix_sock` have
+  changed since 7.0; by how much depends on how it is built, and the
+  differential tests do not
+  compare sizes, which depend on the build. TCP's and UDP's `memory` is 0,
+  as no socket here takes memory of its protocol's,
   and TCP is never under memory pressure; every `module` is `kernel`, as on
   those runners, where MCTP is built in. On
   Linux, an AF_UNIX socket of a pair stays in use, in `sockstat`'s `used`
@@ -755,9 +760,10 @@ still follow 7.0 and are moving to master
   bytes before that page, and with none there gives `EFAULT` without
   reading, where Linux's read of a stream at its end is 0. aio's
   `IOCB_CMD_PREAD` and `IOCB_CMD_PREADV` of a regular file give `EFAULT`,
-  where Linux reads up to the page. Each of these `EFAULT`s counts one `page-faults`, as a copy that faults does, where
-  Linux counts none when it does not fault (`/dev/null`, a read whose data
-  does not reach the page).
+  where Linux reads up to the page. Each of these `EFAULT`s counts one
+  `page-faults`, as a copy that faults does, where Linux counts none when
+  it does not fault (`/dev/null`, a read whose data does not reach the
+  page).
 - **Two answers of AF_UNIX sockets that Linux 7.0 gives otherwise**: they
   follow Linux master, so the differential tests leave them out and unit
   tests check them. `SO_PEERPIDFD` with a length under 4 is `EINVAL`
