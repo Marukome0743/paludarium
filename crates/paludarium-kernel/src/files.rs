@@ -3686,6 +3686,41 @@ fn fifo_ends_take_times(c: &Context<'_>, path: &[u8], stat: &FileStat, mtime: Op
         crate::fifo::set_times(c, (device(c, path), stat.inode), mtime);
     }
 }
+/// Whether `path`, where a FIFO that `stat` describes was opened, still
+/// names its node, which is then the open ends' inode on Linux.
+fn fifo_named(c: &Context<'_>, path: &[u8], stat: &FileStat) -> bool {
+    stat.mode & 0o170000 == 0o010000
+        && path.first() == Some(&b'/')
+        && c.files
+            .fs()
+            .metadata(path, false)
+            .is_ok_and(|now| now.inode == stat.inode)
+}
+/// The node of the FIFO `file`, opened at `path`, takes the mode and owner
+/// its open ends now have, while that path still names it (`fchmod`,
+/// `fchown`). The ends have changed already, as one inode does on Linux, so
+/// a node that cannot follow (its name removed meanwhile) leaves the call's
+/// success as it is, as [`crate::fifo::set_attributes`] does the other way.
+fn fifo_node_takes_attributes(c: &Context<'_>, file: &Arc<dyn FileHandle>, path: &[u8]) {
+    let Ok(stat) = file.stat() else {
+        return;
+    };
+    if !fifo_named(c, path, &stat) {
+        return;
+    }
+    let fs = c.files.fs();
+    let _ = fs.set_owner(path, false, Some(stat.uid), Some(stat.gid));
+    let _ = fs.set_mode(path, stat.mode & 0o7777);
+}
+/// The open ends of the FIFO at `path` take the mode and owner its node now
+/// has (`chmod`, `chown`).
+fn fifo_ends_take_attributes(c: &Context<'_>, path: &[u8], follow: bool) {
+    if let Ok(stat) = c.files.fs().metadata(path, follow)
+        && stat.mode & 0o170000 == 0o010000
+    {
+        crate::fifo::set_attributes(c, (device(c, path), stat.inode), &stat);
+    }
+}
 /// Sets the times of `file`, which descriptor `d` holds and `stat`
 /// describes. A FIFO opened by a name that still names it is its file's
 /// inode on Linux, so its file's times change too, which a `stat` of the
@@ -3698,14 +3733,8 @@ fn set_descriptor_times(
     atime: Option<i128>,
     mtime: Option<i128>,
 ) -> Result<(), Errno> {
-    let fs = c.files.fs();
-    let named = stat.mode & 0o170000 == 0o010000
-        && d.path.first() == Some(&b'/')
-        && fs
-            .metadata(&d.path, false)
-            .is_ok_and(|now| now.inode == stat.inode);
-    if named {
-        fs.set_times(&d.path, false, atime, mtime)?;
+    if fifo_named(c, &d.path, stat) {
+        c.files.fs().set_times(&d.path, false, atime, mtime)?;
     }
     file.set_times(atime, mtime)
 }
@@ -3811,6 +3840,7 @@ fn chown_file(
             map.remove(crate::permissions::CAPS);
         });
     }
+    fifo_node_takes_attributes(c, file, path);
     Ok(0)
 }
 /// `chown` of `path`; with `follow` false (`lchown`) a final symbolic link
@@ -3840,6 +3870,7 @@ fn chown_path(
     if let Some(mode) = mode_after_chown(stat.mode, keeps_sgid) {
         c.files.fs().set_mode(path, mode)?;
     }
+    fifo_ends_take_attributes(c, path, follow);
     if stat.mode & 0o170000 != 0o040000 {
         let _ = c.files.fs().with_xattrs(path, follow, &mut |map| {
             map.remove(crate::permissions::CAPS);
@@ -3861,7 +3892,9 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             crate::permissions::want_write(c.files, &d.path, false)?;
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &d.file.stat()?, a[2] as u32)?;
-            return d.file.set_mode(mode).map(|()| 0);
+            d.file.set_mode(mode)?;
+            fifo_node_takes_attributes(c, &d.file, &d.path);
+            return Ok(0);
         }
         let cwd = c
             .files
@@ -3892,7 +3925,9 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         return Err(Errno::EOPNOTSUPP);
     }
     let mode = crate::permissions::chmod(&c.process.credentials, &stat, a[2] as u32)?;
-    c.files.fs().set_mode(&p, mode).map(|()| 0)
+    c.files.fs().set_mode(&p, mode)?;
+    fifo_ends_take_attributes(c, &p, a[3] & AT_SYMLINK_NOFOLLOW == 0);
+    Ok(0)
 }
 /// The file of descriptor `fd` for a call that takes it as Linux's `fdget`
 /// does (`fchmod`, `fchown`, `futimens`, `ftruncate`): an `O_PATH` descriptor is
@@ -4330,12 +4365,16 @@ fn chmod_followed(c: &Context<'_>, target: Followed, mode: u32) -> Result<u64, E
                 return Err(Errno::EOPNOTSUPP);
             }
             let mode = crate::permissions::chmod(creds, &stat, mode)?;
-            c.files.fs().set_mode(&path, mode).map(|()| 0)
+            c.files.fs().set_mode(&path, mode)?;
+            fifo_ends_take_attributes(c, &path, follow);
+            Ok(0)
         }
         Followed::File(d) => {
             crate::permissions::want_write(c.files, &d.path, false)?;
             let mode = crate::permissions::chmod(creds, &d.file.stat()?, mode)?;
-            d.file.set_mode(mode).map(|()| 0)
+            d.file.set_mode(mode)?;
+            fifo_node_takes_attributes(c, &d.file, &d.path);
+            Ok(0)
         }
     }
 }
@@ -9030,14 +9069,19 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 }
                 None => mode as u32,
             };
-            c.files.fs().set_mode(&p, mode).map(|()| 0)
+            c.files.fs().set_mode(&p, mode)?;
+            fifo_ends_take_attributes(c, &p, true);
+            Ok(0)
         }
         91 => {
             let file = io_descriptor(c, a[0])?;
-            crate::permissions::want_write(c.files, &c.files.descriptor(a[0])?.path, false)?;
+            let path = c.files.descriptor(a[0])?.path;
+            crate::permissions::want_write(c.files, &path, false)?;
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &file.stat()?, a[1] as u32)?;
-            file.set_mode(mode).map(|()| 0)
+            file.set_mode(mode)?;
+            fifo_node_takes_attributes(c, &file, &path);
+            Ok(0)
         }
         452 => fchmodat2(c, a),
         // Extended attributes.
