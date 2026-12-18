@@ -764,10 +764,7 @@ still follow 7.0 and are moving to master
   file, a pipe or an AF_UNIX stream takes the bytes before such a page, as
   on Linux, but one to another file (a terminal, an inet socket, among
   others) gives `EFAULT`, where Linux's write to many of them takes the
-  bytes before the page and returns their count; one to `/dev/null` gives
-  `EFAULT`, where Linux copies nothing and succeeds. aio's and io_uring's
-  writes give `EFAULT` too, where Linux's of a regular file write up to the
-  page. A regular file's write that gives `EFAULT` with nothing written
+  bytes before the page and returns their count. A regular file's write that gives `EFAULT` with nothing written
   leaves its times and set-user-ID and set-group-ID bits as they were,
   where Linux has already updated the times and cleared the bits. A
   `read` of a stream of the host's (standard input, or a FIFO or a device
@@ -777,8 +774,7 @@ still follow 7.0 and are moving to master
   `IOCB_CMD_PREAD` and `IOCB_CMD_PREADV` of a regular file give `EFAULT`,
   where Linux reads up to the page. Each of these `EFAULT`s counts one
   `page-faults`, as a copy that faults does, where Linux counts none when
-  it does not fault (`/dev/null`, a read whose data does not reach the
-  page).
+  it does not fault (a read whose data does not reach the page).
 - **Two answers of AF_UNIX sockets that Linux 7.0 gives otherwise**: they
   follow Linux master, so the differential tests leave them out and unit
   tests check them. `SO_PEERPIDFD` with a length under 4 is `EINVAL`

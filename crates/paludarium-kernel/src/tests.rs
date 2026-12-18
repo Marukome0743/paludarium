@@ -10167,6 +10167,28 @@ mod io_uring {
     }
 
     #[test]
+    fn a_ring_s_write_of_an_unreadable_buffer_goes_as_far_as_the_file_reads_it() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        f.mem
+            .write(GuestAddr(DATA + 0x100), b"/dev/null\0")
+            .unwrap();
+        let null = f.ret(2, &[DATA + 0x100, 1, 0]);
+        f.mem.write(GuestAddr(DATA + 0x140), b"/pa\0").unwrap();
+        let file = f.ret(2, &[DATA + 0x140, 0o102, 0o600]);
+        // Two pages, the second unmapped.
+        let page = f.ret(9, &[0, 0x2000, 3, 0x22, u64::MAX, 0]);
+        assert_eq!(f.ret(11, &[page + 0x1000, 0x1000]), 0);
+        let found = [
+            one(&mut f, &r, &rw(WRITE, null, 0, page + 0x1000, 16)),
+            one(&mut f, &r, &rw(WRITE, file, 0, page, 0x2000)),
+            one(&mut f, &r, &rw(WRITE, file, 0, page + 0x1000, 16)),
+        ];
+        // /dev/null never reads it; a regular file takes the first page.
+        assert_eq!(found, [16, 0x1000, -14]);
+    }
+
+    #[test]
     fn a_ring_wakes_only_what_waits_for_its_completions() {
         let mut f = fixture();
         let r = ring(&mut f);
@@ -26591,6 +26613,42 @@ fn a_regular_file_write_takes_the_bytes_before_the_fault() {
         (8, 2)
     );
     assert_eq!(f.ret(8, &[appended, 0, 2]), 108);
+}
+
+#[test]
+fn the_memory_devices_count_a_write_of_any_length_unread() {
+    let mut f = fixture();
+    let open = |f: &mut Fixture, path: &[u8]| {
+        let path = put(f, 0, path);
+        f.ret(2, &[path, 1])
+    };
+    let null = open(&mut f, b"/dev/null");
+    let zero = open(&mut f, b"/dev/zero");
+    let full = open(&mut f, b"/dev/full");
+    let enospc = errno(Errno(28));
+    // Up to MAX_RW_COUNT, in more than one piece, from a buffer mostly not
+    // mapped: the devices read none of it, and gather none of it either.
+    let max = 0x7fff_f000;
+    for len in [16, (1 << 20) + 5, 3 << 20, max, u64::from(u32::MAX)] {
+        let counted = len.min(max);
+        assert_eq!(f.ret(1, &[null, DATA, len]), counted);
+        assert_eq!(f.ret(1, &[zero, DATA, len]), counted);
+        assert_eq!(f.ret(18, &[null, DATA, len, 7]), counted);
+        assert_eq!(f.ret(1, &[full, DATA, len]), enospc);
+    }
+    // writev and pwritev add up their buffers.
+    let iov = DATA + 0x100;
+    for (i, length) in [3u64 << 20, 16, 1 << 20].into_iter().enumerate() {
+        let at = iov + 16 * i as u64;
+        f.mem.write(GuestAddr(at), &DATA.to_le_bytes()).unwrap();
+        f.mem
+            .write(GuestAddr(at + 8), &length.to_le_bytes())
+            .unwrap();
+    }
+    let total = (4 << 20) + 16;
+    assert_eq!(f.ret(20, &[null, iov, 3]), total);
+    assert_eq!(f.ret(296, &[zero, iov, 3, 0]), total);
+    assert_eq!(f.ret(20, &[full, iov, 3]), enospc);
 }
 
 #[test]
