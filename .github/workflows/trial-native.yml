@@ -13,5 +13,5 @@ jobs:
           sudo apt-get update && sudo apt-get install -y musl-tools
           uname -r
           musl-gcc -static -pthread -O1 -fno-stack-protector -fcf-protection=none -fno-pie -no-pie -w -o /tmp/guest ci/trial/link-calls.c
-          echo "@@ root"; sudo /tmp/guest; echo "exit $?"
+          echo "@@ root"; /tmp/guest; echo "exit $?"
           echo "@@ end"
