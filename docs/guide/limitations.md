@@ -536,6 +536,10 @@ still follow 7.0 and are moving to master
   path (080434cbb0). Unit tests cover them. The differential tests compare
   `O_EMPTYPATH`, for `openat`, `openat2` and `io_uring`'s opens, on the
   latest kernel only; `OPENAT2_REGULAR` only unit tests cover.
+- **`O_TMPFILE` in a host directory**: an `open` with `O_TMPFILE` in a
+  directory mounted from the host is `EOPNOTSUPP`, as no unnamed file is
+  made there yet; Linux makes one on most disk file systems. The in-memory
+  file system makes them.
 - **`O_DIRECT`'s alignment**: a read or write of a file opened with
   `O_DIRECT` goes through as any other. On a disk file system such as
   ext4, Linux refuses a buffer, offset or length that is not aligned to its
@@ -547,9 +551,6 @@ still follow 7.0 and are moving to master
   (the link was removed or renamed), it shows the status the link had when
   it was opened, where Linux reads the link's inode and shows it as it is
   now (with no link left, after a removal).
-- **`O_TMPFILE`**: an `open` with `O_TMPFILE` is `EISDIR`, as no unnamed
-  file is made yet; Linux makes one in the directory, which `linkat` can
-  give a name.
 - **Network**: without an allow list (`--allow-net`,
   `Config::with_network`, or the JavaScript `network` option, which a
   browser needs a [relay](./relay) for) `socket()` returns `EAFNOSUPPORT` for every family.
