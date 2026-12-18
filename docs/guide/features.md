@@ -587,10 +587,18 @@ kernel.
   takes it: the caller's ID goes in, `FUTEX_OWNER_DIED` stays and
   `FUTEX_WAITERS` goes. A lock of a held word sets `FUTEX_WAITERS` and waits
   for the thread its ID names. The caller's own ID is `EDEADLK`, and an ID
-  no live thread has is `ESRCH`. An owner in another address space is
-  `EPERM` for a private word, as Linux master refuses it; a shared word
-  waits for it. With others already waiting, a word that does not name the
-  owner they wait for is `EINVAL`. `TRYLOCK_PI` does not wait (`EAGAIN`).
+  no live thread has is `ESRCH`. A wait that would close a cycle of owners
+  that each wait for a lock the next owns is `EDEADLK` too, as Linux's chain
+  walk finds it, with `FUTEX_WAITERS` set all the same; so is one that
+  follows more than 1024 owners that wait, Linux's `max_lock_depth`. An
+  owner in another address space is `EPERM` for a private word, as Linux
+  master refuses it; a shared word waits for it. With others already
+  waiting, a word that does not name the owner they wait for is `EINVAL`,
+  but for one marked `FUTEX_OWNER_DIED` without an ID, which waits for that
+  owner too; the owner itself then has the lock at once, the word left as
+  it is, as Linux finds it owns the lock once its wait is refused.
+  `TRYLOCK_PI` does not wait (`EAGAIN`); by that owner, it puts the owner's
+  ID back in the word with `FUTEX_WAITERS` and `FUTEX_OWNER_DIED`.
   `UNLOCK_PI` of a word without the caller's ID is `EPERM`. It hands the
   lock to the first waiter, a higher real-time priority first and then in
   the order they came: that waiter's ID and `FUTEX_WAITERS` go in the word,

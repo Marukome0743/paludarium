@@ -511,9 +511,16 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ID のないワードのロックは、そのワードを取ります。呼び出し元の ID を入れ、`FUTEX_OWNER_DIED` は
   残し、`FUTEX_WAITERS` は消します。持たれているワードのロックは `FUTEX_WAITERS` を立て、
   ID が指すスレッドを待ちます。呼び出し元自身の ID は `EDEADLK`、生きているスレッドのない ID は
-  `ESRCH` です。持ち主がほかのアドレス空間にいるときは、Linux master と同じく private のワードなら
+  `ESRCH` です。待てば、持ち主がそれぞれ次の持ち主のロックを待つ輪ができるときも、Linux の
+  チェーンの走査と同じく `EDEADLK` です。このとき `FUTEX_WAITERS` は立ったままです。待っている
+  持ち主を 1024（Linux の `max_lock_depth`）より多くたどるときも `EDEADLK` です。
+  持ち主がほかのアドレス空間にいるときは、Linux master と同じく private のワードなら
   `EPERM` です。shared のワードなら待ちます。ほかのスレッドがもう待っているときに、ワードが
-  その待っている持ち主を指していなければ `EINVAL` です。`TRYLOCK_PI` は待ちません（`EAGAIN`）。
+  その待っている持ち主を指していなければ `EINVAL` です。ただし、ID のない
+  `FUTEX_OWNER_DIED` のワードなら、その持ち主を待ちます。持ち主自身なら、Linux が待ちを拒まれた
+  あとでロックを持っていると気づくのと同じく、ワードはそのままでロックをすぐに持ちます。
+  `TRYLOCK_PI` は待ちません（`EAGAIN`）。その持ち主の `TRYLOCK_PI` は、持ち主の ID を
+  `FUTEX_WAITERS` と `FUTEX_OWNER_DIED` とともにワードへ戻します。
   呼び出し元の ID のないワードの `UNLOCK_PI` は `EPERM` です。`UNLOCK_PI` はロックを最初の
   待ち手に渡します。リアルタイムの優先度が高い順、同じなら来た順です。その待ち手の ID と
   `FUTEX_WAITERS` がワードに入り、その待ち手は持ち主として戻ります。待ち手がいなければ、
