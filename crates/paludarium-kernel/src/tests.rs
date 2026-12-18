@@ -8273,6 +8273,44 @@ mod io_uring {
     }
 
     #[test]
+    fn a_write_from_a_registered_buffer_waits_for_the_write_in_progress() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (vec, buf) = (DATA + 0x100, DATA + 0x800);
+        iovecs(&f, vec, &[(buf, 0x100)]);
+        assert_eq!(f.ret(427, &[r.fd, 0, vec, 1]), 0);
+        f.mem.write(GuestAddr(DATA), b"/tmp/fixed\0").unwrap();
+        let fd = f.ret(2, &[DATA, 0o102, 0o600]);
+        let lock = f
+            .kernel
+            .files
+            .descriptor(fd)
+            .unwrap()
+            .file
+            .write_lock()
+            .unwrap();
+        // Another write is between two of its pieces: it holds the lock a
+        // while, and the registered buffer's write must not land in it.
+        let done = Arc::new(AtomicBool::new(false));
+        let (holding, held) = std::sync::mpsc::channel();
+        let writer = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let _held = lock.lock().unwrap();
+                holding.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                done.store(true, SeqCst);
+            })
+        };
+        held.recv().unwrap();
+        f.mem.write(GuestAddr(buf), b"pinned").unwrap();
+        assert_eq!(one(&mut f, &r, &fixed(WRITE_FIXED, fd, 0, buf, 6, 0)), 6);
+        assert!(done.load(SeqCst));
+        writer.join().unwrap();
+    }
+
+    #[test]
     fn registered_buffers_transfer_within_themselves() {
         let mut f = fixture();
         let r = ring(&mut f);
@@ -26649,6 +26687,257 @@ fn the_memory_devices_count_a_write_of_any_length_unread() {
     assert_eq!(f.ret(20, &[null, iov, 3]), total);
     assert_eq!(f.ret(296, &[zero, iov, 3, 0]), total);
     assert_eq!(f.ret(20, &[full, iov, 3]), enospc);
+}
+
+#[test]
+fn a_regular_file_write_of_many_pieces_is_whole_against_the_others() {
+    let mut f = fixture();
+    let path = put(&mut f, 0, b"/tmp/appended");
+    // Two descriptions, each with O_APPEND, as two programs would open it.
+    let first = f.ret(2, &[path, 0o2102, 0o600]);
+    let second = f.ret(2, &[path, 0o2101]);
+    let file = |f: &Fixture, fd: u64| f.kernel.files.descriptor(fd).unwrap().file;
+    let (first, second) = (file(&f, first), file(&f, second));
+    // Both share one lock, as Linux's i_rwsem is the inode's.
+    let lock = first.write_lock().unwrap();
+    assert!(Arc::ptr_eq(&lock, &second.write_lock().unwrap()));
+    // Three pieces and a bit, many times from each side, with small appends
+    // from a third thread: no write is ever cut by another.
+    let long = 3 * (1 << 20) + 5;
+    let writer =
+        |file: Arc<dyn paludarium_host::FileHandle>, byte: u8, len: usize, times: usize| {
+            std::thread::spawn(move || {
+                for _ in 0..times {
+                    let lock = file.write_lock().unwrap();
+                    let written = crate::files::write_in_pieces(
+                        &mut (),
+                        Some(&lock),
+                        len,
+                        |(), _, piece| {
+                            piece.fill(byte);
+                            Ok(())
+                        },
+                        |(), _, piece| Ok(file.write(piece)? as u64),
+                    )
+                    .unwrap();
+                    assert_eq!(written, len as u64);
+                }
+            })
+        };
+    let threads = [
+        writer(Arc::clone(&first), b'a', long, 4),
+        writer(Arc::clone(&second), b'b', long, 4),
+        writer(Arc::clone(&second), b'c', 7, 200),
+    ];
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    let size = first.stat().unwrap().size as usize;
+    assert_eq!(size, 8 * long + 200 * 7);
+    let mut contents = vec![0; size];
+    assert_eq!(first.read_at(0, &mut contents).unwrap(), size);
+    let mut runs = Vec::new();
+    for chunk in contents.chunk_by(|a, b| a == b) {
+        runs.push((chunk[0], chunk.len()));
+    }
+    // Every run of a long writer is whole (two of the same may meet); the
+    // short ones only ever sit between whole long writes.
+    for &(byte, len) in &runs {
+        match byte {
+            b'a' | b'b' => assert_eq!(len % long, 0, "{byte} {len}"),
+            b'c' => assert_eq!(len % 7, 0, "{len}"),
+            other => panic!("byte {other}"),
+        }
+    }
+}
+
+#[test]
+fn an_open_with_o_trunc_waits_for_the_write_in_progress() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let mut f = fixture();
+    let path = put(&mut f, 0, b"/tmp/cut");
+    let fd = f.ret(2, &[path, 0o102, 0o600]);
+    let file = f.kernel.files.descriptor(fd).unwrap().file;
+    let lock = file.write_lock().unwrap();
+    // Another thread is in the middle of a write: it holds the lock a while.
+    let done = Arc::new(AtomicBool::new(false));
+    let (holding, held) = std::sync::mpsc::channel();
+    let writer = {
+        let done = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let _whole = lock.lock().unwrap();
+            holding.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            done.store(true, SeqCst);
+        })
+    };
+    held.recv().unwrap();
+    // The truncating open waits for it, as handle_truncate takes the inode
+    // lock.
+    let cut = f.ret(2, &[path, 0o1001]);
+    assert!(cut < 1 << 32, "{cut:#x}");
+    assert!(done.load(SeqCst));
+    writer.join().unwrap();
+}
+
+/// A write with `RWF_APPEND` finds the end of the file once it holds the
+/// file's write lock, as `generic_write_checks` does under `i_rwsem`: what
+/// another writer adds meanwhile is not written over. By `pwritev2` at the
+/// description's position, and at an offset.
+#[test]
+fn an_append_by_rwf_append_finds_the_end_after_the_write_in_progress() {
+    let mut f = fixture();
+    let path = put(&mut f, 0, b"/tmp/rwf-append");
+    let fd = f.ret(2, &[path, 0o102, 0o600]);
+    let file = f.kernel.files.descriptor(fd).unwrap().file;
+    let iov = DATA + 0x100;
+    f.mem.write(GuestAddr(DATA + 0x200), b"cccc").unwrap();
+    f.mem
+        .write(GuestAddr(iov), &(DATA + 0x200).to_le_bytes())
+        .unwrap();
+    f.mem
+        .write(GuestAddr(iov + 8), &4u64.to_le_bytes())
+        .unwrap();
+    for offset in [u64::MAX, 0] {
+        assert_eq!(f.ret(77, &[fd, 0]), 0);
+        assert_eq!(file.write_at(0, b"aaaa").unwrap(), 4);
+        let lock = file.write_lock().unwrap();
+        // Another writer holds the lock, and adds to the end before it
+        // lets go.
+        let (holding, held) = std::sync::mpsc::channel();
+        let writer = {
+            let file = Arc::clone(&file);
+            std::thread::spawn(move || {
+                let _held = lock.lock().unwrap();
+                holding.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                assert_eq!(file.write_at(4, b"bbbb").unwrap(), 4);
+            })
+        };
+        held.recv().unwrap();
+        assert_eq!(
+            f.ret(328, &[fd, iov, 1, offset, offset, 0x10]),
+            4,
+            "{offset}"
+        );
+        writer.join().unwrap();
+        let mut contents = [0; 16];
+        let size = file.read_at(0, &mut contents).unwrap();
+        assert_eq!(&contents[..size], b"aaaabbbbcccc", "{offset}");
+    }
+}
+
+/// A `write` to a description open with `O_APPEND` finds its
+/// `RLIMIT_FSIZE` limit from the end once it holds the file's write lock,
+/// as `generic_write_checks` does under `i_rwsem`: what another writer adds
+/// meanwhile leaves it less room.
+#[test]
+fn an_o_append_write_takes_its_size_limit_after_the_write_in_progress() {
+    let mut f = fixture();
+    let path = put(&mut f, 0, b"/tmp/limited-append");
+    let fd = f.ret(2, &[path, 0o2102, 0o600]);
+    let file = f.kernel.files.descriptor(fd).unwrap().file;
+    assert_eq!(file.write_at(0, b"aaaa").unwrap(), 4);
+    let limit = DATA + 0x100;
+    f.mem.write_u64(GuestAddr(limit), 10).unwrap();
+    f.mem.write_u64(GuestAddr(limit + 8), u64::MAX).unwrap();
+    assert_eq!(f.ret(160, &[1, limit]), 0); // setrlimit(FSIZE, 10)
+    f.mem.write(GuestAddr(DATA + 0x200), b"cccccc").unwrap();
+    let lock = file.write_lock().unwrap();
+    let (holding, held) = std::sync::mpsc::channel();
+    let writer = {
+        let file = Arc::clone(&file);
+        std::thread::spawn(move || {
+            let _held = lock.lock().unwrap();
+            holding.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(file.write_at(4, b"bbbb").unwrap(), 4);
+        })
+    };
+    held.recv().unwrap();
+    // Two bytes of room are left once the other write is done.
+    assert_eq!(f.ret(1, &[fd, DATA + 0x200, 6]), 2);
+    writer.join().unwrap();
+    let mut contents = [0; 16];
+    let size = file.read_at(0, &mut contents).unwrap();
+    assert_eq!(&contents[..size], b"aaaabbbbcc");
+}
+
+#[test]
+fn a_long_write_goes_in_pieces_and_stops_where_a_piece_does() {
+    let mut f = fixture();
+    let len = 3 * (1 << 20) + 5;
+    let buf = f.ret(9, &[0, len as u64 + 4096, 3, 0x22, u64::MAX, 0]);
+    let pattern: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+    f.mem.write(GuestAddr(buf), &pattern).unwrap();
+    let path = put(&mut f, 0, b"/tmp/long");
+    let fd = f.ret(2, &[path, 0o102, 0o600]);
+    let contents = |f: &mut Fixture, at: u64, len: usize| {
+        let file = f.kernel.files.descriptor(fd).unwrap().file;
+        let mut got = vec![0; len];
+        assert_eq!(file.read_at(at, &mut got).unwrap(), len);
+        got
+    };
+    // write, then pwrite64 at an offset, each in four pieces.
+    assert_eq!(f.ret(1, &[fd, buf, len as u64]), len as u64);
+    assert_eq!(contents(&mut f, 0, len), pattern);
+    assert_eq!(
+        f.ret(18, &[fd, buf + 1, len as u64 - 1, 10]),
+        len as u64 - 1
+    );
+    assert_eq!(contents(&mut f, 10, len - 1), pattern[1..]);
+    // writev whose buffers cross the pieces' edges.
+    let iov = DATA + 0x100;
+    let parts = [(buf, 1u64 << 19), (buf + 7, (1 << 20) + 3), (buf, 1 << 21)];
+    for (i, (base, length)) in parts.into_iter().enumerate() {
+        let at = iov + 16 * i as u64;
+        f.mem.write(GuestAddr(at), &base.to_le_bytes()).unwrap();
+        f.mem
+            .write(GuestAddr(at + 8), &length.to_le_bytes())
+            .unwrap();
+    }
+    let total: u64 = parts.iter().map(|&(_, length)| length).sum();
+    assert_eq!(f.ret(8, &[fd, 0, 0]), 0);
+    assert_eq!(f.ret(20, &[fd, iov, 3]), total);
+    let mut want = pattern[..1 << 19].to_vec();
+    want.extend_from_slice(&pattern[7..7 + (1 << 20) + 3]);
+    want.extend_from_slice(&pattern[..1 << 21]);
+    assert_eq!(contents(&mut f, 0, total as usize), want);
+    // A piece that fails after one went is the count before it.
+    let file = f.kernel.files.descriptor(fd).unwrap().file;
+    let mut pieces = 0;
+    let written = crate::files::write_in_pieces(
+        &mut (),
+        None,
+        len,
+        |(), _, _| Ok(()),
+        |(), _, piece| {
+            pieces += 1;
+            if pieces == 2 {
+                return Err(Errno::ENOSPC);
+            }
+            Ok(file.write(piece)? as u64)
+        },
+    );
+    assert_eq!(written, Ok(1 << 20));
+    // A short piece ends the write.
+    let written = crate::files::write_in_pieces(
+        &mut (),
+        None,
+        len,
+        |(), _, _| Ok(()),
+        |(), done, piece| Ok(if done == 0 { piece.len() as u64 - 1 } else { 0 }),
+    );
+    assert_eq!(written, Ok((1 << 20) - 1));
+    // Nothing written: the error.
+    let written = crate::files::write_in_pieces(
+        &mut (),
+        None,
+        len,
+        |(), _, _| Ok(()),
+        |(), _, _| Err(Errno(27)),
+    );
+    assert_eq!(written, Err(Errno(27)));
 }
 
 #[test]
