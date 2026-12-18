@@ -3759,39 +3759,39 @@ kernel.
 
 - `fsopen`, `fsconfig`, `fsmount` and `fspick` (Linux master's
   `fs/fsopen.c`) make a tmpfs, a BPF file system or a proc file system
-  through a file system context, a descriptor
-  (`anon_inode:[fscontext]`) that `fsconfig` fills and acts on. `fsopen`
-  needs `CAP_SYS_ADMIN` over the mount namespace (`EPERM`) and known flags
-  (`EINVAL`), and any type but those is `ENODEV`. `fsconfig` checks each
-  command's arguments (`EINVAL`, `EOPNOTSUPP` for an unknown command), then
-  the descriptor (`EBADF`, `EINVAL` for another file); it takes the
-  parameters `mount` takes, one at a time, with the same checks, and
-  `read` from the descriptor gives the message Linux logs for each one it
-  refused (`e tmpfs: Bad value for 'size'`, `e tmpfs: Unknown parameter
-  'x'`, ...), oldest first, then `ENODATA`. `FSCONFIG_CMD_CREATE` makes
-  the superblock (`CAP_SYS_ADMIN` over the user namespace, `EPERM`), after
-  which the context takes no parameter (`EBUSY`); a proc file system's
-  user namespace is the one that owns the caller's PID namespace, and its
-  options are those `mount` takes for it. `fsmount` checks its flags and
-  mount attributes (`EINVAL`), then, for a proc file system,
-  `mount_too_revealing` (`EPERM`) and what `mount` does not support of it
-  (`EOPNOTSUPP`), then mounts it in a detached tree as `open_tree` makes
-  one (`EINVAL` before the superblock is made, `EBUSY` once mounted), which
-  `move_mount` attaches, a proc file system on the kernel's own `/proc`
-  too (named by its path, or by a descriptor of it or the working
-  directory there with `MOVE_MOUNT_T_EMPTY_PATH`); the context then reconfigures it.
-  With `FSMOUNT_NAMESPACE`, new in Linux master (0209e31659d6), it needs
-  `CAP_SYS_ADMIN` in the caller's user namespace instead (`EPERM`) and gives
-  a descriptor of a new mount namespace, as `open_tree`'s
-  `OPEN_TREE_NAMESPACE` does: its root is the new mount, locked with its
-  flags when another user namespace owns the caller's mount namespace. The
-  namespace is asked for only once the mount is made, so a refusal leaves
-  the context used (`EBUSY` from then on): the limit of mount namespaces of
-  the caller's user namespace first (`ENOSPC`), then a Landlock domain that
-  leaves no `CLONE_NEWNS` (`EPERM`). A proc file system made so shows
-  the PID namespace of the process that made it, and its descriptor keeps
-  the detached mount until its last close (`dissolve_on_fput`). `fspick` gives a context of a mount's superblock (at the
-  mount's root, `EINVAL`), whose `FSCONFIG_CMD_RECONFIGURE` changes the
+  through a file system context, a descriptor (`anon_inode:[fscontext]`)
+  that `fsconfig` fills and acts on. `fsopen` needs `CAP_SYS_ADMIN` over the
+  mount namespace (`EPERM`) and known flags (`EINVAL`), and any type but
+  those is `ENODEV`. `fsconfig` checks each command's arguments (`EINVAL`,
+  `EOPNOTSUPP` for an unknown command), then the descriptor (`EBADF`,
+  `EINVAL` for another file); it takes the parameters `mount` takes, one at
+  a time, with the same checks, and `read` from the descriptor gives the
+  message Linux logs for each one it refused (`e tmpfs: Bad value for
+  'size'`, `e tmpfs: Unknown parameter 'x'`, ...), oldest first, then
+  `ENODATA`. `FSCONFIG_CMD_CREATE` makes the superblock (`CAP_SYS_ADMIN`
+  over the user namespace, `EPERM`), after which the context takes no
+  parameter (`EBUSY`); a proc file system's user namespace is the one that
+  owns the caller's PID namespace, and its options are those `mount` takes
+  for it. `fsmount` checks its flags and mount attributes (`EINVAL`), then,
+  for a proc file system, `mount_too_revealing` (`EPERM`) and what `mount`
+  does not support of it (`EOPNOTSUPP`), then mounts it in a detached tree
+  as `open_tree` makes one (`EINVAL` before the superblock is made, `EBUSY`
+  once mounted), which `move_mount` attaches, a proc file system on the
+  kernel's own `/proc` too (named by its path, or by a descriptor of it or
+  the working directory there with `MOVE_MOUNT_T_EMPTY_PATH`); the context
+  then reconfigures it. With `FSMOUNT_NAMESPACE`, new in Linux master
+  (0209e31659d6), it needs `CAP_SYS_ADMIN` in the caller's user namespace
+  instead (`EPERM`) and gives a descriptor of a new mount namespace, as
+  `open_tree`'s `OPEN_TREE_NAMESPACE` does: its root is the new mount,
+  locked with its flags when another user namespace owns the caller's mount
+  namespace. The namespace is asked for only once the mount is made, so a
+  refusal leaves the context used (`EBUSY` from then on): the limit of mount
+  namespaces of the caller's user namespace first (`ENOSPC`), then a
+  Landlock domain that leaves no `CLONE_NEWNS` (`EPERM`). A proc file system
+  made so shows the PID namespace of the process that made it, and its
+  descriptor keeps the detached mount until its last close
+  (`dissolve_on_fput`). `fspick` gives a context of a mount's superblock (at
+  the mount's root, `EINVAL`), whose `FSCONFIG_CMD_RECONFIGURE` changes the
   flags named and tmpfs's options as `MS_REMOUNT` does (`EPERM` without
   `CAP_SYS_ADMIN` over the superblock's user namespace, which also leaves
   the context failed, `EBUSY` from then on).
@@ -8926,7 +8926,9 @@ kernel.
   `set_tid` is as under the PID namespaces above, and `CLONE_INTO_CGROUP`
   gives `EINVAL`. As in Linux master, `CLONE_AUTOREAP` makes a child that
   is reaped as it exits, whatever its parent then is, with no signal (a
-  wait for it ends with `ECHILD`); it takes no exit signal and no
+  wait for it ends with `ECHILD`), but while its parent traces it the
+  parent waits for it as its tracer, and it is reaped when the parent lets
+  it go, as Linux's `__ptrace_detach` reaps it; it takes no exit signal and no
   `CLONE_PARENT`, and the child may not use `CLONE_PARENT` itself
   (`EINVAL`). `CLONE_NNP` gives the child `no_new_privs`. Neither goes
   with `CLONE_THREAD` (`EINVAL`). `CLONE_PIDFD` puts a close-on-exec pidfd
@@ -9189,8 +9191,10 @@ kernel.
 
 - A child's exit sends its parent the signal `clone` named, with the siginfo
   of a `SIGCHLD`, or none; but `SIGCHLD` if the parent has run a program
-  since it made the child. Only a child that sends `SIGCHLD` is reaped at
-  once when the parent ignores `SIGCHLD` or set `SA_NOCLDWAIT`. Stops and
+  since it made the child. Only a child that sends `SIGCHLD` and that the
+  parent does not trace is reaped at once when the parent ignores
+  `SIGCHLD` or set `SA_NOCLDWAIT`; one it traces waits for it, and is
+  reaped when it lets the child go. Stops and
   continues are always told by `SIGCHLD`.
 
 - `waitid` follows Linux's checks and copy-out: its siginfo fields are zero
@@ -9204,7 +9208,8 @@ kernel.
   child's real user ID, and a `SIGCHLD` sent
   while one is pending is dropped, as Linux does. A child of a process that
   ignores `SIGCHLD` or set `SA_NOCLDWAIT` is reaped as it exits, as Linux's
-  `do_notify_parent` does when its exit signal is `SIGCHLD`: a wait blocks
+  `do_notify_parent` does when its exit signal is `SIGCHLD` and it is not
+  traced: a wait blocks
   until such children have exited, then fails with `ECHILD`, their CPU time
   does not join the parent's children's, and with `SIGCHLD` ignored no
   `SIGCHLD` is queued, even while blocked. A zombie from before stays for a
