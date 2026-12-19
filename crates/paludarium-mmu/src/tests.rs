@@ -3377,3 +3377,36 @@ fn a_thp_placement_pads_by_2_mib_and_keeps_top_down_mappings_together() {
         assert_eq!(place(&m, Some(hint), 2 * HUGE, 0), hint.0, "{bottom_up}");
     }
 }
+
+/// A file of its one byte throughout.
+struct Filled(u8);
+
+impl PageSource for Filled {
+    fn read_at(&self, _: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        buf.fill(self.0);
+        Ok(buf.len())
+    }
+}
+
+#[test]
+fn a_forked_child_reads_the_segment_pages_nothing_wrote_from_the_file() {
+    let m = AddressSpace::new();
+    let at = m
+        .map_shared(None, 2 * PAGE_SIZE, Prot::READ, MappingKind::ElfSegment)
+        .unwrap();
+    m.back_with_file(at, 2 * PAGE_SIZE, Arc::new(Filled(0x5a)), 0)
+        .unwrap();
+    let present =
+        |space: &AddressSpace| space.view().pagemap(at.0, 1).unwrap()[0] & pagemap::PRESENT;
+    let mut byte = [0];
+    m.read(at, &mut byte).unwrap();
+    assert_eq!(present(&m), pagemap::PRESENT);
+    // Linux copies no page table of a VMA without an `anon_vma`: the child
+    // has no entry, and reads the page from the file at its first access.
+    let child = m.fork().unwrap();
+    assert_eq!(present(&child), 0);
+    assert_eq!(present(&m), pagemap::PRESENT);
+    child.read(at, &mut byte).unwrap();
+    assert_eq!(byte, [0x5a]);
+    assert_eq!(present(&child), pagemap::PRESENT);
+}

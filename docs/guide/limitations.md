@@ -1724,11 +1724,6 @@ still follow 7.0 and are moving to master
     before any range (`EINVAL`), as Linux master does; the CI's kernel
     checks it with each range, so with no ranges, or only empty ones, it
     gives 0 there.
-  - In a child of `fork`, `move_pages` shows a page of a program's own
-    ELF segment that the loader wrote and nothing wrote since as there,
-    where Linux copies no page table of a VMA without an `anon_vma`
-    (`-ENOENT` until the child touches the page): the loader's copy is
-    the only one the page has here.
   - A program's ELF segments are backed by the bytes the loader read at
     `execve`. The program's own file cannot be written while it runs
     (`ETXTBSY`), but Linux gives its interpreter's back for writing once it

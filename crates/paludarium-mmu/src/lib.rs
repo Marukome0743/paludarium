@@ -5174,10 +5174,14 @@ impl AddressSpaceData {
     /// ([`Mapping::anon_vma`]), no guards (`VM_MAYBE_GUARD`) and no
     /// registration for protection the child keeps (`VM_UFFD_WP`,
     /// `VM_UFFD_RWP`), which a fault fills again. Such an entry is one of
-    /// shared memory, a page of the file's page cache, or one with no contents of private
-    /// anonymous memory. An entry with contents of its own (an ELF
-    /// segment's, which the loader wrote) stays, as nothing would give them
-    /// back.
+    /// shared memory, a page of the file's page cache, one with no contents
+    /// of private anonymous memory, or a private copy of a recorded file
+    /// ([`Self::back_with_file`], an ELF segment's), which nothing wrote
+    /// (that gives the VMA an `anon_vma`), so that the child reads it from
+    /// the file again ([`Self::try_fill_from_file`]). An entry with
+    /// contents and no recorded file to read again stays, as does one of
+    /// memory that keeps pages of its own (`VM_PFNMAP`, a fixed source), as
+    /// Linux copies such a VMA.
     fn drop_refaultable_pages(&mut self) {
         let mut regions = Vec::new();
         let mut at = self.mappings.keys().next().copied();
@@ -5189,18 +5193,29 @@ impl AddressSpaceData {
                 m.anon_vma.is_some() || m.maybe_guard || m.keeps_protection_on_fork()
             });
             if !copies {
-                regions.push((first, last, self.shared_at(first).is_some()));
+                let refills: Vec<(u64, u64)> = self
+                    .backing
+                    .range(..last)
+                    .filter(|&(&start, backing)| {
+                        backing.end > first && self.private_special(start).is_none()
+                    })
+                    .map(|(&start, backing)| (start.max(first), backing.end.min(last)))
+                    .collect();
+                regions.push((first, last, self.shared_at(first).is_some(), refills));
             }
             at = self.mappings.range(last..).next().map(|(&s, _)| s);
         }
         if regions.is_empty() {
             return;
         }
-        for (first, last, shared) in regions {
-            self.for_populated(first, last, |entry| {
-                let refaults = entry
-                    .as_ref()
-                    .is_some_and(|p| shared || p.cache || (p.frame.get().is_none() && !p.file));
+        for (first, last, shared, refills) in regions {
+            self.for_populated_at(first, last, |page, entry| {
+                let refaults = entry.as_ref().is_some_and(|p| {
+                    shared
+                        || p.cache
+                        || (p.frame.get().is_none() && !p.file)
+                        || refills.iter().any(|&(from, to)| from <= page && page < to)
+                });
                 if refaults {
                     *entry = None;
                 }
