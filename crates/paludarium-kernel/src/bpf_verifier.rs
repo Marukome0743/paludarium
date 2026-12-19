@@ -9841,8 +9841,8 @@ mod tests {
             eacces("invalid unbounded variable-offset read from stack R6")
         );
         // As in master, the offset is one, the frame pointer's -2048 with
-        // the index (whose carries make every high bit unknown), and the
-        // line's own is the instruction's; 7.0 writes "var_off=(0x0; 0x7)
+        // the index (which cannot carry past bit 11, so the high bits stay
+        // known), and the line's own is the instruction's; 7.0 writes "var_off=(0x0; 0x7)
         // off=-2056".
         assert_eq!(
             refused(&moved(-2048, &[and(7)], &[ldx(size::B, 0, 6, -8), exit()])),

@@ -1187,7 +1187,7 @@ still follow 7.0 and are moving to master
   pointer once its offset is not known is added to that one offset in
   turn, as master adds it, so its known bits may differ from 7.0's, whose
   sum of the constants comes last (a negative fixed offset with an index
-  leaves every high bit unknown); and a stack's pointer at such an offset
+  can leave every high bit unknown, as -4 with one of 0 to 7 does); and a stack's pointer at such an offset
   that is refused is named by that offset and the instruction's own
   ("var_off=(0xfffffffffffff800; 0x7) off=-8", where 7.0 writes
   "var_off=(0x0; 0x7) off=-2056"), which the same case checks.
