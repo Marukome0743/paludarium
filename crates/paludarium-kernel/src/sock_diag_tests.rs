@@ -874,9 +874,9 @@ fn a_closed_socket_counts_in_use_while_its_peer_holds_it() {
     assert_eq!(delta(&mut e), [0, 0, 0, 0]);
 }
 
-/// The closed sockets kept for counting are let go of as sockets are made,
-/// not only as `/proc` is read, so a guest that makes and closes sockets
-/// and never reads it does not grow the list.
+/// The closed sockets kept for counting are let go of as sockets are made
+/// (once the list has doubled), not only as `/proc` is read, so a guest
+/// that makes and closes sockets and never reads it does not grow the list.
 #[test]
 fn closed_sockets_kept_for_counting_go_without_proc_being_read() {
     let mut e = Env::new();
@@ -891,6 +891,6 @@ fn closed_sockets_kept_for_counting_go_without_proc_being_read() {
         }
     }
     let most = crate::unix::HELD_MOST.with(std::cell::Cell::get);
-    assert!(most <= 2, "the list grew to {most}");
+    assert!(most <= crate::unix::HELD_FEW + 2, "the list grew to {most}");
     assert_eq!(unix_counts(&mut e), start);
 }

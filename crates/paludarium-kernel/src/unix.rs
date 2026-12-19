@@ -17,7 +17,7 @@ use crate::syscalls::Context;
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 const EPROTONOSUPPORT: Errno = Errno(93);
@@ -63,6 +63,8 @@ pub(crate) struct Names {
     /// Sockets closed while another still holds them ([`Held`]), with
     /// whether each was a stream.
     held: Mutex<Vec<(bool, Held)>>,
+    /// How long `held` was after it was last pruned.
+    held_left: AtomicUsize,
 }
 /// A closed socket that Linux keeps, and counts in use, until the socket
 /// that holds it as its peer (`unix_peer`) lets go: it leaves the table,
@@ -77,6 +79,8 @@ enum Held {
     Target(Weak<UnixSocket>),
 }
 type Bound = BTreeMap<(u32, Vec<u8>), Weak<UnixSocket>>;
+/// How long [`Names`]' `held` may grow before making a socket prunes it.
+pub(crate) const HELD_FEW: usize = 64;
 #[cfg(test)]
 thread_local! {
     /// The longest any namespace's list of held sockets has grown on this
@@ -123,7 +127,22 @@ impl Names {
             }),
         });
         let streams = held.iter().filter(|(stream, _)| *stream).count();
+        self.held_left.store(held.len(), Ordering::Relaxed);
         (streams, held.len())
+    }
+    /// [`Names::let_go`], once `held` has doubled since it last ran (and
+    /// holds more than a few), so that making sockets costs no more on
+    /// average however many are open, while the list stays within twice
+    /// what is held.
+    fn let_go_when_long(&self) {
+        let len = self
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        if len > (2 * self.held_left.load(Ordering::Relaxed)).max(HELD_FEW) {
+            self.let_go();
+        }
     }
     /// The namespace's sockets that are still open, oldest first.
     pub(crate) fn sockets(&self) -> Vec<Arc<UnixSocket>> {
@@ -250,7 +269,7 @@ pub(crate) fn socket(c: &Context<'_>, a: [u64; 6]) -> Result<Arc<dyn FileHandle>
         _ => return Err(ESOCKTNOSUPPORT),
     };
     let socket = UnixSocket::new(c, kind)?;
-    socket.names.let_go();
+    socket.names.let_go_when_long();
     Ok(socket)
 }
 
@@ -301,7 +320,7 @@ pub(crate) fn pair(c: &Context<'_>, kind: u32) -> Result<[Arc<UnixSocket>; 2], E
         drop(s);
         sockets[side].names.register(&sockets[side]);
     }
-    sockets[0].names.let_go();
+    sockets[0].names.let_go_when_long();
     Ok(sockets)
 }
 
