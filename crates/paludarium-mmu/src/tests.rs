@@ -1330,6 +1330,36 @@ fn a_vdso_page_is_shared_by_the_whole_machine() {
     );
 }
 
+/// A page of the vDSO a write copied is the process's own anonymous page,
+/// as on Linux, not the machine's.
+#[test]
+fn a_written_vdso_page_is_the_process_s_own() {
+    let mut m = AddressSpace::new();
+    let at = m
+        .map(
+            Some(GuestAddr(0x10000)),
+            PAGE_SIZE,
+            Prot::READ_WRITE,
+            MappingKind::ElfSegment,
+        )
+        .unwrap();
+    m.back_with_file(at, PAGE_SIZE, Arc::new(Vdso), 0).unwrap();
+    m.read(at, &mut [0]).unwrap();
+    m.write(at, b"x").unwrap();
+    let usage = m.view().usage(at.0, at.0 + PAGE_SIZE).unwrap();
+    let page = PAGE_SIZE << Usage::PSS_SHIFT;
+    assert_eq!(
+        (
+            usage.anonymous,
+            usage.shared_clean,
+            usage.private_dirty,
+            usage.pss,
+            usage.pss_anon
+        ),
+        (1, 0, 1, page, page)
+    );
+}
+
 #[test]
 fn a_userfaultfd_registers_shmem_files_and_waits_for_their_holes() {
     let file = |shmem| -> Arc<dyn PageSource> {

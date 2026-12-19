@@ -4523,7 +4523,9 @@ impl AddressSpaceData {
                 usage.anonymous += u64::from(anonymous);
                 let maps = u64::from(entry.frame.maps().max(1));
                 usage.mapcount_max = usage.mapcount_max.max(maps);
+                // A page a write copied is the process's own.
                 let machine = !shared
+                    && !anonymous
                     && self
                         .backing_at(page)
                         .is_some_and(|backing| backing.source.shared_by_machine());
