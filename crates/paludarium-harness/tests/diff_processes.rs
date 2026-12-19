@@ -1487,6 +1487,7 @@ mod linux {
         processes_ptrace_stop_exit_code => ("ptrace-stop-exit-code", "process"),
         processes_ptrace_stop_signal => ("ptrace-stop-signal", "process"),
         processes_read_modify_write => ("read-modify-write", "read-modify-write"),
+        processes_relative_magic_links => ("relative-magic-links", "process"),
         processes_remounts => ("remounts", "process"),
         processes_rename_names => ("rename-names", "process"),
         processes_reparent => ("reparent", "process"),

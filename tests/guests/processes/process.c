@@ -26178,6 +26178,87 @@ static int magic_link_names_case(void) {
     printf("status=%d\n", reaped(child));
     return 0;
 }
+/* The relative-magic-links case: a relative path whose .. leads into
+   /proc or /dev, or that starts there from a descriptor of / or /proc,
+   jumps through the magic links on the way as the absolute path does, for
+   the calls that look it up and those that make, remove or rename its last
+   name; chdir to /proc/self/cwd stays where the link leads. Only errno
+   values and whether the same file was found are printed. */
+static int rml_e(int rc) { return rc < 0 ? errno : 0; }
+static int relative_magic_links_case(void) {
+    char base[] = "/tmp/paludarium-rel-magic-XXXXXX";
+    if (!mkdtemp(base) || chdir(base)) return 1;
+    int f = open("f", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    int dir = open(".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    int top = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    int proc = open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (f < 0 || dir < 0 || top < 0 || proc < 0) return 2;
+    struct stat want, got;
+    if (fstat(f, &want)) return 3;
+    char viafd[64];
+    snprintf(viafd, sizeof viafd, "../../dev/fd/%d/f", dir);
+    struct {
+        const char *name;
+        int at;
+        const char *path;
+    } rows[] = {
+        {"cwd-up", AT_FDCWD, "../../proc/self/cwd/f"},
+        {"cwd-dot-up", AT_FDCWD, "./.././../proc/self/cwd/f"},
+        {"cwd-thread", AT_FDCWD, "../../proc/thread-self/cwd/f"},
+        {"cwd-devfd", AT_FDCWD, viafd},
+        {"top", top, "proc/self/cwd/f"},
+        {"proc", proc, "self/cwd/f"},
+    };
+    for (unsigned i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        int st = fstatat(rows[i].at, rows[i].path, &got, 0);
+        int same = !st && got.st_ino == want.st_ino && got.st_dev == want.st_dev;
+        int ac = rml_e(faccessat(rows[i].at, rows[i].path, R_OK, 0));
+        int o = openat(rows[i].at, rows[i].path, O_RDONLY | O_CLOEXEC);
+        int oe = o < 0 ? errno : 0;
+        if (o >= 0) close(o);
+        printf("%s stat=%d same=%d access=%d open=%d\n", rows[i].name, st ? errno : 0, same, ac, oe);
+    }
+    const char *up = "../../proc/self/cwd/";
+    char a[64], b[64];
+#define RML_AT(buf, name) snprintf(buf, sizeof buf, "%s%s", up, name)
+    RML_AT(a, "d");
+    int m = rml_e(mkdir(a, 0700));
+    int md = rml_e(access("d", F_OK));
+    RML_AT(b, "e");
+    int rn = rml_e(rename(a, b));
+    int re = rml_e(access("e", F_OK));
+    int rd = rml_e(rmdir(b));
+    RML_AT(a, "g");
+    int l = rml_e(link("f", a));
+    int ls = rml_e(fstatat(AT_FDCWD, "g", &got, 0)) == 0 && got.st_ino == want.st_ino;
+    RML_AT(b, "s");
+    int sy = rml_e(symlink("f", b));
+    int u = rml_e(unlink(a));
+    int ug = access("g", F_OK) < 0 ? errno : 0;
+    int us = rml_e(unlink(b));
+    RML_AT(a, "c");
+    int c = open(a, O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    int ce = c < 0 ? errno : 0;
+    if (c >= 0) close(c);
+    int cc = rml_e(unlinkat(dir, "c", 0));
+#undef RML_AT
+    printf("mkdir=%d,%d rename=%d,%d rmdir=%d link=%d,%d symlink=%d unlink=%d,%d,%d creat=%d,%d\n", m, md,
+           rn, re, rd, l, ls, sy, u, ug, us, ce, cc);
+    char cwd[256];
+    int cu = rml_e(chdir("../../proc/self/cwd"));
+    int su = getcwd(cwd, sizeof cwd) && !strcmp(cwd, base);
+    int ca = rml_e(chdir("/proc/self/cwd"));
+    int sa = getcwd(cwd, sizeof cwd) && !strcmp(cwd, base);
+    printf("chdir up=%d,%d absolute=%d,%d\n", cu, su, ca, sa);
+    close(f);
+    unlinkat(dir, "f", 0);
+    close(dir);
+    close(top);
+    close(proc);
+    if (chdir("/")) return 4;
+    printf("cleaned=%d\n", rmdir(base) == 0);
+    return 0;
+}
 /* The dev-tty-node case: /dev/tty is a node of devtmpfs with or without a
    controlling terminal. Its type, permission bits, owner and number, what
    the calls that do not open it give, and whether /dev lists it. Not its
@@ -57744,6 +57825,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "generated-changes")) return generated_changes_case();
     if (!strcmp(mode, "generated-dev-nodes")) return generated_dev_nodes_case();
     if (!strcmp(mode, "magic-link-names")) return magic_link_names_case();
+    if (!strcmp(mode, "relative-magic-links")) return relative_magic_links_case();
     if (!strcmp(mode, "tmpfs-limits")) return tmpfs_limits_case();
     if (!strcmp(mode, "dev-tty-node")) return dev_tty_node_case();
     if (!strcmp(mode, "shmem-fault-charge")) return shmem_fault_charge_case();
