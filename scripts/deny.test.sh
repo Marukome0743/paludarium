@@ -60,6 +60,7 @@ if FAKE_INDEX_FAILURES=5 run 2>/dev/null; then
   fail "expected a failure after the last index fetch"
 fi
 [ "$(count 'check')" = 0 ] || fail "a check ran without the index"
+[ "$(count 'fetch db')" = 1 ] || fail "a failed index fetch fetched the database again"
 
 # A failed check is not tried again, and fails the run.
 if FAKE_CHECK_FAILURES=1 run 2>/dev/null; then
