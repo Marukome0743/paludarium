@@ -5714,10 +5714,12 @@ static int case_tail_call(void) {
     reason();
     struct insn other_map[] = {LD_MAP(2, tail_count), MOV(3, 0), CALL(TAIL_CALL), MOV(0, 0), EXIT()};
     say("another map: %d", load(other_map, COUNT(other_map)));
+    /* Linux writes each instruction before it at level 1, so the line is
+       the one the statistics are in, from its start. */
     const char *stats = strstr(log_text, "processed");
-    const char *line_end = strchr(log_text, '\n');
-    int cut = stats && (!line_end || stats < line_end) ? (int)(stats - log_text) + 9 : 0;
-    say("  log %.*s", cut, log_text);
+    const char *start = stats;
+    while (start && start > log_text && start[-1] != '\n') start--;
+    say("  log %.*s", stats ? (int)(stats - start) + 9 : 0, start ? start : "");
     return 0;
 }
 #undef COUNTING
