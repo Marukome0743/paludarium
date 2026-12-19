@@ -2773,7 +2773,8 @@ still follow 7.0 and are moving to master
   `vmsplice` take no stream, even one with a pipe behind it (`EINVAL` and
   `EBADF`), where on Linux that stream is the pipe itself. A Windows host shows only a regular
   file's or a directory's type, with size, owner and time 0, and no
-  position (`lseek`, `pread64` and `pwrite64` are `ESPIPE`).
+  position (`lseek`, `pread64` and `pwrite64` are `ESPIPE`, and an offset
+  for it in `splice` is `EINVAL`).
 - **Core files**: a core is written as with the kernel's default
   `core_pattern` (`core` in the working directory); a host that pipes cores to
   a crash handler (systemd-coredump, apport) is not modelled.

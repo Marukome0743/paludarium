@@ -2234,7 +2234,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   渡しません。`tee` と `vmsplice` は、先がパイプのストリームでも受け付けません（`EINVAL` と `EBADF`）。
   Linux ではそのストリームがパイプそのものです。Windows の
   ホストでは、通常のファイルかディレクトリかの種類だけを見せ、大きさ、所有者、時刻は 0 で、
-  位置はありません（`lseek`、`pread64`、`pwrite64` は `ESPIPE`）。
+  位置はありません（`lseek`、`pread64`、`pwrite64` は `ESPIPE` で、`splice` でオフセットを
+  渡すと `EINVAL`）。
 - **コアファイル**：コアは、カーネルの既定の `core_pattern`（作業ディレクトリの
   `core`）と同じように書きます。コアをクラッシュの処理系（systemd-coredump、apport）
   に渡すホストの設定は再現しません。
