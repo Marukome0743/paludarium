@@ -5897,9 +5897,13 @@ kernel.
   (`/proc/self/fd/3/program` runs `program` in the directory descriptor 3
   holds), the interpreter that a `#!` line or an ELF program names, and the
   path of a Unix socket's address, by a symbolic link that leads into `/proc`
-  too; for the other calls such a path, one whose `..` leads into `/proc`, and
-  one relative to a descriptor of `/proc` or to a working directory there do
-  not. A link that is the last name is not jumped through by the calls that
+  too; for the other calls such a path is not jumped through. A relative path
+  is, for the calls that look the path up (`stat`, `access`, `open`, `chdir`,
+  `mount` and others) and those that make, remove or rename its last name:
+  one whose `..` leads into `/proc` or `/dev` (`../proc/self/cwd/f`), and one
+  from a descriptor of `/` or `/proc` or a working directory there.
+  `chdir` to a magic link that is the last name (`/proc/self/cwd`) goes to
+  the directory it leads to, which `getcwd` then names. A link that is the last name is not jumped through by the calls that
   make, remove or rename that name (`mkdir`, `mknod`, `symlink`, `link`,
   `unlink`, `rmdir`, `rename` and an `open` with `O_CREAT`), even with a
   trailing slash. They find the link itself, as Linux's walk to the parent
