@@ -656,11 +656,12 @@ impl Credentials {
     ///   give an effective group ID the thread is not in (by its filesystem
     ///   or a supplementary group) or gain capabilities instead takes the real
     ///   IDs as effective and keeps no more capabilities than it had.
-    /// - **`shared_fs`:** another process shares the working directory
-    ///   (`CLONE_FS`), which Linux's `check_unsafe_exec` calls an unsafe
-    ///   share: such an exec keeps no more capabilities than it had either,
-    ///   and takes the real IDs as effective unless the thread has
-    ///   `CAP_SETUID`.
+    /// - **`unsafe_share`:** Linux's `check_unsafe_exec` finds the exec
+    ///   unsafe: another process shares the working directory (`CLONE_FS`),
+    ///   or the thread is traced by a trace that began without
+    ///   `CAP_SYS_PTRACE`. Such an exec keeps no more capabilities than it
+    ///   had either, and takes the real IDs as effective unless the thread
+    ///   has `CAP_SETUID`.
     /// - **Ambient:** file capabilities or such a change of IDs clear the
     ///   ambient set; what stays of it is permitted too.
     /// - **Effective:** every permitted capability with the file's effective
@@ -676,7 +677,7 @@ impl Credentials {
         program: Option<&FileStat>,
         capabilities: Option<&[u8]>,
         no_new_privs: bool,
-        shared_fs: bool,
+        unsafe_share: bool,
     ) -> Result<(Self, bool), Errno> {
         let mut new = self.clone();
         // A program whose owner or group the user namespace does not map
@@ -722,11 +723,11 @@ impl Credentials {
         }
         let changed =
             new.euid != self.euid || (new.egid != self.fsgid && !self.groups.contains(&new.egid));
-        // An exec that `no_new_privs` or a working directory another process
-        // shares makes unsafe gains nothing: the IDs stay the real ones
+        // An exec that `no_new_privs`, a working directory another process
+        // shares or a trace makes unsafe gains nothing: the IDs stay the real ones
         // (unless the caller may set them, and is not under `no_new_privs`),
         // and the capabilities those it had.
-        if (no_new_privs || shared_fs) && (changed || new.permitted & !self.permitted != 0) {
+        if (no_new_privs || unsafe_share) && (changed || new.permitted & !self.permitted != 0) {
             if no_new_privs || !self.may_use(CAP_SETUID) {
                 new.euid = new.uid;
                 new.egid = new.gid;

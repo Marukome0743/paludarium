@@ -336,9 +336,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   1 と 2 は単体テストでだけ確かめています。`io` は、Linux の `kernel_write` が
   そのプロセスに数えるもの（コアダンプの書き込み）を数えません。exec によるファイルの読み出しは、
   `FAN_ACCESS_PERM` のリスナーが拒んだものより後も数えます。Linux はその読み出しから先は
-  行いません。負の位置を渡した `preadv` と `pwritev`
-  （位置を指定した `preadv2` と `pwritev2` も）は、Linux 7.0 がディスクリプタより前に断るのと
-  同じく数えません。Linux master はディスクリプタが開いていれば数えます。
+  行いません。
   CPU 時間のユーザー時間とシステム時間への分け方は近似です。Linux は、タスクをユーザーモードか
   カーネルモードで見つけたティックから比を取り、正確な実行時間に合わせて分けます
   （`cputime_adjust`）。`VIRT_CPU_ACCOUNTING_GEN` では、カーネルに入ってから出るまでの時間で
@@ -1748,12 +1746,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `fs.protected_regular` のとおりに断り、`/dev/shm` のリンクは
   `fs.protected_symlinks` のとおりに断ります。これらと `fs.protected_hardlinks` は、
   最初はカーネルの既定値の 0 です。多くのディストリビューションは
-  これらを上げています。トレースされているスレッドが set-user-ID や set-group-ID の
-  プログラム、ファイルケーパビリティのあるプログラムを exec すると、トレースされて
-  いないときと同じようにそれを得ます。Linux（`check_unsafe_exec`）は、トレーサーが
-  新しい資格情報のユーザー名前空間に対して `CAP_SYS_PTRACE` を持っていなかったとき、
-  スレッドに `CAP_SETUID` がなければ実 ID を実効 ID にし、ケーパビリティも元より
-  増やしません。これは実装中です。
+  これらを上げています。
   `execveat` の `AT_EXECVE_CHECK`（Linux 6.14）は `EINVAL` です。これはユーザー空間が
   `SECBIT_EXEC_RESTRICT_FILE` のもとでファイルを実行する前に確かめるためのものです。
   その確かめのための securebits は保って示しますが、ここでは何もそれに従いません。
