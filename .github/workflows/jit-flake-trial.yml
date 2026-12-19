@@ -1,0 +1,56 @@
+name: JIT flake trial (temporary, fork only)
+# A trial on the fork's jit-flake-* branches: runs one differential case
+# many times, with and without the native JIT, and counts the failures.
+on:
+  push:
+    branches: ['jit-flake-*']
+permissions:
+  contents: read
+jobs:
+  repeat:
+    name: futex-pi-deadlock x200 (jit=${{ matrix.jit }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        jit: ['1', 'off']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/guest-toolchain
+        with:
+          packages: musl-tools
+      - name: Build the emulator and the test binary
+        run: |
+          cargo build --locked -p paludarium
+          cargo test --locked -p paludarium-harness --test diff_processes --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "diff_processes") | .executable' > bin.txt
+          cat bin.txt
+      - name: Run the case 200 times
+        env:
+          PALUDARIUM_TEST_JIT: ${{ matrix.jit == '1' && '1' || '' }}
+        run: |
+          bin=$(cat bin.txt)
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cd crates/paludarium-harness
+          failed=0
+          for i in $(seq 1 200); do
+            if ! timeout 300 "$bin" --exact linux::processes_futex_pi_deadlock --nocapture > "$GITHUB_WORKSPACE/out/$i.log" 2>&1; then
+              failed=$((failed + 1))
+              echo "run $i FAILED"
+              grep -a -E '^[-+<>]|own, |differ|panicked' "$GITHUB_WORKSPACE/out/$i.log" | head -20
+            else
+              rm "$GITHUB_WORKSPACE/out/$i.log"
+            fi
+          done
+          echo "jit=${{ matrix.jit }}: $failed of 200 failed" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: failures-jit-${{ matrix.jit }}
+          path: out/
+          retention-days: 7
