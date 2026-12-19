@@ -1,10 +1,11 @@
-# Measurement only, for a fork's branch, never merged: the two commits that keep decoded
-# instructions, against their base, over shuffled layouts (the criteria were written before).
+# Measurement only, for a fork's branch, never merged: A and B' (B with insert left
+# inlinable), against their base, over shuffled layouts. judge2.py holds the rule fixed
+# on 2026-12-19, before this run.
 name: Decoded code, shuffled layouts
 
 on:
   push:
-    branches: ['decode-keep-measure']
+    branches: ['trial/decode-keep-b2']
 
 permissions:
   contents: read
@@ -46,7 +47,7 @@ jobs:
           mkdir -p bin
           git worktree add ../old "$base"; git worktree add ../a "${commits[0]}"; git worktree add ../new "${commits[1]}"
           for v in old a new; do git -C ../$v log -1 --format="$v %H %s"; done
-          from=$((RUN * 1000 + 50000))
+          from=$((RUN * 1000 + 90000))
           build() {
             (cd ../$1 && OUT="$GITHUB_WORKSPACE/bin/$1" SEEDS="$2" \
               RUSTFLAGS="-C linker=$GITHUB_WORKSPACE/ci/keep-trial/shuffle.sh -C linker-flavor=gcc" \
@@ -66,7 +67,7 @@ jobs:
           done
           chmod +x bin/*; du -sh bin; df -h .
       - run: docker build --pull -t paludarium-distro tests/guests/distro
-      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
         if: matrix.part == 'most'
         with:
           install_args: cargo-deny
@@ -88,13 +89,15 @@ jobs:
           PART: ${{ matrix.part }}
         run: |
           docker run --rm -v "$PWD/tests/guests/distro:/distro:ro" -v "$PWD/bin:/bin2:ro" -v "$PWD/ci/keep-trial:/trial:ro" -v "$PWD/guests:/guests:ro" \
-            paludarium-distro python3 -B /trial/time.py /bin2 "$MINUTES" "$((RUN + 50))" "$PART" /guests > times.txt
+            paludarium-distro python3 -B /trial/time.py /bin2 "$MINUTES" "$((RUN + 90))" "$PART" /guests > times.txt
           tail -1 times.txt
           lscpu | grep 'Model name' | tee cpu.txt
           ! grep -m 5 'False$' times.txt
       - name: Compare this job alone
         if: always()
-        run: python3 ci/keep-trial/judge.py ${{ matrix.mode }} times.txt | tee summary.txt
+        run: |
+          python3 ci/keep-trial/judge.py ${{ matrix.mode }} times.txt | tee summary.txt
+          python3 ci/keep-trial/judge2.py times.txt | tee judge2.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
@@ -102,6 +105,7 @@ jobs:
           path: |
             times.txt
             summary.txt
+            judge2.txt
             cpu.txt
   time:
     needs: [try, try-wasm]
@@ -133,7 +137,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - uses: ./.github/actions/rust-toolchain
-      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
         with:
           install_args: cargo-deny
           cache: false
@@ -169,7 +173,7 @@ jobs:
           ! grep -m 5 'False$' times.txt
         env:
           MODE: ${{ matrix.mode }}
-          SEED: 2027
+          SEED: 2028
           ROUNDS: ${{ matrix.rounds }}
       - name: Compare
         if: always()
