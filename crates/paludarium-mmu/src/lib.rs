@@ -8564,9 +8564,11 @@ impl AddressSpaceData {
     /// before the entry is looked at, a guard's included, as Linux master's
     /// `__mfill_atomic_pte` adds the page to the file before
     /// `mfill_atomic_install_pte` (7.0 charged before the page cache too).
-    /// The new page is the file's, written back to it; a private one gets
-    /// a page of its own, as Linux fills a hole of a `MAP_PRIVATE` shmem
-    /// mapping with anonymous memory, whatever the file has there.
+    /// The new page is the file's, written back to it. In a private mapping
+    /// a copy gets a page of its own, as Linux fills a hole of a
+    /// `MAP_PRIVATE` shmem mapping with anonymous memory, whatever the file
+    /// has there, and a zero fill maps the zero page, as in private
+    /// anonymous memory.
     pub fn userfault_fill(
         &mut self,
         start: u64,
@@ -8584,9 +8586,10 @@ impl AddressSpaceData {
         let mut directory = self.write_directory();
         let shared = self.shared_at(page);
         // A guard marker is an entry too, and so is a poison or a uffd-wp
-        // marker to a zero page of private anonymous memory
-        // (`mfill_atomic_pte_zeropage` takes only none); shmem's takes
-        // them (`mfill_atomic_install_pte`).
+        // marker to a zero page of any private mapping, a shmem file's too
+        // (`mfill_atomic_pte_zeropage` takes only none); a copy, and a
+        // shared mapping's zero fill, take them
+        // (`mfill_atomic_install_pte`).
         let poisoned = self.poisoned(page);
         let marked = self.uffd_markers.contains(page);
         // Private memory, of a file too, takes the zero page
