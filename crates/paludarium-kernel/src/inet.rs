@@ -6239,7 +6239,12 @@ impl InetSocket {
             .extract_if(.., |fail| fail.due() <= now || fail.waiting().is_none())
             .collect();
         for mut fail in failing {
-            let client = fail.client.upgrade();
+            // A client that closed while its tries were out of the list is
+            // forgotten as its drop forgets them: Linux stops a closed
+            // socket's timers (`tcp_close`), which then count nothing.
+            let Some(client) = fail.client.upgrade() else {
+                continue;
+            };
             let Some(stream) = fail.waiting() else {
                 continue;
             };
@@ -6255,7 +6260,6 @@ impl InetSocket {
                     fail.timeouts += 1;
                     self.network.mib.tcp_ext(TcpExt::Timeouts, 1);
                 }
-                let Some(client) = &client else { break };
                 if try_at.is_none() {
                     if timeout.is_none() {
                         break;
@@ -6285,7 +6289,7 @@ impl InetSocket {
                 let (mib, waited) = (&self.network.mib, fail.waited());
                 mib.icmp_out(v6, dest_unreach(v6), waited);
                 mib.icmp_in(v6, dest_unreach(v6), waited);
-                if client.as_ref().is_none_or(|c| c.hears_unreachable(&fail)) {
+                if client.hears_unreachable(&fail) {
                     // The first ends the connection, which the others then
                     // do not find.
                     mib.icmp_unheard(v6, waited.saturating_sub(1));
@@ -6306,9 +6310,7 @@ impl InetSocket {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(fail);
-            if let Some(client) = client {
-                client.try_at(at);
-            }
+            client.try_at(at);
         }
         let due = |syn: &Syn| syn.next() <= now;
         let mut syns: Vec<Syn> = {
