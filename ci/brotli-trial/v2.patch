@@ -1,0 +1,11 @@
+--- a/crates/paludarium-cpu/src/lib.rs
++++ b/crates/paludarium-cpu/src/lib.rs
+@@ -448,6 +448,8 @@
+     /// Stores the block whose instructions `decode` appends to
+     /// [`Self::code`] (one at least, unless it fails) at `rip` under
+     /// `generation`.
++    #[cold]
++    #[inline(never)]
+     fn insert(
+         &mut self,
+         rip: u64,

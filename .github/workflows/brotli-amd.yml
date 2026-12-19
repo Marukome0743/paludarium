@@ -1,0 +1,91 @@
+# Measurement only, for a fork's branch, never merged: why the decoded-code commit B
+# (two blocks per slot) times brotli slower than A on AMD. Five sides over shuffled
+# layouts on one runner: a (A), same (A again, the A/A row), new (A+B), v1 (A+B with A's
+# rule for growing the cache) and v2 (A with B's cold insert only); then perf stat and
+# perf record where the runner's PMU allows.
+name: brotli on AMD, decoded-code sides
+
+on:
+  push:
+    branches: ['trial/brotli-amd']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  time:
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 300
+    env:
+      LAYOUTS: 16
+      MINUTES: 150
+      A: 97695f07b40c5f79311699c39659c2351f9468d4
+      B: 859e6ea76d1d8b83acab3b3bdc6522d4c28877c7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/guest-toolchain
+        with:
+          packages: musl-tools cmake perl make pkg-config lld
+      - uses: ./.github/actions/rust-toolchain
+      - run: bash scripts/rustup-retry.sh target add x86_64-unknown-linux-musl --toolchain "$RUST_TOOLCHAIN"
+      - name: Build the layouts
+        env:
+          RUN: ${{ matrix.run }}
+        run: |
+          lscpu | grep -E 'Model name|^CPU'
+          mkdir -p bin
+          git worktree add ../a "$A"; git worktree add ../new "$B"
+          git worktree add ../v1 "$B"; git -C ../v1 apply "$GITHUB_WORKSPACE/ci/brotli-trial/v1.patch"
+          git worktree add ../v2 "$A"; git -C ../v2 apply "$GITHUB_WORKSPACE/ci/brotli-trial/v2.patch"
+          for v in a new v1 v2; do git -C ../$v log -1 --format="$v %H %s"; git -C ../$v diff --stat; done
+          from=$((RUN * 1000 + 70000))
+          build() {
+            (cd ../$1 && OUT="$GITHUB_WORKSPACE/bin/$1" SEEDS="$2" \
+              RUSTFLAGS="-C linker=$GITHUB_WORKSPACE/ci/keep-trial/shuffle.sh -C linker-flavor=gcc" \
+              cargo build --locked --release --target x86_64-unknown-linux-musl -p paludarium --target-dir "$GITHUB_WORKSPACE/target-$1")
+            rm -rf "target-$1"
+          }
+          seeds() { seq -s ' ' $((from + $1 + 1)) $((from + $1 + LAYOUTS)); }
+          build a "$(seeds 100) $(seeds 200)"
+          for s in $(seeds 200); do mv bin/a-$s.bin bin/same-$s.bin; done
+          build new "$(seeds 300)"
+          build v1 "$(seeds 400)"
+          build v2 "$(seeds 500)"
+          [ "$(sha256sum bin/*.bin | awk '{print $1}' | sort -u | wc -l)" -eq $((LAYOUTS * 5)) ] || { echo 'the layouts are not all different'; exit 1; }
+          strip -g bin/*.bin
+          for b in bin/*.bin; do
+            v=$(basename "$b" .bin)
+            printf '#!/bin/sh\nexec "$(dirname "$0")/%s.bin" --jit "$@"\n' "$v" > bin/$v
+          done
+          chmod +x bin/*; du -sh bin; df -h .
+      - run: docker build --pull -t paludarium-distro tests/guests/distro
+      - run: docker build -t brotli-perf ci/brotli-trial
+      - name: Time
+        env:
+          RUN: ${{ matrix.run }}
+        run: |
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          mkdir -p out
+          docker run --rm --privileged -v "$PWD/tests/guests/distro:/distro:ro" -v "$PWD/bin:/bin2:ro" -v "$PWD/ci/brotli-trial:/trial:ro" -v "$PWD/out:/out" \
+            brotli-perf python3 -B /trial/time.py /bin2 "$MINUTES" "$((RUN + 70))" /out
+          tail -1 out/times.txt
+          lscpu | grep 'Model name' | tee out/cpu.txt
+          grep -c . out/perf.txt || true
+          ! grep -m 5 'False$' out/times.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: brotli-${{ matrix.run }}
+          path: |
+            out/*.txt

@@ -1,0 +1,21 @@
+--- a/crates/paludarium-cpu/src/lib.rs
++++ b/crates/paludarium-cpu/src/lib.rs
+@@ -483,9 +483,7 @@
+         if self.slots[slot].holds_other(rip, generation) {
+             // That block moves to the slot beside, and takes the place of
+             // the one there.
+-            if self.slots[slot ^ 1].holds_other(rip, generation) {
+-                self.growth.collided(self.slots.len());
+-            }
++            self.growth.collided(self.slots.len());
+             self.slots[slot ^ 1] = self.slots[slot];
+         }
+         let hot = !self.compiled_at.is_empty() && self.compiled_at.contains(&rip);
+@@ -535,6 +533,7 @@
+         if !found.holds(rip, generation) {
+             return None;
+         }
++        self.growth.collided(self.slots.len());
+         self.slots.swap(slot, slot ^ 1);
+         Some(found.range())
+     }
