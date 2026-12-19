@@ -154,6 +154,21 @@ impl Mib {
     }
     /// A SYN comes to a listener, which answers with a SYN-ACK if it takes
     /// it (`taken`), and that comes to the `client`'s namespace.
+    /// A SYN the listener's full accept queue drops (`tcp_conn_request`),
+    /// counted as an overflow and as the listener's drop
+    /// (`tcp_listendrop`).
+    pub(crate) fn listen_overflow(&self) {
+        self.tcp_ext(TcpExt::ListenOverflows, 1);
+        self.tcp_ext(TcpExt::ListenDrops, 1);
+    }
+    /// A client's SYN sent again after a timeout, if it goes
+    /// (`__tcp_retransmit_skb`, once its route is found).
+    pub(crate) fn syn_sent_again(&self, sent: bool) {
+        if sent {
+            self.tcp(Tcp::RetransSegs, 1);
+            self.tcp_ext(TcpExt::SynRetrans, 1);
+        }
+    }
     pub(crate) fn shakes(&self, client: &Self, taken: bool) {
         self.tcp(Tcp::InSegs, 1);
         if taken {
