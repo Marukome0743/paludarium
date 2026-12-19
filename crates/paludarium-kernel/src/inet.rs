@@ -4373,7 +4373,7 @@ impl InetSocket {
     /// counters.
     fn receive(
         &self,
-        buf: &mut [u8],
+        buf: &mut Target<'_>,
         peek: bool,
         waits: bool,
         room: usize,
@@ -4388,11 +4388,14 @@ impl InetSocket {
         let Some(stream) = s.stream.clone() else {
             return Err(ENOTCONN);
         };
-        let ends = !peek && !buf.is_empty();
-        if s.read_shut && stream.queued().0 == 0 {
+        let ends = !peek && buf.len() > 0;
+        let queued = stream.queued().0;
+        if s.read_shut && queued == 0 {
             s.eof_read |= ends && stream.readiness().read_closed;
             return Ok(Received::bytes(0));
         }
+        // At least a byte, so that nothing queued yet still waits.
+        let buf = buf.sized(queued.max(1))?;
         let read = match Self::joined(&s) {
             Some((link, side)) => link.read(side, &stream, buf, (peek, inline)),
             None => stream
@@ -4422,7 +4425,7 @@ impl InetSocket {
     /// Receives the urgent byte, for `MSG_OOB`, as Linux's `tcp_recv_urg`:
     /// `ENOTCONN` for a listener, `EINVAL` with `SO_OOBINLINE` or none
     /// waiting; `peek` leaves it. Only the guest's own loopback carries one.
-    fn receive_urgent(&self, buf: &mut [u8], peek: bool) -> Result<Received, Errno> {
+    fn receive_urgent(&self, buf: &mut Target<'_>, peek: bool) -> Result<Received, Errno> {
         self.settle();
         let inline = self.options().out_of_band_inline;
         let s = self.lock();
@@ -4434,6 +4437,7 @@ impl InetSocket {
         }
         let (link, side) = Self::joined(&s).ok_or(Errno::EINVAL)?;
         let byte = link.take_urgent(side, peek).ok_or(Errno::EINVAL)?;
+        let buf = buf.sized(1)?;
         let count = usize::from(!buf.is_empty());
         if let Some(first) = buf.first_mut() {
             *first = byte;
@@ -5764,7 +5768,7 @@ impl InetSocket {
     /// counts as a drop.
     fn receive_datagram(
         &self,
-        buf: &mut [u8],
+        buf: &mut Target<'_>,
         peek: bool,
         waits: bool,
         room: usize,
@@ -5798,6 +5802,7 @@ impl InetSocket {
                 Err(Errno::EAGAIN)
             };
         };
+        let buf = buf.sized(bytes.len())?;
         let n = buf.len().min(bytes.len());
         if !peek {
             if answer {
@@ -7680,8 +7685,13 @@ impl FileHandle for InetSocket {
         Some(self)
     }
     fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
-        self.receive(buf, false, !self.nonblocking(), usize::MAX)
-            .map(|received| received.count)
+        self.receive(
+            &mut Target::Slice(buf),
+            false,
+            !self.nonblocking(),
+            usize::MAX,
+        )
+        .map(|received| received.count)
     }
     /// A write with no task to name, as a splice's: as the socket's
     /// owner. `write` itself sends through [`Self::write_as`].
@@ -8618,8 +8628,9 @@ pub(crate) fn dispatch(
                 return Ok(count as u64);
             }
             let room = crate::sockets::room_of(c, &segments);
-            let mut bytes = vec![0; len];
-            let (received, faulted) = receive_in_part(c, file, socket, &mut bytes, a[3], room)?;
+            let mut bytes = Vec::new();
+            let (received, faulted) =
+                receive_in_part(c, file, socket, (&mut bytes, len), a[3], room)?;
             if a[3] & MSG_TRUNC == 0 || socket.datagram {
                 fault_copied(
                     c,
@@ -8737,9 +8748,8 @@ pub(crate) fn dispatch(
             let total = header.iov.iter().map(|(_, len)| len).sum::<usize>();
             let room = header.memory().room(c);
             let mut bytes = Vec::new();
-            bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
-            bytes.resize(total, 0);
-            let (received, faulted) = receive_in_part(c, file, socket, &mut bytes, a[2], room)?;
+            let (received, faulted) =
+                receive_in_part(c, file, socket, (&mut bytes, total), a[2], room)?;
             if a[2] & MSG_TRUNC == 0 || socket.datagram {
                 fault_copied(c, header.memory(), &bytes, (received.count, room, faulted))?;
             }
@@ -9204,6 +9214,52 @@ fn send_with(
         },
     )
 }
+/// Puts `rest`, the bytes of a further turn of a `MSG_WAITALL` receive,
+/// after the `count` bytes the turns before took: `buf` is first made that
+/// long, as `MSG_TRUNC` counts bytes it does not copy.
+pub(crate) fn join_rest(buf: &mut Vec<u8>, count: usize, rest: &[u8]) {
+    buf.resize(count, 0);
+    buf.extend_from_slice(rest);
+}
+#[cfg(test)]
+thread_local! {
+    /// How long the last [`Target::Grow`] buffer grew.
+    pub(crate) static GROWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// Where a receive puts its bytes: the caller's buffer, or one that grows,
+/// under the socket's lock, to what there is to take and at most its cap,
+/// as Linux copies from what is queued: a receive into a long buffer needs
+/// no memory of that length.
+pub(crate) enum Target<'a> {
+    Slice(&'a mut [u8]),
+    Grow(&'a mut Vec<u8>, usize),
+}
+impl Target<'_> {
+    /// The most bytes it takes.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Target::Slice(buf) => buf.len(),
+            Target::Grow(_, cap) => *cap,
+        }
+    }
+    /// The buffer for a receive of `available` bytes at most: all of the
+    /// caller's, or a grown one of that many, within the cap; `ENOMEM` when
+    /// there is no memory for that.
+    pub(crate) fn sized(&mut self, available: usize) -> Result<&mut [u8], Errno> {
+        match self {
+            Target::Slice(buf) => Ok(buf),
+            Target::Grow(buf, cap) => {
+                let len = available.min(*cap);
+                buf.clear();
+                buf.try_reserve_exact(len).map_err(|_| Errno::ENOMEM)?;
+                buf.resize(len, 0);
+                #[cfg(test)]
+                GROWN.set(buf.len());
+                Ok(buf)
+            }
+        }
+    }
+}
 /// [`receive`] into a buffer of which only the first `room` bytes can be
 /// copied out, as `skb_copy_datagram_msg` copies up to the page that
 /// faults: a datagram longer than that is taken all the same, with its
@@ -9214,24 +9270,31 @@ fn send_with(
 /// small segments coalesce. A stream read takes at most `room` bytes. Gives
 /// whether the copy faults, when the call gives `EFAULT` after the bytes up
 /// to the fault ([`fault_copied`]).
+/// It takes at most `len` bytes, into `buf` grown to what it takes
+/// ([`Target::Grow`]).
 fn receive_in_part(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     socket: &InetSocket,
-    buf: &mut [u8],
+    (buf, len): (&mut Vec<u8>, usize),
     flags: u64,
     room: usize,
 ) -> Result<(Received, bool), Errno> {
     // A stream's MSG_TRUNC copies nothing, and its urgent byte goes as it is.
     let copies = socket.datagram || flags & (MSG_TRUNC | MSG_OOB) == 0;
-    if !copies || room >= buf.len() {
-        return Ok((receive(c, file, socket, buf, flags, usize::MAX)?, false));
+    if !copies || room >= len {
+        let mut target = Target::Grow(buf, len);
+        return Ok((
+            receive(c, file, socket, &mut target, flags, usize::MAX)?,
+            false,
+        ));
     }
     let peek = flags & MSG_PEEK != 0;
+    let mut target = Target::Grow(buf, len);
     let received = if socket.datagram {
-        receive(c, file, socket, buf, flags, room)?
+        receive(c, file, socket, &mut target, flags, room)?
     } else {
-        receive(c, file, socket, buf, flags | MSG_PEEK, room)?
+        receive(c, file, socket, &mut target, flags | MSG_PEEK, room)?
     };
     if received.count > room {
         return Ok((received, true));
@@ -9239,8 +9302,8 @@ fn receive_in_part(
     if socket.datagram || peek {
         return Ok((received, false));
     }
-    let buf = &mut buf[..room];
-    Ok((receive(c, file, socket, buf, flags, room)?, false))
+    let mut target = Target::Grow(buf, room);
+    Ok((receive(c, file, socket, &mut target, flags, room)?, false))
 }
 /// A `read` or `readv` of an inet socket into `segments`, not every page
 /// of which can be written: its `recvmsg`, as `sock_read_iter` makes it
@@ -9258,10 +9321,8 @@ pub(crate) fn read_in_part(
     let total = segments.iter().map(|&(_, len)| len).sum::<usize>();
     let mut bytes = Vec::new();
     let len = total.min(room + 1);
-    bytes.try_reserve(len).map_err(|_| Errno::ENOMEM)?;
-    bytes.resize(len, 0);
     let flags = if nowait { MSG_DONTWAIT } else { 0 };
-    let (received, faulted) = receive_in_part(c, file, socket, &mut bytes, flags, room)?;
+    let (received, faulted) = receive_in_part(c, file, socket, (&mut bytes, len), flags, room)?;
     fault_copied(
         c,
         crate::files::Memory::Guest(segments),
@@ -9295,7 +9356,7 @@ fn receive(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     socket: &InetSocket,
-    buf: &mut [u8],
+    buf: &mut Target<'_>,
     flags: u64,
     room: usize,
 ) -> Result<Received, Errno> {
@@ -9312,12 +9373,25 @@ fn receive(
     if socket.datagram || flags & MSG_WAITALL == 0 || peek {
         return Ok(received);
     }
+    // One buffer for the rest, grown again on each turn.
+    let mut more_bytes = Vec::new();
     while received.count > 0 && received.count < buf.len() && !received.at_mark {
-        let rest = &mut buf[received.count..];
-        match crate::files::wait_for_read_until(c, file, dontwait, wait, || {
-            socket.receive(rest, false, waits, room)
-        }) {
+        let mut rest = match buf {
+            Target::Slice(buf) => Target::Slice(&mut buf[received.count..]),
+            Target::Grow(_, cap) => Target::Grow(&mut more_bytes, *cap - received.count),
+        };
+        let more = crate::files::wait_for_read_until(c, file, dontwait, wait, || {
+            socket.receive(&mut rest, false, waits, room)
+        });
+        match more {
             Ok(more) if more.count > 0 => {
+                if let Target::Grow(buf, _) = buf {
+                    join_rest(
+                        buf,
+                        received.count,
+                        &more_bytes[..more.count.min(more_bytes.len())],
+                    );
+                }
                 received.count += more.count;
                 received.at_mark = more.at_mark;
                 received.came = more.came.or(received.came);

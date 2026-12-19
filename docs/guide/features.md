@@ -9969,6 +9969,10 @@ one only with an `--allow-net`.
   ICMP answer reaches a socket connected there: its next send or receive
   is `ECONNREFUSED`, once, as `SO_ERROR` and `POLLERR` show. A datagram to
   port 53 that no guest socket takes goes to the DNS stub, as before.
+- **Receives take memory for what they take**: a `recv`, `recvfrom` or
+  `recvmsg` of an inet, netlink or MCTP socket takes memory for the
+  datagram or message, or the stream bytes queued, at most the buffer's
+  length, as Linux copies from what is queued, not for the buffer.
 - **UDP `shutdown`** marks the socket, connected or not (one that is not is
   `ENOTCONN` all the same, as Linux's `inet_shutdown` gives it). Shut for
   reading, a receive that would wait ends at once with 0, while datagrams
