@@ -2342,11 +2342,7 @@ still follow 7.0 and are moving to master
   with `UFFD_FEATURE_WP_ASYNC`, which takes any file: a file of the
   in-memory file system from start-up (`/tmp` among them) is refused
   (`EINVAL`) though it says it is on a tmpfs, as it stands for the files a
-  guest has on disk, and a host's tmpfs file is not kept here. A zero
-  page `UFFDIO_ZEROPAGE` gives a private mapping of a shmem file is a
-  page of zeros of its own, which
-  `/proc/<pid>/pagemap` and `smaps` count as such, where Linux maps its
-  zero page. A `UFFDIO_MOVE` source
+  guest has on disk, and a host's tmpfs file is not kept here. A `UFFDIO_MOVE` source
   hole is `ENOENT` before the destination is looked at when nothing
   touched the 2 MiB around it here, as when Linux has no page table there,
   which Linux may also have freed or kept otherwise.

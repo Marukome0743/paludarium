@@ -8589,16 +8589,19 @@ impl AddressSpaceData {
         // them (`mfill_atomic_install_pte`).
         let poisoned = self.poisoned(page);
         let marked = self.uffd_markers.contains(page);
-        let zero_page = bytes.is_none() && !file && shared.is_none();
-        // A file's page needs its bytes, zeros too: one without would be
-        // read from the file. They come first, as `__mfill_atomic_pte`
+        // Private memory, of a file too, takes the zero page
+        // (`mfill_atomic_pte_zeropage`, which Linux uses for every VMA that
+        // is not `VM_SHARED`).
+        let zero_page = bytes.is_none() && shared.is_none();
+        // A shared file's page needs its bytes, zeros too: one without
+        // would be read from the file. They come first, as `__mfill_atomic_pte`
         // allocates the folio before it adds the page to the file, so that
         // nothing is charged to the mount for a page that cannot be had.
         let contents = match bytes {
             Some(bytes) => Some(
                 FrameBytes::new(self.meter.as_ref(), || page_words(bytes)).ok_or(Errno::ENOMEM)?,
             ),
-            None if file => Some(
+            None if file && !zero_page => Some(
                 FrameBytes::new(self.meter.as_ref(), || page_words(&[])).ok_or(Errno::ENOMEM)?,
             ),
             None => None,
@@ -8636,8 +8639,10 @@ impl AddressSpaceData {
         }
         let mut entry = self.page(page, prot);
         if file && shared.is_none() {
+            // The zero page is no page of the file's either.
             entry = Page {
                 frame: Mapped::new(Frame::default()),
+                file: !zero_page,
                 cow: false,
                 cache: false,
                 pristine: false,

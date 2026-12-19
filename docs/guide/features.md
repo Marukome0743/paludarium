@@ -1765,7 +1765,7 @@ kernel.
   `zap_install_uffd_wp_if_needed` does; that of private anonymous memory
   drops the markers. A fill or `UFFDIO_CONTINUE` takes a marker's place,
   protected only by its own mode, and a `UFFDIO_ZEROPAGE` of private
-  anonymous memory or a `UFFDIO_POISON` is `EEXIST` there. `mprotect` keeps the protection,
+  memory (a shmem file's too) or a `UFFDIO_POISON` is `EEXIST` there. `mprotect` keeps the protection,
   and refuses a write it does not permit with SIGSEGV as before; a
   `fork`ed child and a move by `mremap` (without their events' features),
   `UFFDIO_UNREGISTER` and closing the file take it away. A registration
@@ -1833,8 +1833,10 @@ kernel.
   `MADV_POPULATE_READ` `EHWPOISON`; `/proc/<pid>/pagemap` shows it as a
   swap entry. A `UFFDIO_COPY` fills a poisoned page
   in its place, as Linux's `mfill_atomic_install_pte` takes the marker, as
-  does a `UFFDIO_ZEROPAGE` of shmem, and one of private anonymous memory
-  is `EEXIST` there. The poison stays through `mprotect`
+  does a `UFFDIO_ZEROPAGE` of a shared mapping of shmem, and one of
+  private memory is `EEXIST` there. In private memory, of a shmem file
+  too, `UFFDIO_ZEROPAGE` maps the zero page, as Linux's
+  `mfill_atomic_pte_zeropage` does for every VMA that is not shared. The poison stays through `mprotect`
   and `UFFDIO_UNREGISTER`, moves with `mremap`, goes to a `fork`ed child of
   private memory but not of shared, and goes with `MADV_DONTNEED`,
   `MADV_FREE`, `MADV_GUARD_INSTALL` (whose guard takes its place) and

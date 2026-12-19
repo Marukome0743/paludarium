@@ -1547,7 +1547,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `zap_install_uffd_wp_if_needed` と同じく、保護されていたものにはマーカーを残します。
   プライベートな anonymous メモリの `MADV_DONTNEED` はマーカーを消します。埋める操作と
   `UFFDIO_CONTINUE` はマーカーに置き換わり、保護は自分のモードによるものだけです。
-  プライベートな anonymous メモリの `UFFDIO_ZEROPAGE` と `UFFDIO_POISON` はそこでは
+  プライベートなメモリ（shmem のファイルのものも）の `UFFDIO_ZEROPAGE` と `UFFDIO_POISON` はそこでは
   `EEXIST` です。`mprotect` は保護を残し、許さない書き込みはこれまでどおり SIGSEGV です。
   （そのイベントの機能がないときの）`fork` した子と `mremap` による移動、
   `UFFDIO_UNREGISTER`、ファイルを閉じることで保護は外れます。書き込み保護のモードを
@@ -1605,8 +1605,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   そこへのシステムコールのコピーは `EFAULT`、`MADV_POPULATE_READ` は `EHWPOISON` で、
   `/proc/<pid>/pagemap` はスワップエントリーとして示します。
   `UFFDIO_COPY` は、Linux の `mfill_atomic_install_pte` がマーカーを受け付けるのと同じく、
-  poison にしたページを代わりに埋め、shmem の `UFFDIO_ZEROPAGE` も同じです。
-  プライベートな anonymous メモリの `UFFDIO_ZEROPAGE` はそこでは `EEXIST` です。
+  poison にしたページを代わりに埋め、shmem の共有のマッピングの `UFFDIO_ZEROPAGE` も
+  同じです。プライベートなメモリの `UFFDIO_ZEROPAGE` はそこでは `EEXIST` です。
+  プライベートなメモリでは、shmem のファイルのものでも、`UFFDIO_ZEROPAGE` はゼロページを
+  対応付けます。Linux の `mfill_atomic_pte_zeropage` が共有でないどの VMA にもそうするのと
+  同じです。
   poison は `mprotect` と `UFFDIO_UNREGISTER` では残り、`mremap` では一緒に動き、
   `fork` した子には、プライベートなメモリでは引き継がれ、共有メモリでは引き継がれず、
   `MADV_DONTNEED`、`MADV_FREE`、`MADV_GUARD_INSTALL`（ガードに置き換わります）、
