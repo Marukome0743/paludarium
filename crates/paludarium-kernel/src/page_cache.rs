@@ -2159,6 +2159,13 @@ impl FileSystem for CoherentFs {
             caches: Arc::clone(&self.caches),
         }))
     }
+    fn failfs_rooted(&self) -> Option<Arc<dyn FileSystem>> {
+        Some(Arc::new(CoherentFs {
+            inner: self.inner.failfs_rooted()?,
+            whole: Arc::clone(&self.whole),
+            caches: Arc::clone(&self.caches),
+        }))
+    }
     fn mounts(&self) -> Vec<MountPoint> {
         self.inner.mounts()
     }
