@@ -3749,7 +3749,6 @@ fn ld_abs(s: &mut State, insn: Insn) -> Checked<()> {
     Ok(())
 }
 
-/// `check_reg_arg` of a source: the register has been written.
 /// `check_func_arg` of `ARG_CONST_MAP_PTR` in `r`: the map.
 fn map_in(s: &State, r: u8) -> Checked<u8> {
     pointer_arg(s, r)?;
@@ -3762,6 +3761,7 @@ fn map_in(s: &State, r: u8) -> Checked<u8> {
     }
 }
 
+/// `check_reg_arg` of a source: the register has been written.
 fn read_ok(s: &State, r: u8) -> Checked<()> {
     if s.regs[usize::from(r)] == Reg::NotInit {
         return refuse(EACCES, format!("R{r} !read_ok"));

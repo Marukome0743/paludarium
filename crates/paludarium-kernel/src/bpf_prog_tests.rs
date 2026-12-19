@@ -2470,12 +2470,9 @@ fn a_map_only_fd_array_binds_lasts_as_long_as_its_program() {
     assert_eq!(first_id(&mut e), None);
 }
 
-/// A program array (`BPF_MAP_TYPE_PROG_ARRAY`) holds programs by index,
-/// given by their descriptors and looked up as their IDs. The first program
-/// it meets, as a value or as a program that names it, is its owner, whose
-/// type and attach type every other must have. It is no template of a map
-/// of maps, has no batch commands, is no map a helper but bpf_tail_call
-/// takes, and lets go of its programs when its last descriptor goes.
+/// `bpf_tail_call` goes to the program at the index, at most 33 times in a
+/// run, and goes on past the end or at an empty slot; the verifier checks
+/// its arguments, and R0 is not set by it.
 #[test]
 fn a_tail_call_goes_to_the_program_at_the_index_at_most_33_times() {
     const PROG_ARRAY: u32 = 3;
@@ -2577,6 +2574,12 @@ fn a_tail_call_goes_to_the_program_at_the_index_at_most_33_times() {
     );
 }
 
+/// A program array (`BPF_MAP_TYPE_PROG_ARRAY`) holds programs by index,
+/// given by their descriptors and looked up as their IDs. The first program
+/// it meets, as a value or as a program that names it, is its owner, whose
+/// type and attach type every other must have. It is no template of a map
+/// of maps, has no batch commands, is no map a helper but bpf_tail_call
+/// takes, and lets go of its programs when its last descriptor goes.
 #[test]
 fn a_program_array_holds_programs_like_its_first() {
     const PROG_ARRAY: u32 = 3;
