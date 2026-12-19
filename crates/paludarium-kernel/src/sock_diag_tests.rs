@@ -873,3 +873,24 @@ fn a_closed_socket_counts_in_use_while_its_peer_holds_it() {
     e.ok(CLOSE, [alone, 0, 0, 0, 0, 0]);
     assert_eq!(delta(&mut e), [0, 0, 0, 0]);
 }
+
+/// The closed sockets kept for counting are let go of as sockets are made,
+/// not only as `/proc` is read, so a guest that makes and closes sockets
+/// and never reads it does not grow the list.
+#[test]
+fn closed_sockets_kept_for_counting_go_without_proc_being_read() {
+    let mut e = Env::new();
+    e.ok(UNSHARE, [CLONE_NEWNET, 0, 0, 0, 0, 0]);
+    let start = unix_counts(&mut e);
+    crate::unix::HELD_MOST.with(|most| most.set(0));
+    for kind in [SOCK_STREAM, SOCK_DGRAM, SOCK_STREAM, SOCK_SEQPACKET] {
+        for _ in 0..50 {
+            let pair = e.pair(kind);
+            e.ok(CLOSE, [pair[0], 0, 0, 0, 0, 0]);
+            e.ok(CLOSE, [pair[1], 0, 0, 0, 0, 0]);
+        }
+    }
+    let most = crate::unix::HELD_MOST.with(std::cell::Cell::get);
+    assert!(most <= 2, "the list grew to {most}");
+    assert_eq!(unix_counts(&mut e), start);
+}

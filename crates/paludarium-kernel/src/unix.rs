@@ -77,6 +77,12 @@ enum Held {
     Target(Weak<UnixSocket>),
 }
 type Bound = BTreeMap<(u32, Vec<u8>), Weak<UnixSocket>>;
+#[cfg(test)]
+thread_local! {
+    /// The longest any namespace's list of held sockets has grown on this
+    /// thread, for the tests.
+    pub(crate) static HELD_MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 /// A socket file: its mount's device number, and its inode there.
 type Inode = (u64, u64);
 impl Names {
@@ -95,6 +101,17 @@ impl Names {
     /// How many closed sockets are still held ([`Held`]): streams, and
     /// the others.
     pub(crate) fn held(&self) -> (usize, usize) {
+        let (streams, all) = self.let_go();
+        (streams, all - streams)
+    }
+    /// Forgets the closed sockets nothing holds any more, and gives how
+    /// many are left, and how many of them are streams. Socket calls that
+    /// make sockets run it too, so a namespace's list stays as long as the
+    /// sockets it has made, read from `/proc` or not. It takes each open
+    /// socket's lock, so it runs only where no socket's is held.
+    fn let_go(&self) -> (usize, usize) {
+        // Declared first so that it goes last: its sockets may close as
+        // they go, and a closing socket takes `held`.
         let open = self.sockets();
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         held.retain(|(_, held)| match held {
@@ -106,7 +123,7 @@ impl Names {
             }),
         });
         let streams = held.iter().filter(|(stream, _)| *stream).count();
-        (streams, held.len() - streams)
+        (streams, held.len())
     }
     /// The namespace's sockets that are still open, oldest first.
     pub(crate) fn sockets(&self) -> Vec<Arc<UnixSocket>> {
@@ -232,7 +249,9 @@ pub(crate) fn socket(c: &Context<'_>, a: [u64; 6]) -> Result<Arc<dyn FileHandle>
         3 => kind & !0xf | SOCK_DGRAM,
         _ => return Err(ESOCKTNOSUPPORT),
     };
-    Ok(UnixSocket::new(c, kind)?)
+    let socket = UnixSocket::new(c, kind)?;
+    socket.names.let_go();
+    Ok(socket)
 }
 
 /// `socketpair(AF_UNIX, type)`'s two sockets, as Linux's `unix_socketpair`:
@@ -282,6 +301,7 @@ pub(crate) fn pair(c: &Context<'_>, kind: u32) -> Result<[Arc<UnixSocket>; 2], E
         drop(s);
         sockets[side].names.register(&sockets[side]);
     }
+    sockets[0].names.let_go();
     Ok(sockets)
 }
 
@@ -1056,6 +1076,8 @@ impl Drop for UnixSocket {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             all.push((self.end.kind() == SOCK_STREAM, held));
+            #[cfg(test)]
+            HELD_MOST.with(|most| most.set(most.get().max(all.len())));
         }
         if let Some(name) = self.name.get() {
             let key = (self.end.kind(), name.clone());
