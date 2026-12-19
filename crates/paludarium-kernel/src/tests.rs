@@ -3443,6 +3443,73 @@ fn a_write_hint_ends_with_its_inode() {
 }
 
 #[test]
+fn a_write_hint_of_a_file_with_no_name_goes_at_its_last_close() {
+    let mut f = fixture();
+    let (none, tmpfs, dir, file, linked, empty, word) = (
+        DATA,
+        DATA + 0x10,
+        DATA + 0x20,
+        DATA + 0x40,
+        DATA + 0x60,
+        DATA + 0x80,
+        DATA + 0x800,
+    );
+    f.mem.write(GuestAddr(none), b"none\0").unwrap();
+    f.mem.write(GuestAddr(tmpfs), b"tmpfs\0").unwrap();
+    f.mem.write(GuestAddr(dir), b"/hint-gone\0").unwrap();
+    f.mem.write(GuestAddr(file), b"/hint-gone/f\0").unwrap();
+    f.mem.write(GuestAddr(linked), b"/hint-gone/l\0").unwrap();
+    f.mem.write(GuestAddr(empty), b"\0").unwrap();
+    f.mem.write_u64(GuestAddr(word), 2).unwrap();
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    assert_eq!(f.ret(165, &[none, dir, tmpfs, 0, 0]), 0);
+    let hints_left = |f: &Fixture| !f.kernel.files.caches.write_hints.is_empty();
+    // A hint set after the file's last name went, through a description
+    // and a duplicate of it: the inode ends at the last close.
+    let fd = f.ret(2, &[file, 0o102, 0o644]);
+    assert_eq!(f.ret(87, &[file]), 0);
+    assert_eq!(f.ret(72, &[fd, 1036, word]), 0);
+    let dup = f.ret(32, &[fd]);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert!(hints_left(&f));
+    assert_eq!(f.ret(3, &[dup]), 0);
+    assert!(!hints_left(&f));
+    // An `O_TMPFILE` file never had a name.
+    let fd = f.ret(2, &[dir, 0o20200002, 0o600]);
+    assert_eq!(f.ret(72, &[fd, 1036, word]), 0);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert!(!hints_left(&f));
+    // Linked in, it keeps its inode and its hint.
+    let fd = f.ret(2, &[dir, 0o20200002, 0o600]);
+    assert_eq!(f.ret(72, &[fd, 1036, word]), 0);
+    assert_eq!(
+        f.ret(265, &[fd, empty, (-100i64) as u64, linked, 0x1000]),
+        0
+    );
+    assert_eq!(f.ret(3, &[fd]), 0);
+    let fd = f.ret(2, &[linked, 0, 0]);
+    f.mem.write_u64(GuestAddr(word), u64::MAX).unwrap();
+    assert_eq!(f.ret(72, &[fd, 1035, word]), 0);
+    assert_eq!(f.mem.read_u64(GuestAddr(word)).unwrap(), 2);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert_eq!(f.ret(87, &[linked]), 0);
+    assert!(!hints_left(&f));
+    // A FIFO opened by its path, which the kernel keeps an open of while
+    // an inotify instance is there, ends at its last close too.
+    let fifo = DATA + 0xa0;
+    f.mem.write(GuestAddr(fifo), b"/hint-gone/p\0").unwrap();
+    let inotify = f.ret(294, &[0]);
+    assert_eq!(f.ret(133, &[fifo, 0o010644, 0]), 0);
+    let fd = f.ret(2, &[fifo, 0o4002, 0]);
+    f.mem.write_u64(GuestAddr(word), 2).unwrap();
+    assert_eq!(f.ret(72, &[fd, 1036, word]), 0);
+    assert_eq!(f.ret(87, &[fifo]), 0);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert_eq!(f.ret(3, &[inotify]), 0);
+    assert!(!hints_left(&f));
+}
+
+#[test]
 fn cachestat_counts_a_files_allocated_pages_in_a_range() {
     let mut f = fixture();
     let (path, range, out) = (DATA + 0x100, DATA + 0x200, DATA + 0x300);
@@ -23815,6 +23882,94 @@ fn fchroot_enters_a_detached_tree_but_no_removed_directory() {
     assert_eq!(read(&mut f, b"/../d/f"), b"tree");
     assert_eq!(read(&mut f, b"/t/d/f"), b"errno 2");
 }
+/// Linux master's `fchdir(FD_FAILFS_ROOT)` moves the working directory to
+/// failfs's root, for any caller: every lookup from it, `.` and `..` too,
+/// and every call that takes it as its file is `EOPNOTSUPP`, `getcwd`
+/// names it as unreachable, and `/proc/self/cwd` reads `failfs:/` but
+/// leads nowhere. Absolute paths and directory descriptors work as before,
+/// and `chdir` leaves it.
+#[test]
+fn a_working_directory_in_failfs_refuses_every_lookup() {
+    const FAILFS_ROOT: u64 = -10004i64 as u64;
+    const AT_FDCWD: u64 = -100i64 as u64;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    let mut f = fixture();
+    let s = |f: &mut Fixture, at: u64, text: &[u8]| -> u64 {
+        let mut bytes = text.to_vec();
+        bytes.push(0);
+        f.mem.write(GuestAddr(DATA + at), &bytes).unwrap();
+        DATA + at
+    };
+    let cwd = |f: &mut Fixture| -> Vec<u8> {
+        let n = f.ret(79, &[DATA + 0x1000, 256]);
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+        out.pop();
+        out
+    };
+    let link = |f: &mut Fixture, path: &[u8]| -> Vec<u8> {
+        let p = s(f, 0, path);
+        let n = f.ret(89, &[p, DATA + 0x1000, 256]);
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+        out
+    };
+    let p = s(&mut f, 0, b"/w");
+    assert_eq!(f.ret(83, &[p, 0o755]), 0);
+    let p = s(&mut f, 0, b"/w/f");
+    let fd = f.ret(2, &[p, 0o101, 0o644]);
+    f.ret(3, &[fd]);
+    let p = s(&mut f, 0, b"/w");
+    assert_eq!(f.ret(80, &[p]), 0);
+    let dir = f.ret(2, &[p, 0o200000, 0]);
+    assert!((dir as i64) >= 0);
+    assert_eq!(f.ret(81, &[FAILFS_ROOT]), 0);
+    assert_eq!(cwd(&mut f), b"(unreachable)/");
+    for name in [&b"."[..], b"..", b"f"] {
+        let p = s(&mut f, 0, name);
+        assert_eq!(f.ret(2, &[p, 0, 0]), errno(Errno::EOPNOTSUPP));
+        assert_eq!(f.ret(4, &[p, DATA + 0x400]), errno(Errno::EOPNOTSUPP));
+    }
+    let p = s(&mut f, 0, b"d");
+    assert_eq!(f.ret(83, &[p, 0o755]), errno(Errno::EOPNOTSUPP));
+    let p = s(&mut f, 0, b"");
+    assert_eq!(
+        f.ret(262, &[AT_FDCWD, p, DATA + 0x400, AT_EMPTY_PATH]),
+        errno(Errno::EOPNOTSUPP)
+    );
+    assert_eq!(link(&mut f, b"/proc/self/cwd"), b"failfs:/");
+    let p = s(&mut f, 0, b"/proc/self/cwd");
+    assert_eq!(f.ret(2, &[p, 0, 0]), errno(Errno::EOPNOTSUPP));
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), errno(Errno::EOPNOTSUPP));
+    assert!((f.ret(6, &[p, DATA + 0x400]) as i64) >= 0);
+    let p = s(&mut f, 0, b"/proc/self/cwd/f");
+    assert_eq!(f.ret(2, &[p, 0, 0]), errno(Errno::EOPNOTSUPP));
+    // Absolute paths and directory descriptors are as before.
+    let p = s(&mut f, 0, b"/w/f");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
+    let p = s(&mut f, 0, b"f");
+    assert_eq!(f.ret(262, &[dir, p, DATA + 0x400, 0]), 0);
+    // Another negative number is no descriptor.
+    assert_eq!(f.ret(81, &[-10005i64 as u64]), errno(Errno::EBADF));
+    // chdir and fchdir leave it.
+    let p = s(&mut f, 0, b"/w");
+    assert_eq!(f.ret(80, &[p]), 0);
+    assert_eq!(cwd(&mut f), b"/w");
+    assert_eq!(f.ret(81, &[FAILFS_ROOT]), 0);
+    assert_eq!(f.ret(81, &[dir]), 0);
+    assert_eq!(cwd(&mut f), b"/w");
+    let p = s(&mut f, 0, b"f");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
+    // Any caller may enter it.
+    f.thread.state.credentials = f
+        .thread
+        .state
+        .credentials
+        .setresuid(65534, 65534, 65534)
+        .unwrap();
+    assert_eq!(f.ret(81, &[FAILFS_ROOT]), 0);
+    assert_eq!(cwd(&mut f), b"(unreachable)/");
+}
 /// `/proc`, `/dev` and the directories in them may be the root, as any
 /// directory may be on Linux: below it are the generated files, found by
 /// their paths from there, `..` stops at it, and `/proc/<pid>/mountinfo`
@@ -27816,19 +27971,185 @@ fn a_tcp_send_cut_by_a_fault_takes_the_whole_pieces_before_it() {
         (299008, 294669),
     ] {
         assert_eq!(
-            sent_before_fault(32741, 0, readable, readable + 8192),
+            sent_before_fault(32741, 0, 0, readable, readable + 8192),
             sent,
             "{readable}"
         );
     }
-    assert_eq!(sent_before_fault(32768, 0, 40960, 49152), 32768);
+    assert_eq!(sent_before_fault(32768, 0, 0, 40960, 49152), 32768);
     // On in an unsent buffer of 1000 bytes.
-    assert_eq!(sent_before_fault(32768, 1000, 40960, 49152), 31768);
+    assert_eq!(sent_before_fault(32768, 1000, 1000, 40960, 49152), 31768);
     // With a goal of 500 the page ends a piece at 32768: 65 pieces, then
     // 268 bytes to the page's end, and the buffer's other 232 on a new page.
-    assert_eq!(sent_before_fault(500, 0, 32767, 40000), 32500);
-    assert_eq!(sent_before_fault(500, 0, 32900, 40000), 32768);
-    assert_eq!(sent_before_fault(500, 0, 33000, 40000), 33000);
+    assert_eq!(sent_before_fault(500, 0, 0, 32767, 40000), 32500);
+    assert_eq!(sent_before_fault(500, 0, 0, 32900, 40000), 32768);
+    assert_eq!(sent_before_fault(500, 0, 0, 33000, 40000), 33000);
+    // In a page that earlier sends left at 8192: the first piece ends at
+    // the page's end, and the next on a new one.
+    assert_eq!(sent_before_fault(32741, 0, 8192, 28672, 36864), 24576);
+    assert_eq!(sent_before_fault(32741, 0, 8192, 61440, 69632), 57344);
+    // 32 bytes left is a piece; 31 is too few, and a new page comes first.
+    assert_eq!(sent_before_fault(32741, 0, 32736, 36864, 45056), 32800);
+    assert_eq!(sent_before_fault(32741, 0, 32737, 36864, 45056), 32741);
+}
+
+/// A thread's TCP sends share one page fragment (`current->task_frag`):
+/// a send on any of its sockets goes on in the page after bytes that are
+/// not yet read, and starts it again once they are; a send that faults in
+/// its first piece leaves it, and a new task starts with none. As counted
+/// on Linux 7.0.14 (arm64), where a send of `hole` + 8192 bytes with an
+/// unreadable page at `hole` gives these.
+#[test]
+fn a_tcp_send_goes_on_in_the_page_its_thread_left_while_it_is_held() {
+    const EFAULT: u64 = (-14i64) as u64;
+    const MSG_DONTWAIT: u64 = 0x40;
+    // A second connection, beside the one `connected` makes.
+    let another = |f: &mut Fixture| {
+        let l = f.ret(41, &[2, 1, 0]);
+        let mut name = [0; 16];
+        name[0] = 2;
+        name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        let at = DATA + 0x400;
+        f.mem.write(GuestAddr(at), &name).unwrap();
+        assert_eq!(f.ret(49, &[l, at, 16]), 0);
+        f.mem
+            .write(GuestAddr(at + 16), &16u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(51, &[l, at, at + 16]), 0);
+        assert_eq!(f.ret(50, &[l, 1]), 0);
+        let b = f.ret(41, &[2, 1, 0]);
+        assert_eq!(f.ret(42, &[b, at, 16]), 0);
+        let s = f.ret(43, &[l, 0, 0]);
+        assert!((s as i64) >= 0);
+        (b, s)
+    };
+    // What each case sends on A first: its length, whether the peer reads
+    // it, and a hole that makes A's next send fault in its first piece.
+    for (before, read, a_faults, on_a, hole, sent) in [
+        (8192, false, false, false, 28672, 24576),
+        (8192, false, false, false, 61440, 57344),
+        (8192, false, false, true, 28672, 24576),
+        (8192, false, false, true, 61440, 57344),
+        (8192, true, false, false, 28672, EFAULT),
+        (8192, true, false, false, 61440, 32741),
+        (32736, false, false, false, 36864, 32800),
+        (32737, false, false, false, 36864, 32741),
+        (8192, false, true, false, 28672, 24576),
+    ] {
+        let case = format!("{before} read={read} faults={a_faults} on_a={on_a} {hole}");
+        let mut f = fixture();
+        let (a, a_peer) = transmit_stamps::connected(&mut f, 0);
+        let (b, b_peer) = another(&mut f);
+        let big = DATA + 0x100;
+        f.mem
+            .write(GuestAddr(big), &(4i32 << 20).to_le_bytes())
+            .unwrap();
+        for (sender, peer) in [(a, a_peer), (b, b_peer)] {
+            assert_eq!(f.ret(54, &[sender, 1, 7, big, 4]), 0);
+            assert_eq!(f.ret(54, &[peer, 1, 8, big, 4]), 0);
+        }
+        let base = f.ret(9, &[0, 0x10_0000, 3, 0x22, u64::MAX, 0]);
+        assert_eq!(
+            f.ret(44, &[a, base, before, MSG_DONTWAIT, 0, 0]),
+            before,
+            "{case}"
+        );
+        if read {
+            let into = f.ret(9, &[0, 0x10_0000, 3, 0x22, u64::MAX, 0]);
+            assert_eq!(
+                f.ret(45, &[a_peer, into, before, 0x100, 0, 0]),
+                before,
+                "{case}"
+            );
+        }
+        if a_faults {
+            assert_eq!(f.ret(10, &[base + 12288, 0x1000, 0]), 0);
+            let got = f.ret(44, &[a, base, 12288 + 8192, MSG_DONTWAIT, 0, 0]);
+            assert_eq!(got, EFAULT, "{case}");
+            assert_eq!(f.ret(10, &[base + 12288, 0x1000, 3]), 0);
+        }
+        assert_eq!(f.ret(10, &[base + hole, 0x1000, 0]), 0);
+        let to = if on_a { a } else { b };
+        let got = f.ret(44, &[to, base, hole + 8192, MSG_DONTWAIT, 0, 0]);
+        assert_eq!(got, sent, "{case}");
+        // A new task has no page; the thread's own stays where it was.
+        let start = f.thread.state.fragment.start();
+        assert_eq!(f.thread.state.clone().fragment.start(), 0, "{case}");
+        assert_eq!(start > 0, sent != EFAULT || !read, "{case}");
+    }
+}
+
+/// `sendfile` and `splice` into a TCP socket leave the thread's page
+/// fragment, as the socket takes their pages as they are
+/// (`MSG_SPLICE_PAGES`): after 8192 bytes by either, unread, a send that
+/// faults counts from a new page, and after 8192 by `send` and 8192 more by
+/// either, from where the `send` left it. As counted on Linux 7.0.14
+/// (arm64).
+#[test]
+fn a_tcp_send_goes_on_in_its_page_past_what_sendfile_and_splice_put() {
+    const EFAULT: u64 = (-14i64) as u64;
+    const MSG_DONTWAIT: u64 = 0x40;
+    for (sent_first, how, hole, sent) in [
+        (false, "sendfile", 28672, EFAULT),
+        (false, "splice", 28672, EFAULT),
+        (false, "sendfile", 61440, 32741),
+        (false, "splice", 61440, 32741),
+        (true, "sendfile", 28672, 24576),
+        (true, "splice", 28672, 24576),
+        (true, "sendfile", 61440, 57344),
+        (true, "splice", 61440, 57344),
+    ] {
+        let case = format!("{sent_first} {how} {hole}");
+        let mut f = fixture();
+        let (a, _a_peer) = transmit_stamps::connected(&mut f, 0);
+        // A second connection beside it.
+        let l = f.ret(41, &[2, 1, 0]);
+        let mut name = [0; 16];
+        name[0] = 2;
+        name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        let at = DATA + 0x400;
+        f.mem.write(GuestAddr(at), &name).unwrap();
+        assert_eq!(f.ret(49, &[l, at, 16]), 0);
+        f.mem
+            .write(GuestAddr(at + 16), &16u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(51, &[l, at, at + 16]), 0);
+        assert_eq!(f.ret(50, &[l, 1]), 0);
+        let b = f.ret(41, &[2, 1, 0]);
+        assert_eq!(f.ret(42, &[b, at, 16]), 0);
+        assert!((f.ret(43, &[l, 0, 0]) as i64) >= 0);
+        let base = f.ret(9, &[0, 0x10_0000, 3, 0x22, u64::MAX, 0]);
+        if sent_first {
+            assert_eq!(
+                f.ret(44, &[a, base, 8192, MSG_DONTWAIT, 0, 0]),
+                8192,
+                "{case}"
+            );
+        }
+        let put = if how == "sendfile" {
+            f.mem.write(GuestAddr(DATA + 0x500), b"pages\0").unwrap();
+            let file = f.ret(319, &[DATA + 0x500, 0]);
+            assert_eq!(f.ret(1, &[file, base, 8192]), 8192, "{case}");
+            f.mem
+                .write(GuestAddr(DATA + 0x510), &0u64.to_le_bytes())
+                .unwrap();
+            f.ret(40, &[a, file, DATA + 0x510, 8192])
+        } else {
+            assert_eq!(f.ret(22, &[DATA + 0x520]), 0);
+            let mut ends = [0u8; 8];
+            f.mem.read(GuestAddr(DATA + 0x520), &mut ends).unwrap();
+            let (read_end, write_end) = (
+                u64::from(u32::from_le_bytes(ends[..4].try_into().unwrap())),
+                u64::from(u32::from_le_bytes(ends[4..].try_into().unwrap())),
+            );
+            assert_eq!(f.ret(1, &[write_end, base, 8192]), 8192, "{case}");
+            f.ret(275, &[read_end, 0, a, 0, 8192, 0])
+        };
+        assert_eq!(put, 8192, "{case}");
+        assert_eq!(f.ret(10, &[base + hole, 0x1000, 0]), 0);
+        let got = f.ret(44, &[b, base, hole + 8192, MSG_DONTWAIT, 0, 0]);
+        assert_eq!(got, sent, "{case}");
+    }
 }
 
 /// A TCP send whose buffer has an unreadable page sends the whole pieces

@@ -412,8 +412,8 @@ struct Side {
     /// The peer's window (`tcp_wnd_end`), and whether it held data back.
     edge: u64,
     blocked: bool,
-    /// When it last answered a segment out of its window
-    /// (`last_oow_ack_time`).
+    /// When it last answered a segment out of its window, or challenged a
+    /// SYN, which share one rate limit (`last_oow_ack_time`).
     answered_old: Option<u64>,
     /// The end is in the write queue, and sent.
     fin: bool,
@@ -692,8 +692,6 @@ pub(crate) struct Flows {
     soft: [Option<i32>; 2],
     dead: [bool; 2],
     request: Request,
-    /// When the client last challenged a SYN-ACK (`last_oow_ack_time`).
-    challenged: Option<u64>,
     verdicts: [Option<Verdict>; 2],
     /// No clock runs, so nothing may wait for a timer.
     timeless: bool,
@@ -770,7 +768,6 @@ impl Flows {
             soft: [None; 2],
             dead: [false; 2],
             request: Request::Never,
-            challenged: None,
             verdicts: [None; 2],
             timeless: now.is_none(),
             timed: false,
@@ -1064,6 +1061,8 @@ impl Flows {
         let Request::Waits { at, tries } = self.request else {
             return;
         };
+        // Each run counts, the last too (`tcp_syn_ack_timeout`).
+        self.count_ext(1, TcpExt::Timeouts);
         if tries >= SYNACK_RETRIES {
             self.forget(false);
             return;
@@ -1078,6 +1077,7 @@ impl Flows {
         // `tcp_make_synack` counts each, and `tcp_rtx_synack` those again.
         self.count(1, Tcp::OutSegs, 1);
         self.count(1, Tcp::RetransSegs, 1);
+        self.count_ext(1, TcpExt::SynRetrans);
         self.wire.push_back(packet);
     }
     /// A segment of `side`'s with nothing in it but its acknowledgement.
@@ -1204,6 +1204,11 @@ impl Flows {
     /// Whether `side`'s socket has gone, unknown to its peer.
     pub(crate) fn dead(&self, side: usize) -> bool {
         self.dead[side]
+    }
+    /// Whether bytes of `side`'s stream before `end` are not yet
+    /// acknowledged, or not yet read by the peer.
+    pub(crate) fn holds(&self, side: usize, end: u64) -> bool {
+        self.sides[side].una < end || self.sides[1 - side].copied < end
     }
     /// The size goal of `side`'s sends (`tcp_send_mss`) and how many bytes
     /// of its last buffer are not sent yet and open to more
@@ -1503,6 +1508,11 @@ impl Flows {
                 if s.in_flight.is_empty() {
                     return;
                 }
+                // Each timeout counts, the last too (`tcp_retransmit_timer`).
+                // Its branch for a peer's window shut while data is out does
+                // not, which needs a window that shrank, as Linux's does not.
+                self.count_ext(side, TcpExt::Timeouts);
+                let s = &mut self.sides[side];
                 if s.expired(now) {
                     s.done();
                     self.cut_off(side);
@@ -2083,8 +2093,12 @@ impl Flows {
         self.sides[1].counts.retransmitted = tries;
         true
     }
-    /// A SYN-ACK comes to `side`, which is connected: it answers with an
-    /// acknowledgement, not often (`tcp_send_challenge_ack`).
+    /// A SYN-ACK comes to `side`, which is connected (`TCPSYNChallenge`):
+    /// it answers with an acknowledgement (`TCPChallengeACK`), unless it
+    /// answered one, or a segment out of its window, less than
+    /// `tcp_invalid_ratelimit` ago (`TCPACKSkippedChallenge`,
+    /// `tcp_send_challenge_ack`). The namespace's own limit,
+    /// `tcp_challenge_ack_limit`, is `INT_MAX`, never reached.
     fn challenge(&mut self, side: usize) {
         self.sides[side].counts.segs_in += 1;
         // Only `tcp_rcv_established` counts it.
@@ -2092,10 +2106,17 @@ impl Flows {
         if !s.fin && !s.fin_came {
             self.count(side, Tcp::InErrs, 1);
         }
+        self.count_ext(side, TcpExt::SynChallenge);
         let now = self.now;
-        if self.challenged.is_none_or(|at| now >= at + CHALLENGE) {
-            self.challenged = Some(now);
+        let s = &mut self.sides[side];
+        if s.answered_old
+            .is_none_or(|at| now.saturating_sub(at) >= CHALLENGE)
+        {
+            s.answered_old = Some(now);
+            self.count_ext(side, TcpExt::ChallengeAck);
             self.send_ack(side);
+        } else {
+            self.count_ext(side, TcpExt::AckSkippedChallenge);
         }
     }
     /// Whether `packet` comes to a side with no socket, which answers with
@@ -2161,13 +2182,16 @@ impl Flows {
             // Its number is old (`tcp_sequence`): it is dropped before
             // `tcp_ack`, and answered at once (`tcp_send_dupack`), unless
             // an answer to a segment out of the window went less than
-            // `tcp_invalid_ratelimit` ago (`tcp_oow_rate_limited`).
+            // `tcp_invalid_ratelimit` ago (`tcp_oow_rate_limited`), which
+            // counts it skipped (`TCPACKSkippedSeq`).
             let s = &mut self.sides[side];
             if s.answered_old
                 .is_none_or(|at| now.saturating_sub(at) >= CHALLENGE)
             {
                 s.answered_old = Some(now);
                 self.send_ack(side);
+            } else {
+                self.count_ext(side, TcpExt::AckSkippedSeq);
             }
             return false;
         }

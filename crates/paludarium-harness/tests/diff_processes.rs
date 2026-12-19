@@ -628,6 +628,9 @@ mod linux {
         bpf_prog_corpus => ("bpf-prog-corpus", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_excl => ("bpf-prog-excl", "bpf-prog", root),
+        // It needs CAP_BPF. Master explains a refusal after its line
+        // (5ad746166341), which 7.0 does not.
+        bpf_prog_explained => ("bpf-prog-explained", "bpf-prog", root, latest),
         // Its map needs CAP_BPF. Master says first what may not be in a function
         // (c26e97721b17), and asks of a pointer moved far that its whole offset
         // be near (022ac0750883).
@@ -728,8 +731,11 @@ mod linux {
         empty_mntns => ("empty-mntns", "empty-mntns", root, latest),
         exec_fault => ("exec-fault", "process"),
         exec_thread => ("exec-thread", "process"),
-        // Its groups and marks need CAP_SYS_ADMIN.
         exit_signal => ("exit-signal", "wait-clone"),
+        // Only master has FD_FAILFS_ROOT (cdf930a00949); one child runs as
+        // nobody.
+        failfs_cwd => ("failfs-cwd", "failfs-cwd", root, latest),
+        // Its groups and marks need CAP_SYS_ADMIN.
         fanotify_access_perm => ("fanotify-access-perm", "fanotify", root),
         // Its groups and marks need CAP_SYS_ADMIN.
         fanotify_aio_perm => ("fanotify-aio-perm", "fanotify", root),
@@ -1598,6 +1604,7 @@ mod linux {
         processes_time_set => ("time-set", "process"),
         processes_timer_ignored => ("timer-ignored", "process"),
         processes_timer_limits => ("timer-limits", "process"),
+        processes_timer_restore_ids => ("timer-restore-ids", "process"),
         processes_timer_thread => ("timer-thread", "process"),
         // Makes a fanotify group and a userfaultfd for the kernel's faults.
         processes_timer_waits_default => ("timer-waits-default", "timer-waits", root),
@@ -1748,6 +1755,8 @@ mod linux {
         // Linux master's idiag_timer 5, the delayed acknowledgement's (c698f5cc940d);
         // makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         tcp_ack_timer => ("tcp-ack-timer", "tcp-ack-timer", root, latest),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        tcp_send_pages => ("tcp-send-pages", "tcp-send-pages", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         tcp_timers => ("tcp-timers", "tcp-timers", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).

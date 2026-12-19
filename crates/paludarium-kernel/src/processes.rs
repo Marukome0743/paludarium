@@ -4178,6 +4178,24 @@ impl Kernel {
                 );
                 return Ok(0);
             }
+            // PR_TIMER_CREATE_RESTORE_IDS: off (0), on (1), or whether it
+            // is on (2), for the whole process; the arguments after must be
+            // 0.
+            77 => {
+                if a[2] != 0 || a[3] != 0 || a[4] != 0 {
+                    return Err(Errno::EINVAL);
+                }
+                return self
+                    .group
+                    .with_timers(&mut thread.state, |timers| match a[1] {
+                        0 | 1 => {
+                            timers.set_restore_ids(a[1] == 1);
+                            Ok(0)
+                        }
+                        2 => Ok(u64::from(timers.restore_ids())),
+                        _ => Err(Errno::EINVAL),
+                    });
+            }
             // PR_FUTEX_HASH: PR_FUTEX_HASH_SET_SLOTS (1), its size an
             // unsigned int and nothing after it, or PR_FUTEX_HASH_GET_SLOTS
             // (2), of the address space ([`crate::futex_hash`]).
@@ -7126,6 +7144,8 @@ impl Kernel {
             // And the thread's pending signals: `de_thread` frees only the
             // other threads, with what is pending for each of them.
             pending: std::mem::take(&mut thread.state.pending),
+            // The task, and so its page fragment, stays.
+            fragment: std::mem::take(&mut thread.state.fragment),
             cpu,
             personality,
             arrivals: thread.state.arrivals,

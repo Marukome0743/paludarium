@@ -329,10 +329,11 @@ still follow 7.0 and are moving to master
   neighbour discovery for counts a host unreachable for each SYN that waited
   less than 3 seconds, where on Linux one sent again just then may count
   too, and none once its socket is closed.
-  Of `netstat`, every count but `TCPWinProbe` is 0: nothing here counts
-  the other items of `TcpExt` (such as TCP's timeouts, SYNs sent again,
-  challenge ACKs and full listen queues), of `IpExt` (IP's octets and
-  packets by kind) or of `MPTcpExt` (there are no MPTCP sockets).
+  Of `netstat`, the counts the [features](./features) name are counted,
+  and the others are 0: nothing here counts the other items of `TcpExt`
+  (such as full listen queues), of `IpExt` (IP's octets and packets by
+  kind) or of `MPTcpExt` (there are no MPTCP sockets). `TCPTimeouts` and
+  `TCPSynRetrans` leave out a client's own SYN sent again after a timeout.
   `TCPRetransFail` is 0 as on Linux, which counts a retransmission that
   fails only once its route is found (a queue's or a filter's drop), as
   none here does.
@@ -793,14 +794,12 @@ still follow 7.0 and are moving to master
 - **Write hints kept by inode number**: `F_SET_RW_HINT`'s hint is kept by
   the file's device and inode number, where Linux keeps it on the inode. It
   goes when paludarium makes a file under that number, when the file's last
-  name is removed or replaced by a rename while nothing holds the file, and
-  when the device's superblock goes. A file that was held then keeps its
-  entry after its last close, until a new file takes its number or the
-  superblock goes, so the table grows by one small entry for each such file.
-  A file that a host program outside paludarium makes under a removed
-  file's number starts with that file's hint, where on Linux it starts with
-  none. A host file keeps its hint while no description holds it, where
-  Linux loses it if it evicts the inode.
+  name is removed or replaced by a rename, at the last close of a file that
+  was held then or has no name, and when the device's superblock goes. A
+  file that a host program outside paludarium makes under a removed file's
+  number starts with that file's hint, where on Linux it starts with none.
+  A host file keeps its hint while no description holds it, where Linux
+  loses it if it evicts the inode.
 - **Buffers checked whole before a copy**: some calls check that the
   whole buffer can be read or written before they copy, and give `EFAULT`
   if any page of it cannot, where Linux copies only what it needs, up to
@@ -809,13 +808,16 @@ still follow 7.0 and are moving to master
   on Linux, but one to another file (a terminal, among others) gives
   `EFAULT`, where Linux's write to many of them takes the bytes before the
   page and returns their count. A TCP send takes the whole pieces before
-  the one with such a page, as Linux copies a piece at a time, but counts
-  each send's 32 KiB page fragments from a new page, after the unsent bytes
-  it goes on with. Linux's page fragment belongs to the thread, is shared
-  by its sockets, and goes on in a page while bytes copied into it before
-  are not yet read, so a send after another whose bytes are still unread
-  can stop at another count there. A connection the host carries is cut
-  into pieces of 32768 bytes. A datagram longer than its
+  the one with such a page, as Linux copies a piece at a time into the
+  thread's 32 KiB page fragment, which goes on in a page while bytes copied
+  into it are not yet acknowledged or read. A received buffer holds its
+  page here until its last byte is read; Linux frees one once it is read
+  whole, and joins received buffers in ways not followed here, so a page
+  can start again sooner or later there. UDP's and IPv6's paged appends,
+  which take from the same page fragment on Linux, do not move it here,
+  and the 4 KiB page Linux falls back to when it has no 32 KiB one is not
+  followed. A connection the host carries is cut into pieces of 32768
+  bytes. A datagram longer than its
   socket ever sends (UDP, netlink, an AF_UNIX datagram or packet socket) is
   `EMSGSIZE` before a byte of it is read, as on Linux: only the checks Linux
   makes first come before it, such as an IPv6 route, netlink's permission
@@ -1229,12 +1231,28 @@ still follow 7.0 and are moving to master
   program's map with a wrong instruction after the one that names it, it
   gives the hash's error, where here the instruction's comes first. The
   log has no trace of each instruction or state, which Linux
-  writes at levels 1 and 2, nor master's diagnostics after an error, so
-  its size (`log_true_size`) is smaller than Linux's. At
+  writes at levels 1 and 2, nor master's explanation after most refusals
+  (below), so its size (`log_true_size`) is smaller than Linux's. At
   level 1 Linux writes that trace and takes it back once it takes the
   program, so a log that runs into an unmapped page holds the trace's
   start before the page, where here it holds the start of the log's own
-  lines. Some lines are worded as master does and the test machines' 7.0
+  lines. At level 1 master explains a refusal after its line
+  (5ad746166341): "Verification failed: " with its kind and problem, the
+  reason, the instruction with the two before and after it as master's
+  log writes instructions, and what to do. It is being added here in
+  stages. So far it is written for the refusals of the program's shape (a
+  jump out of its function or of the program, a function that does not
+  end in an exit or a jump, an instruction no path reaches, a jump into
+  the second half of a 64-bit constant, a call that closes a circle of
+  calls, named at the call master meets first) and of a helper the type
+  may not call; the others (of registers, memory, references and the
+  rest) have none yet. A loop has none either: Linux takes a bounded one
+  from the privileged loaders this verifier is for, so master explains
+  nothing there, and the refusal here is the emulator's own (above). The test machines' 7.0 writes none of
+  it, so the native comparison reads the log only up to it, and the
+  `latest` case bpf-prog-explained checks it against master. A kfunc call
+  among the instructions written is `call <error>#%d`, as there is no
+  kernel BTF to name it from. Some lines are worded as master does and the test machines' 7.0
   does not, so only unit tests check them: a misaligned access has one
   offset for the pointer, not two, with a small negative one in decimal
   (022ac0750883), a sleepable program is "Program of this type cannot be
@@ -2112,6 +2130,11 @@ still follow 7.0 and are moving to master
   gives `EINVAL` for `CLOSE_RANGE_EXCEPT` and `CLOSE_RANGE_CLOEXEC_ONLY`, which
   Linux master has (6939539684ce, 06074fbbf092). Unit tests cover them, not
   the differential tests.
+- **A working directory in failfs, where Linux 7.0 differs**: the CI
+  runners' Linux 7.0 gives `EBADF` for `fchdir(FD_FAILFS_ROOT)`, which
+  Linux master takes (cdf930a00949). Unit tests cover it, and a differential
+  test compares it on the latest kernel alone
+  ([The latest kernel](../design/quality#the-latest-kernel)).
 - **Extended attributes, where Linux 7.0 differs**: as in Linux master,
   sockets keep `user.*` attributes (dc0876b9846d, edc664da652c), where the
   CI runners' Linux 7.0 gives `EPERM` and `ENODATA`, and an empty

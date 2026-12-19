@@ -3534,6 +3534,15 @@ kernel.
   fork keeps the registration; a new thread, a `CLONE_VM` child and an
   exec start without one.
 
+- `fchdir(FD_FAILFS_ROOT)`, new in Linux master (cdf930a00949), moves the
+  working directory of the tasks that share it to the root of failfs, for
+  any caller. Every lookup from there, `.` and `..` too, and every call that
+  takes it as its file (`AT_EMPTY_PATH` with `AT_FDCWD`) is `EOPNOTSUPP`.
+  `getcwd` gives `(unreachable)/`, and `/proc/<pid>/cwd` reads `failfs:/`,
+  but a walk through it is `EOPNOTSUPP`. Absolute paths and directory
+  descriptors work as before, a child of `fork` keeps it, and `chdir` or
+  `fchdir` of a directory leaves it.
+
 - `chroot` gives the tasks that share the caller's working directory
   (`CLONE_FS`) a root of their own, as Linux's `set_fs_root`, after its
   checks: the path's lookup (`ENOENT`, `ENOTDIR`, `ELOOP`, `EACCES`), search
@@ -5719,10 +5728,9 @@ kernel.
   program's too, as Linux's `open_exec` follows the link. Such a file is
   read whole, so one larger than the memory limit is `ENOMEM` even when its
   segments are small, and one that is neither an ELF program nor a script
-  is `ENOEXEC` from its first bytes. Landlock checks a removed one for `EXECUTE` from where it
-  was, as from its dentry on Linux; a memfd is in no hierarchy.
-  `AT_EXECVE_CHECK` (Linux 6.14) is
-  `EINVAL`.
+  is `ENOEXEC` from its first bytes. Landlock checks a removed one for
+  `EXECUTE` from where it was, as from its dentry on Linux; a memfd is in no
+  hierarchy. `AT_EXECVE_CHECK` (Linux 6.14) is `EINVAL`.
 
 - A program's file and writes to it exclude each other, as Linux's
   `i_writecount` does (`ETXTBSY`). Exec refuses a file that a description
@@ -6230,7 +6238,7 @@ kernel.
   as a link of `fd` does.
 
 - `timers` lists the process's POSIX timers, newest first, as Linux's
-  `show_timer` writes them: `ID:` (handed out from 0), `signal:` the signal
+  `show_timer` writes them: `ID:` (as `timer_create` handed it out), `signal:` the signal
   number and the value given (`sigev_value` in 16 hex digits; without a
   `sigevent`, `SIGALRM` and the timer's ID), `notify:` `signal`, `none` or
   `thread` and `/pid.` the process or, for `SIGEV_THREAD_ID`, `/tid.` the
@@ -7066,9 +7074,14 @@ kernel.
     [limitations](./limitations).
   - `netstat` (`netstat_seq_show`) shows the lines of `TcpExt`, `IpExt`
     and `MPTcpExt`, with Linux master's items in its order; `MPTcpExt` has
-    ten items more than Linux 7.0's. Its counts are the namespace's, of
-    which only TCP's window probes (`TCPWinProbe`) are counted yet (see the
-    [limitations](./limitations)).
+    ten items more than Linux 7.0's. Its counts are the namespace's. Of
+    them, TCP's retransmission timeouts and those of a request's SYN-ACK
+    (`TCPTimeouts`), SYN-ACKs sent again (`TCPSynRetrans`), SYNs that come
+    to a connected socket (`TCPSYNChallenge`), the acknowledgements that
+    answer them (`TCPChallengeACK`) or are skipped as they come less than
+    500 ms after the last answer (`TCPACKSkippedChallenge`), answers to old
+    segments so skipped (`TCPACKSkippedSeq`) and window probes
+    (`TCPWinProbe`) are counted (see the [limitations](./limitations)).
   - `raw`, `raw6`, `icmp`, `icmp6` and `packet`, of kinds of socket there are
     none of, hold their header alone. There is no `udplite`, as there is no
     UDP-Lite here, as in Linux master (see the
@@ -7563,7 +7576,17 @@ kernel.
   `TIMER_ABSTIME` (`EINVAL`), then a caller without the capability
   (`EPERM`); `timer_create` writes the timer's ID out before it refuses
   one, and the ID is used up, as it is when it cannot be written
-  (`EFAULT`). `timer_create` also runs on the CPU clocks of the caller's
+  (`EFAULT`). A timer's ID is the first free one from where the last left
+  off, coming round to 0 past `INT_MAX`, and a `sigevent` it refuses
+  (`EINVAL`) uses its ID up, as Linux's `posix_timer_add` hands it out
+  before `good_sigevent` looks. With `prctl(PR_TIMER_CREATE_RESTORE_IDS)`
+  on, for restoring a checkpoint, `timer_create` takes the ID its caller
+  wrote where the ID goes, read once the clock is known (`EFAULT` if it
+  cannot be, `EINVAL` past `INT_MAX`, `EBUSY` if a timer has it), and the
+  IDs handed out go on after it. The setting is the process's
+  (`PR_TIMER_CREATE_RESTORE_IDS_GET` reads it, and the arguments after must
+  be 0): a fork starts without it, and `execve` turns it off but keeps
+  where the IDs go on from. `timer_create` also runs on the CPU clocks of the caller's
   process and threads, and of other processes, by number; a timer on
   another process's CPU time is expired by that process's checkpoints
   while it is armed, as Linux's tick of that process expires it, and its
@@ -8817,7 +8840,10 @@ kernel.
     Linux's `nla_find`, and give 0 for a message in pages.
 
 - The log (`log_level`, `log_buf`, `log_size`) gets the line that says
-  why a program was refused, in Linux master's words, and the "processed %d insns" line, in a fixed
+  why a program was refused, in Linux master's words, at level 1 master's
+  explanation after it for a refusal of the program's shape or of a helper
+  ("Verification failed: ", with the instructions around the one refused,
+  written as master's log writes them), and the "processed %d insns" line, in a fixed
   (`BPF_LOG_FIXED`) or rotating buffer; a log too small is `ENOSPC` and one
   that runs into an unmapped page `EFAULT`, with its text written from the
   start up to that page, in place of the load's result, and
@@ -9214,7 +9240,8 @@ kernel.
   `SECBIT_NO_CAP_AMBIENT_RAISE` refuses it), all per thread,
   `PR_SET_CHILD_SUBREAPER` (not inherited on `fork`, kept on
   `execve`), `PR_SET_TIMERSLACK` and `PR_GET_TIMERSLACK` (per thread; see
-  `/proc/<pid>/timerslack_ns`), `PR_FUTEX_HASH` (per address space; see
+  `/proc/<pid>/timerslack_ns`), `PR_TIMER_CREATE_RESTORE_IDS` (per
+  process; see `timer_create`), `PR_FUTEX_HASH` (per address space; see
   the futexes above), `PR_SET_NO_NEW_PRIVS` (per thread: a
   thread or process the thread makes starts with it, `execve` keeps it, and
   a seccomp `SECCOMP_FILTER_FLAG_TSYNC` or a Landlock

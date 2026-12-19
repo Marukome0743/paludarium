@@ -63,6 +63,7 @@
 //! - The loader has `CAP_BPF` and `CAP_PERFMON` ([`crate::bpf_prog`]
 //!   refuses others), so the verifier allows what Linux allows them:
 //!   pointer leaks, uninitialized stack reads and no Spectre sanitizing.
+use crate::bpf_explain::Report;
 use paludarium_types::Errno;
 use std::rc::Rc;
 
@@ -590,7 +591,7 @@ const HELPER_NAMES: &str = "\
     user_ringbuf_drain cgrp_storage_get cgrp_storage_delete";
 
 /// `func_id_name`, or `None` for an ID out of range.
-fn helper_name(id: i32) -> Option<&'static str> {
+pub(crate) fn helper_name(id: i32) -> Option<&'static str> {
     HELPER_NAMES
         .split_whitespace()
         .nth(usize::try_from(id).ok()?)
@@ -698,6 +699,8 @@ pub(crate) struct Rejection {
     pub(crate) max_stack_depth: u32,
     /// What each function known by then took, the main program's first.
     pub(crate) functions: Vec<Function>,
+    /// What master writes after the line at log level 1, where it is here.
+    pub(crate) report: Option<Box<Report>>,
 }
 
 /// A function's share of the walk (`bpf_subprog_info`), which master's
@@ -713,10 +716,32 @@ pub(crate) struct Function {
     pub(crate) stack: u32,
 }
 
-type Checked<T> = Result<T, (Errno, String)>;
+/// Why a check refused: the error, the line the log gets, and what master
+/// writes after it, for the refusals it is written for here.
+#[derive(Debug, PartialEq, Eq)]
+struct Refused {
+    errno: Errno,
+    line: String,
+    report: Option<Box<Report>>,
+}
+
+type Checked<T> = Result<T, Refused>;
 
 fn refuse<T>(errno: Errno, line: impl Into<String>) -> Checked<T> {
-    Err((errno, line.into()))
+    Err(Refused {
+        errno,
+        line: line.into(),
+        report: None,
+    })
+}
+
+/// A refusal with what master writes after its line.
+fn refuse_explained<T>(errno: Errno, line: impl Into<String>, report: Report) -> Checked<T> {
+    Err(Refused {
+        errno,
+        line: line.into(),
+        report: Some(Box::new(report)),
+    })
 }
 
 /// What the emulator does not verify yet, which Linux may take.
@@ -760,16 +785,23 @@ pub(crate) fn check_after(
         zext: vec![false; insns.len()],
         ..Walk::default()
     };
-    if let Err((errno, line)) = walk.bind_fd_array(options, maps) {
+    if let Err(Refused {
+        errno,
+        line,
+        report,
+    }) = walk.bind_fd_array(options, maps)
+    {
         return Err(Rejection {
             errno,
             line,
             processed: None,
             max_stack_depth: 0,
             functions: Vec::new(),
+            report,
         });
     }
     let result = late()
+        .or_else(|(errno, line)| refuse(errno, line))
         .and_then(|()| structure(insns, options, maps, &mut walk))
         .and_then(|()| walk.run(insns, options))
         .and_then(|()| walk.max_stack_depth(insns))
@@ -787,12 +819,17 @@ pub(crate) fn check_after(
             loads: std::mem::take(&mut walk.loads),
             len,
         }),
-        Err((errno, line)) => Err(Rejection {
+        Err(Refused {
+            errno,
+            line,
+            report,
+        }) => Err(Rejection {
             errno,
             line,
             processed: Some(walk.taken.processed),
             max_stack_depth: walk.max_depth,
             functions: walk.functions(),
+            report,
         }),
     }
 }
@@ -912,9 +949,22 @@ fn subprogs(insns: &[Insn], starts: &[usize]) -> Checked<()> {
             if insn.jumps() && !matches!(insn.op(), jmp::CALL | jmp::EXIT) {
                 let to = i as i64 + insn.jump() + 1;
                 if to < range.start as i64 || to >= range.end as i64 {
-                    return refuse(
+                    return refuse_explained(
                         Errno::EINVAL,
                         format!("jump out of range from insn {i} to {to}"),
+                        Report::structure(
+                            i,
+                            "jump out of range",
+                            format!(
+                                "Instruction {i} jumps to instruction {to}, but subprogram {f} only \
+                                 contains instructions {} through {}. A branch target must stay \
+                                 inside the same subprogram.",
+                                range.start,
+                                range.end - 1
+                            ),
+                            "Keep branch targets within the same subprogram, or use an explicit \
+                             subprogram call.",
+                        ),
                     );
                 }
             }
@@ -924,7 +974,21 @@ fn subprogs(insns: &[Insn], starts: &[usize]) -> Checked<()> {
             && last != class::JMP32 | jmp::JA
             && last != class::JMP | jmp::JA
         {
-            return refuse(Errno::EINVAL, "last insn is not an exit or jmp");
+            let i = range.end - 1;
+            return refuse_explained(
+                Errno::EINVAL,
+                "last insn is not an exit or jmp",
+                Report::structure(
+                    i,
+                    "subprogram can fall through",
+                    format!(
+                        "Subprogram {f} reaches its last instruction {i} without an exit or jump, \
+                         so control could continue into the next subprogram."
+                    ),
+                    "End each subprogram with an exit or an explicit jump that keeps control flow \
+                     inside the subprogram.",
+                ),
+            );
         }
     }
     Ok(())
@@ -1214,26 +1278,123 @@ fn callees(insns: &[Insn], starts: &[usize]) -> Vec<Vec<usize>> {
 
 /// Refuses a function that calls itself, directly or through others, in any
 /// instruction, whether or not a path takes it (master's
-/// `sort_subprogs_topo`): a function that calls only functions known to end
-/// ends too, and where that leaves some, they call each other in a circle.
-/// With no BTF no function has a name to give.
-fn no_recursion(callees: &[Vec<usize>]) -> Checked<()> {
-    let mut ends = vec![false; callees.len()];
-    loop {
-        let more: Vec<usize> = (0..callees.len())
-            .filter(|&f| !ends[f] && callees[f].iter().all(|&g| ends[g]))
-            .collect();
-        if more.is_empty() {
-            break;
-        }
-        for f in more {
-            ends[f] = true;
-        }
+/// `sort_subprogs_topo`). Each function is entered from the first not yet
+/// entered, and its calls are tried in the order a walk of its instructions
+/// finishes them ([`finish_order`]): the first call to a function still
+/// being entered is the one named, and the one master explains. With no
+/// BTF no function has a name to give.
+fn no_recursion(insns: &[Insn], starts: &[usize]) -> Checked<()> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Entered {
+        Not,
+        Open,
+        Done,
     }
-    if ends.contains(&false) {
-        return refuse(Errno::EINVAL, "recursive call from () to ()");
+    let calls: Vec<Vec<(usize, usize)>> = (0..starts.len())
+        .map(|f| {
+            finish_order(insns, starts, f)
+                .into_iter()
+                .filter(|&i| {
+                    insns[i].code == class::JMP | jmp::CALL && insns[i].src == pseudo::CALL
+                })
+                .map(|i| {
+                    let start = (i as i64 + i64::from(insns[i].imm) + 1) as usize;
+                    (i, starts.binary_search(&start).unwrap_or(0))
+                })
+                .collect()
+        })
+        .collect();
+    let mut entered = vec![Entered::Not; starts.len()];
+    for first in 0..starts.len() {
+        if entered[first] != Entered::Not {
+            continue;
+        }
+        entered[first] = Entered::Open;
+        let mut open = vec![first];
+        while let Some(&f) = open.last() {
+            let next = calls[f]
+                .iter()
+                .copied()
+                .find(|&(_, g)| entered[g] != Entered::Done);
+            match next {
+                Some((at, g)) if entered[g] == Entered::Open => {
+                    return refuse_explained(
+                        Errno::EINVAL,
+                        "recursive call from () to ()",
+                        Report::structure(
+                            at,
+                            "recursive subprogram call",
+                            "This bpf2bpf call would make the subprogram call graph recursive. The \
+                             verifier requires a finite, acyclic call graph so it can bound stack \
+                             depth and analysis."
+                                .to_owned(),
+                            "Rewrite the recursion as an explicit bounded loop, or split the logic \
+                             so subprogram calls do not form a cycle.",
+                        ),
+                    );
+                }
+                Some((_, g)) => {
+                    entered[g] = Entered::Open;
+                    open.push(g);
+                }
+                None => {
+                    entered[f] = Entered::Done;
+                    open.pop();
+                }
+            }
+        }
     }
     Ok(())
+}
+
+/// The instructions of function `f` that a walk from its start reaches, in
+/// the order it finishes them: from each it goes first to the next
+/// instruction, unless it is an exit or an unconditional jump, then to
+/// where it jumps; a packet load (`BPF_LD_ABS`, `BPF_LD_IND`) may also
+/// leave the function, by its last exit. A call is not followed into its
+/// function.
+fn finish_order(insns: &[Insn], starts: &[usize], f: usize) -> Vec<usize> {
+    let range = body(starts, insns.len(), f);
+    let last_exit = range
+        .clone()
+        .rev()
+        .find(|&i| insns[i].jumps() && insns[i].op() == jmp::EXIT);
+    let next = |at: usize| -> Vec<usize> {
+        let insn = insns[at];
+        let mut to = Vec::with_capacity(3);
+        let here = at as i64;
+        let jumps = insn.jumps() && insn.op() != jmp::CALL;
+        let ends = jumps && matches!(insn.op(), jmp::EXIT | jmp::JA);
+        if !ends {
+            to.push(here + if insn.ldimm64() { 2 } else { 1 });
+        }
+        if jumps && insn.op() != jmp::EXIT {
+            to.push(here + insn.jump() + 1);
+        }
+        if insn.class() == class::LD && matches!(insn.mode(), mode::ABS | mode::IND) {
+            to.extend(last_exit.map(|e| e as i64));
+        }
+        to.into_iter()
+            .filter_map(|t| usize::try_from(t).ok().filter(|&t| t < insns.len()))
+            .collect()
+    };
+    let mut seen = vec![false; insns.len()];
+    let mut done = Vec::new();
+    let mut path = vec![(range.start, next(range.start), 0)];
+    seen[range.start] = true;
+    while let Some((at, ways, taken)) = path.last_mut() {
+        let Some(to) = ways.get(*taken).copied() else {
+            done.push(*at);
+            path.pop();
+            continue;
+        };
+        *taken += 1;
+        if !seen[to] {
+            seen[to] = true;
+            path.push((to, next(to), 0));
+        }
+    }
+    done
 }
 
 /// The check of the program's shape, before any path is walked: from the
@@ -1317,9 +1478,20 @@ fn cfg(insns: &[Insn], starts: &[usize]) -> Checked<()> {
         step.taken += 1;
         // The earlier checks keep jumps and calls in the program.
         let Some(to) = usize::try_from(way.to).ok().filter(|&to| to < n) else {
-            return refuse(
+            return refuse_explained(
                 Errno::EINVAL,
                 format!("jump out of range from insn {from} to {}", way.to),
+                Report::structure(
+                    from,
+                    "jump out of range",
+                    format!(
+                        "Instruction {from} jumps to instruction {}, but the program only contains \
+                         instructions 0 through {}.",
+                        way.to,
+                        n - 1
+                    ),
+                    "Keep branch targets inside the program.",
+                ),
             );
         };
         match seen[to] {
@@ -1342,20 +1514,39 @@ fn cfg(insns: &[Insn], starts: &[usize]) -> Checked<()> {
     let mut at = 0;
     while at < n {
         if seen[at] != Seen::Done {
-            return refuse(Errno::EINVAL, format!("unreachable insn {at}"));
+            return refuse_explained(
+                Errno::EINVAL,
+                format!("unreachable insn {at}"),
+                Report::structure(
+                    at,
+                    "unreachable instruction",
+                    format!("Instruction {at} is not reachable from the program entry point."),
+                    "Remove the unreachable instruction or add valid control flow that reaches it.",
+                ),
+            );
         }
         if insns[at].ldimm64() {
             if seen[at + 1] != Seen::Not {
-                return refuse(
+                return refuse_explained(
                     Errno::EINVAL,
                     format!("jump into the middle of ldimm64 insn {at}"),
+                    Report::structure(
+                        at,
+                        "jump into ldimm64 immediate",
+                        format!(
+                            "Control flow reaches the second half of the ldimm64 instruction pair \
+                             that starts at instruction {at}."
+                        ),
+                        "Target the first instruction of the ldimm64 pair, or restructure the \
+                         jump target.",
+                    ),
                 );
             }
             at += 1;
         }
         at += 1;
     }
-    no_recursion(&callees(insns, starts))?;
+    no_recursion(insns, starts)?;
     match back_edge {
         Some((from, to)) => refuse(Errno::EINVAL, format!("back-edge from insn {from} to {to}")),
         None => Ok(()),
@@ -2929,9 +3120,16 @@ impl Walk {
                 );
             }
             _ => {
-                return refuse(
+                return refuse_explained(
                     Errno::EINVAL,
                     format!("program of this type cannot use helper bpf_{name}#{id}"),
+                    Report::policy(
+                        s.insn,
+                        &format!("helper bpf_{name}#{id}"),
+                        "this program type does not allow the helper",
+                        "Use a helper allowed for this program type, or move the logic to a \
+                         compatible program type.",
+                    ),
                 );
             }
         };
@@ -3156,9 +3354,10 @@ impl Walk {
         } else {
             self.helper_write(s, 3, len as i64)
         };
-        let written = sized.map_err(|(errno, reason)| {
+        let written = sized.map_err(|mut refused| {
             let pair = "R3 and R4 memory, len pair leads to invalid memory access";
-            (errno, format!("{reason}\n{pair}"))
+            refused.line = format!("{}\n{pair}", refused.line);
+            refused
         })?;
         let len = len as i64;
         if relative {
@@ -3264,7 +3463,7 @@ impl Walk {
         let subprog = self
             .starts
             .binary_search(&start)
-            .map_err(|_| (Errno::EFAULT, String::new()))?;
+            .or_else(|_| refuse(Errno::EFAULT, ""))?;
         let frame = s.callers.len();
         if frame + 1 >= MAX_CALL_FRAMES {
             return refuse(

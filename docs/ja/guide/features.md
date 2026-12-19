@@ -2974,6 +2974,14 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   スレッドは先に譲ります。fork は登録を保ち、新しいスレッド、`CLONE_VM` の子、exec は登録なしで
   始まります。
 
+- Linux master で新しく入った `fchdir(FD_FAILFS_ROOT)`（cdf930a00949）は、作業ディレクトリを
+  共有するタスクの作業ディレクトリを failfs のルートに移します。呼び出し元は問いません。そこからの
+  たどりは `.` と `..` も含めてすべて `EOPNOTSUPP` で、そこを対象にする呼び出し（`AT_FDCWD` と
+  `AT_EMPTY_PATH`）も `EOPNOTSUPP` です。`getcwd` は `(unreachable)/` を返し、
+  `/proc/<pid>/cwd` は `failfs:/` と読めますが、そこをたどると `EOPNOTSUPP` です。絶対パスと
+  ディレクトリの記述子はこれまでどおりで、`fork` の子はこれを保ち、ディレクトリへの `chdir` や
+  `fchdir` で抜けます。
+
 - `chroot` は、Linux の `set_fs_root` と同じく、呼び出し元と作業ディレクトリを共有する
   タスク（`CLONE_FS`）に自分のルートを与えます。その前に Linux と同じ順に確かめます。
   パスのたどり（`ENOENT`、`ENOTDIR`、`ELOOP`、`EACCES`）、ディレクトリの検索の許可
@@ -5250,7 +5258,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   たどった先のファイルを `open` は `fd` のリンクと同じく開き直します。
 
 - `timers` は、プロセスの POSIX タイマーを新しいものから順に、Linux の `show_timer`
-  と同じ形で並べます。`ID:`（0 から順に配られます）、`signal:` に与えられたシグナル番号と値
+  と同じ形で並べます。`ID:`（`timer_create` が配ったもの）、`signal:` に与えられたシグナル番号と値
   （`sigev_value` を 16 桁の 16 進で。`sigevent` がなければ `SIGALRM` とタイマーの ID）、
   `notify:` に `signal`、`none`、`thread` のいずれかと、`/pid.` にプロセス、`SIGEV_THREAD_ID`
   なら `/tid.` にスレッド（proc マウントの PID 名前空間での番号。そのスレッドが終わると、
@@ -5939,8 +5947,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     [制限](./limitations) にあります。
   - `netstat`（`netstat_seq_show`）は、`TcpExt`、`IpExt`、`MPTcpExt` の行を、Linux master の
     項目とその順で示します。`MPTcpExt` には Linux 7.0 より 10 個多い項目があります。値は名前空間の
-    カウンターですが、ここで数えるのは、まだ TCP のウィンドウのプローブ（`TCPWinProbe`）だけです
-    （[制限](./limitations) を参照）。
+    カウンターです。そのうち、TCP の再送のタイムアウトと、要求の SYN-ACK のタイムアウト（`TCPTimeouts`）、
+    送り直した SYN-ACK（`TCPSynRetrans`）、接続済みのソケットに来た SYN（`TCPSYNChallenge`）、それに答える確認応答
+    （`TCPChallengeACK`）と、前の答えから 500 ミリ秒たたずに来たので答えなかったもの（`TCPACKSkippedChallenge`）、
+    同じく答えなかった古いセグメントへの答え（`TCPACKSkippedSeq`）、ウィンドウのプローブ（`TCPWinProbe`）を
+    数えます（[制限](./limitations) を参照）。
   - `raw`、`raw6`、`icmp`、`icmp6`、`packet` は、ここにない種類のソケットのもので、見出しだけ
     です。Linux master と同じく UDP-Lite がないので、`udplite` はありません（[制限](./limitations) を参照）。
   - ほかの名前は、`--mount /:/` でも `ENOENT` です。ホストのソケットとデバイスは、ゲストの
@@ -6364,7 +6375,16 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   要求を読み、次に `TIMER_ABSTIME` 以外の `flags` を断り（`EINVAL`）、そのあとで
   ケーパビリティのない呼び出し元を断ります（`EPERM`）。`timer_create` は、断る前に
   タイマーの ID を書き出します。書き出せない場合（`EFAULT`）と同じく、その ID は
-  使われたことになります。`timer_create` は、呼び出し元のプロセスとスレッドの CPU 時計を
+  使われたことになります。タイマーの ID は、前に配ったものの続きから空いている最初のもので、
+  `INT_MAX` を過ぎると 0 に戻ります。Linux の `posix_timer_add` が `good_sigevent` の確認より
+  前に ID を配るので、断った `sigevent`（`EINVAL`）もその ID を使ったことになります。
+  `prctl(PR_TIMER_CREATE_RESTORE_IDS)` を有効にすると（チェックポイントを戻すためのもの）、
+  `timer_create` は呼び出し元が ID の書き出し先に書いておいた ID を使います。その ID は
+  時計を確かめたあとで読み、読めなければ `EFAULT`、`INT_MAX` を超えれば `EINVAL`、使われて
+  いれば `EBUSY` です。そのあとに配る ID はその続きからです。この設定はプロセスのもので
+  （`PR_TIMER_CREATE_RESTORE_IDS_GET` で読め、後ろの引数は 0 でなければなりません）、
+  `fork` した子は無効で始まり、`execve` は無効にしますが、ID を配る続きの位置は残します。
+  `timer_create` は、呼び出し元のプロセスとスレッドの CPU 時計を
   番号で指しても、ほかのプロセスの CPU 時計を番号で指しても動きます。ほかのプロセスの CPU
   時間でのタイマーは、Linux でそのプロセスのティックが満了させるのと同じく、設定されている
   間はそのプロセスのチェックポイントが満了させ、シグナルは作ったプロセスに届きます。その
@@ -7378,7 +7398,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     属性の検索は Linux の `nla_find` と同じで、ページにあるメッセージには 0 を返します。
 
 - ログ（`log_level`、`log_buf`、`log_size`）には、プログラムを断った理由の行（Linux
-  master の言い方）と "processed %d insns" の行を、固定
+  master の言い方）、レベル 1 ではプログラムの形か helper の拒否についてそのあとに master の説明
+  （"Verification failed: " と、断った命令の前後を master のログと同じ形で書いたもの）、
+  "processed %d insns" の行を、固定
   （`BPF_LOG_FIXED`）か回転するバッファに書きます。小さすぎるログは `ENOSPC`、マップされていない
   ページにかかるログは、はじめからそのページの前までを書いて `EFAULT` で、読み込みの結果に代わります。`log_true_size` はログの長さです。
   master の `BPF_COMMON_ATTRS` では、このログを `struct bpf_common_attr` で渡せます。
@@ -7725,7 +7747,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `SECBIT_NO_CAP_AMBIENT_RAISE` があれば断ります）（どれもスレッドごと）、
   `PR_SET_CHILD_SUBREAPER`（`fork` では受け継がれず、`execve` では残ります）、
   `PR_SET_TIMERSLACK` と `PR_GET_TIMERSLACK`（スレッドごと。`/proc/<pid>/timerslack_ns` を
-  見てください）、
+  見てください）、`PR_TIMER_CREATE_RESTORE_IDS`（プロセスごと。`timer_create` を見てください）、
   `PR_FUTEX_HASH`（アドレス空間ごと。上の futex を見てください）、
   `PR_SET_NO_NEW_PRIVS`（スレッドごと。スレッドが作るスレッドやプロセスはそれを持って始まり、
   `execve` でも残ります。それを持つスレッドの seccomp の `SECCOMP_FILTER_FLAG_TSYNC` や Landlock の
