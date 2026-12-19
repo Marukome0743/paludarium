@@ -10,11 +10,11 @@ jobs:
   repeat:
     name: futex-pi-deadlock x200 (jit=${{ matrix.jit }})
     runs-on: ubuntu-26.04
-    timeout-minutes: 90
+    timeout-minutes: 200
     strategy:
       fail-fast: false
       matrix:
-        jit: ['1', 'off']
+        jit: ['1']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,10 +39,11 @@ jobs:
           cd crates/paludarium-harness
           failed=0
           for i in $(seq 1 200); do
+            if [ $((i % 20)) = 0 ]; then echo "run $i, $failed failed so far"; fi
             if ! timeout 300 "$bin" --exact linux::processes_futex_pi_deadlock --nocapture > "$GITHUB_WORKSPACE/out/$i.log" 2>&1; then
               failed=$((failed + 1))
               echo "run $i FAILED"
-              grep -a -E '^[-+<>]|own, |differ|panicked' "$GITHUB_WORKSPACE/out/$i.log" | head -20
+              grep -a -E 'first difference|native:|emulated:|panicked' "$GITHUB_WORKSPACE/out/$i.log" | head -20
             else
               rm "$GITHUB_WORKSPACE/out/$i.log"
             fi
