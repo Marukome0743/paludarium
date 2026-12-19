@@ -3517,6 +3517,52 @@ fn a_lost_syn_is_sent_again_but_one_waiting_for_its_neighbour_is_not() {
     assert!(packets > 0 && bytes == packets * 42, "{bytes} {packets}");
     abort(&mut f, waiting);
 }
+/// A client that closes while another's run of the tries holds its own out
+/// of their list counts no timeout after it closes, as Linux stops a closed
+/// socket's timers (`tcp_close`); the one still open counts its three.
+#[test]
+fn a_client_closed_while_its_tries_are_out_counts_no_more_timeouts() {
+    const SECOND: u64 = 1_000_000_000;
+    let mut f = Fixture::new();
+    let (ns_a, _) = pair_of_namespaces(&mut f);
+    let at = |f: &mut Fixture, millis: u64| {
+        let now = 10 * SECOND + millis * (SECOND / 1000);
+        f.host.now.store(now, Ordering::SeqCst);
+        let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+        deadlines.run(|| Some(now));
+    };
+    let timeouts = |f: &mut Fixture| {
+        enter(f, ns_a);
+        tcp_ext(f, "TCPTimeouts")
+    };
+    // va's neighbour 10.0.0.9 is at 02:00:00:00:00:09, which is not vb.
+    enter(&mut f, ns_a);
+    let route = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    let mut neighbour = vec![2, 0, 0, 0];
+    neighbour.extend(1000i32.to_le_bytes());
+    neighbour.extend([0x80, 0, 0, 0]);
+    neighbour.extend([8, 0, 1, 0, 10, 0, 0, 9]);
+    neighbour.extend([10, 0, 2, 0, 2, 0, 0, 0, 0, 9, 0, 0]);
+    let len = netlink_request(&f, DATA, 28, 0x405, 1, &neighbour);
+    assert_eq!(f.ret(44, [route, DATA, len, 0, 0, 0]), len);
+    assert_eq!(netlink_replies(&mut f, route)[0].4[..4], [0; 4]);
+    at(&mut f, 0);
+    let before = timeouts(&mut f);
+    let [closing, open] = [0; 2].map(|_| {
+        let fd = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+        inet_address(&f, DATA + 0x100, [10, 0, 0, 9], 7000);
+        let r = f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]);
+        assert_eq!(r, Errno(115).to_syscall_return());
+        fd
+    });
+    let file = f.kernel.files.descriptor(open).unwrap().file;
+    let network = Arc::clone(crate::inet::of(&file).unwrap().network());
+    drop(file);
+    network.with_tries_out(|| assert_eq!(f.ret(3, [closing, 0, 0, 0, 0, 0]), 0));
+    at(&mut f, 3_500);
+    assert_eq!(timeouts(&mut f), before + 3);
+    abort(&mut f, open);
+}
 /// A SYN that a listener's full queue drops counts as an overflow and as
 /// the listener's drop (`ListenOverflows`, `ListenDrops`); the client
 /// sends it again after its timeout (`TCPTimeouts`, `TCPSynRetrans`), and

@@ -8275,6 +8275,20 @@ impl InetSocket {
     }
 }
 
+#[cfg(test)]
+impl Network {
+    /// Runs `f` with the connections' tries out of their list, as
+    /// [`InetSocket::retry_syns`] holds them while it sends.
+    pub(crate) fn with_tries_out(&self, f: impl FnOnce()) {
+        let out = std::mem::take(&mut *self.fails.lock().unwrap_or_else(PoisonError::into_inner));
+        f();
+        self.fails
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(out);
+    }
+}
+
 impl Due for InetSocket {
     /// The tries that are due, after which its own goes at its next time:
     /// this may have come early, for one that had gone.
