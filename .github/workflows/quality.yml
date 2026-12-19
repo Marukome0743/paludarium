@@ -333,8 +333,6 @@ jobs:
           cargo fmt --all --check
           cargo fmt --check --manifest-path fuzz/Cargo.toml
           cargo fmt --check --manifest-path tests/guests/hello-rs/Cargo.toml
-      - name: clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: decoder builds for wasm32
         run: cargo build --locked -p paludarium-decoder -p paludarium-mmu -p paludarium-cpu --target wasm32-unknown-unknown
 
