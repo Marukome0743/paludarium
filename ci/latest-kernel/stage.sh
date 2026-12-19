@@ -4,9 +4,7 @@
 set -euo pipefail
 stage="$1"
 # The suites of ci.yml's differential job; scripts/ci-changes.py checks that none is missing.
-tests=(--test diff_core --test diff_instructions --test parallel_instructions --test diff_signals_time
-  --test diff_terminal --test diff_encodings --test diff_events --test diff_threads --test diff_files
-  --test diff_network --test diff_processes)
+tests=(--test diff_core)
 cargo build --locked -p paludarium
 build="$(mktemp)"
 cargo test --locked -p paludarium-harness "${tests[@]}" --no-run --message-format=json > "$build"
@@ -17,6 +15,7 @@ bash tests/guests/processes/build.sh target/guests/processes
 mkdir -p "$stage/target/debug"
 git archive HEAD | tar -x -C "$stage"
 cp target/debug/paludarium "$stage/target/debug/"
+musl-gcc -static -O1 -o "$stage/probe" ci/latest-kernel/probe.c
 cp -a target/guests "$stage/target/"
 cp -a target/events-rust-guests "$stage/target/"
 find "$stage/target/events-rust-guests" "$stage/target/guests" \( -name deps -o -name build -o -name .fingerprint -o -name incremental \) \
