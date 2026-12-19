@@ -53,6 +53,8 @@ PALUDARIUM_TEST_NODE=<absolute path to node> cargo test --locked --workspace
 `mise run lint:all` runs the first two, the second for the Linux, macOS and
 Windows targets as CI's `stable-clippy` does, and clippy of the `fuzz/` crate;
 clippy is only that of the stable Rust, not the pinned nightly's.
+Run `mise run lint:all` first, and only when it fails `mise run lint:all:fix`
+and then `mise run lint:all` again: the fixes run clippy once more and rebuild.
 `mise run test` runs the unit tests, and gives what
 follows `--` to the `cargo test` of every crate (`mise run test -- --no-fail-fast`).
 `scripts/stable-cargo.sh` runs the cargo of the stable Rust that `rust-version`
