@@ -438,6 +438,10 @@ struct Tracee {
     /// The tracer, a task, and its process.
     tracer: u32,
     tracer_pid: u32,
+    /// The credentials the trace began with (Linux's `ptracer_cred`): the
+    /// tracer's at an attach, the tracee's own at `PTRACE_TRACEME`, and
+    /// those its maker's trace began with for a task traced from its start.
+    credentials: crate::credentials::Credentials,
     /// The tracee's process.
     pid: u32,
     seized: bool,
@@ -545,11 +549,21 @@ impl Traces {
     pub(crate) fn any(&self) -> bool {
         !self.lock().is_empty()
     }
-    /// The process that traces task `tid`, if it is traced.
     /// The task that traces task `tid`.
     pub(crate) fn tracer_task(&self, tid: u32) -> Option<u32> {
         self.lock().get(&tid).map(|t| t.tracer)
     }
+    /// Whether task `tid`'s trace makes its exec unsafe, as Linux's
+    /// `check_unsafe_exec` and `ptracer_capable`: it is traced, and the
+    /// credentials its trace began with lack `CAP_SYS_PTRACE` in `user`,
+    /// the user namespace of the credentials the exec gives.
+    pub(crate) fn unsafe_exec(&self, tid: u32, user: &crate::users::UserNs) -> bool {
+        self.lock().get(&tid).is_some_and(|t| {
+            !t.credentials
+                .capable_in(crate::credentials::CAP_SYS_PTRACE, user)
+        })
+    }
+    /// The process that traces task `tid`, if it is traced.
     pub(crate) fn tracer_of(&self, tid: u32) -> Option<u32> {
         self.lock().get(&tid).map(|t| t.tracer_pid)
     }
@@ -623,14 +637,14 @@ impl Traces {
 
 impl crate::Processes {
     /// Makes task `tid` of process `pid` (of `group`) traced by `tracer`, a
-    /// task, and its process, as Linux's `ptrace_link`; false if it is
-    /// traced already.
+    /// task, its process and the credentials the trace begins with, as
+    /// Linux's `ptrace_link`; false if it is traced already.
     pub(crate) fn trace(
         &self,
         tid: u32,
         pid: u32,
         group: &Arc<crate::ThreadGroup>,
-        (tracer, tracer_pid): (u32, u32),
+        (tracer, tracer_pid, credentials): (u32, u32, crate::credentials::Credentials),
         seized: bool,
         options: u32,
     ) -> bool {
@@ -645,6 +659,7 @@ impl crate::Processes {
                 group: group.clone(),
                 tracer,
                 tracer_pid,
+                credentials,
                 pid,
                 seized,
                 options,
@@ -1468,16 +1483,21 @@ impl Kernel {
             Some(PTRACE_EVENT_FORK)
         };
         let traces = &self.processes.traces;
-        let parent = traces
-            .lock()
-            .get(&thread.tid)
-            .map(|t| (t.tracer, t.tracer_pid, t.seized, t.options));
+        let parent = traces.lock().get(&thread.tid).map(|t| {
+            (
+                t.tracer,
+                t.tracer_pid,
+                t.credentials.clone(),
+                t.seized,
+                t.options,
+            )
+        });
         // `copy_process`'s `user_disable_single_step`: the new task does
         // not keep a trap flag its maker's tracer set.
         if thread.state.ptrace.forced_tf {
             child_thread.cpu.rflags &= !flag::TF;
         }
-        if let Some((tracer, tracer_pid, seized, options)) = parent {
+        if let Some((tracer, tracer_pid, credentials, seized, options)) = parent {
             let event = event.filter(|&e| options & (1 << e) != 0);
             if event.is_some() || flags & CLONE_PTRACE != 0 {
                 let tid = child_thread.tid;
@@ -1486,7 +1506,7 @@ impl Kernel {
                     tid,
                     pid,
                     &child.group,
-                    (tracer, tracer_pid),
+                    (tracer, tracer_pid, credentials),
                     seized,
                     options,
                 ) {
@@ -2378,7 +2398,7 @@ impl Kernel {
             thread.tid,
             self.process.pid,
             &self.group,
-            (tracer, parent),
+            (tracer, parent, thread.state.credentials.clone()),
             false,
             0,
         );
@@ -2432,7 +2452,11 @@ impl Kernel {
             tid,
             pid,
             &view.group,
-            (thread.tid, self.process.pid),
+            (
+                thread.tid,
+                self.process.pid,
+                thread.state.credentials.clone(),
+            ),
             seize,
             options,
         ) {
@@ -2811,12 +2835,42 @@ mod tests {
         thread.state.seccomp.mode = 0;
         // A tracer whose own seccomp is suspended by its tracer.
         let group = kernel.group.clone();
-        assert!(kernel.processes.trace(1, 1, &group, (9, 9), false, suspend));
+        assert!(kernel.processes.trace(
+            1,
+            1,
+            &group,
+            (9, 9, thread.state.credentials.clone()),
+            false,
+            suspend
+        ));
         assert_eq!(
             kernel.may_suspend_seccomp(&thread, suspend),
             Err(Errno::EPERM)
         );
         assert!(kernel.seccomp_suspended(1));
+    }
+
+    #[test]
+    fn a_trace_without_cap_sys_ptrace_makes_an_exec_unsafe() {
+        let kernel = Kernel::new(Arc::new(paludarium_host::testing::RecordingHost::new()));
+        let group = kernel.group.clone();
+        let root = crate::credentials::Credentials::default();
+        let user = root.user.clone();
+        // Not traced: nothing unsafe.
+        assert!(!kernel.processes.traces.unsafe_exec(1, &user));
+        // Traced by credentials without CAP_SYS_PTRACE.
+        let mut plain = root.setresuid(1000, 1000, 1000).unwrap();
+        plain.effective = 0;
+        assert!(
+            kernel
+                .processes
+                .trace(1, 1, &group, (9, 9, plain), false, 0)
+        );
+        assert!(kernel.processes.traces.unsafe_exec(1, &user));
+        kernel.processes.untrace(1, None);
+        // Traced by credentials with it.
+        assert!(kernel.processes.trace(1, 1, &group, (9, 9, root), false, 0));
+        assert!(!kernel.processes.traces.unsafe_exec(1, &user));
     }
 
     #[test]

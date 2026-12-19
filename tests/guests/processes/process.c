@@ -56105,12 +56105,16 @@ int main(int argc, char **argv) {
            taking the real IDs as effective when the exec would still change
            the effective ones (an effective group the thread is not in).
            While another process shares the working directory (CLONE_FS),
-           the bits change no ID and give no capability, unless the caller
-           has CAP_SETUID. */
+           or while the thread is traced by a trace that began without
+           CAP_SYS_PTRACE (PTRACE_TRACEME takes the caller's own
+           credentials), the bits change no ID and give no capability,
+           unless the caller has CAP_SETUID. */
         static const struct {
             const char *name, *program;
             unsigned uid, euid, gid, egid;
             int fsuid, fsgid, no_new_privs, shared_fs;
+            /* 1: PTRACE_TRACEME as the step's IDs; 2: as root, first. */
+            int traced;
         } steps[] = {
             {"user-suid", "suid-user", 1000, 1000, 2000, 2000, -1, -1, 0},
             {"user-sgid", "sgid", 1000, 1000, 2000, 2000, -1, -1, 0},
@@ -56133,6 +56137,10 @@ int main(int argc, char **argv) {
             {"shared-user-suid-root", "suid-root", 1000, 1000, 2000, 2000, -1, -1, 0, 1},
             {"shared-user-plain", "plain", 1000, 1000, 2000, 2000, -1, -1, 0, 1},
             {"shared-root-suid", "suid-user", 0, 0, 0, 0, -1, -1, 0, 1},
+            {"traced-user-suid", "suid-user", 1000, 1000, 2000, 2000, -1, -1, 0, 0, 1},
+            {"traced-user-suid-root", "suid-root", 1000, 1000, 2000, 2000, -1, -1, 0, 0, 1},
+            {"traced-user-plain", "plain", 1000, 1000, 2000, 2000, -1, -1, 0, 0, 1},
+            {"traced-by-root-suid", "suid-user", 1000, 1000, 2000, 2000, -1, -1, 0, 0, 2},
         };
         const char *dir = "/tmp/paludarium-setuid";
         remove_tree(dir);
@@ -56184,6 +56192,7 @@ int main(int argc, char **argv) {
                 }
                 close(hold[0]);
                 close(hold[1]);
+                if (steps[step].traced == 2 && syscall(SYS_ptrace, PTRACE_TRACEME, 0, 0, 0)) _exit(79);
                 struct rlimit stack = {RLIM_INFINITY, RLIM_INFINITY};
                 if (syscall(SYS_setgroups, 0, NULL) || setrlimit(RLIMIT_STACK, &stack) ||
                     syscall(SYS_setresgid, steps[step].gid, steps[step].egid, steps[step].egid))
@@ -56192,6 +56201,7 @@ int main(int argc, char **argv) {
                 if (syscall(SYS_setresuid, steps[step].uid, steps[step].euid, steps[step].euid)) _exit(74);
                 if (steps[step].fsuid >= 0) syscall(SYS_setfsuid, steps[step].fsuid);
                 if (steps[step].no_new_privs && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) _exit(75);
+                if (steps[step].traced == 1 && syscall(SYS_ptrace, PTRACE_TRACEME, 0, 0, 0)) _exit(79);
                 prctl(PR_SET_PDEATHSIG, SIGUSR1);
                 char path[256];
                 snprintf(path, sizeof path, "%s/%s", dir, steps[step].program);
@@ -56204,6 +56214,11 @@ int main(int argc, char **argv) {
             }
             int status = 0;
             waitpid(pid, &status, 0);
+            /* A traced exec stops with SIGTRAP: let the child go on. */
+            if (WIFSTOPPED(status)) {
+                syscall(SYS_ptrace, PTRACE_DETACH, pid, 0, 0);
+                waitpid(pid, &status, 0);
+            }
             close(hold[0]);
             close(hold[1]);
             printf("%s: status=%d\n", steps[step].name, status);

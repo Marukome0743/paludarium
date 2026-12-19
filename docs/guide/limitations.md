@@ -420,10 +420,7 @@ still follow 7.0 and are moving to master
   `io` does not count what Linux's
   `kernel_write` counts for the process (a core dump's writes), counts each
   of an exec's reads of its files even after one that a `FAN_ACCESS_PERM`
-  listener denies, where Linux makes none from that one on. `preadv` and `pwritev` (and
-  `preadv2` and `pwritev2` at an offset) with a negative position are not
-  counted, as Linux 7.0 refuses them before the descriptor; Linux master
-  counts them once the descriptor is open.
+  listener denies, where Linux makes none from that one on.
   The split of CPU time into user and system time is approximated. Linux
   takes it from the ticks that found a task in user or kernel mode, scaled
   to the precise runtime (`cputime_adjust`), or with
@@ -2187,12 +2184,7 @@ still follow 7.0 and are moving to master
   `fs.protected_fifos` and `fs.protected_regular` refuse, and the links in
   `/dev/shm` that `fs.protected_symlinks` does. These and
   `fs.protected_hardlinks` are 0 at first, the kernel's default, which many
-  distributions raise. A traced thread's exec of a set-user-ID or
-  set-group-ID program, or of one with file capabilities, takes them as
-  an untraced one's, where Linux (`check_unsafe_exec`) takes the real IDs
-  as effective unless the thread has `CAP_SETUID`, and gives no more
-  capabilities than it had, when the tracer lacked `CAP_SYS_PTRACE` over
-  the new credentials' user namespace; this is being implemented.
+  distributions raise.
   `execveat`'s `AT_EXECVE_CHECK` (Linux 6.14), with which user space checks
   a file before it runs it under `SECBIT_EXEC_RESTRICT_FILE`, is `EINVAL`:
   the securebits for those checks are kept and shown, but nothing here acts
