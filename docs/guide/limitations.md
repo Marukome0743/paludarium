@@ -754,27 +754,27 @@ still follow 7.0 and are moving to master
   `sigaltstack`, the timeouts that `select` and `recvmmsg` write back, the
   host terminal's `TCGETS` and `TIOCGWINSZ`, a pseudo-terminal's termios,
   termio and winsize (`TCGETS`, `TCGETS2`, `TCGETA`, `TIOCGLCKTRMIOS`,
-  `TIOCGWINSZ`), `F_GETOWN_EX`'s `f_owner_ex`, `prlimit`'s and `getrlimit`'s
-  old limits, the rusage of `wait4` and `waitid`, `capget`'s sets,
-  `gettimeofday`'s timezone, `getrusage`, `times`, `sysinfo`, `uname`,
-  `sched_getparam`, `sched_getattr` (whose larger buffer's tail is cleared
-  first, as `copy_struct_to_user` does), `sched_rr_get_interval`,
-  `sched_getaffinity`, the old mask of `rt_sigprocmask`, `rt_sigpending`,
-  `rt_sigtimedwait`'s siginfo, `adjtimex` and `clock_adjtime`,
-  `timer_create`'s ID, `mincore`'s vector, `modify_ldt`'s read, the structs
-  of `stat` and its kin, `statx`, `statfs`, `fstatfs`, `ustat`, `cachestat`,
-  `name_to_handle_at`'s handle, `FS_IOC_FSGETXATTR` and `file_getattr` (a
-  larger struct's rest cleared first, `EFAULT` before the struct when that
-  faults), and the values and lists of the `getxattr` and `listxattr` calls
-  are copied up to that page too. `gettimeofday`'s timeval, `time`,
-  `getcpu`, `arch_prctl`'s `ARCH_GET_FS` and `ARCH_GET_GS`, `wait4`'s
-  status, `waitid`'s siginfo fields (leaving the bytes between them),
-  `get_robust_list`, `getresuid`, `getresgid`, `getgroups` and
-  `name_to_handle_at`'s mount ID (which, when it faults, leaves the handle
-  unwritten) write each field whole or not at all, as `put_user` does. Other
-  kinds of file, and most other calls, write their output whole or not at
-  all, so one that faults leaves the part before the fault unwritten, where
-  Linux has written it.
+  `TIOCGWINSZ`), `F_GETOWN_EX`'s `f_owner_ex`, `F_GET_RW_HINT`'s hint,
+  `prlimit`'s and `getrlimit`'s old limits, the rusage of `wait4` and
+  `waitid`, `capget`'s sets, `gettimeofday`'s timezone, `getrusage`,
+  `times`, `sysinfo`, `uname`, `sched_getparam`, `sched_getattr` (whose
+  larger buffer's tail is cleared first, as `copy_struct_to_user` does),
+  `sched_rr_get_interval`, `sched_getaffinity`, the old mask of
+  `rt_sigprocmask`, `rt_sigpending`, `rt_sigtimedwait`'s siginfo, `adjtimex`
+  and `clock_adjtime`, `timer_create`'s ID, `mincore`'s vector,
+  `modify_ldt`'s read, the structs of `stat` and its kin, `statx`, `statfs`,
+  `fstatfs`, `ustat`, `cachestat`, `name_to_handle_at`'s handle,
+  `FS_IOC_FSGETXATTR` and `file_getattr` (a larger struct's rest cleared
+  first, `EFAULT` before the struct when that faults), and the values and
+  lists of the `getxattr` and `listxattr` calls are copied up to that page
+  too. `gettimeofday`'s timeval, `time`, `getcpu`, `arch_prctl`'s
+  `ARCH_GET_FS` and `ARCH_GET_GS`, `wait4`'s status, `waitid`'s siginfo
+  fields (leaving the bytes between them), `get_robust_list`, `getresuid`,
+  `getresgid`, `getgroups` and `name_to_handle_at`'s mount ID (which, when
+  it faults, leaves the handle unwritten) write each field whole or not at
+  all, as `put_user` does. Other kinds of file, and most other calls, write
+  their output whole or not at all, so one that faults leaves the part
+  before the fault unwritten, where Linux has written it.
 - **No position lock outside stored files**: the position lock that
   `read`, `write`, `lseek`, `getdents` and `getdents64` hold (`f_pos_lock`) belongs to
   the regular files and directories of tmpfs, `/dev/shm`, the host's
@@ -792,9 +792,22 @@ still follow 7.0 and are moving to master
   the nearest `int`, where 7.0 gives the low 32 bits; `copy_file_range` with
   nothing to copy does not ask `RLIMIT_FSIZE`, where 7.0 may give `EFBIG` and
   `SIGXFSZ`; a negative offset of `fadvise64` or `readahead` is `EINVAL`, where 7.0 takes
-  it; and a write past the end of a memfd with `F_SEAL_GROW` is refused whole
-  (`EPERM`) unless it starts below an earlier 2 MiB boundary, where 7.0 writes
-  up to the last page boundary within the file.
+  it; `F_SET_RW_HINT` on an immutable file is `EPERM`, even from its owner,
+  where 7.0 sets the hint; and a write past the end of a memfd with
+  `F_SEAL_GROW` is refused whole (`EPERM`) unless it starts below an earlier
+  2 MiB boundary, where 7.0 writes up to the last page boundary within the
+  file.
+- **Write hints kept by inode number**: `F_SET_RW_HINT`'s hint is kept by
+  the file's device and inode number, where Linux keeps it on the inode. It
+  goes when paludarium makes a file under that number, when the file's last
+  name is removed or replaced by a rename while nothing holds the file, and
+  when the device's superblock goes. A file that was held then keeps its
+  entry after its last close, until a new file takes its number or the
+  superblock goes, so the table grows by one small entry for each such file.
+  A file that a host program outside paludarium makes under a removed
+  file's number starts with that file's hint, where on Linux it starts with
+  none. A host file keeps its hint while no description holds it, where
+  Linux loses it if it evicts the inode.
 - **Buffers checked whole before a copy**: some calls check that the
   whole buffer can be read or written before they copy, and give `EFAULT`
   if any page of it cannot, where Linux copies only what it needs, up to

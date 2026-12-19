@@ -614,7 +614,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `timer_settime`、`timerfd_gettime` と `timerfd_settime`、`rt_sigaction`、`sigaltstack`、
   `select` と `recvmmsg` が書き戻すタイムアウト、ホストの端末の `TCGETS` と `TIOCGWINSZ` の
   構造体、疑似端末の termios、termio、winsize（`TCGETS`、`TCGETS2`、`TCGETA`、`TIOCGLCKTRMIOS`、
-  `TIOCGWINSZ`）、`F_GETOWN_EX` の `f_owner_ex`、`prlimit` と `getrlimit` の古い制限、`wait4` と
+  `TIOCGWINSZ`）、`F_GETOWN_EX` の `f_owner_ex`、`F_GET_RW_HINT` のヒント、
+  `prlimit` と `getrlimit` の古い制限、`wait4` と
   `waitid` の rusage、`capget` の集合、`gettimeofday` のタイムゾーン、`getrusage`、`times`、
   `sysinfo`、`uname`、`sched_getparam`、`sched_getattr`（大きなバッファーの残りは
   `copy_struct_to_user` と同じく先に 0 にします）、`sched_rr_get_interval`、`sched_getaffinity`、
@@ -642,8 +643,19 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ファイルの `FIONREAD` は、収まらなければ `int` の端の値です（7.0 は下位 32 ビット）。
   コピーするものがない `copy_file_range` は `RLIMIT_FSIZE` を確かめません（7.0 は `EFBIG` と
   `SIGXFSZ` になることがあります）。`fadvise64` と `readahead` の負の位置は `EINVAL` です（7.0 は受け付けます）。
+  immutable のファイルへの `F_SET_RW_HINT` は、持ち主からでも `EPERM` です（7.0 はヒントを
+  設定します）。
   `F_SEAL_GROW` の memfd で末尾を越える書き込みは、手前の 2 MiB の境より前から始まるので
   なければ、全体を `EPERM` で拒みます（7.0 はファイルの中の最後のページの境まで書きます）。
+- **inode 番号で覚える書き込みのヒント**：`F_SET_RW_HINT` のヒントは、ファイルのデバイスと
+  inode 番号で覚えます。Linux は inode に持ちます。ヒントが消えるのは、paludarium がその番号で
+  ファイルを作ったとき、何もファイルを持っていないときに最後の名前が消えるか rename で置き換わった
+  とき、デバイスのスーパーブロックがなくなったときです。そのとき持たれていたファイルは、最後に
+  閉じたあとも、新しいファイルがその番号を受け継ぐかスーパーブロックがなくなるまで表に残るので、
+  表はそうしたファイル 1 つにつき小さな項目 1 つずつ増えます。paludarium の外のホストの
+  プログラムが、消したファイルの番号でファイルを作ると、そのファイルは前のヒントを持って
+  始まります。Linux ではヒントなしで始まります。ホストのファイルは、どの記述も持っていない
+  あいだもヒントを保ちます。Linux は inode を追い出すとヒントを失います。
 - **コピーの前に丸ごと確かめるバッファ**：一部の呼び出しは、コピーの前にバッファ全体を読み書き
   できるか確かめ、どこか 1 ページでもできなければ `EFAULT` にします。Linux は必要な分だけを、
   フォールトするページの手前までコピーします。正規ファイル、パイプ、AF_UNIX ストリームへの

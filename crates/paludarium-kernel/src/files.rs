@@ -361,10 +361,14 @@ fn released_to_notifiers(
         }
     })));
     let notify = Arc::downgrade(&caches.notify);
+    let hints = Arc::downgrade(caches);
     table.set_superblock_hook(Some(Arc::new(move |device| {
         if let Some(notify) = notify.upgrade() {
             notify.unmounted(device);
             notify.fan.superblock_gone(device);
+        }
+        if let Some(caches) = hints.upgrade() {
+            caches.write_hints.forget_device(device);
         }
     })));
     mounts_to_fanotify(table, caches, crate::namespaces::FIRST_MOUNT_INODE);
@@ -8573,6 +8577,10 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 // F_SETLEASE and F_GETLEASE.
                 1024 => crate::leases::set(c, a[0], &d, a[2]),
                 1025 => crate::leases::get(c, &d),
+                // F_GET_RW_HINT and F_SET_RW_HINT: the inode's write hint.
+                crate::write_hints::GET | crate::write_hints::SET => {
+                    crate::write_hints::fcntl(c, &d, a[1], a[2])
+                }
                 // The owner and signal of signal-driven I/O.
                 8..=11 | 15 | 16 => crate::fasync::fcntl(c, &d.file, a[1], a[2]),
                 // Byte-range locks: F_GETLK, F_SETLK, F_SETLKW and their OFD forms.

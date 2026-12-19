@@ -3314,6 +3314,134 @@ fn inode_flags_read_back_and_refuse_what_linux_refuses() {
     assert_eq!(getflags(&mut f, fd2), 0x40);
 }
 
+/// `F_GET_RW_HINT` and `F_SET_RW_HINT`, as Linux master's `fs/fcntl.c`
+/// gives them: the hint is the inode's, so another description of the file
+/// sees it; only `RWH_WRITE_LIFE_NOT_SET` to `_EXTREME` (0 to 5) are taken;
+/// setting it needs the file's owner or `CAP_FOWNER`, checked before the
+/// address is read; an immutable file takes none, even from its owner (new
+/// in master: 7.0 lets the owner set it); and the per-description
+/// `F_GET_FILE_RW_HINT` and `F_SET_FILE_RW_HINT` are gone (`EINVAL`).
+#[test]
+fn write_hints_belong_to_the_inode() {
+    let mut f = fixture();
+    let (file, other, pipe, word) = (DATA + 0x100, DATA + 0x140, DATA + 0x180, DATA + 0x800);
+    let (eperm, einval, efault, ebadf) = (
+        errno(Errno::EPERM),
+        errno(Errno::EINVAL),
+        errno(Errno::EFAULT),
+        errno(Errno::EBADF),
+    );
+    f.mem.write(GuestAddr(file), b"/hint-file\0").unwrap();
+    f.mem.write(GuestAddr(other), b"/hint-other\0").unwrap();
+    let get = |f: &mut Fixture, fd: u64| {
+        f.mem.write_u64(GuestAddr(word), u64::MAX).unwrap();
+        assert_eq!(f.ret(72, &[fd, 1035, word]), 0);
+        f.mem.read_u64(GuestAddr(word)).unwrap()
+    };
+    let set = |f: &mut Fixture, fd: u64, hint: u64| {
+        f.mem.write_u64(GuestAddr(word), hint).unwrap();
+        f.ret(72, &[fd, 1036, word])
+    };
+    let fd = f.ret(2, &[file, 0o102, 0o644]);
+    // A new file's is not set.
+    assert_eq!(get(&mut f, fd), 0);
+    // RWH_WRITE_LIFE_SHORT, seen through another description.
+    assert_eq!(set(&mut f, fd, 2), 0);
+    let reader = f.ret(2, &[file, 0, 0]);
+    assert_eq!(get(&mut f, reader), 2);
+    // A description open to read sets it too.
+    assert_eq!(set(&mut f, reader, 5), 0);
+    assert_eq!(get(&mut f, fd), 5);
+    assert_eq!(set(&mut f, fd, 6), einval);
+    assert_eq!(set(&mut f, fd, u64::MAX), einval);
+    assert_eq!(get(&mut f, fd), 5);
+    // The per-description commands are gone.
+    assert_eq!(f.ret(72, &[fd, 1037, word]), einval);
+    assert_eq!(f.ret(72, &[fd, 1038, word]), einval);
+    // A bad address.
+    assert_eq!(f.ret(72, &[fd, 1035, 0]), efault);
+    assert_eq!(f.ret(72, &[fd, 1036, 0]), efault);
+    // An O_PATH descriptor has no such commands.
+    let path = f.ret(2, &[file, 0o10_000_000, 0]);
+    assert_eq!(f.ret(72, &[path, 1035, word]), ebadf);
+    assert_eq!(f.ret(72, &[path, 1036, word]), ebadf);
+    // A pipe's two ends share one inode.
+    assert_eq!(f.ret(22, &[pipe]), 0);
+    let mut ends = [0u8; 8];
+    f.mem.read(GuestAddr(pipe), &mut ends).unwrap();
+    let read = u64::from(u32::from_le_bytes(ends[..4].try_into().unwrap()));
+    let write = u64::from(u32::from_le_bytes(ends[4..].try_into().unwrap()));
+    assert_eq!(set(&mut f, write, 3), 0);
+    assert_eq!(get(&mut f, read), 3);
+    // Immutable: no hint, even from the owner, and before the address.
+    f.mem
+        .write(GuestAddr(word), &0x10u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(16, &[fd, 0x4008_6602, word]), 0);
+    assert_eq!(set(&mut f, fd, 1), eperm);
+    assert_eq!(f.ret(72, &[fd, 1036, 0]), eperm);
+    assert_eq!(get(&mut f, fd), 5);
+    f.mem.write(GuestAddr(word), &0u32.to_le_bytes()).unwrap();
+    assert_eq!(f.ret(16, &[fd, 0x4008_6602, word]), 0);
+    assert_eq!(set(&mut f, fd, 1), 0);
+    // Not the owner: EPERM, before the address; reading it needs nothing.
+    let theirs = f.ret(2, &[other, 0o102, 0o644]);
+    assert_eq!(f.ret(nr::SETUID, &[1000]), 0);
+    assert_eq!(set(&mut f, theirs, 1), eperm);
+    assert_eq!(f.ret(72, &[theirs, 1036, 0]), eperm);
+    assert_eq!(get(&mut f, theirs), 0);
+    assert_eq!(get(&mut f, fd), 1);
+}
+
+#[test]
+fn a_write_hint_ends_with_its_inode() {
+    let mut f = fixture();
+    let (none, tmpfs, dir, file, word) =
+        (DATA, DATA + 0x10, DATA + 0x20, DATA + 0x40, DATA + 0x800);
+    f.mem.write(GuestAddr(none), b"none\0").unwrap();
+    f.mem.write(GuestAddr(tmpfs), b"tmpfs\0").unwrap();
+    f.mem.write(GuestAddr(dir), b"/hint-mount\0").unwrap();
+    f.mem.write(GuestAddr(file), b"/hint-mount/f\0").unwrap();
+    let get = |f: &mut Fixture, fd: u64| {
+        f.mem.write_u64(GuestAddr(word), u64::MAX).unwrap();
+        assert_eq!(f.ret(72, &[fd, 1035, word]), 0);
+        f.mem.read_u64(GuestAddr(word)).unwrap()
+    };
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    assert_eq!(f.ret(165, &[none, dir, tmpfs, 0, 0]), 0);
+    let fd = f.ret(2, &[file, 0o102, 0o644]);
+    f.mem.write_u64(GuestAddr(word), 3).unwrap();
+    assert_eq!(f.ret(72, &[fd, 1036, word]), 0);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    // A file made again where one was removed is a new inode, though the
+    // file system may give it the removed one's number.
+    assert_eq!(f.ret(87, &[file]), 0);
+    let fd = f.ret(2, &[file, 0o102, 0o644]);
+    assert_eq!(get(&mut f, fd), 0);
+    f.mem.write_u64(GuestAddr(word), 3).unwrap();
+    assert_eq!(f.ret(72, &[fd, 1036, word]), 0);
+    // Removed while open, the inode stays, and its hint with it.
+    assert_eq!(f.ret(87, &[file]), 0);
+    assert_eq!(get(&mut f, fd), 3);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    let fd = f.ret(2, &[file, 0o102, 0o644]);
+    f.mem.write_u64(GuestAddr(word), 3).unwrap();
+    assert_eq!(f.ret(72, &[fd, 1036, word]), 0);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    let root = f.ret(2, &[dir, 0o200000, 0]);
+    f.mem.write_u64(GuestAddr(word), 4).unwrap();
+    assert_eq!(f.ret(72, &[root, 1036, word]), 0);
+    assert_eq!(f.ret(3, &[root]), 0);
+    // A tmpfs mounted again takes the freed device and numbers its files
+    // from the start: the same numbers, other inodes.
+    assert_eq!(f.ret(166, &[dir, 0]), 0);
+    assert_eq!(f.ret(165, &[none, dir, tmpfs, 0, 0]), 0);
+    let fd = f.ret(2, &[file, 0o102, 0o644]);
+    assert_eq!(get(&mut f, fd), 0);
+    let root = f.ret(2, &[dir, 0o200000, 0]);
+    assert_eq!(get(&mut f, root), 0);
+}
+
 #[test]
 fn cachestat_counts_a_files_allocated_pages_in_a_range() {
     let mut f = fixture();
