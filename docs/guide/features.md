@@ -783,8 +783,9 @@ kernel.
   are not (`__ep_eventpoll_poll`). An eventfd, a pipe, an `AF_UNIX` socket
   (a listening one when a connection comes), a pseudo-terminal, a signal
   file (woken by each signal of the dispositions of the thread that added
-  it, as Linux's `signalfd_notify`), or the `hostname` or `domainname` file
-  of `/proc/sys/kernel`, goes where its first wakeup
+  it, as Linux's `signalfd_notify`), a timerfd (at its expiry's time), or
+  the `hostname` or `domainname` file of `/proc/sys/kernel`, goes where its
+  first wakeup
   since it was last polled puts it, and a later one leaves it there;
   another file goes as the epoll finds that it woke
   ([limitations](./limitations)).
@@ -9005,7 +9006,12 @@ kernel.
 - A timerfd runs on `CLOCK_REALTIME`, `CLOCK_MONOTONIC` or
   `CLOCK_BOOTTIME`, with absolute and periodic settings. A read returns
   the expirations since the last one, and `poll` and `epoll` see it readable
-  once it has expired. `TFD_TIMER_CANCEL_ON_SET` is accepted, but the guest
+  once it has expired. An epoll lists it where its first expiry since the
+  epoll last looked puts it, at the expiry's time, as Linux's timer callback
+  wakes it then, even when the epoll first sees the expiry later: a
+  `CLOCK_REALTIME` or `CLOCK_BOOTTIME` timer's expiry is placed on the
+  monotonic clock by how far its clock was ahead when it was last looked
+  at. `TFD_TIMER_CANCEL_ON_SET` is accepted, but the guest
   cannot set the clock, so it never cancels. The alarm clocks run as
   `CLOCK_REALTIME` and `CLOCK_BOOTTIME` and need `CAP_WAKE_ALARM`
   (`EPERM`, after unknown flags give `EINVAL`).
