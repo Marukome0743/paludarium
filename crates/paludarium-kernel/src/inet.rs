@@ -2857,6 +2857,10 @@ struct QueuedError {
     /// local one's, of an IP header's bytes (`ip_local_error`,
     /// `ipv6_local_error`).
     size: usize,
+    /// For a stamp that holds its datagram's payload, the page fragment
+    /// that payload was copied into, which its copy holds as the datagram's
+    /// buffers do (`__skb_tstamp_tx`'s `skb_clone`).
+    _page: Option<Arc<PageHold>>,
 }
 /// The ICMP packet that brought an error, of which a receive from the error
 /// queue gives the control messages the socket asks for, as of a datagram
@@ -3968,6 +3972,7 @@ impl InetSocket {
                 device,
                 size: crate::skb::truesize(bytes.len()),
                 bytes,
+                _page: made.page.filter(|_| !timestamps.stamps_only()),
             };
             queue_error(s, options, error);
         }
@@ -4020,8 +4025,10 @@ impl InetSocket {
         let host = Arc::clone(&self.host);
         let report = self.stamp_notify();
         let network = Arc::downgrade(&self.network);
+        let alone = options.timestamps.stamps_only();
         link.set_stamper(side, move |stream, link, names| {
             Arc::new(arrival::Stamping {
+                alone,
                 sent,
                 names,
                 from: side,
@@ -4153,6 +4160,7 @@ impl InetSocket {
                         ..packet
                     }),
                     size: icmp_truesize(kept.len(), v4),
+                    _page: None,
                 },
             );
         } else if !to_peer || errno != ECONNREFUSED {
@@ -4177,7 +4185,8 @@ impl InetSocket {
         {
             let dst = self.network.peer_link(out.index).0;
             let device = (out.index as u32, out.mtu);
-            self.stamp(marks, &out.sent, &out.bytes, (dst, out.own_mac), device);
+            let sent = (&out.sent, out.page.as_ref());
+            self.stamp(marks, sent, &out.bytes, (dst, out.own_mac), device);
         }
         let draw = u32::from_le_bytes(self.random());
         match self.network.unicast_out(out, reach, self.now(), draw) {
@@ -4319,7 +4328,7 @@ impl InetSocket {
     fn stamp(
         &self,
         marks: Marks,
-        sent: &arrival::Sent,
+        (sent, page): (&arrival::Sent, Option<&Arc<PageHold>>),
         payload: &[u8],
         link: ([u8; 6], [u8; 6]),
         (device, mtu): (u32, usize),
@@ -4354,6 +4363,7 @@ impl InetSocket {
                 device,
                 bytes: bytes.clone(),
                 size,
+                _page: page.filter(|_| !timestamps.stamps_only()).cloned(),
             };
             let queued = queue_error(&mut self.lock(), &options, error);
             if queued {
@@ -4399,6 +4409,7 @@ impl InetSocket {
                 device: 0,
                 bytes: Vec::new(),
                 size: crate::skb::truesize(if v4 { 20 } else { 40 }),
+                _page: None,
             },
         )
     }
@@ -5568,7 +5579,8 @@ impl InetSocket {
                     } else {
                         (dst, own_mac)
                     };
-                    self.stamp(marks, &sent, bytes, link, (index as u32, mtu));
+                    let sent = (&sent, hold.as_ref());
+                    self.stamp(marks, sent, bytes, link, (index as u32, mtu));
                 }
                 let peer_index = self.network.peer_index(index);
                 for (receiver, own) in copies {
@@ -5601,7 +5613,8 @@ impl InetSocket {
                 self.network
                     .count(index, &frames::udp(v6, bytes.len(), mtu, 0));
                 if let Some(marks) = marks {
-                    self.stamp(marks, &sent, bytes, ([0; 6], [0; 6]), (index as u32, mtu));
+                    let sent = (&sent, hold.as_ref());
+                    self.stamp(marks, sent, bytes, ([0; 6], [0; 6]), (index as u32, mtu));
                 }
                 let from = SocketAddr::new(plain(from.ip()), from.port());
                 let lo = crate::netdev::LOOPBACK_OIF;
@@ -5670,7 +5683,7 @@ impl InetSocket {
             self.network.output(dest.ip(), now);
             if let Some(marks) = marks {
                 let lo = (crate::netdev::LOOPBACK_INDEX as u32, arrival::LO_MTU);
-                self.stamp(marks, &sent, bytes, ([0; 6], [0; 6]), lo);
+                self.stamp(marks, (&sent, hold.as_ref()), bytes, ([0; 6], [0; 6]), lo);
             }
             // Through the loopback, whatever own address it is to.
             let lo = crate::netdev::LOOPBACK_INDEX;
@@ -9502,19 +9515,22 @@ fn datagram_pieces(
 }
 /// What a datagram's buffers hold while they wait to be read: the page
 /// fragment its bytes were copied into ([`PageFragment`]).
+#[derive(Debug)]
 pub(crate) struct PageHold;
 /// What holds a thread's page fragment: the bytes of a connection's side
 /// up to an end in its stream, or a datagram's buffers.
+/// A connection's, with its bytes there from the first up to the end,
+/// holds it too while a transmit stamp of any of them waits.
 enum Holder {
-    Stream(std::sync::Weak<Link>, usize, u64),
+    Stream(std::sync::Weak<Link>, usize, (u64, u64)),
     Datagram(std::sync::Weak<PageHold>),
 }
 impl Holder {
     fn holds(&self) -> bool {
         match self {
-            Self::Stream(link, side, end) => {
-                link.upgrade().is_some_and(|link| link.holds(*side, *end))
-            }
+            Self::Stream(link, side, (first, end)) => link.upgrade().is_some_and(|link| {
+                link.holds(*side, *end) || link.stamps_hold(*side, (*first, *end))
+            }),
             Self::Datagram(hold) => hold.strong_count() > 0,
         }
     }
@@ -9572,7 +9588,7 @@ impl PageFragment {
     ) {
         self.moved(page, (after, new));
         let this = self.holders.iter_mut().find_map(|holder| match holder {
-            Holder::Stream(held, held_side, held_end)
+            Holder::Stream(held, held_side, (_, held_end))
                 if *held_side == side && std::ptr::eq(held.as_ptr(), Arc::as_ptr(link)) =>
             {
                 Some(held_end)
@@ -9581,9 +9597,13 @@ impl PageFragment {
         });
         match this {
             Some(held_end) => *held_end = end,
-            None => self
-                .holders
-                .push(Holder::Stream(Arc::downgrade(link), side, end)),
+            None => {
+                // Its bytes in this page: those after where the send began
+                // in it.
+                let first = end - (after - if new { 0 } else { page });
+                self.holders
+                    .push(Holder::Stream(Arc::downgrade(link), side, (first, end)));
+            }
         }
     }
     /// A datagram's copy from `page` left the fragment at `after`, in a
@@ -9997,6 +10017,9 @@ pub(super) struct Made {
     pub(super) from: IpAddr,
     pub(super) to: SocketAddr,
     pub(super) at: Option<u64>,
+    /// What it holds the page its bytes were copied into with, unless it
+    /// is a stamp alone ([`Link::stamped`]).
+    pub(super) page: Option<Arc<PageHold>>,
 }
 
 /// The stamps a datagram asks for (`__sock_tx_timestamp`): as it goes to
@@ -11699,6 +11722,7 @@ mod tests {
             bytes: Vec::new(),
             packet: None,
             size: 960,
+            _page: None,
         };
         let mut expected = vec![111, 0, 0, 0, 2, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         expected.extend([2, 0, 0, 0, 127, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -12181,6 +12205,7 @@ mod tests {
             bytes: Vec::new(),
             packet: None,
             size,
+            _page: None,
         };
         let mut s = State::default();
         assert!(queue_error(&mut s, &options, error(2304)));
