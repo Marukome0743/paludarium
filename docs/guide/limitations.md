@@ -1064,8 +1064,9 @@ still follow 7.0 and are moving to master
   `may_goto` and `unwind_goto`, indirect jumps, and
   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump; and with
   Linux's line, a back-edge ("back-edge from insn %d to %d", where Linux
-  takes a bounded loop from a privileged loader), once the shape's other
-  checks have passed, as Linux makes them past the loop. The
+  takes a bounded loop from a privileged loader; bounded loops are being
+  added), once the shape's other checks have passed, as Linux makes them
+  past the loop. The
   calls and the stack are master's where the test machines' 7.0 differs,
   so the unit tests alone check them: a recursive call is refused before
   the walk ("recursive call from () to ()", `EINVAL`; 7.0 refuses it as the
@@ -1240,8 +1241,9 @@ still follow 7.0 and are moving to master
   whose hash is all zeros, which is `EACCES` here; and for another
   program's map with a wrong instruction after the one that names it, it
   gives the hash's error, where here the instruction's comes first. The
-  log has no trace of each instruction or state, which Linux
-  writes at levels 1 and 2, nor master's explanation after most refusals
+  log has no trace yet of each instruction or state, which Linux
+  writes at levels 1 and 2 and which is to be added here after the
+  explanations below, nor master's explanation after most refusals
   (below), so its size (`log_true_size`) is smaller than Linux's. At
   level 1 Linux writes that trace and takes it back once it takes the
   program, so a log that runs into an unmapped page holds the trace's
@@ -1263,12 +1265,27 @@ still follow 7.0 and are moving to master
   to the register, back through the moves that copied it and to a value
   that did not read the one before it, which is kept here for each path
   as it is walked; of more than 64 such events, the first and last 32.
+  Where a function sets R1, which the caller passed, master names the
+  value before as uninitialized and the emulator the value passed; which
+  registers and changes master does this for is being found out and
+  added.
+  Before the walk, master writes each conditional jump whose way the
+  numbers in registers tell as a plain one (of 0 where it is never
+  taken), so the explanation lists it as `goto` and it is no branch. It
+  follows only numbers moved in, copied, and added, subtracted or anded
+  with a number (and two known registers anded); a call leaves R0 to R5
+  unknown, a function starts with none known, and it decides only on
+  values whose upper 32 bits are clear. This was found from master's
+  explanations, the same here, and the `latest` case bpf-prog-known-jumps
+  checks it. A jump decided only on the walk (a check of a pointer that
+  cannot be null against 0, a number past 32 bits) stays a branch.
   Among the instructions, master writes a map's BPF_LD_IMM64 with the
   map's kernel address, which differs on every boot even on Linux, so no
   run gives a value to compare; here it is the map's descriptor, and the
-  native comparison leaves out the rows that show one. Master keeps only so many events of
-  a path ("older causal-history events not retained"), which a path of
-  301 changes did not reach on master; here every event is kept. The
+  native comparison leaves out the rows that show one. Master keeps at
+  most 441505 events of one verification, of every register, and leaves
+  out the oldest past that ("older causal-history events not retained");
+  that limit is being added here, and until then every event is kept. The
   others (of the stack, the context, references and the rest) have none
   yet. A loop has none either: Linux takes a bounded one
   from the privileged loaders this verifier is for, so master explains
