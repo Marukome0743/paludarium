@@ -4550,7 +4550,10 @@ fn put_name(put: &impl Fn(u64, &[u8]) -> bool, at: u64, name: &[u8]) -> bool {
 /// filesystem whose device `dev` is, in the "new" encoding `stat`'s
 /// `st_dev` has (`new_decode_dev`), else `EINVAL`. The devices here are the
 /// mounts' superblocks' (0:1 the root, as [`device`] numbers them), as
-/// `user_get_super` finds them, and the internal file systems'
+/// `user_get_super` finds them, with each one's counts as `statfs` gives
+/// them: none free for procfs (`simple_statfs`) and for the devtmpfs on
+/// `/dev`, a tmpfs of no limits as the kernel mounts it, and the internal
+/// file systems'
 /// ([`Internal`]), which have none free, as their `simple_statfs`
 /// and the `shmem_statfs` of a tmpfs of no limits give. The 32-byte
 /// `struct ustat` has an `int f_tfree`, which takes the count's low bits as
@@ -4564,7 +4567,7 @@ fn ustat(c: &Context<'_>, dev: u32, buf: u64) -> Result<u64, Errno> {
             .iter()
             .find(|m| m.device == u64::from(dev))
             .ok_or(Errno::EINVAL)?;
-        let stats = c.files.fs().statfs(&mount.path)?;
+        let stats = path_statfs(c, &mount.path)?;
         b[0..4].copy_from_slice(&(stats.blocks_free as i32).to_le_bytes());
         b[8..16].copy_from_slice(&stats.files_free.to_le_bytes());
     }
