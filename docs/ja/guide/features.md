@@ -238,7 +238,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `getdents64` と、位置を使う `preadv2` と `pwritev2` は、Linux の `fdget_pos` が
   `f_pos_lock` を取るのと同じく、呼び出しのあいだオープンファイル記述の位置のロックを握ります。
   tmpfs、`/dev/shm`、ホストのディレクトリ、memfd のもの、`/proc` と `/proc/sys` のもの、
-  名前空間のファイル、`/dev`、`/dev/pts`、`/dev/mqueue` のディレクトリ、キューのファイルと、
+  名前空間のファイル、`/dev`、`/dev/pts`、`/dev/mqueue` のディレクトリ、キューのファイル、
+  `/sys` のファイルとディレクトリと、
   すべての通常のファイルとディレクトリが握ります。同じ記述を使う 2 つのスレッドは互いを待つので、
   何回かに分けて書く書き込みの途中の位置も、残りがあるかを知るために 1 バイト読んで戻す `/proc`
   のファイルの読み込みで位置が戻るところも、どちらにも見えず、読み込みと書き込みはそれぞれ自分の
@@ -3048,8 +3049,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ルートでは止まります。そこから開いたものもそのマウントの外にあり、`/` と名付けられます。
   マウントの外の記述子へ `fchdir` で入った作業ディレクトリも同じです。`fork` の子はルートを保ち、名前の変更はディレクトリと
   一緒にルートも動かし、マウント名前空間への `setns` はマシンのルートに戻します。Linux で
-  どのディレクトリもルートにできるのと同じく、`/proc` と `/dev` そのものも、その中の
-  ディレクトリ（`/dev/pts`、`/proc/sys`）もルートにできます。その下には生成されるファイルが
+  どのディレクトリもルートにできるのと同じく、`/proc`、`/dev`、`/sys` そのものも、その中の
+  ディレクトリ（`/dev/pts`、`/proc/sys`、`/sys/kernel/time`）もルートにできます。その下には生成されるファイルが
   あり、`..` はそこで止まり、その下のディレクトリからは上へ登り、`/proc/<pid>/mountinfo` はその下のマウントだけを並べます。
   `/proc/self` と `/proc/thread-self` はたどられて呼び出し元自身のディレクトリになり、
   `fork` の子もそれを保ちます。タスクがなくなったあと、そのディレクトリにあるルート、作業
@@ -4973,7 +4974,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   シンボリックリンク（0777、大きさ 11）である `/proc/mounts` も同じです（ルートは `tmpfs`、
   `--mount` ごとに `hostfs`。ホストのパスは見せません。起動したときからの `/proc` は
   `proc`、`/dev` は `devtmpfs`、`/dev/pts` は `devpts`（devpts の
-  `gid=5,mode=620,ptmxmode=000` 付き）、`/dev/shm` は tmpfs、`/dev/mqueue` は `mqueue` です。
+  `gid=5,mode=620,ptmxmode=000` 付き）、`/dev/shm` は tmpfs、`/dev/mqueue` は `mqueue`、`/sys` は `sysfs` です。
   `mount` が作った tmpfs とバインドの
   マウントは、ソースと、`mountinfo` ではルートとして見せるディレクトリ、マウントと
   スーパーブロックが読み出し専用かどうか、伝播の種類とともに出します）。`chroot` のあとは、Linux の `seq_path_root` と同じく、
@@ -4998,7 +4999,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ファイルシステムごとに `mountinfo` のマウントの行と同じ `st_dev` を持つので、
   `df` はどのファイルシステムも表示します。起動時からあるカーネルのマウントは、実機が
   作る順に、ルートと `--mount` のあとで空いている一番小さい番号から番号を持ちます。
-  `/dev` の devtmpfs が最初で、次に sysfs のために取っておく番号、`/proc` の procfs、
+  `/dev` の devtmpfs が最初で、次に `/sys` の sysfs、`/proc` の procfs、
   `/dev/pts` の devpts、`/dev/shm` の tmpfs、`/dev/mqueue` の mqueue と続きます。バインドマウントは、Linux と同じく、ソースと同じ
   `st_dev` を持つので、`df` はそのデバイスを一度表示したあとは出しません。パスから開いたのではないパイプ・ソケット・pidfd・
   memfd・`memfd_secret` のファイル・名前空間のファイル・匿名 inode（eventfd や epoll
@@ -6561,14 +6562,27 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   動的な時計のファイルがないためです。
 
 - 補助の時計 `CLOCK_AUX`（16）から `CLOCK_AUX_LAST`（23）は、CI のランナーのように
-  `CONFIG_POSIX_AUX_CLOCKS` で作ったカーネルと同じくあり、無効です。Linux でも root が
-  有効にするまでは無効です。`clock_gettime` で読むと `ENODEV` で、`clock_getres` は 1 ns を
-  返します。`clock_settime` は時刻を読んで `CLOCK_REALTIME` と同じく確かめ（`EINVAL`）、
-  `CAP_SYS_TIME` を求め（`EPERM`）、そのうえで `ENODEV` を返します。`clock_adjtime` は
-  構造体を読んで Linux と同じく確かめます。変更には `CAP_SYS_TIME` が要り（`EPERM`）、
-  範囲外のティック、設定するオフセット、周波数は `EINVAL` で、補助の時計にはないうるう秒、
-  TAI のオフセット、PPS も `EINVAL` です。そのうえで `ENODEV` を返し、何も書き戻しません。
-  `clock_nanosleep` と `timer_create` は、Linux でもどちらもないので `EOPNOTSUPP` です。
+  `CONFIG_POSIX_AUX_CLOCKS` で作ったカーネルと同じくあり、マシンのものです。Linux と同じく、
+  どれも root が有効にするまでは無効です。
+  - **スイッチ：** `/sys/kernel/time/aux_clocks/<n>/aux_clock_enable` は、起動時から `/sys` に
+    マウントされる sysfs（systemd と同じく `nosuid`、`nodev`、`noexec`、`relatime`）にある、
+    root のモード 0644、大きさ 4096 のファイルです。読むと `0` か `1` と改行です。書き込みは
+    `CAP_SYS_TIME` を求め（`EPERM`）、次に `kstrtobool` と同じく真偽値を読み（`1`、`y`、`on`、
+    `0`、`n`、`off` など。ほかは `EINVAL`）、時計を有効か無効にして、書いたものをすべて受け取ります。
+  - **無効の間**は、`clock_gettime` で読むと `ENODEV` で、`clock_getres` は 1 ns を返します。
+    `clock_settime` は時刻を読んで `CLOCK_REALTIME` と同じく確かめ（`EINVAL`）、
+    `CAP_SYS_TIME` を求め（`EPERM`）、そのうえで `ENODEV` を返します。`clock_adjtime` は
+    構造体を読んで Linux と同じく確かめます。変更には `CAP_SYS_TIME` が要り（`EPERM`）、
+    範囲外のティック、設定するオフセット、周波数は `EINVAL` で、補助の時計にはないうるう秒、
+    TAI のオフセット、PPS も `EINVAL` です。そのうえで `ENODEV` を返し、何も書き戻しません。
+  - **有効にすると**、時計は 0 から始まり、ホストの単調時計の速さで進みます。`clock_settime` で
+    設定でき、`clock_adjtime` はシステムの時計とは別の、その時計の NTP の状態を持ちます。
+    `ADJ_SETOFFSET` は時刻をずらし（0 より前になるなら `EINVAL`）、周波数、ティック、状態、
+    時定数、誤差、`adjtime` のオフセットは保たれて返り、時刻は呼び出しが見たときのものです。
+    時計の 1 秒は、そのときから、ティックの 100 倍に周波数の補正を足した長さです。時計を有効や
+    無効にしたとき、設定したとき、ずらしたときは、周波数、ティック、時定数を除く NTP の状態を
+    消します。
+  - `clock_nanosleep` と `timer_create` は、Linux でもどちらもないので `EOPNOTSUPP` です。
 
 - `sysinfo` は、空きが 4 GiB でスワップのない固定のメモリを返し、ホストのメモリは
   見せません。起動からの時間は単調時計の値で、Linux と同じく秒単位に切り上げます。
