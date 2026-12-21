@@ -365,6 +365,77 @@ static void on(int s, int level, int name) {
     const int one = 1;
     if (setsockopt(s, level, name, &one, sizeof one)) printf("  on %d %d=%d\n", level, name, -errno);
 }
+#ifndef SO_MARK
+#define SO_MARK 36
+#endif
+/* SO_MARK of IPv4's and IPv6's sockets, in a network namespace of its own
+   (sk_setsockopt): 0 at first, any value read back, a short one EINVAL,
+   one an accepted connection takes from its listener; and a datagram's
+   SO_MARK message, a u32 (__sock_cmsg_send). Then, for nobody, without
+   CAP_NET_RAW or CAP_NET_ADMIN: EPERM, after a short value's EINVAL, and
+   a datagram's SO_MARK message EPERM before its length is looked at. */
+static int mark_rows(void) {
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    struct ifreq ifr = {0};
+    strcpy(ifr.ifr_name, "lo");
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    ioctl(u, SIOCGIFFLAGS, &ifr);
+    ifr.ifr_flags |= IFF_UP;
+    printf("lo up=%ld\n", result(ioctl(u, SIOCSIFFLAGS, &ifr)));
+    close(u);
+    int v4 = bound(AF_INET, "127.0.0.1"), v6 = bound(AF_INET6, "::1");
+    int unset_mark = got(v4, SOL_SOCKET, SO_MARK);
+    printf("v4: get=%d unset\n", unset_mark);
+    opt(v4, SOL_SOCKET, SO_MARK, 7, 4, "v4 7");
+    opt(v4, SOL_SOCKET, SO_MARK, -3, 4, "v4 -3");
+    opt(v4, SOL_SOCKET, SO_MARK, 5, 2, "v4 two bytes");
+    unset_mark = got(v6, SOL_SOCKET, SO_MARK);
+    printf("v6: get=%d unset\n", unset_mark);
+    opt(v6, SOL_SOCKET, SO_MARK, 9, 4, "v6 9");
+
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in here = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr *at = (void *)&here;
+    socklen_t size = sizeof here;
+    bind(listener, at, size);
+    listen(listener, 1);
+    getsockname(listener, at, &size);
+    opt(listener, SOL_SOCKET, SO_MARK, 11, 4, "listener 11");
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    long joined = result(connect(client, at, size));
+    int server = accept(listener, NULL, NULL);
+    int accepted_mark = got(server, SOL_SOCKET, SO_MARK);
+    int client_mark = got(client, SOL_SOCKET, SO_MARK);
+    printf("connect=%ld accepted: get=%d", joined, accepted_mark);
+    printf(" client: get=%d connected\n", client_mark);
+
+    struct sockaddr_in to = {.sin_family = AF_INET};
+    struct sockaddr *dest = (void *)&to;
+    socklen_t tlen = sizeof to;
+    int r = bound(AF_INET, "127.0.0.1");
+    getsockname(r, dest, &tlen);
+    struct control mark = {0}, half = {0};
+    add_int(&mark, SOL_SOCKET, SO_MARK, 5);
+    unsigned short two = 5;
+    add(&half, SOL_SOCKET, SO_MARK, &two, sizeof two, 0);
+    sent_with(v4, dest, tlen, &mark, r, "mark message");
+    sent_with(v4, dest, tlen, &half, r, "two-byte mark message");
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (setgid(65534) || setuid(65534)) _exit(1);
+        opt(v4, SOL_SOCKET, SO_MARK, 1, 2, "nobody two bytes");
+        opt(v4, SOL_SOCKET, SO_MARK, 1, 4, "nobody 1");
+        sent_with(v4, dest, tlen, &mark, r, "nobody mark message");
+        sent_with(v4, dest, tlen, &half, r, "nobody two-byte mark message");
+        fflush(stdout);
+        _exit(0);
+    }
+    int ended;
+    waitpid(child, &ended, 0);
+    printf("nobody's child ended %d nobody\n", ended);
+    return 0;
+}
 static int cmsg_rows(void) {
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     struct ifreq ifr = {0};
@@ -1495,6 +1566,7 @@ int main(int argc, char **argv) {
     if (argc < 2) return 99;
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (!strcmp(argv[1], "ip-ttl")) return ttl_rows();
+    if (!strcmp(argv[1], "ip-mark")) return mark_rows();
     if (!strcmp(argv[1], "ip-cmsg")) return cmsg_rows();
     if (!strcmp(argv[1], "ip-pktinfo")) return pktinfo_rows();
     if (!strcmp(argv[1], "ip-recverr")) return recverr_rows();
