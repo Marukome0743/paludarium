@@ -24641,6 +24641,41 @@ static int nsy_inner(const char *self) {
     RM("stat", stat(nsy_path("n/l"), &st));
     close(made);
     close(context);
+    /* The files the kernel makes take it too: a bind mount of /proc made
+       nosymfollow follows none of their links, the magic ones too. */
+    printf("\nkernel");
+    RM("unmount", umount2(b, MNT_DETACH));
+    RM("bind", mount("/proc", b, NULL, MS_BIND | MS_REC, NULL));
+    printf(" set=%d", nsy_setattr(b, 0, 0x200000, 0));
+    RM("self", stat(nsy_path("b/self"), &st));
+    RM("itself", lstat(nsy_path("b/self"), &st));
+    RM("status", stat(nsy_path("b/self/status"), &st));
+    RM("cwd", stat(nsy_path("b/self/cwd"), &st));
+    RM("mounts", stat(nsy_path("b/mounts"), &st));
+    RM("uptime", stat(nsy_path("b/uptime"), &st));
+    /* `..` comes after the link before it, which is not followed. */
+    RM("up", stat(nsy_path("b/self/../self"), &st));
+    RM("cwd-up", stat(nsy_path("b/self/cwd/.."), &st));
+    RM("root-up", lstat(nsy_path("b/self/root/.."), &st));
+    /* No name is made, removed or renamed through such a link. */
+    RM("mkdir", mkdir(nsy_path("b/self/cwd/nsy-made"), 0755));
+    RM("unlink", unlink(nsy_path("b/self/cwd/nsy-made")));
+    RM("rename", rename(nsy_path("b/self/cwd/nsy-made"), nsy_path("m/renamed")));
+    /* The other calls that follow the last link. */
+    RM("truncate", truncate(nsy_path("b/self"), 0));
+    RM("chmod", chmod(nsy_path("b/self"), 0755));
+    RM("chown", chown(nsy_path("b/self"), 0, 0));
+    RM("statfs", syscall(SYS_statfs, nsy_path("b/self"), text));
+    RM("chroot", chroot(nsy_path("b/self")));
+    RM("listxattr", syscall(SYS_listxattr, nsy_path("b/self"), text, sizeof text));
+    RM("utimes", syscall(SYS_utimes, nsy_path("b/self"), NULL));
+    RM("statx", syscall(SYS_statx, AT_FDCWD, nsy_path("b/self"), 0, 0x7ff, text));
+    RM("statx-itself", syscall(SYS_statx, AT_FDCWD, nsy_path("b/self"), AT_SYMLINK_NOFOLLOW, 0x7ff, text));
+    RM("utimensat", utimensat(AT_FDCWD, nsy_path("b/self"), NULL, 0));
+    RM("readlinkat", readlinkat(AT_FDCWD, nsy_path("b/self"), text, sizeof text) < 0 ? -1 : 0);
+    RM("readlinkat-way", readlinkat(AT_FDCWD, nsy_path("b/self/cwd"), text, sizeof text) < 0 ? -1 : 0);
+    RM("own", stat("/proc/self/status", &st));
+    RM("unmount", umount2(b, MNT_DETACH));
     printf("\n");
     fflush(stdout);
     pid_t child = fork();

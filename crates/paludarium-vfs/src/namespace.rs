@@ -551,15 +551,6 @@ impl Entry {
     fn runtime(&self) -> bool {
         !matches!(self.backing, Backing::Boot { .. })
     }
-    /// Whether it may take `flags`: `NOSYMFOLLOW` on a mount of files the
-    /// kernel generates, whose links its own walks follow, is not supported
-    /// (`EOPNOTSUPP`).
-    fn takes(&self, flags: u32) -> Result<(), Errno> {
-        if flags & mount_flags::NOSYMFOLLOW != 0 && matches!(self.backing, Backing::Generated(_)) {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        Ok(())
-    }
     /// Whether it is a mount of a mount namespace's file, which no new
     /// namespace takes a copy of: they could keep each other.
     fn shows_mount_namespace(&self) -> bool {
@@ -802,6 +793,10 @@ pub struct MountTable {
     /// Whether a mount is a bind mount of a file the kernel generates, so
     /// the kernel asks where its paths lead ([`NamespacedFs::generated`]).
     generated: AtomicBool,
+    /// Whether a mount of files the kernel generates is `nosymfollow`, so
+    /// the kernel checks the links it follows
+    /// ([`NamespacedFs::generated_nosymfollow`]).
+    generated_nosymfollow: AtomicBool,
     /// Whether every mount but the boot ones is at `/proc`, `/dev` or `/sys`
     /// or below them, as from start-up (the kernel's `/proc`, `/dev` and
     /// `/sys` and the tmpfs on `/dev/shm`), so a call on a path elsewhere
@@ -871,6 +866,7 @@ impl MountTable {
             entries: RwLock::new(Arc::new(entries)),
             boot_only: AtomicBool::new(true),
             generated: AtomicBool::new(false),
+            generated_nosymfollow: AtomicBool::new(false),
             devices_only: AtomicBool::new(false),
             lower_points: Arc::new(mounts.iter().map(|m| m.path.clone()).collect()),
             mount_hook: Mutex::default(),
@@ -982,6 +978,9 @@ impl MountTable {
             entries: RwLock::new(Arc::new(entries)),
             boot_only: AtomicBool::new(self.boot_only.load(Ordering::SeqCst)),
             generated: AtomicBool::new(self.generated.load(Ordering::SeqCst)),
+            generated_nosymfollow: AtomicBool::new(
+                self.generated_nosymfollow.load(Ordering::SeqCst),
+            ),
             devices_only: AtomicBool::new(self.devices_only.load(Ordering::SeqCst)),
             lower_points: Arc::clone(&self.lower_points),
             mount_hook: Mutex::default(),
@@ -1030,6 +1029,7 @@ impl MountTable {
             entries: RwLock::new(Arc::new(vec![root])),
             boot_only: AtomicBool::new(false),
             generated: AtomicBool::new(false),
+            generated_nosymfollow: AtomicBool::new(false),
             devices_only: AtomicBool::new(false),
             lower_points: Arc::clone(&self.lower_points),
             mount_hook: Mutex::default(),
@@ -1211,6 +1211,13 @@ impl MountTable {
             entries.iter().any(|e| match &e.backing {
                 Backing::Generated(fs) => fs.0.machine_path(b"/") != e.point || fs.0.instance != 0,
                 _ => false,
+            }),
+            Ordering::SeqCst,
+        );
+        self.generated_nosymfollow.store(
+            entries.iter().any(|e| {
+                matches!(e.backing, Backing::Generated(_))
+                    && e.flags & mount_flags::NOSYMFOLLOW != 0
             }),
             Ordering::SeqCst,
         );
@@ -2385,6 +2392,7 @@ impl NamespacedFs {
             entries: RwLock::new(Arc::new(Vec::new())),
             boot_only: AtomicBool::new(false),
             generated: AtomicBool::new(false),
+            generated_nosymfollow: AtomicBool::new(false),
             devices_only: AtomicBool::new(false),
             lower_points: Arc::clone(&self.table.lower_points),
             mount_hook: Mutex::default(),
@@ -3406,8 +3414,7 @@ impl NamespacedFs {
     /// read-only with a file open for writing on it `EBUSY`
     /// (`mnt_hold_writers`), changing none. Then each takes `propagation`,
     /// as [`Self::change_type`] gives it. A mount of a detached tree but
-    /// for its root is `EINVAL` (`anon_ns_root`). `NOSYMFOLLOW` on a mount
-    /// of the kernel's own files is not supported ([`Entry::takes`]).
+    /// for its root is `EINVAL` (`anon_ns_root`).
     pub fn set_attributes(
         &self,
         id: u64,
@@ -3451,12 +3458,6 @@ impl NamespacedFs {
             }
             changed.push((*at, flags));
         }
-        // After Linux's checks of every mount of the tree.
-        for (at, flags) in &changed {
-            if let Some(m) = Self::by_id(&entries, *at) {
-                m.takes(*flags)?;
-            }
-        }
         self.table.update(|entries| {
             for (at, flags) in &changed {
                 if let Some(e) = entries.iter_mut().find(|e| e.id() == *at) {
@@ -3486,7 +3487,6 @@ impl NamespacedFs {
             {
                 return Err(EBUSY);
             }
-            e.takes(flags)?;
             e.flags = flags & mount_flags::SETTABLE;
             Ok(())
         })?;
@@ -3519,9 +3519,6 @@ impl NamespacedFs {
                 && state.writers.load(Ordering::SeqCst) != 0
             {
                 return Err(EBUSY);
-            }
-            if let Some(flags) = flags {
-                e.takes(flags)?;
             }
             match e.memory() {
                 Some(sb) => {
