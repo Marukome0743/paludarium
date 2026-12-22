@@ -677,10 +677,9 @@ still follow 7.0 and are moving to master
     `TCP_METRICS` family, no `tcp_no_metrics_save` or
     `tcp_no_ssthresh_metrics_save`, no check that a peer is known when the
     SYN queue is nearly full (`tcp_peer_is_proven`), and no Fast Open
-    cookies. The peer's
-    window scale is taken as Linux's default, whatever buffer it set; and a connection the host made has
-    its segments estimated, in 32 KiB segments with one acknowledgement
-    for each.
+    cookies. A connection the host carries has Linux's default as its
+    peer's window scale, and its segments estimated, in 32 KiB segments
+    with one acknowledgement for each.
 - **File mappings**: a file mapping shows the file's page cache as on Linux
   (a `MAP_PRIVATE` one in the pages it has not written), but the stores of a
   `MAP_SHARED` mapping reach the file on the host only when the guest reads
@@ -2609,7 +2608,8 @@ still follow 7.0 and are moving to master
   later, and so its operational state is found as it is told of; it has one
   queue each way, where Linux's has one for each possible CPU, and no
   `IFLA_AF_SPEC`. The interface requests and netlink change no other flag
-  than `IFF_UP`. The first namespace shows `lo` alone too, where Linux
+  than `IFF_UP`, and no device's MTU once it is made, `lo`'s included
+  (`SIOCSIFMTU` is `ENOTTY`); changing the MTU is being implemented. The first namespace shows `lo` alone too, where Linux
   shows the host's interfaces. Netlink has only `NETLINK_ROUTE`,
   `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC` (`EPROTONOSUPPORT` for the
   rest). Socket diagnostics tell only of AF_UNIX, TCP and UDP sockets:

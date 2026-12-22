@@ -214,8 +214,9 @@ impl Fail {
         };
     }
 }
-/// A connection's client: its namespace, and what its segments go with.
-type Client<'a> = (&'a Network, crate::loopback::Sender);
+/// A connection's client: its namespace, what its segments go with, and the
+/// receive buffer it connected with ([`State::buffer`]).
+type Client<'a> = (&'a Network, crate::loopback::Sender, (i32, bool));
 /// When a connection out through a veth end to an address nobody there
 /// answers ARP for gives up, in seconds: the neighbour's three probes, a
 /// second apart (`mcast_probes` with `retrans_time`), fail, and the
@@ -2912,6 +2913,10 @@ struct State {
     /// gives too and a disconnect keeps.
     ip_id: u16,
     txhash: u32,
+    /// The receive buffer a TCP socket had as it began to connect, and
+    /// whether the guest had set it: what its handshake offers, whenever its
+    /// SYN goes again.
+    buffer: (i32, bool),
     /// The source port a TCP connection's route hashes: its own, where it
     /// was bound to one before `connect`, else a random one
     /// (`FLOWI_FLAG_ANY_SPORT`).
@@ -2933,27 +2938,15 @@ struct Counts {
     /// When the guest last wrote and read bytes.
     wrote: Option<u64>,
     came: Option<u64>,
-    /// The receive window scale its handshake offered, which stays
-    /// (`tcp_select_initial_window`).
-    rcv_wscale: u8,
 }
 impl Counts {
-    /// A connection that begins at `opened` with `options`.
-    fn new(opened: Option<u64>, options: &Options) -> Self {
+    /// A connection that begins at `opened`.
+    fn new(opened: Option<u64>) -> Self {
         Self {
             opened,
-            rcv_wscale: window_scale(options),
             ..Self::default()
         }
     }
-}
-/// The receive window scale a connection with `options` offers.
-fn window_scale(options: &Options) -> u8 {
-    tcp_info::receive_wscale(
-        options
-            .receive_buffer_set
-            .then_some(options.receive_buffer as u32),
-    )
 }
 
 /// Where a queued error comes from (`ee_origin`). `MSG_ZEROCOPY`'s
@@ -3681,6 +3674,10 @@ struct Options {
     auto_label: Option<bool>,
 }
 impl Options {
+    /// The receive buffer, and whether the guest set it (`SOCK_RCVBUF_LOCK`).
+    fn receive_space(&self) -> (i32, bool) {
+        (self.receive_buffer, self.receive_buffer_set)
+    }
     /// The narrowest scope of the IPv4 routes its lookups take
     /// (`ip_sock_rt_scope`): link scope with `SO_DONTROUTE`, else any; and
     /// link scope for a datagram sent with `MSG_DONTROUTE` too
@@ -4364,7 +4361,7 @@ impl InetSocket {
             // Only a datagram's copy comes so.
             arrival::Way::Looped { index, .. } => ([0; 6], [0; 6], index),
         };
-        let wscale = arrival::syn_window(options.receive_buffer, way, own.is_ipv4()).2;
+        let wscale = link.offer(side).2;
         let id = std::sync::atomic::AtomicU16::new(u16::from_le_bytes(self.random()));
         let host = Arc::clone(&self.host);
         let report = self.stamp_notify();
@@ -5161,6 +5158,7 @@ impl InetSocket {
                     // SYN goes with, and which chooses an IPv6 hop
                     // (`tcp_v6_connect`).
                     s.txhash = u32::from_le_bytes(self.random()).max(1);
+                    s.buffer = options.receive_space();
                     let keys = Self::connecting(&s, plain_to, &options);
                     let dest = self.routed(
                         plain_to,
@@ -5259,7 +5257,7 @@ impl InetSocket {
                     s.error = None;
                     s.read_shut = false;
                     s.eof_read = false;
-                    s.counts = Counts::new(self.now(), &options);
+                    s.counts = Counts::new(self.now());
                     s.connection = Connection::Connecting;
                     if let Some((link, side)) = Self::joined(&s) {
                         link.set_sender(side, self.sender(&options, Self::ends(&s)));
@@ -7297,14 +7295,18 @@ impl InetSocket {
         let kept = client
             .zip(ttls)
             .is_none_or(|(client, (options, (ttl, _, least)))| {
-                let (hash, names) = {
+                let sent = {
                     let mut s = client.lock();
                     s.txhash = u32::from_le_bytes(client.random()).max(1);
                     let filtered = s.filtering.filter.is_some();
-                    (s.txhash, client.names(&mut s, &listener, filtered))
+                    (
+                        s.txhash,
+                        client.names(&mut s, &listener, filtered),
+                        s.buffer,
+                    )
                 };
                 ttl >= least[1]
-                    && client.syn_kept(&listener, there, (from, to, veth), &options, (hash, names))
+                    && client.syn_kept(&listener, there, (from, to, veth), &options, sent)
             });
         // The client's filter may drop the answer, which then comes again
         // with its next try.
@@ -7347,7 +7349,7 @@ impl InetSocket {
                 notify,
                 client.zip(ttls).map(|(client, (options, _))| {
                     let sender = client.sender(&options, Some((from.ip(), to)));
-                    (&*client.network, sender)
+                    (&*client.network, sender, client.lock().buffer)
                 }),
             ),
             (
@@ -7442,12 +7444,21 @@ impl InetSocket {
             .store(self.uid.load(Ordering::SeqCst), Ordering::SeqCst);
         child.embryo.store(true, Ordering::SeqCst);
         let own = Stream::new(from);
-        let (client, sender) = client.unzip();
+        let buffers = [
+            // A client gone since has none that matters.
+            client.map_or((0, false), |(_, _, buffer)| buffer),
+            options.receive_space(),
+        ];
+        let (client, sender) = client.map(|(client, sender, _)| (client, sender)).unzip();
         let mtu = self.network.veth_link(dif.cast_signed()).1;
         own.set_waker(stream_waker(&child.signals, &child.hub, &own));
         own.set_clock(realtime(&child.host));
         size_buffers(&own, &options);
-        own.set_window_scale(window_scale(&options));
+        let v4 = plain(to.ip()).is_ipv4();
+        let offers = [0, 1].map(|side| arrival::syn_window(buffers[side], mtu, v4, side == 1));
+        for (stream, offer) in [stream, &own].into_iter().zip(offers) {
+            stream.set_window_scale(offer.2);
+        }
         own.set_shrink(Arc::clone(&self.network.addresses().shrink_window));
         let joined = Link::join(
             stream,
@@ -7464,6 +7475,7 @@ impl InetSocket {
                 ],
             ),
         );
+        joined.set_offers(offers);
         let _ = link.set(Arc::clone(&joined));
         if let Some(client) = client {
             joined.remember(0, &client.tcp_metrics, (from.ip(), to.ip()));
@@ -7495,7 +7507,7 @@ impl InetSocket {
         s.link = Some((own_link, 1));
         s.bound = Some(to);
         s.port_locked = locked;
-        s.counts = Counts::new(child.now(), &options);
+        s.counts = Counts::new(child.now());
         // `sk_clone_lock` copies the listener's filter, which it charges
         // again (`sk_filter_charge`), and its lock (`SOCK_FILTER_LOCKED`).
         s.filtering = crate::sockets::FilterSlot {
@@ -7582,8 +7594,7 @@ impl InetSocket {
         let theirs = link.sender(1 - side);
         sent.labelled = self.network.labelled_from(way, theirs.auto_label);
         sent.tclass = theirs.tclass;
-        let window = arrival::syn_window(options.receive_buffer, way, own.is_ipv4());
-        let wscale = window.2;
+        let offer = link.offer(1 - side);
         let id = std::sync::atomic::AtomicU16::new(u16::from_le_bytes(self.random()));
         let host = Arc::clone(&self.host);
         let network = Arc::downgrade(&self.network);
@@ -7600,8 +7611,8 @@ impl InetSocket {
                     from: 1 - side,
                     stream,
                     link,
-                    wscale,
-                    syn: window,
+                    wscale: offer.2,
+                    syn: offer,
                     names,
                     id,
                     host,
@@ -7700,7 +7711,7 @@ impl InetSocket {
         sent.labelled = self.network.labelled_from(way, theirs.auto_label);
         sent.ttl = ttl;
         sent.tclass = theirs.traffic_class;
-        let window = arrival::syn_window(theirs.receive_buffer, way, from.is_ipv4());
+        let window = arrival::syn_window(theirs.receive_space(), way.mtu(), from.is_ipv4(), true);
         let now = self.now().unwrap_or(0) / 1000;
         let shake = arrival::Shake::answer(&names, now, now);
         sent.syn_kept(filter, way, window, shake, &self.host)
@@ -7850,7 +7861,7 @@ impl InetSocket {
         there: &Network,
         (from, to, veth): (SocketAddr, SocketAddr, Option<i32>),
         options: &Options,
-        (hash, names): (u32, Option<crate::loopback::Names>),
+        (hash, names, buffer): (u32, Option<crate::loopback::Names>, (i32, bool)),
     ) -> bool {
         let (Some(filter), Some(names)) = (listener.lock().filtering.filter.clone(), names) else {
             return true;
@@ -7890,7 +7901,7 @@ impl InetSocket {
         sent.labelled = self.network.labels(options.auto_label);
         sent.ttl = self.segment_ttl(options, from.ip(), to);
         sent.tclass = options.traffic_class;
-        let window = arrival::syn_window(options.receive_buffer, way, to.is_ipv4());
+        let window = arrival::syn_window(buffer, way.mtu(), to.is_ipv4(), false);
         let now = self.now().unwrap_or(0) / 1000;
         let shake = arrival::Shake::syn(&names, now);
         sent.syn_kept(&filter, way, window, shake, &self.host)
@@ -8127,7 +8138,6 @@ impl InetSocket {
         stream.set_waker(stream_waker(&self.signals, &self.hub, &stream));
         stream.set_clock(realtime(&self.host));
         size_buffers(&stream, options);
-        stream.set_window_scale(window_scale(options));
         stream.set_shrink(Arc::clone(&self.network.addresses().shrink_window));
         match self.now() {
             Some(now) => {
@@ -8211,7 +8221,7 @@ impl InetSocket {
                 there,
                 (from, to, veth),
                 options,
-                (s.txhash, names),
+                (s.txhash, names, s.buffer),
             );
         let mut state = listener.lock();
         let locked = state.port_locked;
@@ -8224,6 +8234,7 @@ impl InetSocket {
                 stream.set_waker(stream_waker(&self.signals, &self.hub, &stream));
                 stream.set_clock(realtime(&self.host));
                 size_buffers(&stream, options);
+                stream.set_shrink(Arc::clone(&self.network.addresses().shrink_window));
                 stream
             }
         };
@@ -8261,7 +8272,11 @@ impl InetSocket {
                 (
                     &link,
                     &notify,
-                    Some((&self.network, self.sender(options, Some((from.ip(), to))))),
+                    Some((
+                        &self.network,
+                        self.sender(options, Some((from.ip(), to))),
+                        s.buffer,
+                    )),
                 ),
                 (
                     from,
@@ -9376,7 +9391,16 @@ impl InetSocket {
             since_sent: since(went),
             since_received: since(came),
             since_ack: since(acked),
-            rcv_wscale: counts.rcv_wscale,
+            // A connection the host carries takes Linux's default for its
+            // peer's.
+            wscale: Self::joined(s).map_or_else(
+                || {
+                    let (buffer, set) = s.buffer;
+                    let own = tcp_info::receive_wscale(set.then_some(buffer as u32));
+                    (tcp_info::receive_wscale(None), own)
+                },
+                |(link, side)| (link.offer(1 - side).2, link.offer(side).2),
+            ),
             segments,
         };
         let in_flight = u32::from(matches!(state, TCP_FIN_WAIT1 | TCP_LAST_ACK));

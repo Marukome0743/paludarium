@@ -1829,6 +1829,8 @@ mod linux {
         tcp_timers => ("tcp-timers", "tcp-timers", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         tcp_tx_timestamps => ("tcp-tx-timestamps", "tcp-tx-timestamps", root),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        tcp_window_scale => ("tcp-window-scale", "tcp-window-scale", root),
         trap_flag => ("trap-flag", "single-step"),
         trap_flag_rep => ("trap-flag-rep", "single-step"),
         trap_flag_signal => ("trap-flag-signal", "single-step"),
