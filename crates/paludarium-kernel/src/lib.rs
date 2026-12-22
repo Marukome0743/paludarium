@@ -132,6 +132,7 @@ mod shmem_account;
 mod snmp;
 #[cfg(test)]
 mod sock_diag_tests;
+mod socket_memory;
 mod sockets;
 mod syscalls;
 mod sysctl;
@@ -1566,6 +1567,13 @@ impl Kernel {
     pub fn mmap_min_addr(&self) -> paludarium_mmu::MinAddr {
         Arc::clone(&self.processes.sysctls.mmap_min_addr)
     }
+    /// Counts what the sockets' buffers hold against `meter`, as the guest's
+    /// pages count ([`paludarium_mmu::AddressSpace::with_memory_meter`]). Set
+    /// before the first program runs.
+    pub fn count_sockets(&self, meter: Arc<paludarium_mmu::MemoryMeter>) {
+        let memory = Arc::new(socket_memory::SocketMemory::new(meter));
+        let _ = self.files.readiness.memory.set(memory);
+    }
     /// The machine's `vm.max_map_count`, which the first program's address
     /// space looks at as every later one does
     /// ([`paludarium_mmu::AddressSpace::with_max_map_count`]).
@@ -2149,9 +2157,17 @@ impl Kernel {
             thread.state.name = name;
         }
         self.publish(thread.tid, &thread.state, mem);
+        // Memory freed since may do for what waits at the host.
+        if let Some(memory) = self.files.readiness.memory.get() {
+            memory.relieve();
+            if socket_memory::take_over() {
+                mem.run_out_of_memory();
+            }
+        }
         // A write found no memory under the session's limit: the process
         // ends by SIGKILL, as the cgroup OOM killer ends one, before it can
-        // see the failed write as a fault or EFAULT.
+        // see the failed write as a fault or EFAULT. So does a send whose
+        // bytes a socket had no memory for.
         if mem.take_out_of_memory() {
             return self.terminate(thread, signal::SIGKILL);
         }
