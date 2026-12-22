@@ -71,7 +71,16 @@ fn receive(stream: &Stream, mut socket: TcpStream) {
     let stamped = stamp_segments(&socket);
     let mut buf = vec![0; 64 * 1024];
     while let Some(room) = stream.wait_for_room() {
-        let buf = &mut buf[..room.min(64 * 1024)];
+        let mut room = room.min(64 * 1024);
+        // Under a memory limit, memory is kept for the bytes only once some
+        // have come, so that a connection that waits holds none.
+        if stream.limited() && socket.peek(&mut [0]).is_ok_and(|n| n > 0) {
+            match stream.wait_for_memory(room) {
+                Some(kept) => room = kept,
+                None => return,
+            }
+        }
+        let buf = &mut buf[..room];
         #[cfg(target_os = "linux")]
         let read = if stamped {
             read_stamped(&socket, buf)
@@ -91,16 +100,14 @@ fn receive(stream: &Stream, mut socket: TcpStream) {
                     (Some(realtime), Some(monotonic)) => {
                         let offset = crate::clock::native_realtime_sets().offset();
                         let (ago, first) = arrival(stamp, realtime, monotonic, offset);
-                        stream.receive_arrived(&buf[..n], ago, first);
+                        hand_over(stream, &buf[..n], |bytes| {
+                            stream.receive_arrived(bytes, ago, first)
+                        });
                     }
-                    _ => {
-                        stream.receive(&buf[..n]);
-                    }
+                    _ => hand_over(stream, &buf[..n], |bytes| stream.receive(bytes)),
                 }
             }
-            Ok((n, _)) => {
-                stream.receive(&buf[..n]);
-            }
+            Ok((n, _)) => hand_over(stream, &buf[..n], |bytes| stream.receive(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => {
                 if stream.finished().1 {
@@ -108,6 +115,18 @@ fn receive(stream: &Stream, mut socket: TcpStream) {
                 }
                 return stream.fail(errno_from_net(&e));
             }
+        }
+    }
+}
+
+/// Gives `bytes` to `stream` with `give`, which says how many it took. It
+/// takes all it had room for when they were read, unless its memory has been
+/// limited since: the rest then wait until it has some.
+fn hand_over(stream: &Stream, mut bytes: &[u8], give: impl Fn(&[u8]) -> usize) {
+    loop {
+        bytes = &bytes[give(bytes)..];
+        if bytes.is_empty() || stream.wait_for_memory(bytes.len()).is_none() {
+            return;
         }
     }
 }
@@ -270,6 +289,70 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10), "timed out");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// A limit with no room at all, but for one piece to lend.
+    #[derive(Default)]
+    struct Full {
+        lent: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+    }
+    impl crate::net::Memory for Full {
+        fn take(&self, bytes: usize) -> bool {
+            bytes == 0
+        }
+        fn take_past(&self, _: usize) {}
+        fn give(&self, _: usize) {}
+        fn lend(&self, bytes: usize) -> bool {
+            use std::sync::atomic::Ordering::SeqCst;
+            let lent = self.lent.fetch_add(bytes, SeqCst) + bytes;
+            self.most.fetch_max(lent, SeqCst);
+            true
+        }
+        fn repay(&self, bytes: usize) {
+            self.lent
+                .fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn starved(&self, _: std::sync::Weak<Stream>) {}
+    }
+
+    #[test]
+    fn a_reader_gets_all_the_host_has_with_no_memory_left() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let sent: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+        let bytes = sent.clone();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.write_all(&bytes).unwrap();
+        });
+        let stream = connect(address).unwrap();
+        let memory = Arc::new(Full::default());
+        stream.set_memory(Arc::clone(&memory) as Arc<dyn crate::net::Memory>);
+        until(|| stream.phase() == Phase::Open);
+        // Nobody has looked: what came waits at the host.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(stream.queued().0, 0);
+        let mut got = Vec::new();
+        let mut buf = vec![0; 100_000];
+        until(|| stream.readiness().readable);
+        let start = Instant::now();
+        loop {
+            match stream.read(&mut buf, false) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) => {
+                    assert_eq!(e, Errno::EAGAIN);
+                    assert!(start.elapsed() < Duration::from_secs(10), "timed out");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        server.join().unwrap();
+        assert!(got == sent);
+        assert_eq!(memory.lent.load(SeqCst), 0);
+        assert!(memory.most.load(SeqCst) <= 64 * 1024);
     }
 
     #[test]

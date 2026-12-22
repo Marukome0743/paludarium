@@ -2946,7 +2946,17 @@ still follow 7.0 and are moving to master
   `core_pattern` (`core` in the working directory); a host that pipes cores to
   a crash handler (systemd-coredump, apport) is not modelled.
 - **Memory limit**: a write beyond the limit ends the process that made it,
-  where Linux's OOM killer picks the process using the most memory.
+  where Linux's OOM killer picks the process using the most memory. The same
+  goes for a send that does not fit: in Linux 7.4, with one process holding
+  pages asleep and another filling `AF_UNIX` sockets in a cgroup, both were
+  ended; in which order was not measured. The bytes `AF_NETLINK` and
+  `AF_MCTP` sockets hold count here, though Linux counts neither: at the
+  limit they behave as at a full receive buffer, and no process is ended.
+  What the host has for a TCP connection waits there until it fits, where
+  Linux 7.4 let a cgroup limited to 16 MiB grow to 67 MB with data from
+  outside it: this is stricter on purpose, since the limit protects the host.
+  So that a waiting reader always goes on, such connections may together hold
+  1 MiB past the limit.
 - **The native JIT**: only Linux on x86-64 hosts has it, where it is on
   unless `--no-jit` turns it off; the other native builds use the
   interpreter. It compiles only the instructions with a simple form at the
@@ -2971,8 +2981,9 @@ still follow 7.0 and are moving to master
   processes) and open files have only the guest's own, which its root can
   raise (`/proc/sys/kernel/threads-max`, `/proc/sys/fs/nr_open`). An embedder
   that runs an untrusted program has to set them, or it could use up the
-  host's memory. The memory limit counts the guest's pages, not file
-  contents, pipe and socket buffers or the emulator's own memory
+  host's memory. The memory limit counts the guest's pages and the
+  bytes waiting in its sockets, not file contents, pipe buffers or the
+  emulator's own memory
   ([command line](./cli), [Rust](./rust),
   [JavaScript](./javascript#run-options)).
 - Automated Safari tests on CI sometimes fail to start a session: safaridriver

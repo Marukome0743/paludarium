@@ -46,6 +46,7 @@ use crate::inet::Network;
 use crate::inet::Target as ReadTarget;
 use crate::interface::MctpRoute;
 use crate::netdev::{LOOPBACK_INDEX, LOOPBACK_OIF};
+use crate::socket_memory::HeldBytes;
 use crate::sockets::Timeout;
 use crate::syscalls::Context;
 use paludarium_host::{FileHandle, FileStat};
@@ -546,6 +547,8 @@ struct Datagram {
     /// another ([`nsid`]).
     nsid: Option<i32>,
     credentials: ScmCredentials,
+    /// What it takes of the memory limit while it waits.
+    _held: HeldBytes,
 }
 
 #[derive(Default)]
@@ -910,7 +913,8 @@ impl NetlinkSocket {
         overrun: bool,
         nsid: Option<i32>,
     ) {
-        let full = Self::full(s);
+        let held = self.hub.hold(bytes.len());
+        let full = Self::full(s) || held.is_none();
         if overrun && (full || s.congested) {
             if !s.congested && !s.no_enobufs {
                 s.congested = true;
@@ -919,7 +923,15 @@ impl NetlinkSocket {
         } else if full {
             s.error = Some(ENOBUFS);
         } else {
-            Self::push(s, from, group, bytes, nsid, ScmCredentials::default());
+            let held = held.unwrap_or_default();
+            Self::push(
+                s,
+                (from, group),
+                bytes,
+                nsid,
+                ScmCredentials::default(),
+                held,
+            );
         }
         s.arrivals += 1;
         self.hub.changed();
@@ -938,7 +950,10 @@ impl NetlinkSocket {
         if Self::full(s) || s.congested {
             return false;
         }
-        Self::push(s, from, group, bytes.to_vec(), None, credentials);
+        let Some(held) = self.hub.hold(bytes.len()) else {
+            return false;
+        };
+        Self::push(s, (from, group), bytes.to_vec(), None, credentials, held);
         s.arrivals += 1;
         self.hub.changed();
         true
@@ -948,11 +963,11 @@ impl NetlinkSocket {
     }
     fn push(
         s: &mut State,
-        from: u32,
-        group: u32,
+        (from, group): (u32, u32),
         bytes: Vec<u8>,
         nsid: Option<i32>,
         credentials: ScmCredentials,
+        held: HeldBytes,
     ) {
         let size = bytes.len();
         s.queued += size;
@@ -963,6 +978,7 @@ impl NetlinkSocket {
             size,
             nsid,
             credentials,
+            _held: held,
         });
     }
     /// Charges a kernel buffer of `truesize` bytes held for a later send to
@@ -1002,6 +1018,7 @@ impl NetlinkSocket {
             size: truesize,
             nsid: None,
             credentials: ScmCredentials::default(),
+            _held: HeldBytes::default(),
         });
         s.arrivals += 1;
         self.hub.changed();

@@ -17,6 +17,7 @@ use crate::fasync::{FileOwner, Notice, O_ASYNC, Reason, Registration};
 use crate::interface::{Flow6, Route6};
 use crate::loopback::segments::{Ask, Push, SenderTimer};
 use crate::loopback::{Binding, Link, Ports};
+use crate::socket_memory::HeldBytes;
 use crate::sockets::{Timeout, Timestamps};
 use crate::syscalls::Context;
 use crate::tcp_info::{self, TcpInfo};
@@ -2003,7 +2004,9 @@ impl Network {
             .collect();
         for u in resolved {
             if let Some(socket) = u.socket.upgrade() {
-                socket.send_resolved(u.out);
+                // It counts where it comes to from now on.
+                drop(u.held);
+                crate::socket_memory::for_nobody(|| socket.send_resolved(u.out));
                 continue;
             }
             // That of a socket closed meanwhile goes as well, unless its
@@ -3005,6 +3008,8 @@ struct QueuedError {
     /// that payload was copied into, which its copy holds as the datagram's
     /// buffers do (`__skb_tstamp_tx`'s `skb_clone`).
     _page: Option<Arc<PageHold>>,
+    /// What it takes of the memory limit while it waits.
+    _held: HeldBytes,
 }
 /// The ICMP packet that brought an error, of which a receive from the error
 /// queue gives the control messages the socket asks for, as of a datagram
@@ -3110,6 +3115,8 @@ struct Datagram {
     /// The page fragment of its sender's thread that it holds, for one
     /// whose bytes were copied there ([`PageFragment`]).
     _page: Option<Arc<PageHold>>,
+    /// What it takes of the memory limit while it waits.
+    _held: HeldBytes,
 }
 /// Where a datagram came, which `IP_PKTINFO`, `IPV6_RECVPKTINFO` and the
 /// `ORIGDSTADDR` options give.
@@ -3402,6 +3409,8 @@ struct Unreached {
     /// What each of its packets takes of the neighbour's queue
     /// ([`Out::truesizes`]), set as it begins to wait.
     sizes: Vec<usize>,
+    /// What it takes of the memory limit meanwhile.
+    held: HeldBytes,
 }
 /// What a socket is left to tell of a unicast datagram that did not
 /// come anywhere ([`Network::unicast_out`]).
@@ -4269,7 +4278,7 @@ impl InetSocket {
     fn take_queued_error(&self) -> Option<QueuedError> {
         let options = *self.options();
         let mut s = self.lock();
-        Self::collect_stamps(&mut s, &options);
+        self.collect_stamps(&mut s, &options);
         let error = s.errors.pop_front()?;
         s.rmem -= error.size;
         match s.errors.front().filter(|next| next.icmp()) {
@@ -4290,7 +4299,7 @@ impl InetSocket {
     /// `SOF_TIMESTAMPING_OPT_TSONLY` none holds bytes or comes from a
     /// device, and with `SOF_TIMESTAMPING_OPT_ID` a key counts from the
     /// byte setting it began at.
-    fn collect_stamps(s: &mut State, options: &Options) {
+    fn collect_stamps(&self, s: &mut State, options: &Options) {
         let Some(made) = s.transmitted.as_ref().map(|queue| queue.take()) else {
             return;
         };
@@ -4321,8 +4330,9 @@ impl InetSocket {
                 size: crate::skb::truesize(bytes.len()),
                 bytes,
                 _page: made.page.filter(|_| !timestamps.stamps_only()),
+                _held: HeldBytes::default(),
             };
-            queue_error(s, options, error);
+            queue_error(&self.hub, s, options, error);
         }
     }
     /// What tells this socket of a transmit stamp its connection made.
@@ -4412,7 +4422,7 @@ impl InetSocket {
     pub(crate) fn take_tx_stamps(&self) -> Vec<TakenStamp> {
         let options = *self.options();
         let mut s = self.lock();
-        Self::collect_stamps(&mut s, &options);
+        self.collect_stamps(&mut s, &options);
         if !options.timestamps.reports_software() {
             return Vec::new();
         }
@@ -4487,6 +4497,7 @@ impl InetSocket {
             // The error is still the pending one where the queue has no
             // room for it.
             queue_error(
+                &self.hub,
                 &mut s,
                 &options,
                 QueuedError {
@@ -4511,6 +4522,7 @@ impl InetSocket {
                     }),
                     size: icmp_truesize(kept.len(), v4),
                     _page: None,
+                    _held: HeldBytes::default(),
                 },
             );
         } else if !to_peer || errno != ECONNREFUSED {
@@ -4566,6 +4578,11 @@ impl InetSocket {
     /// ([`Self::deliver_unreached`]), unless that resolves first
     /// ([`Network::wait_for_neighbour`]).
     fn wait_for_neighbour(&self, at: u64, neighbour: (i32, IpAddr), out: Out) {
+        // One the memory limit has no room for is dropped, and the process
+        // that sent it ends.
+        let Ok(held) = self.hub.hold_sent(out.truesizes().iter().sum()) else {
+            return;
+        };
         self.network.wait_for_neighbour(Unreached {
             socket: Weak::clone(&self.this),
             host: Arc::clone(&self.host),
@@ -4573,6 +4590,7 @@ impl InetSocket {
             neighbour,
             out,
             sizes: Vec::new(),
+            held,
         });
         self.try_at(self.next_unreached().unwrap_or(at));
     }
@@ -4733,8 +4751,9 @@ impl InetSocket {
                 bytes: bytes.clone(),
                 size,
                 _page: page.filter(|_| !timestamps.stamps_only()).cloned(),
+                _held: HeldBytes::default(),
             };
-            let queued = queue_error(&mut self.lock(), &options, error);
+            let queued = queue_error(&self.hub, &mut self.lock(), &options, error);
             if queued {
                 self.report_error();
             }
@@ -4747,7 +4766,7 @@ impl InetSocket {
     /// connected peer's, 0 for none, and an IPv6 one's own. It is no
     /// pending error. Whether one was queued: not where the receive buffer
     /// has no room for it ([`queue_error`]).
-    fn too_long(s: &mut State, options: &Options, to: SocketAddr, mtu: usize) -> bool {
+    fn too_long(&self, s: &mut State, options: &Options, to: SocketAddr, mtu: usize) -> bool {
         let v4 = to.is_ipv4();
         if !(if v4 {
             options.receive_errors
@@ -4762,6 +4781,7 @@ impl InetSocket {
             to.port()
         };
         queue_error(
+            &self.hub,
             s,
             options,
             QueuedError {
@@ -4779,6 +4799,7 @@ impl InetSocket {
                 bytes: Vec::new(),
                 size: crate::skb::truesize(if v4 { 20 } else { 40 }),
                 _page: None,
+                _held: HeldBytes::default(),
             },
         )
     }
@@ -5064,6 +5085,10 @@ impl InetSocket {
         } else {
             stream.write_ended(bytes)
         };
+        // The memory limit has no room for them.
+        if written == Err(Errno::ENOMEM) {
+            return Err(crate::socket_memory::over());
+        }
         let end = written.as_ref().ok().map(|&(_, end)| end);
         let written = written.map(|(n, _)| n);
         if let Ok(n) = written
@@ -5208,7 +5233,9 @@ impl InetSocket {
                         }
                         None if address.port() == DNS => {
                             self.network.mib.tcp(Tcp::ActiveOpens, 1);
-                            DnsOverTcp::open(address, &self.network, &self.host)
+                            let stream = DnsOverTcp::open(address, &self.network, &self.host);
+                            self.hub.limit(&stream);
+                            stream
                         }
                         None => {
                             let now = c.host.clock(paludarium_host::ClockId::Monotonic)?;
@@ -5222,6 +5249,7 @@ impl InetSocket {
                                 self.network.mib.tcp(Tcp::ActiveOpens, 1);
                                 stream.set_waker(stream_waker(&self.signals, &self.hub, &stream));
                                 stream.set_clock(realtime(&self.host));
+                                self.hub.limit(&stream);
                                 stream.set_arrival_times(c.host.clocks_are_real());
                                 self.signals.host.store(true, Ordering::SeqCst);
                                 self.signals.time_host_wakes();
@@ -5749,7 +5777,7 @@ impl InetSocket {
         if cork.bytes.len() + bytes.len() > most {
             let (to, mtu) = (cork.to, cork.mtu);
             let to = SocketAddr::new(plain(to.ip()), to.port());
-            if Self::too_long(&mut s, &options, to, mtu) {
+            if self.too_long(&mut s, &options, to, mtu) {
                 drop(s);
                 self.report_error();
             }
@@ -6086,7 +6114,7 @@ impl InetSocket {
             let (own_mac, link_mtu) = self.network.veth_link(index);
             let mtu = carried(v6, link_mtu);
             if bytes.len() > if v6 { 65_527 } else { 65_507 } {
-                if Self::too_long(&mut s, &options, plain_to, mtu) {
+                if self.too_long(&mut s, &options, plain_to, mtu) {
                     drop(s);
                     self.report_error();
                 }
@@ -6257,7 +6285,7 @@ impl InetSocket {
         if matches!(route, Dest::Rejected) {
             let mtu = carried(true, arrival::LO_MTU);
             if bytes.len() > 65_527 {
-                if Self::too_long(&mut s, &options, plain_to, mtu) {
+                if self.too_long(&mut s, &options, plain_to, mtu) {
                     drop(s);
                     self.report_error();
                 }
@@ -6308,7 +6336,7 @@ impl InetSocket {
             }
             let mtu = carried(dest.is_ipv6(), arrival::LO_MTU);
             if bytes.len() > most {
-                if Self::too_long(&mut s, &options, dest, mtu) {
+                if self.too_long(&mut s, &options, dest, mtu) {
                     drop(s);
                     self.report_error();
                 }
@@ -6536,13 +6564,21 @@ impl InetSocket {
         // `SO_RCVBUF` stays under half of `INT_MAX` without
         // `SO_RCVBUFFORCE`, which is not taken here, so only the first
         // clause drops for now.
-        if s.rmem + size > limit && (s.rmem > 0 || limit > (i32::MAX >> 1) as usize) {
+        // One the memory limit has no room for goes the same way, and a
+        // process that sent it ends.
+        let full = s.rmem + size > limit && (s.rmem > 0 || limit > (i32::MAX >> 1) as usize);
+        let held = if full {
+            None
+        } else {
+            self.hub.hold_sent(size).ok()
+        };
+        let Some(held) = held else {
             s.drops = s.drops.wrapping_add(1);
             // `__udp_queue_rcv_skb`: `ENOMEM` counts twice.
             self.network.mib.udp(v6, crate::snmp::Udp::RcvbufErrors);
             self.network.mib.udp(v6, crate::snmp::Udp::InErrors);
             return;
-        }
+        };
         let seq = s.received;
         s.received += 1;
         s.rmem += size;
@@ -6563,6 +6599,7 @@ impl InetSocket {
             // A filter that keeps none of its bytes frees their pages
             // (`pskb_trim`).
             _page: page.filter(|_| kept > 0).cloned(),
+            _held: held,
         });
         drop(s);
         self.signals.waking(Reason::In);
@@ -6672,6 +6709,7 @@ impl InetSocket {
                     size: answer.len(),
                     segment: 0,
                     _page: None,
+                    _held: HeldBytes::default(),
                     bytes: answer,
                 };
                 Some((answer, true))
@@ -7450,6 +7488,7 @@ impl InetSocket {
         let mtu = self.network.veth_link(dif.cast_signed()).1;
         own.set_waker(stream_waker(&child.signals, &child.hub, &own));
         own.set_clock(realtime(&child.host));
+        child.hub.limit(&own);
         size_buffers(&own, &options);
         own.set_window_scale(window_scale(&options));
         own.set_shrink(Arc::clone(&self.network.addresses().shrink_window));
@@ -8130,6 +8169,7 @@ impl InetSocket {
         let stream = Stream::new(to);
         stream.set_waker(stream_waker(&self.signals, &self.hub, &stream));
         stream.set_clock(realtime(&self.host));
+        self.hub.limit(&stream);
         size_buffers(&stream, options);
         stream.set_window_scale(window_scale(options));
         stream.set_shrink(Arc::clone(&self.network.addresses().shrink_window));
@@ -8227,6 +8267,7 @@ impl InetSocket {
                 let stream = Stream::new(to);
                 stream.set_waker(stream_waker(&self.signals, &self.hub, &stream));
                 stream.set_clock(realtime(&self.host));
+                self.hub.limit(&stream);
                 size_buffers(&stream, options);
                 stream
             }
@@ -8730,7 +8771,7 @@ impl FileHandle for InetSocket {
             s.note();
         }
         // `tcp_poll`: a pending error, or one queued.
-        Self::collect_stamps(&mut s, &options);
+        self.collect_stamps(&mut s, &options);
         let error = u32::from(s.error.is_some() || !s.errors.is_empty()) * POLLERR;
         let (Some(stream), Some((ready, phase))) = (s.stream.clone(), read) else {
             return Ok((OUT | POLLHUP | error, 0, 0));
@@ -10091,14 +10132,23 @@ fn take(s: &mut State, receive_buffer: i32) -> Option<Datagram> {
 }
 /// Queues `error` on the socket's error queue where the receive buffer has
 /// room for it, which it then takes (`sock_queue_err_skb`): not where it
-/// would fill `SO_RCVBUF`, nor reach it, however empty the buffer is.
-/// Whether it was queued; one that was not is dropped, and counted
-/// nowhere.
-fn queue_error(s: &mut State, options: &Options, error: QueuedError) -> bool {
+/// would fill `SO_RCVBUF`, nor reach it, however empty the buffer is, nor
+/// where the memory limit has none. Whether it was queued; one that was not
+/// is dropped, and counted nowhere.
+fn queue_error(
+    hub: &ReadinessHub,
+    s: &mut State,
+    options: &Options,
+    mut error: QueuedError,
+) -> bool {
     let limit = usize::try_from(options.receive_buffer).unwrap_or(0);
     if s.rmem + error.size >= limit {
         return false;
     }
+    let Some(held) = hub.hold(error.size) else {
+        return false;
+    };
+    error._held = held;
     s.rmem += error.size;
     s.errors.push_back(error);
     true
@@ -12755,6 +12805,7 @@ mod tests {
                 page: None,
             },
             sizes: vec![768],
+            held: HeldBytes::default(),
         });
         // Before its neighbour gives up, it waits and takes nothing.
         network.settle_unreached_drawing(4999 * MS, |_| 2);
@@ -12788,6 +12839,7 @@ mod tests {
             packet: None,
             size: 960,
             _page: None,
+            _held: HeldBytes::default(),
         };
         let mut expected = vec![111, 0, 0, 0, 2, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         expected.extend([2, 0, 0, 0, 127, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -13272,17 +13324,38 @@ mod tests {
             packet: None,
             size,
             _page: None,
+            _held: HeldBytes::default(),
         };
         let mut s = State::default();
-        assert!(queue_error(&mut s, &options, error(2304)));
+        assert!(queue_error(
+            &ReadinessHub::default(),
+            &mut s,
+            &options,
+            error(2304)
+        ));
         // Reaching `SO_RCVBUF` is no room either.
-        assert!(!queue_error(&mut s, &options, error(2304)));
-        assert!(queue_error(&mut s, &options, error(2303)));
+        assert!(!queue_error(
+            &ReadinessHub::default(),
+            &mut s,
+            &options,
+            error(2304)
+        ));
+        assert!(queue_error(
+            &ReadinessHub::default(),
+            &mut s,
+            &options,
+            error(2303)
+        ));
         assert_eq!((s.errors.len(), s.rmem), (2, 4607));
         clear_errors(&mut s);
         assert_eq!((s.errors.len(), s.rmem), (0, 0));
         // An empty buffer takes none that fills it.
-        assert!(!queue_error(&mut s, &options, error(4608)));
+        assert!(!queue_error(
+            &ReadinessHub::default(),
+            &mut s,
+            &options,
+            error(4608)
+        ));
     }
 
     #[test]
@@ -13350,6 +13423,7 @@ mod tests {
                     size: 2304,
                     segment: 0,
                     _page: None,
+                    _held: HeldBytes::default(),
                 });
             }
         }

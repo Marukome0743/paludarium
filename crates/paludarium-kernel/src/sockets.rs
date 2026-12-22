@@ -2,6 +2,7 @@
 //! `O_ASYNC` sends. Buffers and peer lifetime belong to the Kernel.
 use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, PRI, ReadinessHub};
 use crate::fasync::{FileOwner, Notice, O_ASYNC, Reason, Registration};
+use crate::socket_memory::HeldBytes;
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::Errno;
@@ -3982,6 +3983,9 @@ struct Charge {
     sent: Arc<AtomicUsize>,
     size: usize,
     hub: Arc<ReadinessHub>,
+    /// What it takes of the memory limit, as the socket allocates with
+    /// `GFP_KERNEL_ACCOUNT`.
+    _held: HeldBytes,
 }
 impl Drop for Charge {
     /// The sender may send again (`sock_wfree`).
@@ -4843,13 +4847,15 @@ impl SocketPairEnd {
     }
     /// Charges this end's send buffer `size` bytes for a message or part
     /// it sends, until that goes.
-    fn charge(&self, size: usize) -> Charge {
+    fn charge(&self, size: usize) -> Result<Charge, Errno> {
+        let held = self.pair.hub.hold_sent(size)?;
         self.sent.fetch_add(size, Ordering::SeqCst);
-        Charge {
+        Ok(Charge {
             sent: Arc::clone(&self.sent),
             size,
             hub: Arc::clone(&self.pair.hub),
-        }
+            _held: held,
+        })
     }
     /// Whether this socket end may send as `poll` sees it, as Linux's
     /// `unix_writable`: a quarter of its send buffer holds what it has sent
@@ -6520,6 +6526,7 @@ impl SocketPairEnd {
             .try_reserve(buf.len())
             .map_err(|_| Errno::ENOMEM)?;
         own.writes.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+        let taken = sender.charge(charge)?;
         own.wake_input();
         own.bytes.extend(buf.iter().copied());
         own.writes.push_back(Write {
@@ -6530,7 +6537,7 @@ impl SocketPairEnd {
             peeked: false,
             sent: self.pair.sent_at(own),
             from: address,
-            charge: Some(sender.charge(charge)),
+            charge: Some(taken),
         });
         drop(sides);
         if sockets {
@@ -6700,6 +6707,8 @@ impl SocketPairEnd {
                 .try_reserve(kept.len())
                 .map_err(|_| Errno::ENOMEM)?;
             peer.writes.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+            // A trimmed sk_buff keeps its truesize.
+            let taken = self.charge(truesize(buf.len()))?;
             peer.wake_input();
             peer.bytes.extend(kept.iter().copied());
             peer.writes.push_back(Write {
@@ -6710,8 +6719,7 @@ impl SocketPairEnd {
                 peeked: false,
                 sent: self.pair.sent_at(peer),
                 from: from.clone(),
-                // A trimmed sk_buff keeps its truesize.
-                charge: Some(self.charge(truesize(buf.len()))),
+                charge: Some(taken),
             });
             self.pair.hub.changed();
             return Ok((buf.len(), false));
@@ -6781,7 +6789,20 @@ impl SocketPairEnd {
         peer.writes
             .try_reserve(count.div_ceil(part))
             .map_err(|_| Errno::ENOMEM)?;
+        let mut went = 0;
         for chunk in buf[..count].chunks(part) {
+            let charge = if pipe {
+                None
+            } else {
+                // The parts before one the memory limit has no room for
+                // have gone.
+                match self.charge(stream_truesize(chunk.len())) {
+                    Ok(charge) => Some(charge),
+                    Err(error) if went == 0 => return Err(error),
+                    Err(_) => break,
+                }
+            };
+            went += chunk.len();
             // Additional bytes wake a readable peer's poll callback as well.
             peer.wake_input();
             peer.bytes.extend(chunk.iter().copied());
@@ -6793,7 +6814,7 @@ impl SocketPairEnd {
                 peeked: false,
                 sent: None,
                 from: from.clone(),
-                charge: (!pipe).then(|| self.charge(stream_truesize(chunk.len()))),
+                charge,
             });
         }
         if let Some((merged, new)) = placed {
@@ -6801,7 +6822,7 @@ impl SocketPairEnd {
         }
         let waited = std::mem::take(&mut peer.waiting_data);
         self.pair.hub.changed();
-        Ok((count, waited))
+        Ok((went, waited))
     }
     /// Queues `byte` as the peer's out-of-band byte, after the stream's
     /// data, as Linux's `queue_oob`: an earlier one still unread becomes
@@ -6876,6 +6897,7 @@ impl SocketPairEnd {
         }
         peer.bytes.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
         peer.writes.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+        let charge = self.charge(truesize(1))?;
         for write in &mut peer.writes {
             if write.piece == Piece::OutOfBand {
                 write.piece = Piece::Data;
@@ -6891,7 +6913,7 @@ impl SocketPairEnd {
             peeked: false,
             sent: None,
             from,
-            charge: Some(self.charge(truesize(1))),
+            charge: Some(charge),
         });
         let waited = std::mem::take(&mut peer.waiting_data);
         self.pair.hub.changed();
