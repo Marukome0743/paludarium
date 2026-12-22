@@ -38,7 +38,7 @@ echo "Linux $(uname -r) is up, $(cut -d' ' -f1 /proc/uptime) s after it started"
 chmod 666 /dev/console
 install -d -o runner -g runner /vm/logs
 uname -r > /vm/kernel
-bash "$(cat /vm/workspace)/probe.sh" > /vm/log 2>&1
+bash "$(cat /vm/workspace)/probe2.sh" > /vm/log 2>&1
 dmesg > /vm/dmesg
 date > /vm/finished
 sync
