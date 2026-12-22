@@ -31,12 +31,27 @@ pub fn offset_of(realtime: u64, monotonic: u64) -> i64 {
     i64::try_from(offset).unwrap_or(if offset < 0 { i64::MIN } else { i64::MAX })
 }
 
+/// Told of each set as it is noted, or asked with `None` whether it is
+/// still wanted; false once it wants no more.
+type Listener = Box<dyn Fn(Option<RealtimeSet>) -> bool + Send + Sync>;
+
+/// Those told of each set as it is noted ([`RealtimeSets::listen`]).
+#[derive(Default)]
+struct Listeners(Mutex<Vec<Listener>>);
+impl std::fmt::Debug for Listeners {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.0.lock().unwrap_or_else(PoisonError::into_inner).len();
+        write!(f, "{count} listeners")
+    }
+}
+
 /// The sets of the host's realtime clock noticed so far: how many, the
 /// offset as it is, and the latest few.
 #[derive(Debug, Default)]
 pub struct RealtimeSets {
     count: AtomicU64,
     inner: Mutex<Inner>,
+    listeners: Listeners,
 }
 
 #[derive(Debug, Default)]
@@ -59,6 +74,7 @@ impl RealtimeSets {
                 looked: 0,
                 recent: VecDeque::new(),
             }),
+            listeners: Listeners(Mutex::new(Vec::new())),
         }
     }
     fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -91,8 +107,31 @@ impl RealtimeSets {
         if inner.recent.len() == KEPT {
             inner.recent.pop_front();
         }
-        inner.recent.push_back(RealtimeSet { at, offset });
+        let set = RealtimeSet { at, offset };
+        inner.recent.push_back(set);
         self.count.fetch_add(1, Ordering::SeqCst);
+        drop(inner);
+        self.listeners
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|listener| listener(Some(set)));
+    }
+    /// Tells `listener` of each set from now on, as it is noted, until it
+    /// returns false: on a host that tells of its sets, as they happen;
+    /// elsewhere, as a look notices them ([`Self::look`]). It is called on
+    /// the thread that notes the set, and must not listen again. Each new
+    /// listener first asks those kept, with `None`, whether they are still
+    /// wanted, so that those no longer wanted are dropped though the clock
+    /// is never set.
+    pub fn listen(&self, listener: impl Fn(Option<RealtimeSet>) -> bool + Send + Sync + 'static) {
+        let mut listeners = self
+            .listeners
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        listeners.retain(|listener| listener(None));
+        listeners.push(Box::new(listener));
     }
     /// For a host that does not tell of its sets: compares the offset read
     /// at `at` with the one before. A change of `skew` or more, or of more
@@ -152,6 +191,44 @@ impl RealtimeSets {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_listener_is_told_of_each_set_until_it_wants_no_more() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicI64;
+        let sets = RealtimeSets::new();
+        let seen = Arc::new(AtomicI64::new(0));
+        let told = Arc::clone(&seen);
+        sets.listen(move |set| {
+            let Some(set) = set else {
+                return told.load(Ordering::SeqCst) < 20;
+            };
+            told.store(set.offset, Ordering::SeqCst);
+            set.offset < 20
+        });
+        sets.note(1, 10);
+        assert_eq!(seen.load(Ordering::SeqCst), 10);
+        sets.look(2, 30, 1);
+        assert_eq!(seen.load(Ordering::SeqCst), 30);
+        // It returned false: no longer told.
+        sets.note(3, 40);
+        assert_eq!(seen.load(Ordering::SeqCst), 30);
+        assert_eq!(format!("{:?}", sets.listeners), "0 listeners");
+    }
+
+    #[test]
+    fn a_new_listener_drops_those_no_longer_wanted_without_a_set() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        let sets = RealtimeSets::new();
+        let wanted = Arc::new(AtomicBool::new(true));
+        let still = Arc::clone(&wanted);
+        sets.listen(move |_| still.load(Ordering::SeqCst));
+        sets.listen(|_| true);
+        assert_eq!(format!("{:?}", sets.listeners), "2 listeners");
+        wanted.store(false, Ordering::SeqCst);
+        sets.listen(|_| true);
+        assert_eq!(format!("{:?}", sets.listeners), "2 listeners");
+    }
     #[test]
     fn a_look_counts_a_step_and_follows_slewing() {
         let sets = RealtimeSets::new();
