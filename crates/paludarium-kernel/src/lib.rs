@@ -1068,6 +1068,15 @@ impl Drop for KernelFaults {
     }
 }
 
+/// Whether the thread's calls needed memory the session's limit had no room
+/// for: a page of `mem`, or what a socket holds of a send.
+fn ran_out_of_memory(mem: &AddressSpace) -> bool {
+    if socket_memory::take_over() {
+        mem.run_out_of_memory();
+    }
+    mem.take_out_of_memory()
+}
+
 /// Lists the thread's [`Usage`] in its thread group, once.
 fn register_usage(group: &ThreadGroup, tid: u32, account: &mut CpuAccount) {
     if !account.registered {
@@ -2257,15 +2266,12 @@ impl Kernel {
         // Memory freed since may do for what waits at the host.
         if let Some(memory) = self.files.readiness.memory.get() {
             memory.relieve();
-            if socket_memory::take_over() {
-                mem.run_out_of_memory();
-            }
         }
         // A write found no memory under the session's limit: the process
         // ends by SIGKILL, as the cgroup OOM killer ends one, before it can
         // see the failed write as a fault or EFAULT. So does a send whose
         // bytes a socket had no memory for.
-        if mem.take_out_of_memory() {
+        if ran_out_of_memory(mem) {
             return self.terminate(thread, signal::SIGKILL);
         }
         self.sync_actions(thread);
@@ -2377,6 +2383,10 @@ impl Kernel {
             };
             let _walks = page_cache::WalkScope::new();
             io_uring::run_task_work(&mut ctx);
+            // What it wrote or sent may not have fitted either.
+            if ran_out_of_memory(mem) {
+                return self.terminate(thread, signal::SIGKILL);
+            }
         }
         let mut delivered = false;
         // Whether a signal was taken and dropped here with no handler run.
