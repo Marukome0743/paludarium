@@ -39,6 +39,7 @@ mod state;
 mod wide;
 mod x87;
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use paludarium_decoder::{DecodeError, Instruction, decode};
 use paludarium_mmu::AddressSpace;
 use paludarium_types::{ExitReason, GuestAddr, InstructionBytes, MAX_INSTRUCTION_LEN};
@@ -946,6 +947,10 @@ pub fn run(state: &mut CpuState, mem: &AddressSpace, budget: u64) -> ExitReason 
     run_cached(state, mem, budget, &mut DecodeCache::new())
 }
 
+/// A stop that is never asked for, for the runs that take none. Shared by
+/// all of them: never store to it, or every such run stops.
+pub(crate) static NEVER: AtomicBool = AtomicBool::new(false);
+
 /// [`run`] with a decode cache that the caller keeps between calls (one per
 /// guest thread).
 pub fn run_cached(
@@ -987,6 +992,33 @@ pub fn run_cached(
                     Err(reason) => return reason,
                 }
             }
+        }
+    }
+    ExitReason::BudgetExhausted { rip: state.rip }
+}
+
+/// How many instructions the interpreter runs between two looks at a
+/// stop.
+const STOP_CHUNK: u64 = 4096;
+
+/// [`run_cached`] that also ends, as if its budget were used up, within
+/// [`STOP_CHUNK`] instructions once another thread has set `stop`.
+pub fn run_cached_until(
+    state: &mut CpuState,
+    mem: &AddressSpace,
+    budget: u64,
+    cache: &mut DecodeCache,
+    stop: &AtomicBool,
+) -> ExitReason {
+    let mut rest = budget;
+    while rest > 0 && !stop.load(Ordering::Relaxed) {
+        let chunk = rest.min(STOP_CHUNK);
+        rest -= chunk;
+        match run_cached(state, mem, chunk, cache) {
+            // A chunk also ends so when a `popf` sets the trap flag: the
+            // caller steps the instructions after it one by one.
+            ExitReason::BudgetExhausted { .. } if state.rflags & flag::TF == 0 => {}
+            reason => return reason,
         }
     }
     ExitReason::BudgetExhausted { rip: state.rip }
@@ -1053,6 +1085,22 @@ pub fn run_cached_with_counted_hook(
     budget: u64,
     cache: &mut DecodeCache,
     policy: impl Into<AccelerationPolicy>,
+    accelerate: impl FnMut(&mut CpuState, &Instruction, &mut bool) -> Option<(ExitReason, u64)>,
+) -> ExitReason {
+    run_cached_with_counted_hook_until(state, mem, budget, cache, policy, &NEVER, accelerate)
+}
+
+/// [`run_cached_with_counted_hook`] that also ends, as if its budget were
+/// used up, at the first block it is to look up once another thread has
+/// set `stop`.
+#[inline(never)]
+pub fn run_cached_with_counted_hook_until(
+    state: &mut CpuState,
+    mem: &AddressSpace,
+    budget: u64,
+    cache: &mut DecodeCache,
+    policy: impl Into<AccelerationPolicy>,
+    stop: &AtomicBool,
     mut accelerate: impl FnMut(&mut CpuState, &Instruction, &mut bool) -> Option<(ExitReason, u64)>,
 ) -> ExitReason {
     let policy = policy.into();
@@ -1063,6 +1111,7 @@ pub fn run_cached_with_counted_hook(
             budget,
             cache,
             policy.maximum_block,
+            stop,
             &mut accelerate,
         )
     } else {
@@ -1072,6 +1121,7 @@ pub fn run_cached_with_counted_hook(
             budget,
             cache,
             policy.maximum_block,
+            stop,
             &mut accelerate,
         )
     }
@@ -1085,6 +1135,7 @@ fn run_counted_policy<const CACHE_REJECTIONS: bool>(
     budget: u64,
     cache: &mut DecodeCache,
     maximum_block: u64,
+    stop: &AtomicBool,
     mut accelerate: impl FnMut(&mut CpuState, &Instruction, &mut bool) -> Option<(ExitReason, u64)>,
 ) -> ExitReason {
     let mut consumed = 0;
@@ -1096,6 +1147,9 @@ fn run_counted_policy<const CACHE_REJECTIONS: bool>(
     // do not follow each other in memory; every instruction is still offered
     // to the accelerator first, unless it has turned the instruction down.
     'blocks: while consumed < budget {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         let generation = mem.code_generation_cached();
         let rip = state.rip.0;
         #[cfg(feature = "cost-profile")]
@@ -1275,6 +1329,112 @@ mod tests {
         .unwrap();
         mem.write_initial(GuestAddr(CODE), code).unwrap();
         (CpuState::new(GuestAddr(CODE), GuestAddr(STACK_TOP)), mem)
+    }
+
+    /// A `popf` that sets the trap flag ends the run there, though the
+    /// chunk it ran in had more to run: the caller steps on from it.
+    #[test]
+    fn a_run_in_chunks_ends_where_popf_sets_the_trap_flag() {
+        let mut memory = AddressSpace::new();
+        memory
+            .map(
+                Some(GuestAddr(0x1000)),
+                0x1000,
+                Prot::from_bits(7).unwrap(),
+                MappingKind::Anonymous,
+            )
+            .unwrap();
+        // push 0x302 (TF | IF | reserved); popf; nop; jmp .
+        memory
+            .write_initial(
+                GuestAddr(0x1000),
+                &[0x68, 0x02, 0x03, 0, 0, 0x9d, 0x90, 0xeb, 0xfe],
+            )
+            .unwrap();
+        let mut state = CpuState::new(GuestAddr(0x1000), GuestAddr(0x2000));
+        let reason = run_cached_until(
+            &mut state,
+            &memory,
+            u64::MAX,
+            &mut DecodeCache::new(),
+            &NEVER,
+        );
+        assert_eq!(
+            reason,
+            ExitReason::BudgetExhausted {
+                rip: GuestAddr(0x1006)
+            }
+        );
+        assert_ne!(state.rflags & flag::TF, 0);
+    }
+
+    /// A loop with no end and a budget that never runs out stops at the
+    /// next block once another thread asks, in each of the run loops.
+    #[test]
+    fn a_stop_from_another_thread_ends_a_run_at_the_next_block() {
+        let mut memory = AddressSpace::new();
+        memory
+            .map(
+                Some(GuestAddr(0x1000)),
+                0x1000,
+                Prot::from_bits(5).unwrap(),
+                MappingKind::Anonymous,
+            )
+            .unwrap();
+        // jmp .
+        memory
+            .write_initial(GuestAddr(0x1000), &[0xeb, 0xfe])
+            .unwrap();
+        let stopped_after = |run: &mut dyn FnMut(&AtomicBool) -> ExitReason| {
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    stop.store(true, Ordering::Relaxed);
+                });
+                run(&stop)
+            })
+        };
+        let mut state = CpuState::new(GuestAddr(0x1000), GuestAddr(0));
+        let mut cache = DecodeCache::new();
+        assert_eq!(
+            stopped_after(&mut |stop| run_cached_until(
+                &mut state,
+                &memory,
+                u64::MAX,
+                &mut cache,
+                stop
+            )),
+            ExitReason::BudgetExhausted {
+                rip: GuestAddr(0x1000)
+            }
+        );
+        let mut cache = DecodeCache::new();
+        assert_eq!(
+            stopped_after(&mut |stop| run_cached_with_counted_hook_until(
+                &mut state,
+                &memory,
+                u64::MAX,
+                &mut cache,
+                64,
+                stop,
+                |_, _, _| None,
+            )),
+            ExitReason::BudgetExhausted {
+                rip: GuestAddr(0x1000)
+            }
+        );
+        // Asked before it starts, a run runs nothing.
+        let mut cache = DecodeCache::new();
+        let asked = AtomicBool::new(true);
+        let before = state.clone();
+        assert_eq!(
+            run_cached_until(&mut state, &memory, 1000, &mut cache, &asked),
+            ExitReason::BudgetExhausted {
+                rip: GuestAddr(0x1000)
+            }
+        );
+        assert_eq!(state, before);
     }
 
     #[test]
