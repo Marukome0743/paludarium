@@ -22932,7 +22932,13 @@ static int proc_seek_case(void) {
    A name that is not a mapping's whole range, or not of a file, or that
    has a leading zero, is not there. Root (the case runs as root) follows a
    link to the file; an unprivileged user may read it but not follow it
-   (EPERM). Addresses are never printed. */
+   (EPERM). Who may open another process's directory but not read the
+   process, as root without CAP_SYS_PTRACE, CAP_PERFMON and CAP_SYS_ADMIN
+   may not read a root with them, lists . and .. alone: the next call is
+   EACCES, each time it is made, whoever opened the directory, until the
+   caller may read it. A zombie's has nothing more to list. Any of the
+   three lets it see the process's memory: its maps, environ and the like,
+   and process_madvise. Addresses are never printed. */
 static void mf_name(char *out, size_t size, const void *start, size_t length) {
     snprintf(out, size, "/proc/self/map_files/%lx-%lx", (unsigned long)start,
              (unsigned long)start + length);
@@ -23019,6 +23025,172 @@ static void mf_listing(const char *label) {
     printf("%s: listed-as-maps=%d in-order=%d plain-names=%d\n", label, listed == files,
            matching == files, plain);
 }
+/* One getdents64 of `dir`: what it gives, and the names, but for those of
+   links, which are only counted. */
+static void mf_getdents(const char *label, int dir, size_t room) {
+    char buf[4096];
+    long n = syscall(SYS_getdents64, dir, buf, room);
+    printf("%s: errno=%d", label, n < 0 ? errno : 0);
+    int links = 0;
+    for (long at = 0; at < n;) {
+        unsigned short length;
+        memcpy(&length, buf + at + 16, sizeof length);
+        if (buf[at + 18] == DT_LNK) links++;
+        else printf(" %s", buf + at + 19);
+        at += length;
+    }
+    printf(" links=%d\n", links > 0);
+}
+/* What a root without `dropped` may see of `kid`, a root with it. */
+static void mf_sees(const char *label, pid_t kid, uint64_t dropped) {
+    static const char *const files[] = {"environ", "auxv", "maps", "smaps", "smaps_rollup", "pagemap",
+                                        "map_files/1000-2000", "mem", "exe", "cwd", "fdinfo", "fd/0"};
+    static char advised[2 * 4096];
+    char path[64];
+    int pidfd = (int)syscall(SYS_pidfd_open, kid, 0);
+    caps_only(CAPS_ALL & ~dropped);
+    printf("%s:", label);
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+        snprintf(path, sizeof path, "/proc/%d/%s", kid, files[i]);
+        int fd = open(path, O_RDONLY);
+        printf(" %s=%d", files[i], fd < 0 ? errno : 0);
+        if (fd >= 0) close(fd);
+    }
+    struct iovec range = {(void *)(((uintptr_t)advised + 4095) & ~(uintptr_t)4095), 4096};
+    long r = syscall(440 /* process_madvise */, pidfd, &range, 1L, 20 /* MADV_COLD */, 0);
+    printf(" process_madvise=%ld\n", r < 0 ? -errno : r);
+    caps_only(CAPS_ALL);
+    close(pidfd);
+}
+/* A root without the capabilities that let it read a process, and the
+   map_files of a root with them. */
+#define MF_READERS (CAP_BIT(19) | CAP_BIT(21) | CAP_BIT(38)) /* SYS_PTRACE, SYS_ADMIN, PERFMON */
+static int mf_refused(void) {
+    int hold[2];
+    if (pipe(hold)) return 1;
+    pid_t kid = fork();
+    if (kid == 0) {
+        char c;
+        close(hold[1]);
+        _exit(read(hold[0], &c, 1) == 0 ? 0 : 1);
+    }
+    close(hold[0]);
+    char path[64], name[128];
+    snprintf(path, sizeof path, "/proc/%d/map_files", kid);
+    int before = open(path, O_RDONLY | O_DIRECTORY);
+    mf_sees("without-ptrace", kid, CAP_BIT(19));
+    mf_sees("without-ptrace-admin", kid, CAP_BIT(19) | CAP_BIT(21));
+    mf_sees("without-ptrace-perfmon", kid, CAP_BIT(19) | CAP_BIT(38));
+    mf_sees("without-any", kid, MF_READERS);
+    caps_only(CAPS_ALL & ~MF_READERS);
+    int after = open(path, O_RDONLY | O_DIRECTORY);
+    printf("refused: before=%d after=%d\n", before >= 0, after >= 0);
+    mf_getdents("refused-first", after, 4096);
+    mf_getdents("refused-next", after, 4096);
+    mf_getdents("refused-again", after, 4096);
+    mf_getdents("refused-opened-before", before, 4096);
+    mf_getdents("refused-opened-before-next", before, 4096);
+    /* Room for one name at a time. */
+    lseek(after, 0, SEEK_SET);
+    mf_getdents("refused-one", after, 24);
+    mf_getdents("refused-two", after, 24);
+    mf_getdents("refused-three", after, 24);
+    mf_getdents("refused-no-room", after, 1);
+    snprintf(name, sizeof name, "%s/1000-2000", path);
+    struct stat st;
+    int r = lstat(name, &st);
+    printf("refused-name: errno=%d\n", r ? errno : 0);
+    /* The same descriptor, once the caller may read the process. */
+    caps_only(CAPS_ALL);
+    mf_getdents("allowed-next", after, 4096);
+    caps_only(CAPS_ALL & ~MF_READERS);
+    close(hold[1]);
+    siginfo_t info;
+    if (waitid(P_PID, (id_t)kid, &info, WEXITED | WNOWAIT)) return 2;
+    lseek(after, 0, SEEK_SET);
+    mf_getdents("zombie-first", after, 4096);
+    mf_getdents("zombie-next", after, 4096);
+    waitpid(kid, NULL, 0);
+    fflush(stdout);
+    return 0;
+}
+/* What the map_files of `kid` list for a root without `dropped`. */
+static void mf_lists(const char *label, pid_t kid, uint64_t dropped) {
+    char path[64], name[128];
+    snprintf(path, sizeof path, "/proc/%d/map_files", kid);
+    caps_only(CAPS_ALL & ~dropped);
+    int dir = open(path, O_RDONLY | O_DIRECTORY);
+    printf("%s: map_files=%d\n", label, dir < 0 ? errno : 0);
+    if (dir >= 0) {
+        snprintf(name, sizeof name, "%s-list", label);
+        mf_getdents(name, dir, 4096);
+        snprintf(name, sizeof name, "%s-list-next", label);
+        mf_getdents(name, dir, 4096);
+        close(dir);
+    }
+    caps_only(CAPS_ALL);
+}
+static void mf_landlock_rows(const char *where, pid_t kid) {
+    static const struct {
+        const char *name;
+        uint64_t dropped;
+    } readers[] = {
+        {"all", 0},
+        {"without-ptrace", CAP_BIT(19)},
+        {"without-admin", CAP_BIT(21)},
+        {"without-admin-perfmon", CAP_BIT(21) | CAP_BIT(38)},
+        {"without-ptrace-admin", CAP_BIT(19) | CAP_BIT(21)},
+        {"without-ptrace-perfmon", CAP_BIT(19) | CAP_BIT(38)},
+        {"without-any", MF_READERS},
+    };
+    char label[96];
+    for (size_t i = 0; i < sizeof readers / sizeof *readers; i++) {
+        snprintf(label, sizeof label, "%s-%s", where, readers[i].name);
+        mf_sees(label, kid, readers[i].dropped);
+        mf_lists(label, kid, readers[i].dropped);
+    }
+}
+/* A process that waits until `hold` closes. */
+static pid_t mf_waiter(int hold[2]) {
+    if (pipe(hold)) _exit(92);
+    fflush(stdout);
+    pid_t kid = fork();
+    if (kid == 0) {
+        char c;
+        close(hold[1]);
+        _exit(read(hold[0], &c, 1) == 0 ? 0 : 1);
+    }
+    close(hold[0]);
+    return kid;
+}
+/* What a root in a Landlock domain, which handles only the making of
+   directories, sees of the memory of a process outside it and of one
+   inside, by its capabilities; and first a root in none. */
+static int landlock_proc_memory_case(void) {
+    int hold[2], held[2];
+    pid_t outside = mf_waiter(hold);
+    mf_landlock_rows("no-domain", outside);
+    fflush(stdout);
+    pid_t confined = fork();
+    if (confined == 0) {
+        close(hold[1]);
+        printf("enforce: errno=%d\n", ll_call(ll_enforce(ll_ruleset(LL_MAKE_DIR))));
+        mf_landlock_rows("outside", outside);
+        pid_t inside = mf_waiter(held);
+        mf_landlock_rows("inside", inside);
+        close(held[1]);
+        waitpid(inside, NULL, 0);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(confined, &status, 0);
+    printf("confined: status=%d\n", status);
+    close(hold[1]);
+    waitpid(outside, NULL, 0);
+    fflush(stdout);
+    return 0;
+}
 static int proc_map_files_case(void) {
     long page = 4096;
     char dir[] = "/tmp/map-files-XXXXXX";
@@ -23087,6 +23259,11 @@ static int proc_map_files_case(void) {
     int status = 0;
     if (child < 0 || waitpid(child, &status, 0) != child) return 96;
     printf("unprivileged: status=%#x\n", status);
+    fflush(stdout);
+    child = fork();
+    if (child == 0) _exit(mf_refused());
+    if (child < 0 || waitpid(child, &status, 0) != child) return 98;
+    printf("refused: status=%#x\n", status);
     /* Once the file is removed, its link says so, as maps does. */
     if (unlink(path)) return 97;
     char deleted[96];
@@ -49997,6 +50174,13 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(mode, "landlock")) {
+        /* Unprivileged, as the runner's user is natively: root's
+           CAP_SYS_ADMIN lets it read the environ of a task outside its
+           domain. The change of IDs makes it undumpable. */
+        if (geteuid() == 0 &&
+            (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534) ||
+             prctl(PR_SET_DUMPABLE, 1, 0, 0, 0)))
+            return 90;
         /* A directory with a and b inside, each with a file f; c in a. */
         char top[64], a[80], b[80], af[96], bf[96], ac[96], tmp[128];
         snprintf(top, sizeof top, "/tmp/paludarium-landlock-%d", getpid());
@@ -59461,6 +59645,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "pipe-user-pages")) return pipe_user_pages_case();
     if (!strcmp(mode, "proc-seek")) return proc_seek_case();
     if (!strcmp(mode, "proc-map-files")) return proc_map_files_case();
+    if (!strcmp(mode, "landlock-proc-memory")) return landlock_proc_memory_case();
     if (!strcmp(mode, "proc-arch-status")) return proc_arch_status_case();
     if (!strcmp(mode, "proc-ksm")) return proc_ksm_case();
     if (!strcmp(mode, "proc-mountstats")) return proc_mountstats_case();

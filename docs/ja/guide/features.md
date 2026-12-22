@@ -1457,7 +1457,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   使えるのは `MADV_COLD`、`MADV_PAGEOUT`、`MADV_WILLNEED`、`MADV_COLLAPSE` だけで
   （`EINVAL`）、`CAP_SYS_NICE` が要ります（`EPERM`）。その範囲は、マップされていれば
   足ります（`ENOMEM`）が、`MADV_COLLAPSE` は `madvise` と同じくまとめます。確かめる順は Linux と同じで、`flags`、iovec、pidfd（`EBADF`、
-  `ESRCH`）、プロセスを読む権利（`EACCES`）、指定の順です。
+  `ESRCH`）、`/proc/<pid>/maps` と同じくプロセスのメモリを見る権利（`EACCES`）、指定の順です。
 
 - `process_mrelease` は、`process_madvise` と同じようにプロセスを探します（`flags` は
   0 で、そのあと `EBADF`、`ESRCH`）。終わったプロセス（ゾンビ）には、もうメモリが
@@ -5269,11 +5269,14 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `<pid>/task/<tid>` と読めます。スレッド自身の ID も、Linux と同じく、
   そのスレッドから見たプロセスのディレクトリを指し、`/proc` には並びません。Linux の
   `ptrace_may_access` と同じく、同じプロセスでなく `CAP_SYS_PTRACE` もない読み手には、
-  `environ` は実 ID が、`auxv`、`maps`、`smaps`、`smaps_rollup`、`pagemap`、`mem`、`exe`、`cwd`、`root`、`fdinfo`、`ns` と `fd` のリンクはファイルシステムの ID が、ダンプできるプロセスの
+  `environ`、`auxv`、`maps`、`smaps`、`smaps_rollup`、`pagemap`、`mem`、`exe`、`cwd`、`root`、`fdinfo`、
+  `ns` と `fd` のリンクは、読み手のファイルシステムの ID がダンプできるプロセスの
   ユーザーとグループのすべての ID と同じで、そのプロセスが同じユーザー名前空間にいて、
-  その許可されたケーパビリティを読み手のもの（ファイルシステムの ID の場合は実効
-  ケーパビリティ）が含むのでなければ `EACCES` です。上に書いた、ほかのプロセスを読む場合と
-  同じです。プロセスのユーザー名前空間での `CAP_SYS_PTRACE` があれば読めますが、ダンプできない
+  その許可されたケーパビリティを読み手の実効ケーパビリティが含むのでなければ `EACCES` です。
+  上に書いた、ほかのプロセスを読む場合と同じです。最初のユーザー名前空間での `CAP_PERFMON` か
+  `CAP_SYS_ADMIN` があれば、`mm_access` と同じく、メモリのファイル（`environ`、`auxv`、`maps`、
+  `smaps`、`smaps_rollup`、`pagemap`、`map_files`）は読めますが、ほかは読めません。
+  読み手が Landlock のドメインの中にいて、プロセスがその外にいるときも同じです。プロセスのユーザー名前空間での `CAP_SYS_PTRACE` があれば読めますが、ダンプできない
   プロセスは、Linux の `task_still_dumpable` と同じく、そのプログラムが動くユーザー名前空間での
   その権限がなければ読めません。それはプログラムを実行したときの名前空間で、読めない
   プログラムなら、ファイルの持ち主とグループを対応づけている最も近い上の名前空間です
@@ -5381,7 +5384,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - `map_files`（0500。`fd` と同じく読めて、中を引けます）には、ファイルの各マッピング
   （共有の無名メモリも）のリンクが、Linux の `proc_map_files_readdir` と同じく開始と終了の
   16 進（`7f00a000-7f00c000`）の名前でアドレス順に並びます。スレッドのディレクトリには
-  ありません。名前を引けるのはプロセスを読めるものだけで（`EACCES`）、プロセスにメモリが
+  ありません。ディレクトリを開けてもプロセスを読めない読み手は `.` と `..` だけを読み、次の呼び出しは、
+  誰が開いたかによらず `EACCES` です。名前を引けるのはプロセスを読めるものだけで（`EACCES`）、プロセスにメモリが
   残っている間だけです（ゾンビでは、Linux の `mm_access` がメモリを見つけないので、範囲の名前は
   `ESRCH`）。あるのはファイルの
   マッピングの範囲全体だけです（`ENOENT`）。名前は `dname_to_vma_addr` と同じく 2 つの 16 進数で、
