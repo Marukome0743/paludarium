@@ -3417,9 +3417,10 @@ impl Default for Options {
 /// `SO_INQ` is a stream's alone (ENOPROTOOPT otherwise), and makes its
 /// `recvmsg` tell the bytes left (`SCM_INQ`, [`deliver`]).
 /// `SO_RIGHTS_NOTRUNC`, of Linux master, changes nothing here, where no
-/// security module refuses a descriptor, so it is not kept. Capabilities are
-/// not checked here, so the options that need `CAP_NET_ADMIN` are set as for
-/// root.
+/// security module refuses a descriptor, so it is not kept. `SO_SNDBUFFORCE`
+/// and `SO_RCVBUFFORCE` need `CAP_NET_ADMIN` ([`crate::net_core::may_force`]);
+/// capabilities are not checked otherwise, so the other options that need
+/// one are set as for root.
 fn set_option(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let file = socket(c, a[0])?;
     set_option_on(c, a, &file)
@@ -3509,6 +3510,9 @@ fn set_option_on(
         SO_RCVTIMEO | SO_SNDTIMEO | SO_RCVTIMEO_NEW | SO_SNDTIMEO_NEW => read_words(c, a[3], 16)?,
         _ => Vec::new(),
     };
+    if matches!(name, SO_SNDBUFFORCE | SO_RCVBUFFORCE) {
+        crate::net_core::may_force(&c.process.credentials)?;
+    }
     let limits = &c.files.readiness.buffers;
     let mut options = socket
         .options
