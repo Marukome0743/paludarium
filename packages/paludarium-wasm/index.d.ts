@@ -66,8 +66,9 @@ export interface Limits {
    * that has it unmaps it or ends, and shared memory counts once, as does a
    * page that `fork` shares until a write copies it. A write beyond it ends
    * the process with `SIGKILL`, as the OOM killer does, and an `execve` that
-   * does not fit fails with `ENOMEM`. File contents
-   * and pipe and socket buffers are not counted.
+   * does not fit fails with `ENOMEM`. The bytes waiting
+   * in the guest's sockets count too, and a send that does not fit ends its
+   * process the same way. File contents and pipe buffers are not counted.
    */
   memory?: number;
 }

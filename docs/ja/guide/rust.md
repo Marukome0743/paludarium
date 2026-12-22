@@ -48,8 +48,8 @@ fn main() -> Result<(), paludarium::Error> {
   `EAGAIN` で失敗します）。`with_open_files(n)` は、Linux の `fs.nr_open` と同じように
   `RLIMIT_NOFILE` の天井を `n` にするので、それ以上ファイルを開くと `EMFILE` になります。
   `with_memory(n)` は、cgroup の `memory.max` と同じように、ゲストが使えるメモリを
-  `n` バイトまでにします。超える書き込みをしたプロセスは、OOM killer と同じように
-  `SIGKILL` で終わり、収まらない `execve` は `ENOMEM` で失敗します（何を
+  `n` バイトまでにします。超える書き込みやソケットへの送信をしたプロセスは、OOM killer と
+  同じように `SIGKILL` で終わり、収まらない `execve` は `ENOMEM` で失敗します（何を
   数えるかはフィールドのドキュメントにあります）。これらはフィールドの `tasks`、
   `open_files`、`memory` を設定し、`None` は上限なしです。
 - `network` の既定は `None` で、ゲストはネットワークを使えません。
