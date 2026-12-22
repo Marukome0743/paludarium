@@ -23463,6 +23463,251 @@ static int proc_map_files_case(void) {
     rmdir(dir);
     return 0;
 }
+/* The proc-map-files-links case: a link of map_files leads to the file of a
+   mapping that no name leads to: shared anonymous memory, System V shared
+   memory, a ring of io_uring and of AIO, and a BPF array. Root (the case
+   runs as root) stats it, opens it, and where that takes, reads and writes
+   the mapping's bytes through it. Inode numbers are only compared. */
+static void ml_follow(const char *label, unsigned char *mapped, size_t length, int touch) {
+    char link[96], target[256], own[64];
+    struct stat st, opened;
+    mf_name(link, sizeof link, mapped, length);
+    errno = 0;
+    int r = stat(link, &st);
+    printf("%s: stat=%d errno=%d", label, r, r ? errno : 0);
+    if (!r)
+        printf(" mode=%o links=%ld uid=%u gid=%u size=%lld", st.st_mode, (long)st.st_nlink, (unsigned)st.st_uid,
+               (unsigned)st.st_gid, (long long)st.st_size);
+    printf("\n");
+    static const struct {
+        const char *name;
+        int flags;
+    } ways[] = {{"path", O_PATH}, {"read", O_RDONLY}, {"write", O_WRONLY}, {"both", O_RDWR}, {"directory", O_RDONLY | O_DIRECTORY}};
+    for (size_t i = 0; i < sizeof ways / sizeof *ways; i++) {
+        errno = 0;
+        int fd = open(link, ways[i].flags | O_CLOEXEC);
+        printf("%s: open-%s=%d errno=%d", label, ways[i].name, fd < 0 ? -1 : 0, fd < 0 ? errno : 0);
+        if (fd >= 0) {
+            int got = fstat(fd, &opened);
+            printf(" same-file=%d", !got && !r && opened.st_ino == st.st_ino && opened.st_dev == st.st_dev);
+            snprintf(own, sizeof own, "/proc/self/fd/%d", fd);
+            ssize_t n = readlink(own, target, sizeof target - 1);
+            target[n < 0 ? 0 : n] = 0;
+            printf(" named=%s", target);
+            if (touch && ways[i].flags == O_RDWR) {
+                unsigned char byte = 0;
+                mapped[1] = 0x5a;
+                long read_one = pread(fd, &byte, 1, 1);
+                printf(" read=%ld seen=%d", read_one < 0 ? -errno : read_one, byte == 0x5a);
+                byte = 0xa5;
+                long wrote = pwrite(fd, &byte, 1, 2);
+                printf(" write=%ld seen=%d", wrote < 0 ? -errno : wrote, mapped[2] == 0xa5);
+                unsigned char *again = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+                printf(" mmap=%d", again == MAP_FAILED ? -errno : 0);
+                if (again != MAP_FAILED) {
+                    printf(" same=%d", again[1] == 0x5a && again[2] == 0xa5);
+                    munmap(again, 4096);
+                }
+                /* At the end nothing is read, and a write there makes the
+                   file longer. */
+                long past = pread(fd, &byte, 1, (off_t)length);
+                printf(" past=%ld", past < 0 ? -errno : past);
+                wrote = pwrite(fd, &byte, 1, (off_t)length);
+                printf(" append=%ld", wrote < 0 ? -errno : wrote);
+                got = fstat(fd, &opened);
+                printf(" size=%lld", got ? -1 : (long long)opened.st_size);
+                int seals = fcntl(fd, F_GET_SEALS);
+                printf(" seals=%d", seals < 0 ? -errno : seals);
+            }
+            close(fd);
+        }
+        printf("\n");
+    }
+    fflush(stdout);
+}
+/* Memory made shorter through its link has no page past the end in a
+   mapping made before (EFAULT to write from), and zeros there once it grows
+   again. */
+static void ml_shorten(const char *label, unsigned char *mapped, size_t length) {
+    char link[96];
+    int out[2];
+    mf_name(link, sizeof link, mapped, length);
+    int fd = open(link, O_RDWR | O_CLOEXEC);
+    if (fd < 0 || pipe(out)) {
+        printf("%s: shorten errno=%d\n", label, errno);
+        return;
+    }
+    mapped[0] = mapped[4096] = 7;
+    static const off_t sizes[] = {4096, 8192};
+    for (size_t i = 0; i < 2; i++) {
+        int set = ftruncate(fd, sizes[i]);
+        printf("%s: ftruncate=%d", label, set);
+        for (size_t at = 0; at < length; at += 4096) {
+            errno = 0;
+            long n = write(out[1], mapped + at, 1);
+            printf(" write=%ld errno=%d", n, n < 0 ? errno : 0);
+            if (n == 1) printf(" byte=%d", mapped[at]);
+        }
+        printf("\n");
+    }
+    close(out[0]);
+    close(out[1]);
+    close(fd);
+}
+/* Threads of this process and of a child that keep writing the memory's
+   second page as its file is made shorter: each gets SIGBUS, and none of
+   their stores is there once the file grows again. */
+static __thread sigjmp_buf ml_bus;
+static void ml_on_bus(int signal) {
+    (void)signal;
+    siglongjmp(ml_bus, 1);
+}
+static void *ml_writer(void *at) {
+    volatile unsigned long *word = at;
+    if (!sigsetjmp(ml_bus, 1))
+        for (;;) ++*word;
+    return NULL;
+}
+static void ml_shorten_used(unsigned char *mapped, size_t length) {
+    char link[96];
+    mf_name(link, sizeof link, mapped, length);
+    int fd = open(link, O_RDWR | O_CLOEXEC);
+    volatile unsigned long *words = (void *)(mapped + 4096);
+    words[0] = words[1] = words[2] = 0;
+    struct sigaction action = {.sa_handler = ml_on_bus}, old;
+    sigaction(SIGBUS, &action, &old);
+    fflush(stdout);
+    pid_t child = fork();
+    pthread_t thread;
+    if (!child) {
+        if (pthread_create(&thread, NULL, ml_writer, (void *)&words[1])) _exit(1);
+        ml_writer((void *)&words[2]);
+        pthread_join(thread, NULL);
+        _exit(0);
+    }
+    if (fd < 0 || child < 0 || pthread_create(&thread, NULL, ml_writer, (void *)&words[0])) {
+        printf("used: errno=%d\n", errno);
+        exit(94);
+    }
+    int started = 0;
+    for (int i = 0; i < 20000 && !started; i++) {
+        usleep(1000);
+        started = words[0] > 20000 && words[1] > 20000 && words[2] > 20000;
+    }
+    int set = ftruncate(fd, 4096), status = 0;
+    pthread_join(thread, NULL);
+    waitpid(child, &status, 0);
+    int grown = ftruncate(fd, (off_t)length);
+    printf("used: started=%d ftruncate=%d ended=%d grown=%d", started, set,
+           WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status), grown);
+    printf(" words=%lu,%lu,%lu\n", words[0], words[1], words[2]);
+    sigaction(SIGBUS, &old, NULL);
+    close(fd);
+}
+/* The file of a mapping of huge pages, of which the pool has none: read as a
+   hole, never written, and of whole huge pages. A mapping of it reserves
+   its pages (ENOMEM), but a segment's, for which shmget did. */
+static void ml_huge(const char *label, unsigned char *mapped) {
+    char link[96];
+    unsigned char bytes[16] = {1};
+    size_t length = 2ul << 20;
+    ml_follow(label, mapped, length, 0);
+    mf_name(link, sizeof link, mapped, length);
+    int fd = open(link, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return;
+    struct statfs fs = {0};
+    struct stat st = {0};
+    long n = pread(fd, bytes, sizeof bytes, 0);
+    printf("%s: read=%ld byte=%d", label, n < 0 ? -errno : n, bytes[0]);
+    n = pread(fd, bytes, sizeof bytes, 2l << 20);
+    printf(" past=%ld", n < 0 ? -errno : n);
+    n = pwrite(fd, bytes, 1, 0);
+    printf(" write=%ld", n < 0 ? -errno : n);
+    n = fcntl(fd, F_GET_SEALS);
+    printf(" seals=%ld", n < 0 ? -errno : n);
+    printf(" flags=%o", fcntl(fd, F_GETFL));
+    printf(" statfs=%d", fstatfs(fd, &fs));
+    printf(" type=%lx block=%ld", (long)fs.f_type, (long)fs.f_bsize);
+    printf(" fstat=%d", fstat(fd, &st));
+    printf(" blksize=%ld blocks=%ld", (long)st.st_blksize, (long)st.st_blocks);
+    int rw = PROT_READ | PROT_WRITE;
+    void *again = mmap(NULL, length, rw, MAP_SHARED, fd, 0);
+    printf(" mmap=%d", again == MAP_FAILED ? -errno : 0);
+    again = mmap(NULL, length, rw, MAP_SHARED | MAP_NORESERVE, fd, 0);
+    printf(" noreserve=%d", again == MAP_FAILED ? -errno : 0);
+    static const long sizes[] = {4096, 0, 4l << 20};
+    for (size_t i = 0; i < 3; i++) {
+        n = ftruncate(fd, sizes[i]);
+        printf(" ftruncate=%ld", n < 0 ? -errno : n);
+        printf(" fstat=%d", fstat(fd, &st));
+        printf(" size=%lld", (long long)st.st_size);
+    }
+    printf("\n");
+    close(fd);
+}
+static void ml_huge_pages(void) {
+    int rw = PROT_READ | PROT_WRITE, none = MAP_HUGETLB | MAP_NORESERVE;
+    unsigned char *at = mmap(NULL, 2ul << 20, rw, MAP_PRIVATE | MAP_ANONYMOUS | none, -1, 0);
+    if (at == MAP_FAILED) printf("huge-private: errno=%d\n", errno);
+    else ml_huge("huge-private", at);
+    at = mmap(NULL, 2ul << 20, rw, MAP_SHARED | MAP_ANONYMOUS | none, -1, 0);
+    if (at == MAP_FAILED) printf("huge-shared: errno=%d\n", errno);
+    else ml_huge("huge-shared", at);
+    int fd = memfd_create("huge", MFD_HUGETLB);
+    at = fd < 0 || ftruncate(fd, 2l << 20) ? MAP_FAILED : mmap(NULL, 2ul << 20, rw, MAP_SHARED | MAP_NORESERVE, fd, 0);
+    if (at == MAP_FAILED) printf("huge-memfd: errno=%d\n", errno);
+    else ml_huge("huge-memfd", at);
+    int id = shmget(IPC_PRIVATE, 2ul << 20, IPC_CREAT | SHM_HUGETLB | SHM_NORESERVE | 0600);
+    at = id < 0 ? MAP_FAILED : shmat(id, NULL, 0);
+    if (id >= 0) shmctl(id, IPC_RMID, NULL);
+    if (at == MAP_FAILED) printf("huge-sysv: errno=%d\n", errno);
+    else ml_huge("huge-sysv", at);
+}
+static int proc_map_files_links_case(void) {
+    size_t page = 4096;
+    unsigned char *anon = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (anon == MAP_FAILED) return 90;
+    ml_follow("anonymous", anon, 2 * page, 1);
+    int id = shmget(IPC_PRIVATE, 2 * page, IPC_CREAT | 0600);
+    unsigned char *segment = id < 0 ? MAP_FAILED : shmat(id, NULL, 0);
+    if (id >= 0) shmctl(id, IPC_RMID, NULL);
+    if (segment == MAP_FAILED) return 91;
+    ml_follow("sysv", segment, 2 * page, 1);
+    ml_shorten("sysv", segment, 2 * page);
+    ml_shorten("anonymous", anon, 2 * page);
+    ml_shorten_used(anon, 2 * page);
+    ml_shorten_used(segment, 2 * page);
+    ml_huge_pages();
+    /* struct io_uring_params: 120 bytes, flags at 8. */
+    unsigned char params[120] = {0};
+    int ring = (int)syscall(SYS_io_uring_setup, 4u, params);
+    unsigned char *sqes = ring < 0 ? MAP_FAILED : mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0x10000000);
+    if (sqes == MAP_FAILED) printf("io_uring: errno=%d\n", errno);
+    else ml_follow("io_uring", sqes, page, 0);
+    unsigned long aio = 0;
+    if (syscall(SYS_io_setup, 1L, &aio)) return 92;
+    /* Its ring's length is maps' to tell: a line that starts at it. */
+    char line[512];
+    unsigned long start, end = 0;
+    FILE *maps = fopen("/proc/self/maps", "r");
+    while (maps && fgets(line, sizeof line, maps))
+        if (sscanf(line, "%lx-%lx", &start, &end) == 2 && start == aio) break;
+    if (maps) fclose(maps);
+    ml_follow("aio", (unsigned char *)aio, end - aio, 0);
+    /* BPF_MAP_CREATE of an array of one 8-byte value, BPF_F_MMAPABLE. */
+    uint32_t attr[32] = {2, 4, 8, 1, 1024};
+    int map = (int)syscall(SYS_bpf, 0, attr, sizeof attr);
+    unsigned char *values = map < 0 ? MAP_FAILED : mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, map, 0);
+    if (values == MAP_FAILED) printf("bpf: errno=%d\n", errno);
+    else ml_follow("bpf", values, page, 0);
+    /* PERF_TYPE_SOFTWARE, PERF_COUNT_SW_DUMMY, and its size. */
+    uint32_t event[32] = {1, 128, 9};
+    int counter = (int)syscall(SYS_perf_event_open, event, 0, -1, -1, 0L);
+    unsigned char *buffer = counter < 0 ? MAP_FAILED : mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED, counter, 0);
+    if (buffer == MAP_FAILED) printf("perf: errno=%d\n", errno);
+    else ml_follow("perf", buffer, 2 * page, 0);
+    return 0;
+}
 /* The proc-arch-status case: /proc/<pid>/arch_status (0444, of a process
    and of a thread) holds, as Linux's proc_pid_arch_status writes it on
    x86, one "AVX512_elapsed_ms:\t<ms>" line only on a CPU with AVX512F (-1
@@ -60019,6 +60264,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "proc-seek")) return proc_seek_case();
     if (!strcmp(mode, "proc-map-files")) return proc_map_files_case();
     if (!strcmp(mode, "landlock-proc-memory")) return landlock_proc_memory_case();
+    if (!strcmp(mode, "proc-map-files-links")) return proc_map_files_links_case();
     if (!strcmp(mode, "proc-arch-status")) return proc_arch_status_case();
     if (!strcmp(mode, "proc-ksm")) return proc_ksm_case();
     if (!strcmp(mode, "proc-mountstats")) return proc_mountstats_case();

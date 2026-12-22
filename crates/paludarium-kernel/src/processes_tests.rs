@@ -11803,6 +11803,311 @@ mod proc_other {
             look("name", enoent);
         }
     }
+    /// A link of `map_files` of a mapping whose file is an inode of no type,
+    /// a ring of `io_uring` or AIO or a BPF map, leads to that inode: `stat`
+    /// gives it, `O_PATH` opens it, and any other open is `ENXIO`, as the
+    /// inode has none (`no_open`), or `ENOTDIR` for a directory.
+    #[test]
+    fn map_files_links_of_rings_and_bpf_maps_lead_to_their_inodes() {
+        let (mut k, mut t, m) = setup();
+        m.write(GuestAddr(DATA), &[0; 256]).unwrap();
+        let ring = syscall(&mut k, &mut t, &m, 425, [4, DATA, 0, 0, 0, 0]);
+        let sqes = syscall(&mut k, &mut t, &m, 9, [0, 4096, 3, 1, ring, 0x1000_0000]);
+        m.write_u64(GuestAddr(DATA), 0).unwrap();
+        assert_eq!(syscall(&mut k, &mut t, &m, 206, [1, DATA, 0, 0, 0, 0]), 0);
+        let aio = m.read_u64(GuestAddr(DATA)).unwrap();
+        // BPF_MAP_CREATE of an array of one 8-byte value, BPF_F_MMAPABLE.
+        m.write(GuestAddr(DATA), &[0; 256]).unwrap();
+        for (i, word) in [2u32, 4, 8, 1, 1024].into_iter().enumerate() {
+            let at = GuestAddr(DATA + 4 * i as u64);
+            m.write(at, &word.to_le_bytes()).unwrap();
+        }
+        let map = syscall(&mut k, &mut t, &m, 321, [0, DATA, 128, 0, 0, 0]);
+        let values = syscall(&mut k, &mut t, &m, 9, [0, 4096, 3, 1, map, 0]);
+        for (at, name, size, fd) in [
+            (sqes, "anon_inode:[io_uring]", 0, Some(ring)),
+            (aio, "/[aio] (deleted)", 4096, None),
+            (values, "anon_inode:bpf-map", 0, Some(map)),
+        ] {
+            let vma = m.view().vma_from(at).unwrap();
+            assert_eq!(vma.start, at, "{name}");
+            let put = |path: &str| m.write(GuestAddr(DATA), path.as_bytes()).unwrap();
+            let stat = |k: &mut Kernel, t: &mut Thread, n: u64, what: u64| {
+                assert_eq!(syscall(k, t, &m, n, [what, DATA + 512, 0, 0, 0, 0]), 0);
+                let mut found = [0; 56];
+                m.read(GuestAddr(DATA + 512), &mut found).unwrap();
+                found
+            };
+            put(&format!(
+                "/proc/self/map_files/{:x}-{:x}\0",
+                vma.start, vma.end
+            ));
+            let found = stat(&mut k, &mut t, 4, DATA);
+            let word = |at: usize| u64::from_le_bytes(found[at..at + 8].try_into().unwrap());
+            assert_eq!(
+                (word(16), word(24) as u32, word(48)),
+                (1, 0o600, size),
+                "{name}"
+            );
+            assert_eq!(vma.identity, (word(0), word(8)), "{name}");
+            // The same inode as the descriptor's that it was mapped from.
+            if let Some(fd) = fd {
+                assert_eq!(stat(&mut k, &mut t, 5, fd), found, "{name}");
+            }
+            for (flags, expected) in [(0, 6), (1, 6), (2, 6), (0o200_000, 20)] {
+                assert_eq!(
+                    syscall(&mut k, &mut t, &m, 2, [DATA, flags, 0, 0, 0, 0]),
+                    Errno(expected).to_syscall_return(),
+                    "{name} {flags:o}"
+                );
+            }
+            let path = syscall(&mut k, &mut t, &m, 2, [DATA, 0o10_000_000, 0, 0, 0, 0]);
+            assert!(path < 1024, "{name}");
+            assert_eq!(stat(&mut k, &mut t, 5, path), found, "{name}");
+            put(&format!("/proc/self/fd/{path}\0"));
+            let n = syscall(&mut k, &mut t, &m, 89, [DATA, DATA + 512, 64, 0, 0, 0]);
+            let mut shown = vec![0; usize::try_from(n).unwrap()];
+            m.read(GuestAddr(DATA + 512), &mut shown).unwrap();
+            assert_eq!(shown, name.as_bytes());
+        }
+    }
+    /// A link of `map_files` of shared anonymous memory or a System V
+    /// segment leads to the memory's file, which reads, writes, maps and
+    /// changes its size as any other, and lives on without the mapping.
+    #[test]
+    fn map_files_links_of_shared_memory_open_its_file() {
+        let (mut k, mut t, m) = setup();
+        let anon = syscall(&mut k, &mut t, &m, 9, [0, 8192, 3, 0x21, u64::MAX, 0]);
+        // shmget(IPC_PRIVATE, 8192, 0600), shmat, and IPC_RMID.
+        let id = syscall(&mut k, &mut t, &m, 29, [0, 8192, 0o1600, 0, 0, 0]);
+        let segment = syscall(&mut k, &mut t, &m, 30, [id, 0, 0, 0, 0, 0]);
+        assert_eq!(syscall(&mut k, &mut t, &m, 31, [id, 0, 0, 0, 0, 0]), 0);
+        for (at, name) in [
+            (anon, "/dev/zero (deleted)"),
+            (segment, "/SYSV00000000 (deleted)"),
+        ] {
+            let vma = m.view().vma_from(at).unwrap();
+            assert_eq!(vma.start, at, "{name}");
+            let link = |at: u64| format!("/proc/self/map_files/{at:x}-{:x}\0", at + 8192);
+            let put = |path: &str| m.write(GuestAddr(DATA), path.as_bytes()).unwrap();
+            let mut call = |n: u64, a: [u64; 4]| {
+                let [a, b, c, d] = a;
+                syscall(&mut k, &mut t, &m, n, [a, b, c, d, 0, 0])
+            };
+            let word = |at: u64| m.read_u64(GuestAddr(DATA + 512 + at)).unwrap();
+            put(&link(at));
+            assert_eq!(call(4, [DATA, DATA + 512, 0, 0]), 0, "{name}");
+            let inode = word(8);
+            assert_eq!(inode, vma.identity.1, "{name}");
+            let (mode, size) = (word(24) as u32, word(48));
+            assert_eq!((word(16), mode, size), (0, 0o100_777, 8192), "{name}");
+            assert_eq!(
+                call(2, [DATA, 0o200_000, 0, 0]),
+                Errno::ENOTDIR.to_syscall_return()
+            );
+            for flags in [0, 1, 2, 0o10_000_000] {
+                put(&link(at));
+                let fd = call(2, [DATA, flags, 0, 0]);
+                assert!(fd < 1024, "{name} {flags:o}: {fd:#x}");
+                assert_eq!(call(5, [fd, DATA + 512, 0, 0]), 0);
+                assert_eq!((word(8), word(48)), (inode, 8192), "{name}");
+                put(&format!("/proc/self/fd/{fd}\0"));
+                let n = call(89, [DATA, DATA + 512, 64, 0]);
+                let mut shown = vec![0; usize::try_from(n).unwrap()];
+                m.read(GuestAddr(DATA + 512), &mut shown).unwrap();
+                assert_eq!(shown, name.as_bytes());
+                assert_eq!(call(3, [fd, 0, 0, 0]), 0);
+            }
+            // What the mapping stores the file reads, and what the file
+            // writes the mapping sees, on a page nothing touched before too.
+            put(&link(at));
+            let fd = call(2, [DATA, 2, 0, 0]);
+            m.write_u64(GuestAddr(at + 8), 0x1111).unwrap();
+            assert_eq!(call(17, [fd, DATA + 512, 8, 8]), 8, "{name}");
+            assert_eq!(word(0), 0x1111, "{name}");
+            m.write_u64(GuestAddr(DATA + 512), 0x2222).unwrap();
+            assert_eq!(call(18, [fd, DATA + 512, 8, 4096]), 8, "{name}");
+            assert_eq!(m.read_u64(GuestAddr(at + 4096)).unwrap(), 0x2222, "{name}");
+            // Read past the end, and at the position.
+            assert_eq!(call(17, [fd, DATA + 512, 8, 8192]), 0, "{name}");
+            assert_eq!(call(8, [fd, 4096, 0, 0]), 4096);
+            assert_eq!(call(0, [fd, DATA + 512, 8, 0]), 8);
+            assert_eq!((word(0), call(8, [fd, 0, 1, 0])), (0x2222, 4104), "{name}");
+            // Its own mappings, shared and private.
+            let mut map = |flags: u64| syscall(&mut k, &mut t, &m, 9, [0, 8192, 3, flags, fd, 0]);
+            let (shared, private) = (map(1), map(2));
+            assert_eq!(m.read_u64(GuestAddr(shared + 8)).unwrap(), 0x1111, "{name}");
+            assert_eq!(
+                m.read_u64(GuestAddr(private + 8)).unwrap(),
+                0x1111,
+                "{name}"
+            );
+            m.write_u64(GuestAddr(shared + 16), 0x3333).unwrap();
+            m.write_u64(GuestAddr(private + 24), 0x4444).unwrap();
+            assert_eq!(m.read_u64(GuestAddr(at + 16)).unwrap(), 0x3333, "{name}");
+            assert_eq!(m.read_u64(GuestAddr(at + 24)).unwrap(), 0, "{name}");
+            // A futex in either mapping of the memory is the same.
+            assert_eq!(
+                m.shared_offset(GuestAddr(shared + 16)),
+                m.shared_offset(GuestAddr(at + 16)),
+                "{name}"
+            );
+            let again = m.view().vma_from(shared).unwrap();
+            assert_eq!(again.identity.1, inode, "{name}");
+            assert_eq!(
+                again.file.unwrap().name.as_deref(),
+                Some(name.as_bytes()),
+                "{name}"
+            );
+            let mut call = |n: u64, a: [u64; 4]| {
+                let [a, b, c, d] = a;
+                syscall(&mut k, &mut t, &m, n, [a, b, c, d, 0, 0])
+            };
+            // The new mapping's link leads to the same file.
+            put(&link(shared));
+            assert_eq!(call(4, [DATA, DATA + 512, 0, 0]), 0, "{name}");
+            assert_eq!((word(8), word(48)), (inode, 8192), "{name}");
+            // F_GET_SEALS: F_SEAL_SEAL, as any shmem file not made to be
+            // sealed.
+            assert_eq!(call(72, [fd, 1034, 0, 0]), 1, "{name}");
+            // The memory stays with the descriptor alone.
+            for at in [shared, private] {
+                assert_eq!(call(11, [at, 8192, 0, 0]), 0);
+            }
+            if at == anon {
+                assert_eq!(call(11, [at, 8192, 0, 0]), 0);
+            } else {
+                assert_eq!(call(67, [at, 0, 0, 0]), 0);
+            }
+            assert_eq!(call(17, [fd, DATA + 512, 8, 16]), 8, "{name}");
+            assert_eq!(word(0), 0x3333, "{name}");
+            // ftruncate and a write past the end.
+            assert_eq!(call(77, [fd, 12, 0, 0]), 0, "{name}");
+            assert_eq!(call(18, [fd, DATA + 512, 8, 32]), 8, "{name}");
+            assert_eq!(call(5, [fd, DATA + 512, 0, 0]), 0);
+            assert_eq!(word(48), 40, "{name}");
+            assert_eq!(call(17, [fd, DATA + 512, 8, 16]), 8, "{name}");
+            assert_eq!(word(0), 0, "{name}");
+            assert_eq!(call(3, [fd, 0, 0, 0]), 0);
+        }
+    }
+    /// The links of huge page mappings lead to files of hugetlbfs, private,
+    /// shared or a System V segment's, that read as holes.
+    #[test]
+    fn map_files_links_of_huge_pages_open_their_files() {
+        const HUGE: u64 = 2 << 20;
+        let (mut k, mut t, m) = setup();
+        // MAP_NORESERVE | MAP_HUGETLB; IPC_CREAT | SHM_HUGETLB | SHM_NORESERVE.
+        let map = |flags: u64| [0, HUGE, 3, 0x44000 | flags, u64::MAX, 0];
+        let private = syscall(&mut k, &mut t, &m, 9, map(0x22));
+        let shared = syscall(&mut k, &mut t, &m, 9, map(0x21));
+        let id = syscall(&mut k, &mut t, &m, 29, [0, HUGE, 0o15600, 0, 0, 0]);
+        let segment = syscall(&mut k, &mut t, &m, 30, [id, 0, 0, 0, 0, 0]);
+        for (at, name, reserve) in [
+            (
+                private,
+                "/anon_hugepage (deleted)",
+                Errno::ENOMEM.to_syscall_return(),
+            ),
+            (
+                shared,
+                "/anon_hugepage (deleted)",
+                Errno::ENOMEM.to_syscall_return(),
+            ),
+            (segment, "/SYSV00000000 (deleted)", 0),
+        ] {
+            let link = format!("/proc/self/map_files/{at:x}-{:x}\0", at + HUGE);
+            m.write(GuestAddr(DATA), link.as_bytes()).unwrap();
+            let fd = syscall(&mut k, &mut t, &m, 2, [DATA, 2, 0, 0, 0, 0]);
+            assert!(fd < 1024, "{name}: {fd:#x}");
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 8, [fd, 0, 2, 0, 0, 0]),
+                HUGE,
+                "{name}"
+            );
+            let own = format!("/proc/self/fd/{fd}\0");
+            m.write(GuestAddr(DATA), own.as_bytes()).unwrap();
+            let n = syscall(&mut k, &mut t, &m, 89, [DATA, DATA + 256, 256, 0, 0, 0]);
+            let mut target = vec![0; n as usize];
+            m.read(GuestAddr(DATA + 256), &mut target).unwrap();
+            assert_eq!(target, name.as_bytes());
+            m.write_u64(GuestAddr(DATA), 7).unwrap();
+            let read = syscall(&mut k, &mut t, &m, 17, [fd, DATA, 8, 0, 0, 0]);
+            assert_eq!((read, m.read_u64(GuestAddr(DATA)).unwrap()), (8, 0));
+            let wrote = syscall(&mut k, &mut t, &m, 18, [fd, DATA, 8, 0, 0, 0]);
+            assert_eq!(wrote, Errno::EINVAL.to_syscall_return(), "{name}");
+            let again = syscall(&mut k, &mut t, &m, 9, [0, HUGE, 3, 1, fd, 0]);
+            if reserve == 0 {
+                assert_eq!(again % HUGE, 0, "{name}: {again:#x}");
+            } else {
+                assert_eq!(again, reserve, "{name}");
+            }
+            for size in [0, 2 * HUGE] {
+                let set = syscall(&mut k, &mut t, &m, 77, [fd, size, 0, 0, 0, 0]);
+                assert_eq!(
+                    (set, syscall(&mut k, &mut t, &m, 8, [fd, 0, 2, 0, 0, 0])),
+                    (0, size),
+                    "{name}"
+                );
+            }
+        }
+    }
+    /// Shared anonymous memory made shorter through its link has no page past
+    /// the end in the mappings made before that, and zeros there once it
+    /// grows again.
+    #[test]
+    fn shared_memory_made_shorter_ends_in_its_mappings() {
+        let (mut k, mut t, m) = setup();
+        let args = [0, 8192, 3, 0x21, u64::MAX, 0];
+        let at = syscall(&mut k, &mut t, &m, 9, args);
+        for page in [0, 4096] {
+            m.write_u64(GuestAddr(at + page), 0x1111).unwrap();
+            assert_eq!(m.read_u64(GuestAddr(at + page)).unwrap(), 0x1111);
+        }
+        let link = format!("/proc/self/map_files/{at:x}-{:x}\0", at + 8192);
+        m.write(GuestAddr(DATA), link.as_bytes()).unwrap();
+        let fd = syscall(&mut k, &mut t, &m, 2, [DATA, 2, 0, 0, 0, 0]);
+        assert!(fd < 1024, "{fd:#x}");
+        let mut resize = |size| syscall(&mut k, &mut t, &m, 77, [fd, size, 0, 0, 0, 0]);
+        assert_eq!(m.read_u64(GuestAddr(at + 4096)).unwrap(), 0x1111);
+        assert_eq!(resize(4096), 0);
+        assert_eq!(m.read_u64(GuestAddr(at)).unwrap(), 0x1111);
+        assert!(m.read_u64(GuestAddr(at + 4096)).unwrap_err().bus);
+        assert!(m.write_u64(GuestAddr(at + 4096), 1).unwrap_err().bus);
+        assert_eq!(resize(8192), 0);
+        assert_eq!(m.read_u64(GuestAddr(at + 4096)).unwrap(), 0);
+    }
+    /// A System V segment made shorter through its link has no page past the
+    /// end in the mappings made before that, and zeros there once it grows
+    /// again; a new `shmat` maps what is there.
+    #[test]
+    fn a_segment_made_shorter_ends_in_its_mappings() {
+        let (mut k, mut t, m) = setup();
+        let id = syscall(&mut k, &mut t, &m, 29, [0, 8192, 0o1600, 0, 0, 0]);
+        let at = syscall(&mut k, &mut t, &m, 30, [id, 0, 0, 0, 0, 0]);
+        for page in [0, 4096] {
+            m.write_u64(GuestAddr(at + page), 0x1111).unwrap();
+        }
+        let link = format!("/proc/self/map_files/{at:x}-{:x}\0", at + 8192);
+        m.write(GuestAddr(DATA), link.as_bytes()).unwrap();
+        let fd = syscall(&mut k, &mut t, &m, 2, [DATA, 2, 0, 0, 0, 0]);
+        assert!(fd < 1024, "{fd:#x}");
+        let mut resize = |size| syscall(&mut k, &mut t, &m, 77, [fd, size, 0, 0, 0, 0]);
+        assert_eq!(resize(4096), 0);
+        assert_eq!(m.read_u64(GuestAddr(at)).unwrap(), 0x1111);
+        assert!(m.read_u64(GuestAddr(at + 4096)).is_err());
+        assert!(m.write_u64(GuestAddr(at + 4096), 1).is_err());
+        let short = syscall(&mut k, &mut t, &m, 30, [id, 0, 0, 0, 0, 0]);
+        let vma = m.view().vma_from(short).unwrap();
+        assert_eq!((vma.start, vma.end), (short, short + 4096));
+        let mut resize = |size| syscall(&mut k, &mut t, &m, 77, [fd, size, 0, 0, 0, 0]);
+        assert_eq!(resize(8192), 0);
+        assert_eq!(m.read_u64(GuestAddr(at + 4096)).unwrap(), 0);
+        for at in [at, short] {
+            assert_eq!(syscall(&mut k, &mut t, &m, 67, [at, 0, 0, 0, 0, 0]), 0);
+            assert!(m.read_u64(GuestAddr(at)).is_err());
+        }
+    }
     /// A reader whom the directory's mode lets open the `map_files` of a
     /// process it may not read, as root without `CAP_SYS_PTRACE`,
     /// `CAP_PERFMON` and `CAP_SYS_ADMIN` that of a root with them, lists `.` and `..` and is then `EACCES` each time, as

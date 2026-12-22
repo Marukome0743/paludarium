@@ -6453,7 +6453,11 @@ kernel.
   removed). Only a caller with `CAP_SYS_ADMIN` or `CAP_CHECKPOINT_RESTORE`
   in the first user namespace follows it (`EPERM`), as Linux's
   `proc_map_files_get_link` lets it, to the file, which `open` opens again
-  as a link of `fd` does.
+  as a link of `fd` does. Shared anonymous memory and a System V segment are
+  files too, which read, write and map the memory's own bytes, and a mapping
+  of huge pages leads to its file of hugetlbfs, which reads as a hole. A ring of
+  `io_uring` or AIO, a BPF map and a perf buffer are inodes of no type, which
+  `stat` shows and only `O_PATH` opens (`ENXIO`).
 
 - `timers` lists the process's POSIX timers, newest first, as Linux's
   `show_timer` writes them: `ID:` (as `timer_create` handed it out), `signal:` the signal

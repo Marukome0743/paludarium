@@ -5,6 +5,7 @@
 //! through `/proc/self/fd` gives a new handle on the same file and seals.
 use crate::syscalls::Context;
 use paludarium_host::{FileHandle, FileStat, HostFs};
+use paludarium_mmu::SharedPages;
 use paludarium_types::{Errno, GuestAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -86,6 +87,106 @@ pub(crate) struct Memfd {
     /// It has no `write_iter`, a size of whole huge pages, and no page to
     /// allocate or fault in.
     huge: Option<Arc<AtomicUsize>>,
+    /// For the file of shared memory that no `memfd_create` made
+    /// ([`crate::shared_memory`]), the memory, which its bytes are.
+    memory: Option<SharedPages>,
+    /// For the file of huge pages that no `memfd_create` made
+    /// ([`MemoryFile::open_huge`]), what it has of its own.
+    huge_made: Option<HugeMade>,
+}
+/// The file of huge pages that `mmap` or `shmget` made.
+#[derive(Clone)]
+pub(crate) enum HugeMade {
+    Anonymous,
+    /// A System V segment's, whose mappings reserve no page, as `shmget` did
+    /// for them (`S_PRIVATE`): where the segment keeps its size, and the
+    /// memory's own number, as its inode's may be another segment's too.
+    Segment(Arc<paludarium_mmu::FileSize>, u64),
+}
+/// The file of shared memory, which its mappings' links in `map_files` open:
+/// a file of the kernel's own tmpfs as a memfd is, and sealed against seals
+/// as every such file not made to take them. The memory's bytes are the
+/// file's, so what is here is the rest of it.
+pub(crate) struct MemoryFile {
+    fs: Arc<paludarium_vfs::MemFs>,
+    writing: Arc<Mutex<()>>,
+    name: Arc<[u8]>,
+    inode: u64,
+}
+impl MemoryFile {
+    /// One of `size` bytes, made at `made` by `owner` (a user and a group),
+    /// named `name` (` (deleted)` left out) and numbered `inode`.
+    pub(crate) fn new(
+        host: &Arc<dyn paludarium_host::Host>,
+        (name, inode): (&[u8], u64),
+        size: u64,
+        (uid, gid): (u32, u32),
+        made: i128,
+    ) -> Result<Self, Errno> {
+        let clock = Arc::clone(host);
+        let fs = paludarium_vfs::MemFs::with_clock(Arc::new(move || {
+            clock.clock(paludarium_host::ClockId::Realtime)
+        }));
+        let file = fs.open(PATH, 0o102, 0o777)?;
+        file.set_owner(Some(uid), Some(gid))?;
+        file.truncate(size)?;
+        file.set_times(None, Some(made))?;
+        Ok(Self {
+            fs: Arc::new(fs),
+            writing: Arc::default(),
+            name: name.into(),
+            inode,
+        })
+    }
+    /// An open of it over its `memory`, with `flags`.
+    pub(crate) fn open(&self, memory: SharedPages, flags: u32) -> Result<Memfd, Errno> {
+        Ok(Memfd {
+            file: opened(&self.fs, Some(&memory), flags)?,
+            fs: Arc::clone(&self.fs),
+            inode: self.inode,
+            seals: Arc::new(AtomicU32::new(F_SEAL_SEAL)),
+            sealing: Arc::default(),
+            writing: Arc::clone(&self.writing),
+            position: Mutex::default(),
+            name: Arc::clone(&self.name),
+            secret: false,
+            charge: None,
+            huge: None,
+            memory: Some(memory),
+            huge_made: None,
+        })
+    }
+    /// An open of it, on hugetlbfs, for reading and writing.
+    pub(crate) fn open_huge(&self, made: HugeMade) -> Result<Memfd, Errno> {
+        Ok(Memfd {
+            file: opened(&self.fs, None, 2)?,
+            fs: Arc::clone(&self.fs),
+            inode: self.inode,
+            seals: Arc::new(AtomicU32::new(F_SEAL_SEAL)),
+            sealing: Arc::default(),
+            writing: Arc::clone(&self.writing),
+            position: Mutex::default(),
+            name: Arc::clone(&self.name),
+            secret: false,
+            charge: None,
+            huge: Some(Arc::default()),
+            memory: None,
+            huge_made: Some(made),
+        })
+    }
+}
+/// The file of `fs` opened with `flags`, its bytes in `memory` if they are
+/// there.
+fn opened(
+    fs: &paludarium_vfs::MemFs,
+    memory: Option<&SharedPages>,
+    flags: u32,
+) -> Result<Arc<dyn FileHandle>, Errno> {
+    let file = fs.open(PATH, flags & !0o300 | 0o100000, 0)?;
+    Ok(match memory {
+        Some(memory) => crate::shared_memory::Contents::of(file, memory.clone(), flags),
+        None => file,
+    })
 }
 /// secretmem's `statfs` type, `SECRETMEM_MAGIC`.
 pub(crate) const SECRETMEM_MAGIC: u64 = 0x5345_434d;
@@ -116,7 +217,16 @@ impl Memfd {
     /// `end` (`hugetlbfs_file_mmap_prepare`), whatever its seals.
     pub(crate) fn extend_to(&self, end: u64) -> Result<(), Errno> {
         if self.file.stat()?.size < end {
-            self.file.truncate(end)?;
+            self.resize(end)?;
+        }
+        Ok(())
+    }
+    /// Its file has `size` bytes now, and so does the segment of huge pages
+    /// it is.
+    fn resize(&self, size: u64) -> Result<(), Errno> {
+        self.file.truncate(size)?;
+        if let Some(HugeMade::Segment(end, _)) = &self.huge_made {
+            end.set(size);
         }
         Ok(())
     }
@@ -134,8 +244,38 @@ impl Memfd {
     pub(crate) fn link_target(&self) -> Vec<u8> {
         [&self.path()[..], b" (deleted)"].concat()
     }
-    /// Its path, `/memfd:<name>`, which no name links.
+    /// What tells its page cache from any other file's: its device and
+    /// inode, or for shared memory's file, whose inode number may be another
+    /// file's too (a System V segment's is its ID, in each IPC namespace),
+    /// the memory.
+    pub(crate) fn key(&self) -> (u64, u64) {
+        match (&self.memory, &self.huge_made) {
+            (Some(memory), _) => (u64::MAX, memory.id()),
+            (_, Some(HugeMade::Segment(_, id))) => (u64::MAX, *id),
+            _ => (device(self), self.inode),
+        }
+    }
+    /// For shared memory's file, the memory, with the device and inode its
+    /// mappings show in `/proc/<pid>/maps`.
+    pub(crate) fn memory(&self) -> Option<(SharedPages, (u64, u64))> {
+        let memory = self.memory.clone()?;
+        Some((memory, (crate::shared_memory::MAPS_DEVICE, self.inode)))
+    }
+    /// Whether it is the file of a System V segment or of shared anonymous
+    /// memory, whose mappings may have been made by an open of their own.
+    pub(crate) fn is_shared_memory(&self) -> bool {
+        self.memory.is_some() || self.is_huge_segment()
+    }
+    /// Whether it is the file of a System V segment of huge pages.
+    pub(crate) fn is_huge_segment(&self) -> bool {
+        matches!(self.huge_made, Some(HugeMade::Segment(..)))
+    }
+    /// Its path, `/memfd:<name>`, which no name links, or that of memory no
+    /// `memfd_create` made (`/dev/zero`, `/SYSV<key>`, `/anon_hugepage`).
     pub(crate) fn path(&self) -> Vec<u8> {
+        if self.memory.is_some() || self.huge_made.is_some() {
+            return self.name.to_vec();
+        }
         if self.secret {
             return b"/secretmem".to_vec();
         }
@@ -153,7 +293,12 @@ impl Memfd {
         if flags & 0o1000 != 0 && self.seals() & F_SEAL_SHRINK != 0 && self.file.stat()?.size > 0 {
             return Err(Errno::EPERM);
         }
-        let file = self.fs.open(PATH, flags & !0o300 | 0o100000, 0)?;
+        let file = opened(&self.fs, self.memory.as_ref(), flags)?;
+        if flags & 0o1000 != 0
+            && let Some(HugeMade::Segment(end, _)) = &self.huge_made
+        {
+            end.set(0);
+        }
         Ok(Arc::new(Self {
             file,
             fs: Arc::clone(&self.fs),
@@ -166,6 +311,8 @@ impl Memfd {
             secret: false,
             charge: None,
             huge: self.huge.clone(),
+            memory: self.memory.clone(),
+            huge_made: self.huge_made.clone(),
         }))
     }
     pub(crate) fn seals(&self) -> u32 {
@@ -314,7 +461,7 @@ impl FileHandle for Memfd {
         if (size < old && seals & F_SEAL_SHRINK != 0) || (size > old && seals & F_SEAL_GROW != 0) {
             return Err(Errno::EPERM);
         }
-        self.file.truncate(size)
+        self.resize(size)
     }
     fn flock(&self, op: u32) -> Result<(), Errno> {
         self.file.flock(op)
@@ -533,6 +680,8 @@ pub(crate) fn memfd_create(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errn
         secret: false,
         charge: None,
         huge: huge.then(Arc::default),
+        memory: None,
+        huge_made: None,
     });
     let device = device(&memfd);
     let file =
@@ -741,6 +890,8 @@ pub(crate) fn memfd_secret(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errn
         secret: true,
         charge: Some(charge),
         huge: None,
+        memory: None,
+        huge_made: None,
     });
     let file = crate::page_cache::CoherentFile::with_device(
         secret,
