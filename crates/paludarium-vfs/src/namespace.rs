@@ -1956,6 +1956,16 @@ impl NamespacedFs {
             kind: sb.kind,
         }))
     }
+    /// Whether a locked mount is on the mount of the directory `path`, at it
+    /// or below it (`has_locked_children`).
+    pub fn locked_below(&self, path: &[u8]) -> bool {
+        let entries = self.table.snapshot();
+        let loc = self.locate(&entries, path);
+        let on = self.entry(&entries, &loc).id();
+        entries
+            .iter()
+            .any(|e| e.locked && e.parent == on && e.id() != on && within(&e.point, &loc.path))
+    }
     /// What `umount2` and `mount` find at the resolved `path` (whose last
     /// symbolic link is not followed).
     pub fn target(&self, path: &[u8]) -> Result<Target, Errno> {
@@ -4048,21 +4058,25 @@ impl FileSystem for NamespacedFs {
         }
     }
     fn memory_path(&self, anchor: &[u8], inode: u64) -> Option<Vec<u8>> {
-        if self.fast_found(anchor, true) {
+        if self.fast() {
             return self.view.memory_path(anchor, inode);
         }
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, anchor, true, false, true).ok()?;
         let (fs, at) = self.backing(&entries, &loc);
         let found = fs.memory_path(&at, inode)?;
-        match loc.at.map(|i| &entries[i]) {
+        let found = match loc.at.map(|i| &entries[i]) {
             // Reached from the mount's root, which a bind mount may not
             // be its file system's.
             Some(e) => {
-                within(&found, &e.root).then(|| joined(&e.point, &relative(&e.root, &found)))
+                within(&found, &e.root).then(|| joined(&e.point, &relative(&e.root, &found)))?
             }
-            None => Some(found),
-        }
+            None => found,
+        };
+        // A mount on the way, or on the file itself, hides it: the path
+        // leads to another file.
+        let there = self.walk(&entries, &found, false, false, true).ok()?;
+        (there.at == loc.at).then_some(found)
     }
 }
 

@@ -1764,6 +1764,7 @@ mod linux {
         // SO_PASSPIDFD_THREAD, SCM_PIDFD_THREAD or SO_PEERPIDFD_THREAD.
         processes_unix_thread_pidfds => ("unix-thread-pidfds", "process", latest),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
+        processes_unlinked_handle => ("unlinked-handle", "unlinked-handle", root),
         processes_unshare => ("unshare", "process", root),
         processes_usage => ("usage", "process"),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.

@@ -65,6 +65,11 @@ pub(crate) struct PageCaches {
     /// with, as their mappings hold theirs. They keep a removed file there
     /// for inotify too.
     holds: Mutex<HashMap<Key, usize>>,
+    /// The files of the in-memory file systems that lost their last name
+    /// while a [`Hold`] or a running program held them, each with a handle,
+    /// as those keep none: what a file handle opens ([`Self::nameless`]).
+    /// They go with the last of those.
+    nameless: Mutex<HashMap<Key, Nameless>>,
     /// The places of the open files the kernel keeps itself
     /// ([`crate::inotify::Closing`]: a FIFO opened by its path, the files
     /// exec opens), by their file, which renames move as they move a
@@ -124,6 +129,7 @@ impl Drop for Hold {
                 }
             }
         }
+        self.caches.let_go(self.key);
         // As a description's last close: the removal looks again after it
         // puts its end off, so one of the two sees the other.
         if self.caches.closes_watched() && !self.caches.held(self.key) {
@@ -136,6 +142,9 @@ impl Drop for Hold {
 /// its device comes from, and its file's key once a look found it, which
 /// its close uses even if the file cannot be looked at then.
 type Open = (Weak<dyn FileHandle>, Device, OnceLock<Key>);
+/// A file with no name left in [`PageCaches`]' `nameless`: its handle, and
+/// its device and place.
+type Nameless = (Arc<dyn FileHandle>, Device);
 
 /// Where an open description's file is, as Linux's dentry keeps it, which
 /// inotify reports its events at: the path it was opened at, its symbolic
@@ -459,6 +468,9 @@ impl Drop for WriteAccess {
         drop(writes);
         // `__fput` reports the close before it lets go of the dentry.
         drop(self.closing.take());
+        if self.change < 0 {
+            self.caches.let_go(self.key);
+        }
         // A program a process ran holds its file (Linux's `exe_file`): a
         // removed one ends once no process runs it, as with a last close.
         if self.change < 0 && self.caches.closes_watched() && !self.caches.held(self.key) {
@@ -620,18 +632,63 @@ impl PageCaches {
                 *found.get_or_init(|| (device.number(), stat.inode)) == key
             })
         };
-        opened
-            || self
-                .holds
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains_key(&key)
+        opened || self.held_without_handle(key)
+    }
+    /// Whether a [`Hold`] or a running program holds file `key`.
+    fn held_without_handle(&self, key: Key) -> bool {
+        self.holds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&key)
             || self
                 .writes
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(&key)
                 .is_some_and(|&count| count < 0)
+    }
+    /// Lets go of the handle kept of file `key` once no [`Hold`] and no
+    /// running program holds it.
+    fn let_go(&self, key: Key) {
+        let lock = || self.nameless.lock().unwrap_or_else(PoisonError::into_inner);
+        if lock().contains_key(&key) && !self.held_without_handle(key) {
+            // Dropped with the list unlocked: it may let go of a mount.
+            let gone = lock().remove(&key);
+            drop(gone);
+        }
+    }
+    /// An `O_PATH` description of the file `key`, which something of the
+    /// machine still holds though no name may link it, at the place of what
+    /// holds it, as a file handle finds the inode's dentry: none for a file
+    /// nothing holds (a FIFO's descriptions are its own,
+    /// [`crate::fifo::description`]).
+    pub(crate) fn nameless(
+        self: &Arc<Self>,
+        key: Key,
+    ) -> Option<Result<Arc<dyn FileHandle>, Errno>> {
+        let opened = {
+            let opens = self.opens.lock().unwrap_or_else(PoisonError::into_inner);
+            opens.values().find_map(|(file, device, found)| {
+                if device.number() != key.0 || found.get().is_some_and(|&known| known != key) {
+                    return None;
+                }
+                let file = file.upgrade()?;
+                let inode = file.stat().ok()?.inode;
+                (*found.get_or_init(|| (device.number(), inode)) == key)
+                    .then(|| (file, device.copy()))
+            })
+        };
+        let (file, device) = opened.or_else(|| {
+            let nameless = self.nameless.lock().unwrap_or_else(PoisonError::into_inner);
+            let (file, device) = nameless.get(&key)?;
+            Some((Arc::clone(file), device.copy()))
+        })?;
+        Some(file.reopen(O_PATH).map(|inner| {
+            let mut again = CoherentFile::with_device(inner, Arc::clone(self), key.0);
+            again.device = device;
+            again.list();
+            Arc::new(again) as Arc<dyn FileHandle>
+        }))
     }
     /// The places of the open descriptions of the machine's files and of
     /// those the kernel keeps itself, each with what it was opened in,
@@ -1947,6 +2004,9 @@ impl FileHandle for CoherentFile {
         .truncated(flags);
         Ok(Arc::new(file))
     }
+    fn link_target(&self) -> Option<Vec<u8>> {
+        self.inner.link_target()
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         self.inner.as_any()
     }
@@ -2234,6 +2294,62 @@ impl CoherentFs {
         let moving = self.inner.metadata(old, false).ok()?;
         (ending != (self.inner.device(old), moving.inode)).then_some(ending)
     }
+    /// A handle of the file `path` names, before that name goes, for
+    /// [`PageCaches::nameless`]: only of a file of an in-memory file system,
+    /// whose handles decode, that loses its last name while something that
+    /// keeps no handle holds it. `moving` is what a rename puts there, which
+    /// may be the same file.
+    fn losing_name(&self, path: &[u8], moving: Option<&[u8]>) -> Option<(Key, Nameless)> {
+        let key = |path: &[u8]| {
+            let stat = self.inner.metadata(path, false).ok()?;
+            Some((stat, (self.inner.device(path), stat.inode)))
+        };
+        let (stat, file) = key(path)?;
+        if stat.mode & 0o170000 != 0o040000 && stat.links > 1
+            || !self.caches.held_without_handle(file)
+            || self.inner.statfs(path).ok()?.kind != paludarium_vfs::TMPFS_MAGIC
+            || moving.is_some_and(|moving| key(moving).is_none_or(|(_, moved)| moved == file))
+        {
+            return None;
+        }
+        const O_NOFOLLOW: u32 = 0o400000;
+        let handle = self.inner.open(path, O_PATH | O_NOFOLLOW, 0).ok()?;
+        let place = match self.caches.namespaced_of(&self.whole) {
+            Some(whole) => self.caches.keep_place(&self.inner, &whole, file, path),
+            None => Arc::new(Mutex::new(Place::new(&self.inner, path))),
+        };
+        {
+            let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = entry_path(&*self.inner, path) {
+                place.path = entry;
+            }
+            place.unresolved = None;
+            place.unlinked = true;
+        }
+        let device = Device::Mount(
+            Arc::clone(&self.inner),
+            file.0,
+            place,
+            self.inner.mount_pin(path),
+            Arc::clone(&self.whole),
+        );
+        Some((file, (handle, device)))
+    }
+    /// Keeps what [`Self::losing_name`] gave, now that the name is gone,
+    /// while something still holds the file.
+    fn lost_name(&self, lost: Option<(Key, Nameless)>) {
+        if let Some((key, nameless)) = lost {
+            let was = self
+                .caches
+                .nameless
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key, nameless);
+            drop(was);
+            // Its last holder may have gone meanwhile, before it was listed.
+            self.caches.let_go(key);
+        }
+    }
     /// The inode `ending` named ends with its last name, or at the last
     /// close of what still holds it: its write hint goes then. Marked
     /// first, so that a close meanwhile or the look here sees it.
@@ -2421,13 +2537,24 @@ impl HostFs for CoherentFs {
                 .write_hints
                 .forget((self.inner.device(path), stat.inode));
         }
+        let mut place = Place::opened_at(&self.inner, path);
+        // A symbolic link opened itself is where it is, not where it leads.
+        if flags & (O_PATH | O_NOFOLLOW) == O_PATH | O_NOFOLLOW
+            && inner
+                .stat()
+                .is_ok_and(|stat| stat.mode & 0o170000 == 0o120000)
+            && let Some(entry) = entry_path(&*self.inner, path)
+        {
+            place.path = entry;
+            place.unresolved = None;
+        }
         let file = CoherentFile {
             inner,
             caches: Arc::clone(&self.caches),
             device: Device::Mount(
                 Arc::clone(&self.inner),
                 self.inner.device(path),
-                Arc::new(Mutex::new(Place::opened_at(&self.inner, path))),
+                Arc::new(Mutex::new(place)),
                 self.inner.mount_pin(path),
                 Arc::clone(&self.whole),
             ),
@@ -2491,7 +2618,9 @@ impl HostFs for CoherentFs {
         let removed = notify.before_removal(&*self.inner, path);
         let places = self.caches.before_unlink(&self.inner, &self.whole, path);
         let ending = self.last_name(path);
+        let losing = self.losing_name(path, None);
         self.inner.unlink(path, directory)?;
+        self.lost_name(losing);
         self.name_gone(ending);
         // `d_delete`: an open description's dentry stays, unhashed.
         for place in &places {
@@ -2582,7 +2711,9 @@ impl HostFs for CoherentFs {
             .caches
             .before_rename(&self.inner, &self.whole, old, new);
         let ending = self.replaced(old, new);
+        let losing = self.losing_name(new, Some(old));
         self.inner.rename(old, new)?;
+        self.lost_name(losing);
         self.name_gone(ending);
         if let Some(places) = places {
             PageCaches::renamed(&places, false);
@@ -2602,7 +2733,11 @@ impl HostFs for CoherentFs {
         let ending = (flags & crate::inotify::EXCHANGE == 0)
             .then(|| self.replaced(old, new))
             .flatten();
+        let losing = (flags & crate::inotify::EXCHANGE == 0)
+            .then(|| self.losing_name(new, Some(old)))
+            .flatten();
         self.inner.rename_with(old, new, flags)?;
+        self.lost_name(losing);
         self.name_gone(ending);
         if let Some(places) = places {
             PageCaches::renamed(&places, flags & crate::inotify::EXCHANGE != 0);

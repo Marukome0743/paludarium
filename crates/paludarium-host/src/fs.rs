@@ -508,6 +508,11 @@ pub trait FileHandle: Send + Sync {
     fn reopen(&self, _flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         Err(Errno(6))
     }
+    /// Where the symbolic link this handle holds itself points, with a name
+    /// or without: none for any other file, or where links open as nothing.
+    fn link_target(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
 pub trait HostFs: Send + Sync {
     /// The directory an absolute path and an absolute symbolic link start

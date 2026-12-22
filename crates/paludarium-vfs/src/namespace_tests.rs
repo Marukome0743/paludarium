@@ -108,6 +108,47 @@ fn a_mount_hides_what_is_under_it() {
 }
 
 #[test]
+fn memory_path_does_not_name_what_a_mount_covers() {
+    let (_, fs) = machine();
+    let under = fs.metadata(b"/tmp/m", true).unwrap().inode;
+    let file = fs.metadata(b"/tmp/f", true).unwrap().inode;
+    assert_eq!(fs.memory_path(b"/tmp", under), Some(b"/tmp/m".to_vec()));
+    fs.mount(b"/tmp/m", tmpfs(0)).unwrap();
+    // The path now leads to the mount's root, another directory.
+    assert_eq!(fs.memory_path(b"/tmp", under), None);
+    assert_eq!(fs.memory_path(b"/tmp", file), Some(b"/tmp/f".to_vec()));
+    assert_eq!(fs.memory_path(b"/tmp/m", 1), Some(b"/tmp/m".to_vec()));
+    // The same for a mount on a mount.
+    fs.mkdir(b"/tmp/m/d", 0o755).unwrap();
+    let inner = fs.metadata(b"/tmp/m/d", true).unwrap().inode;
+    assert_eq!(fs.memory_path(b"/tmp/m", inner), Some(b"/tmp/m/d".to_vec()));
+    fs.mount(b"/tmp/m/d", tmpfs(0)).unwrap();
+    assert_eq!(fs.memory_path(b"/tmp/m", inner), None);
+}
+
+#[test]
+fn locked_below_tells_the_locked_mounts_on_a_directory_s_own_mount() {
+    let (lower, fs) = machine();
+    fs.mount(b"/tmp/m", tmpfs(0)).unwrap();
+    fs.mkdir(b"/tmp/m/d", 0o755).unwrap();
+    fs.mkdir(b"/tmp/m/e", 0o755).unwrap();
+    fs.mount(b"/tmp/m/d", tmpfs(0)).unwrap();
+    assert!(!fs.locked_below(b"/tmp/m"));
+    let copy = NamespacedFs::new(Arc::clone(&lower), fs.table().copy(true));
+    assert!(copy.locked_below(b"/tmp"));
+    assert!(copy.locked_below(b"/tmp/m"));
+    // Neither what is on it nor what is beside it is below it.
+    assert!(!copy.locked_below(b"/tmp/m/d"));
+    assert!(!copy.locked_below(b"/tmp/m/e"));
+    // One the copy mounted itself is not locked.
+    copy.mount(b"/tmp/m/e", tmpfs(0)).unwrap();
+    assert!(!copy.locked_below(b"/tmp/m/e"));
+    copy.umount(copy.target(b"/tmp/m/d").unwrap().id, false)
+        .unwrap();
+    assert!(!copy.locked_below(b"/tmp/m"));
+}
+
+#[test]
 fn dotdot_leaves_a_mount_for_where_it_is_mounted() {
     let (_, fs) = machine();
     fs.mount(b"/tmp/m", tmpfs(0)).unwrap();

@@ -257,6 +257,10 @@ impl Closing {
         // Never opened, so it tells no close.
         asking.held = AtomicBool::new(true);
     }
+    /// The file's name now, or its last ([`Place::name`]).
+    pub(crate) fn name(&self) -> Vec<u8> {
+        Place::name(&self.place).0
+    }
     /// The device of the file's node.
     pub(crate) fn device(&self) -> u64 {
         self.device

@@ -8148,8 +8148,9 @@ enum HandleMount {
     Pidfs(Option<u64>),
     /// nsfs, whose handles name namespaces.
     Nsfs,
-    /// Another file system, `kind`, by the path of its directory or file.
-    Path(u64, Vec<u8>),
+    /// Another file system, `kind`, by its device and the path of its
+    /// directory or file.
+    Path(u64, u64, Vec<u8>),
 }
 /// `open_by_handle_at(mountdirfd, handle, flags)`, as Linux's
 /// `do_handle_open` (master): the handle's header (`EFAULT`), its size
@@ -8180,15 +8181,27 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if (kind as i32) < 0 || kind & 0xffff_0000 & !(FILEID_IS_CONNECTABLE | FILEID_IS_DIR) != 0 {
         return Err(Errno::EINVAL);
     }
+    // Whether the anchor is on a mount of the caller's mount namespace.
+    let mut own = true;
     let mount = match a[0] as i32 {
         FD_PIDFS_ROOT => HandleMount::Pidfs(None),
         FD_NSFS_ROOT => HandleMount::Nsfs,
         -100 => {
             let cwd = c.files.cwd_path()?;
-            HandleMount::Path(path_kind(c, &cwd, true), cwd)
+            let device = device(c, &cwd);
+            // A removed one is still on its mount.
+            let kind = match path_kind(c, &cwd, true) {
+                0 if tmpfs_device(c, device) => paludarium_vfs::TMPFS_MAGIC,
+                kind => kind,
+            };
+            HandleMount::Path(kind, device, cwd)
         }
         fd if fd >= 0 => {
             let d = c.files.descriptor(u64::from(fd as u32))?;
+            // `CLASS(fd)` takes no `O_PATH` descriptor.
+            if d.file.flags() & O_PATH != 0 {
+                return Err(Errno::EBADF);
+            }
             if let Some(pidfd) = d
                 .file
                 .as_any()
@@ -8198,15 +8211,23 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             } else if is_namespace(&d) {
                 HandleMount::Nsfs
             } else {
-                HandleMount::Path(descriptor_kind(c, &d).unwrap_or(0), d.path.clone())
+                own = !opened_elsewhere(c, &d);
+                let kind = descriptor_kind(c, &d).unwrap_or(0);
+                // Where it is now, as its description tells it.
+                let place = match d.file.dentry_path() {
+                    Some((place, _)) => place,
+                    None => opened_path(&d),
+                };
+                HandleMount::Path(kind, descriptor_device(c, &d), place)
             }
         }
         _ => return Err(Errno::EBADF),
     };
     // pidfs's `pidfs_export_permission`, nsfs's (its decoding checks), and
-    // `may_decode_fh` elsewhere. Linux 6.10 also lets a caller with
-    // CAP_SYS_ADMIN over the mount decode a directory's handle with
-    // `O_DIRECTORY`; that relaxed check is not made here.
+    // `may_decode_fh` elsewhere: CAP_DAC_READ_SEARCH in the first user
+    // namespace, or in the caller's own for directories alone
+    // (`O_DIRECTORY`), as far as [`crate::mounts::handle_reach`] says.
+    let mut directories = None;
     match mount {
         HandleMount::Pidfs(_) => {
             if flags & !(3 | O_NONBLOCK | O_CLOEXEC | O_EXCL | O_LARGEFILE) != 0 {
@@ -8214,9 +8235,14 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             }
         }
         HandleMount::Nsfs => {}
-        HandleMount::Path(..) => {
-            if !c.process.credentials.capable(CAP_DAC_READ_SEARCH) {
-                return Err(Errno::EPERM);
+        HandleMount::Path(_, _, ref anchor) => {
+            const O_DIRECTORY: u32 = 0o200000;
+            let creds = &c.process.credentials;
+            if !creds.capable(CAP_DAC_READ_SEARCH) {
+                if flags & O_DIRECTORY == 0 || !own || !creds.may_use(CAP_DAC_READ_SEARCH) {
+                    return Err(Errno::EPERM);
+                }
+                directories = Some(crate::mounts::handle_reach(c, anchor)?);
             }
         }
     }
@@ -8251,18 +8277,45 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         // No namespace has a handle here (`name_to_handle_at` of one is
         // `EOPNOTSUPP`), so none decodes.
         HandleMount::Nsfs => Err(ESTALE),
-        HandleMount::Path(file_system, anchor) => {
-            // Only the in-memory root is a file system here that decodes
-            // handles, tmpfs's `shmem_fh_to_dentry`: the generation (0
-            // there, [`file_handle`]) and the inode, of a file a name links.
-            if file_system != paludarium_vfs::TMPFS_MAGIC || words < 3 || bytes[..4] != [0; 4] {
+        HandleMount::Path(file_system, device, anchor) => {
+            // Only the in-memory file systems decode handles here, as
+            // tmpfs's `shmem_fh_to_dentry`: the generation ([`file_handle`])
+            // and the inode, of a file a name links or something still
+            // holds.
+            let memfds = device == crate::memfd::DEVICE;
+            if file_system != paludarium_vfs::TMPFS_MAGIC
+                || words < 3
+                || bytes[..4] != u32::from(memfds).to_le_bytes()
+            {
                 return Err(ESTALE);
             }
             let low = u32::from_le_bytes(bytes[4..8].try_into().map_err(|_| ESTALE)?);
             let high = u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| ESTALE)?);
             let inode = u64::from(high) << 32 | u64::from(low);
-            let p = c.files.fs().memory_path(&anchor, inode).ok_or(ESTALE)?;
+            // A removed directory or file is still on its mount, which its
+            // root finds the file on.
+            let fs = c.files.fs();
+            let named = if memfds {
+                None
+            } else {
+                fs.memory_path(&anchor, inode)
+                    .or_else(|| fs.memory_path(&fs.mount_root(&anchor), inode))
+            };
+            let Some(p) = named else {
+                return open_nameless(
+                    c,
+                    (device, inode),
+                    &anchor,
+                    (connectable, directory),
+                    directories,
+                    flags,
+                );
+            };
             let stat = c.files.fs().metadata(&p, false)?;
+            if directories.is_some() && !decoded_directory(c, &stat) {
+                return Err(ESTALE);
+            }
+            let below = connectable || directories == Some(crate::mounts::HandleReach::Below);
             let is_directory = stat.mode & 0o170000 == 0o040000;
             // A directory's handle names a directory, and a connectable
             // handle's file must be reached from the mount's directory
@@ -8271,7 +8324,7 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             let under = |root: &[u8]| {
                 root == b"/" || p == root || p.starts_with(root) && p.get(root.len()) == Some(&b'/')
             };
-            if directory && !is_directory || connectable && !under(&anchor) {
+            if directory && !is_directory || below && !under(&anchor) {
                 return Err(ESTALE);
             }
             // `file_open_root` of the file itself: as the last component of
@@ -8289,6 +8342,100 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             let link = stat.mode & 0o170000 == 0o120000;
             let flags = flags & !(O_CREAT | O_EXCL) | if link { O_NOFOLLOW } else { 0 };
             open_at(c, (-100i32) as u64, p, u64::from(flags), 0, 0)
+        }
+    }
+}
+/// Whether a handle's file with status `stat` is one that a caller with
+/// CAP_DAC_READ_SEARCH in its own user namespace alone may decode: a
+/// directory, whose owner that namespace maps.
+fn decoded_directory(c: &Context<'_>, stat: &FileStat) -> bool {
+    const CAP_DAC_READ_SEARCH: u64 = 1 << 2;
+    stat.mode & 0o170000 == 0o040000
+        && crate::permissions::capable(&c.process.credentials, stat, CAP_DAC_READ_SEARCH)
+}
+/// Opens the file `key` that `open_by_handle_at` found no name for, which a
+/// descriptor, a mapping, a working directory or a running program may
+/// still hold (`ESTALE` if none does): the file itself opens again, as
+/// through a descriptor's link in `/proc/self/fd`, for a handle decoded at
+/// `anchor`, whose type may be `(connectable, directory)`, or with
+/// `directories` a directory that the caller may decode, as far as it says.
+fn open_nameless(
+    c: &mut Context<'_>,
+    key: (u64, u64),
+    anchor: &[u8],
+    (connectable, directory): (bool, bool),
+    directories: Option<crate::mounts::HandleReach>,
+    asked: u32,
+) -> Result<u64, Errno> {
+    const O_CREAT: u32 = 0o100;
+    const O_EXCL: u32 = 0o200;
+    const O_NOFOLLOW: u32 = 0o400000;
+    const O_CLOEXEC: u32 = 0o2000000;
+    let (file, path) = match crate::fifo::description(c, key) {
+        Some(found) => found,
+        None => {
+            let file = c.files.caches.nameless(key).ok_or(ESTALE)??;
+            let place = file.dentry_path().unwrap_or_default().0;
+            (file, place)
+        }
+    };
+    let stat = file.stat()?;
+    if directories.is_some() && !decoded_directory(c, &stat) {
+        return Err(ESTALE);
+    }
+    let is_directory = stat.mode & 0o170000 == 0o040000;
+    let under = anchor == b"/"
+        || path == anchor
+        || path.starts_with(anchor) && path.get(anchor.len()) == Some(&b'/');
+    let below = connectable || directories == Some(crate::mounts::HandleReach::Below);
+    if directory && !is_directory || below && !under {
+        return Err(ESTALE);
+    }
+    let flags = path_flags(asked);
+    if flags & O_CREAT != 0 {
+        if flags & O_EXCL != 0 {
+            return Err(Errno::EEXIST);
+        }
+        if is_directory {
+            return Err(Errno::EISDIR);
+        }
+    }
+    let fd = c.files.reserve(c.group.nofile())?;
+    // The file is opened through a link of a table of this call's own,
+    // which no other thread sees.
+    let opened = (|| {
+        let file = match file.link_target() {
+            Some(target) => Arc::new(LinkPath {
+                stat,
+                target: LinkTarget::Fixed(target),
+                node: None,
+                itself: Some(file),
+            }) as Arc<dyn FileHandle>,
+            None => file,
+        };
+        let mut other = c.files.cloned(Some(c.files.copy_slots(None)?), true);
+        if c.files.root() != b"/" {
+            other = other.cloned(None, false);
+            other.enter_root();
+        }
+        let link = other.install_at(file, path, false, u64::MAX)?;
+        let link = format!("/proc/self/fd/{link}").into_bytes();
+        let flags = u64::from(flags & !(O_CREAT | O_EXCL | O_NOFOLLOW));
+        let own = std::mem::replace(&mut *c.files, other);
+        let opened = open_with(c, -100i64 as u64, link, flags, 0, 0, false);
+        *c.files = own;
+        opened
+    })();
+    match opened {
+        Ok((_, mut opened)) => {
+            opened.opened = Some(asked & OPEN_SHOWN);
+            opened.cloexec = asked & O_CLOEXEC != 0;
+            c.files.fill(fd, opened);
+            Ok(u64::from(fd))
+        }
+        Err(error) => {
+            c.files.unreserve(fd);
+            Err(error)
         }
     }
 }
@@ -10669,7 +10816,7 @@ impl FileHandle for LinkPath {
         Err(Errno::EBADF)
     }
     fn flags(&self) -> u32 {
-        O_PATH | 0o400000
+        O_PATH
     }
     fn set_flags(&self, _: u32) -> Result<(), Errno> {
         Err(Errno::EBADF)
@@ -14773,8 +14920,11 @@ fn named_target(h: &Holder, d: &Descriptor) -> Result<Vec<u8>, Errno> {
         // `/proc` itself is procfs's root, which no other filesystem holds.
         _ if Generated::of(&d.path).kernels() => h.generated(&opened_path(d)),
         // The descriptor of a symbolic link itself names the link.
-        _ if any.is_some_and(|v| v.is::<LinkPath>()) => {
-            paludarium_vfs::normalize_path(&d.path).unwrap_or_else(|_| d.path.clone())
+        _ if let Some(link) = any.and_then(|v| v.downcast_ref::<LinkPath>()) => {
+            match link.itself.as_ref().and_then(|link| link.dentry_path()) {
+                Some((name, true)) => [&name[..], b" (deleted)"].concat(),
+                _ => opened_path(d),
+            }
         }
         // Out of the root of the mount it was opened through: `d_path`
         // stops at the file system's root, short of the mount's, and names

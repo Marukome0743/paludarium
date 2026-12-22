@@ -69,6 +69,20 @@ pub(crate) fn set_attributes(c: &Context<'_>, key: (u64, u64), node: &FileStat) 
     }
 }
 
+/// An open description of the FIFO whose node is `key`, and its name, for a
+/// file handle to open it again ([`reopen`]).
+pub(crate) fn description(
+    c: &Context<'_>,
+    key: (u64, u64),
+) -> Option<(Arc<dyn FileHandle>, Vec<u8>)> {
+    let fifos = c.processes.fifos();
+    let live = fifos.lock().get_mut(&key)?.live();
+    live.into_iter().find_map(|end| {
+        let name = end.closing()?.name();
+        Some((end as Arc<dyn FileHandle>, name))
+    })
+}
+
 /// Opens the FIFO at `path`, whose node, `key` on its device, has the
 /// status `node`, with the access and `O_NONBLOCK` of `flags`. Its inotify
 /// watches hear of the open once it is done, and later of its close.

@@ -18855,8 +18855,7 @@ mod inotify {
             f.ret(304, &[(-5i64) as u64, handle, 0]),
             errno(Errno::EBADF)
         );
-        // Another generation, a short handle, another file system, and a
-        // file no name links any more.
+        // Another generation, a short handle and another file system.
         let mut copy = [0u8; 20];
         f.mem.read(GuestAddr(handle), &mut copy).unwrap();
         copy[8] = 1;
@@ -18871,11 +18870,97 @@ mod inotify {
             f.ret(304, &[in_proc, handle, 0]),
             errno(crate::files::ESTALE)
         );
-        assert_eq!(f.ret(87, &[file]), 0);
-        assert_eq!(f.ret(304, &[cwd, handle, 0]), errno(crate::files::ESTALE));
         // Without CAP_DAC_READ_SEARCH no handle decodes there.
         assert_eq!(f.ret(105, &[1000]), 0);
         assert_eq!(f.ret(304, &[cwd, dir_handle, 0]), errno(Errno::EPERM));
+    }
+    /// A handle of a file on the tmpfs, written at `at`.
+    fn encode_handle(f: &mut Fixture, path: &[u8], at: u64) {
+        let name = put(f, DATA + 0x700, path);
+        f.mem.write(GuestAddr(at), &128u32.to_le_bytes()).unwrap();
+        let cwd = (-100i64) as u64;
+        assert_eq!(f.ret(303, &[cwd, name, at, DATA + 0x780, 0]), 0);
+    }
+    #[test]
+    fn open_by_handle_at_opens_a_removed_file_while_something_holds_it() {
+        let stale = errno(crate::files::ESTALE);
+        let mut f = fixture();
+        let tmp = put(&f, DATA, b"/tmp");
+        let root = f.ret(2, &[tmp, 0o200000]);
+        let (handle, buf) = (DATA + 0x200, DATA + 0x400);
+        let file = put(&f, DATA + 0x40, b"/tmp/gone");
+        let fd = f.ret(2, &[file, 0o102, 0o600]);
+        let text = put(&f, DATA + 0x80, b"held");
+        assert_eq!(f.ret(1, &[fd, text, 4]), 4);
+        encode_handle(&mut f, b"/tmp/gone", handle);
+        assert_eq!(f.ret(87, &[file]), 0);
+        let again = f.ret(304, &[root, handle, 2]);
+        assert!(again > fd && again < 1 << 32, "{again:x}");
+        assert_eq!(f.ret(17, &[again, buf, 8, 0]), 4);
+        // Held by the second alone, then by nothing.
+        assert_eq!(f.ret(3, &[fd]), 0);
+        let third = f.ret(304, &[root, handle, 0]);
+        assert!(third < 1 << 32, "{third:x}");
+        assert_eq!(f.ret(3, &[again]), 0);
+        assert_eq!(f.ret(3, &[third]), 0);
+        assert_eq!(f.ret(304, &[root, handle, 0]), stale);
+        // A directory too.
+        let sub = put(&f, DATA + 0xc0, b"/tmp/sub");
+        assert_eq!(f.ret(83, &[sub, 0o700]), 0);
+        encode_handle(&mut f, b"/tmp/sub", handle);
+        let held = f.ret(2, &[sub, 0o200000]);
+        assert_eq!(f.ret(84, &[sub]), 0);
+        let dir = f.ret(304, &[root, handle, 0o200000]);
+        assert!(dir < 1 << 32, "{dir:x}");
+        assert_eq!(f.ret(3, &[dir]), 0);
+        assert_eq!(f.ret(3, &[held]), 0);
+        assert_eq!(f.ret(304, &[root, handle, 0o200000]), stale);
+        // No `O_PATH` descriptor is a mount to decode on.
+        let path = f.ret(2, &[tmp, 0o10000000]);
+        assert_eq!(f.ret(304, &[path, handle, 0]), errno(Errno::EBADF));
+    }
+    #[test]
+    fn a_user_namespaces_root_opens_the_handles_of_directories_alone() {
+        const DIRECTORY: u64 = 0o200000;
+        let mut f = fixture();
+        let tmp = put(&f, DATA, b"/tmp");
+        let (dir, file, other) = (DATA + 0x200, DATA + 0x280, DATA + 0x300);
+        for (name, at) in [(&b"/tmp/dir"[..], dir), (b"/tmp/other", other)] {
+            let path = put(&f, DATA + 0x40, name);
+            assert_eq!(f.ret(83, &[path, 0o700]), 0);
+            encode_handle(&mut f, name, at);
+        }
+        let path = put(&f, DATA + 0x40, b"/tmp/other");
+        assert_eq!(f.ret(92, &[path, 1000, 1000]), 0);
+        let path = put(&f, DATA + 0x40, b"/tmp/file");
+        assert!(f.ret(2, &[path, 0o102, 0o600]) < 1 << 32);
+        encode_handle(&mut f, b"/tmp/file", file);
+        let before = f.ret(2, &[tmp, DIRECTORY]);
+        // A user and a mount namespace of its own, where only root is mapped.
+        assert_eq!(f.ret(272, &[0x1002_0000]), 0);
+        for (name, text) in [
+            (&b"/proc/self/setgroups"[..], &b"deny"[..]),
+            (b"/proc/self/uid_map", b"0 0 1"),
+            (b"/proc/self/gid_map", b"0 0 1"),
+        ] {
+            let path = put(&f, DATA + 0x40, name);
+            let map = f.ret(2, &[path, 1]);
+            let bytes = put(&f, DATA + 0x80, text);
+            assert_eq!(
+                f.ret(1, &[map, bytes, text.len() as u64]),
+                text.len() as u64
+            );
+        }
+        let here = f.ret(2, &[tmp, DIRECTORY]);
+        let opened = f.ret(304, &[here, dir, DIRECTORY]);
+        assert!(opened > here && opened < 1 << 32, "{opened:x}");
+        // Not by the first namespace's mount, nor without `O_DIRECTORY`.
+        assert_eq!(f.ret(304, &[before, dir, DIRECTORY]), errno(Errno::EPERM));
+        assert_eq!(f.ret(304, &[here, dir, 0]), errno(Errno::EPERM));
+        // No file, and no directory whose owner is not mapped.
+        let stale = errno(crate::files::ESTALE);
+        assert_eq!(f.ret(304, &[here, file, DIRECTORY]), stale);
+        assert_eq!(f.ret(304, &[here, other, DIRECTORY]), stale);
     }
     #[test]
     fn pidfds_have_pidfs_handles_that_anyone_opens() {
