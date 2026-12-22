@@ -1,0 +1,41 @@
+# Fork-only probe (never merged): what the pinned latest kernel shows of its
+# CPUs, of an offline one and of a cgroup v2 cpuset.
+name: CPU probe
+on:
+  push:
+    branches: ['probe/cpus*']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  probe:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/guest-toolchain
+        with:
+          packages: musl-tools qemu-system-x86 seabios ipxe-qemu busybox-static cpio zstd
+      - run: sudo chown "$(id -u)" /dev/kvm
+      - name: Build the probe
+        run: |
+          mkdir -p "$RUNNER_TEMP/stage"
+          gcc -static -O2 -Wall -Wextra -o "$RUNNER_TEMP/stage/affinity" ci/cpu-probe/affinity.c
+          cp ci/cpu-probe/probe.sh "$RUNNER_TEMP/stage/"
+      - run: bash ci/latest-kernel/kernel.sh "$RUNNER_TEMP/kernel"
+      - run: bash ci/latest-kernel/image.sh "$RUNNER_TEMP/kernel" "$RUNNER_TEMP/disk" 6G "$RUNNER_TEMP/stage" "$GITHUB_WORKSPACE"
+      - name: Boot with 4 CPUs, then with 4 of 6 possible
+        run: |
+          cp --sparse=always "$RUNNER_TEMP/disk" "$RUNNER_TEMP/disk2"
+          SMP=4 bash ci/latest-kernel/boot.sh "$RUNNER_TEMP/kernel" "$RUNNER_TEMP/disk" 4096 300 "$RUNNER_TEMP/r4" || true
+          SMP=4,maxcpus=6 bash ci/latest-kernel/boot.sh "$RUNNER_TEMP/kernel" "$RUNNER_TEMP/disk2" 4096 300 "$RUNNER_TEMP/r6" || true
+      - name: Four CPUs
+        run: cat "$RUNNER_TEMP/r4/log"
+      - name: Four of six possible CPUs
+        run: diff "$RUNNER_TEMP/r4/log" "$RUNNER_TEMP/r6/log" || true
+      - name: What dmesg says of CPUs
+        run: grep -iE 'smpboot|cpu.*(online|offline)|nr_cpu_ids' "$RUNNER_TEMP/r6/dmesg" || true

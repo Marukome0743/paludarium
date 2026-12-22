@@ -9,7 +9,7 @@ memory="$3"
 limit="$4"
 results="$5"
 started=$SECONDS
-timeout --foreground "$limit" qemu-system-x86_64 -accel kvm -cpu host -smp "$(nproc)" -m "$memory" \
+timeout --foreground "$limit" qemu-system-x86_64 -accel kvm -cpu host -smp "$SMP" -m "$memory" \
   -nodefaults -no-user-config -display none -no-reboot -nic none -device virtio-rng-pci -serial stdio \
   -drive "file=$disk,format=raw,if=virtio,cache=unsafe,aio=threads" \
   -kernel "$kernel/vmlinuz" -initrd "$kernel/initramfs.gz" \
