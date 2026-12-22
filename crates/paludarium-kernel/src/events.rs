@@ -193,6 +193,11 @@ impl ReadinessHub {
             stream.set_memory(Arc::clone(memory) as Arc<dyn paludarium_host::net::Memory>);
         }
     }
+    /// `net.core.rmem_max`, which a connection's window scale covers.
+    pub fn rmem_max(&self) -> u32 {
+        let max = self.buffers.get(crate::net_core::File::ReceiveMax);
+        max.cast_unsigned()
+    }
     pub fn changed(&self) {
         self.token.notify();
     }
