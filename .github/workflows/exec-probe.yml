@@ -1,0 +1,40 @@
+# Fork-only probe (never merged): opening unlinked files by handle on
+# the pinned latest kernel.
+name: Handle probe
+on:
+  push:
+    branches: ['probe/unlinked-handle*']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  probe:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/guest-toolchain
+        with:
+          packages: musl-tools qemu-system-x86 seabios ipxe-qemu busybox-static cpio zstd
+      - run: sudo chown "$(id -u)" /dev/kvm
+      - name: Build the probe
+        run: |
+          mkdir -p "$RUNNER_TEMP/stage"
+          musl-gcc -static -pthread -O1 -Wall -Wextra -fno-stack-protector -fcf-protection=none -fno-pie -no-pie \
+            -o "$RUNNER_TEMP/stage/unlinked-handle" tests/guests/processes/unlinked-handle.c
+          cp ci/exec-probe/run.sh "$RUNNER_TEMP/stage/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: guest
+          path: ${{ runner.temp }}/stage/unlinked-handle
+          retention-days: 3
+      - run: bash ci/latest-kernel/kernel.sh "$RUNNER_TEMP/kernel"
+      - run: bash ci/latest-kernel/image.sh "$RUNNER_TEMP/kernel" "$RUNNER_TEMP/disk" 6G "$RUNNER_TEMP/stage" "$GITHUB_WORKSPACE"
+      - run: bash ci/latest-kernel/boot.sh "$RUNNER_TEMP/kernel" "$RUNNER_TEMP/disk" 4096 300 "$RUNNER_TEMP/results"
+      - name: What it printed
+        if: ${{ !cancelled() }}
+        run: cat "$RUNNER_TEMP/results/log"
