@@ -194,3 +194,16 @@ fn what_nobody_sent_ends_nobody() {
     assert!(socket_memory::take_over());
     assert!(!socket_memory::take_over());
 }
+
+#[test]
+fn a_send_of_the_session_before_ends_nobody_on_the_same_host_thread() {
+    let (mut f, _meter) = limited(&[], PLENTY);
+    let (from, _to) = connected(&mut f, KINDS[0]);
+    // The process that sent it ended before it was told.
+    assert_eq!(socket_memory::over(), Errno::ENOMEM);
+    f.kernel.enter_thread(f.thread.tid);
+    assert_eq!(
+        f.next(SENDTO, [from, DATA + 0x1000, 1, 0, 0, 0]),
+        Next::Resume
+    );
+}
