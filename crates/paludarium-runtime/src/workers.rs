@@ -125,6 +125,9 @@ impl Execution {
                 self.processes
                     .stop_all(ExitStatus::Signaled(signal::SIGKILL));
             }
+            // Cleared before the signals are looked at, so that one sent
+            // from here on ends the run that follows.
+            kernel.run_stop().store(false, Ordering::SeqCst);
             // A thread with rseq takes a virtual CPU before it runs.
             let next = match kernel.checkpoint(thread, memory) {
                 Next::Resume => kernel.enter_cpu(thread, memory),
@@ -141,6 +144,11 @@ impl Execution {
             }
             // Shorter while a sampling clock counts the thread.
             let budget = kernel.run_budget(self.budget);
+            // A deadline task's run ends as its runtime runs out; the timer
+            // is taken back as the run ends.
+            let _deadline = kernel
+                .run_deadline()
+                .and_then(|left| self.host.arm_stop(left, kernel.run_kicker()));
             // JIT blocks execute at most 64 instructions. Smaller explicit
             // budgets retain exact interpreter checkpoint/kill semantics.
             // With the trap flag set, one instruction runs and traps; checked
@@ -159,7 +167,14 @@ impl Execution {
                 } else {
                     budget
                 };
-                run_watched(&mut thread.cpu, memory, budget, &mut decode, breakpoints)
+                run_watched(
+                    &mut thread.cpu,
+                    memory,
+                    budget,
+                    &mut decode,
+                    breakpoints,
+                    kernel.run_stop(),
+                )
             } else if thread.cpu.rflags & flag::TF != 0 {
                 step_traced(&mut thread.cpu, memory, &mut decode)
             } else if self.accelerated && budget >= 64 {
@@ -172,7 +187,7 @@ impl Execution {
                         maximum_block: 64,
                         cache_rejections: self.cache.cache_rejections(),
                     },
-                    &self.kill,
+                    kernel.run_stop(),
                     |state, instruction, deterministic_rejection| {
                         if !self.cache.eligible(instruction) {
                             *deterministic_rejection = true;
@@ -195,10 +210,16 @@ impl Execution {
                     budget,
                     &mut decode,
                     compiler.as_ref(),
-                    &self.kill,
+                    kernel.run_stop(),
                 )
             } else {
-                run_cached_until(&mut thread.cpu, memory, budget, &mut decode, &self.kill)
+                run_cached_until(
+                    &mut thread.cpu,
+                    memory,
+                    budget,
+                    &mut decode,
+                    kernel.run_stop(),
+                )
             };
             // One instruction at a time with the trap flag (set before the
             // run or by it) or a tracer's breakpoints, or ended early by a
@@ -206,7 +227,7 @@ impl Execution {
             if traced
                 || breakpoints.is_some()
                 || thread.cpu.rflags & flag::TF != 0
-                || self.kill.load(Ordering::Relaxed)
+                || kernel.run_stop().load(Ordering::Relaxed)
             {
                 kernel.run_cut_short();
             }
