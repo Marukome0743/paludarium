@@ -2712,6 +2712,78 @@ fn a_datagram_s_mark_message_needs_its_capabilities() {
     assert_eq!(send(&mut f, 2), fail(Errno::EPERM));
     assert_eq!(send(&mut f, 4), fail(Errno::EPERM));
 }
+/// `setsockopt` of an internet socket refuses a negative length at every
+/// level, and at `SOL_SOCKET` a short one or a bad pointer before it looks
+/// at the name.
+#[test]
+fn an_option_s_length_and_pointer_are_checked_before_its_name() {
+    let fail = |e: Errno| e.to_syscall_return();
+    let mut f = network_fixture(&[]);
+    let tcp = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    let v6 = f.ret(41, [10, 2, 0, 0, 0, 0]);
+    f.mem
+        .write(GuestAddr(DATA + 0x200), &1u32.to_le_bytes())
+        .unwrap();
+    for fd in [tcp, v6] {
+        for level in [0, 1, 6, 17, 41, 99] {
+            for name in [1, 2, 25, 200] {
+                assert_eq!(
+                    f.ret(54, [fd, level, name, DATA + 0x200, u64::from(u32::MAX), 0]),
+                    fail(Errno::EINVAL),
+                    "{level} {name}"
+                );
+            }
+        }
+        // `SO_TYPE`, `SO_LINGER`, `SO_RCVTIMEO` and names there are not.
+        for name in [3, 13, 20, 200] {
+            let set = |f: &mut Fixture, at: u64, len: u64| f.ret(54, [fd, 1, name, at, len, 0]);
+            assert_eq!(set(&mut f, DATA + 0x200, 3), fail(Errno::EINVAL));
+            assert_eq!(set(&mut f, 0, 0), fail(Errno::EINVAL));
+            assert_eq!(set(&mut f, 0, 4), fail(Errno::EFAULT));
+        }
+        assert_eq!(f.ret(54, [fd, 1, 200, DATA + 0x200, 4, 0]), fail(Errno(92)));
+    }
+}
+/// `IPV6_V6ONLY` of no pointer is 0, and a level an IPv6 socket does not
+/// have reads as `ENOPROTOOPT`, an IPv4 one's as `EOPNOTSUPP`.
+#[test]
+fn an_ipv6_socket_s_options_take_no_pointer_and_refuse_other_levels() {
+    let fail = |e: Errno| e.to_syscall_return();
+    let mut f = network_fixture(&[]);
+    let v4 = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    let v6 = f.ret(41, [10, 2, 0, 0, 0, 0]);
+    f.mem
+        .write(GuestAddr(DATA + 0x200), &1u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(54, [v6, 41, 26, DATA + 0x200, 4, 0]), 0);
+    assert_eq!(int_option(&mut f, v6, 41, 26), (0, 1));
+    assert_eq!(f.ret(54, [v6, 41, 26, 0, 3, 0]), fail(Errno::EINVAL));
+    assert_eq!(f.ret(54, [v6, 41, 26, 0, 4, 0]), 0);
+    assert_eq!(int_option(&mut f, v6, 41, 26), (0, 0));
+    assert_eq!(int_option(&mut f, v6, 6, 1).0, fail(Errno(92)));
+    assert_eq!(int_option(&mut f, v4, 6, 1).0, fail(Errno(95)));
+}
+/// `SO_PRIORITY` over 6, or negative, needs `CAP_NET_RAW` or
+/// `CAP_NET_ADMIN`.
+#[test]
+fn a_priority_over_6_needs_a_capability() {
+    let fail = |e: Errno| e.to_syscall_return();
+    let mut f = network_fixture(&[]);
+    let fd = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    let set = |f: &mut Fixture, value: i32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x200), &value.to_le_bytes())
+            .unwrap();
+        f.ret(54, [fd, 1, 12, DATA + 0x200, 4, 0])
+    };
+    assert_eq!(set(&mut f, 100), 0);
+    assert_eq!(set(&mut f, 5), 0);
+    assert_eq!(f.ret(105, [1000, 0, 0, 0, 0, 0]), 0);
+    for (value, result) in [(7, fail(Errno::EPERM)), (-1, fail(Errno::EPERM)), (6, 0)] {
+        assert_eq!(set(&mut f, value), result, "{value}");
+    }
+    assert_eq!(int_option(&mut f, fd, 1, 12), (0, 6));
+}
 #[test]
 fn a_listener_s_least_ttl_holds_for_its_requests() {
     // All but SYNs dropped (`tcp[13] & 2`), so the request waits.
@@ -6226,6 +6298,72 @@ fn socket_timeouts_end_blocking_calls_with_eagain() {
     assert_eq!(set(&mut f, b, 66, -1, 0), 0);
     assert_eq!(get(&mut f, b, 66), (0, 0));
     assert_eq!(f.ret(45, [b, IN, 8, 0, 0, 0]), fail(11));
+}
+/// An AF_UNIX socket's options that need a capability, as Linux checks it:
+/// `SO_DEBUG` turned on is `EACCES` without it, `SO_SNDBUFFORCE`,
+/// `SO_RCVBUFFORCE`, `SO_MARK` and a `SO_PRIORITY` outside 0 to 6 are
+/// `EPERM`, and what they refuse changes nothing. `SO_BUSY_POLL` needs none.
+#[test]
+fn a_unix_socket_s_options_need_their_capabilities() {
+    let mut f = Fixture::new();
+    let fail = |errno: i32| Errno(errno).to_syscall_return();
+    let set = |f: &mut Fixture, fd: u64, name: u64, value: i32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x100), &value.to_le_bytes())
+            .unwrap();
+        f.ret(54, [fd, 1, name, DATA + 0x100, 4, 0])
+    };
+    let sockets = [1, 2].map(|kind| f.ret(41, [1, kind, 0, 0, 0, 0]));
+    for fd in sockets {
+        for (name, value) in [
+            (1, 1),
+            (12, 7),
+            (32, 300_000),
+            (33, 300_000),
+            (36, 5),
+            (46, 9),
+        ] {
+            assert_eq!(set(&mut f, fd, name, value), 0, "{name}");
+        }
+        assert_eq!(set(&mut f, fd, 46, -1), fail(22));
+        assert_eq!(int_option(&mut f, fd, 1, 7), (0, 600_000));
+        assert_eq!(int_option(&mut f, fd, 1, 8), (0, 600_000));
+    }
+    f.thread.state.credentials = f
+        .thread
+        .state
+        .credentials
+        .setresuid(1000, 1000, 1000)
+        .unwrap();
+    for fd in sockets {
+        let refused = [
+            (1, 1, 13),
+            (12, 7, 1),
+            (12, -1, 1),
+            (32, 5000, 1),
+            (33, 5000, 1),
+            (36, 0, 1),
+            (46, -1, 22),
+        ];
+        for (name, value, errno) in refused {
+            assert_eq!(set(&mut f, fd, name, value), fail(errno), "{name} {value}");
+        }
+        let kept = [
+            (1, 1),
+            (12, 7),
+            (7, 600_000),
+            (8, 600_000),
+            (36, 5),
+            (46, 9),
+        ];
+        for (name, value) in kept {
+            assert_eq!(int_option(&mut f, fd, 1, name), (0, value), "{name}");
+        }
+        // What needs none: off, 0 to 6, polling, and buffers in the limits.
+        for (name, value) in [(1, 0), (12, 6), (46, 10), (46, 0), (7, 5000), (8, 5000)] {
+            assert_eq!(set(&mut f, fd, name, value), 0, "{name} {value}");
+        }
+    }
 }
 #[test]
 fn socket_options_are_kept_as_linux_keeps_them() {

@@ -1683,11 +1683,108 @@ static int recverr_cmsg_rows(void) {
     return 0;
 }
 
+/* ip-option-checks: what a socket option's call checks before the option
+   itself, at each level and of names there are not: a negative length, and at
+   SOL_SOCKET a short one and a pointer to nothing; IPV6_V6ONLY of no pointer;
+   the levels a socket does not have, set and read; for nobody, without
+   CAP_NET_RAW or CAP_NET_ADMIN, SO_PRIORITY past 6 or below 0; and an
+   AF_UNIX socket's options that need a capability, and SO_BUSY_POLL, which
+   does not, as root and as nobody. */
+static void unix_checks(const char *who, const int *sockets) {
+    /* SO_DEBUG, SO_PRIORITY, SO_SNDBUFFORCE, SO_RCVBUFFORCE, SO_MARK and
+       SO_BUSY_POLL; no value past the buffers' limits, which are not the
+       same on every kernel. A buffer a refused call leaves is told of as
+       unchanged: its size may be the machine's own net.core.rmem_default. */
+    static const int names[] = {1, 12, 32, 33, 36, 46};
+    static const int values[] = {0, 1, 6, 7, 50000, -1};
+    for (int s = 0; s < 2; s++)
+        for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+            /* What SO_SNDBUFFORCE and its kin set, SO_SNDBUF and its read. */
+            int read = names[i] == 32 ? SO_SNDBUF : names[i] == 33 ? SO_RCVBUF : names[i];
+            int buffer = names[i] == 32 || names[i] == 33;
+            printf("%s, AF_UNIX %s, %d:", who, s ? "datagram" : "stream", names[i]);
+            for (size_t v = 0; v < sizeof values / sizeof *values; v++) {
+                if (buffer && values[v] < 0) continue;
+                int before = got(sockets[s], SOL_SOCKET, read);
+                long set = result(setsockopt(sockets[s], SOL_SOCKET, names[i], &values[v], sizeof values[v]));
+                int after = got(sockets[s], SOL_SOCKET, read);
+                printf(" %d=%ld", values[v], set);
+                if (buffer && set < 0 && after == before)
+                    printf(",unchanged");
+                else
+                    printf(",%d", after);
+            }
+            printf(" 3 bytes=%ld\n", result(setsockopt(sockets[s], SOL_SOCKET, names[i], "\1\0\0", 3)));
+        }
+}
+static int check_rows(void) {
+    static const struct {
+        int family, type;
+        const char *name;
+    } kinds[] = {{AF_INET, SOCK_STREAM, "IPv4 stream"}, {AF_INET, SOCK_DGRAM, "IPv4 datagram"}, {AF_INET6, SOCK_STREAM, "IPv6 stream"}, {AF_INET6, SOCK_DGRAM, "IPv6 datagram"}};
+    static const int levels[] = {SOL_SOCKET, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, IPPROTO_IPV6, 99};
+    /* SO_REUSEADDR, SO_TYPE, SO_PRIORITY, SO_LINGER, SO_RCVTIMEO,
+       SO_BINDTODEVICE, SO_DOMAIN and names there are not. */
+    static const int names[] = {2, 3, 12, 13, 20, 25, 39, 200, 1000};
+    const int one = 1;
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    for (size_t k = 0; k < sizeof kinds / sizeof *kinds; k++) {
+        int fd = socket(kinds[k].family, kinds[k].type, 0);
+        printf("%s\n", kinds[k].name);
+        for (size_t l = 0; l < sizeof levels / sizeof *levels; l++) {
+            int value = 0;
+            socklen_t size = sizeof value;
+            printf("  level %d: -1 bytes: 1=%ld", levels[l], result(setsockopt(fd, levels[l], 1, &one, (socklen_t)-1)));
+            printf(" 1000=%ld", result(setsockopt(fd, levels[l], 1000, &one, (socklen_t)-1)));
+            printf(" 1000 set=%ld", result(setsockopt(fd, levels[l], 1000, &one, sizeof one)));
+            printf(" get=%ld\n", result(getsockopt(fd, levels[l], 1000, &value, &size)));
+        }
+        for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+            printf("  socket option %d: 3 bytes=%ld", names[i], result(setsockopt(fd, SOL_SOCKET, names[i], "\1\0\0", 3)));
+            printf(" no pointer: 0=%ld", result(setsockopt(fd, SOL_SOCKET, names[i], NULL, 0)));
+            printf(" 4=%ld", result(setsockopt(fd, SOL_SOCKET, names[i], NULL, 4)));
+            printf(" 16=%ld\n", result(setsockopt(fd, SOL_SOCKET, names[i], NULL, 16)));
+        }
+        opt(fd, IPPROTO_IPV6, IPV6_V6ONLY, 1, 4, "IPV6_V6ONLY 1");
+        printf("  IPV6_V6ONLY, no pointer: 3=%ld", result(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, NULL, 3)));
+        printf(" 4=%ld", result(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, NULL, 4)));
+        printf(" get=%d\n", got(fd, IPPROTO_IPV6, IPV6_V6ONLY));
+        close(fd);
+    }
+    int fd = socket(AF_INET, SOCK_DGRAM, 0), v6 = socket(AF_INET6, SOCK_STREAM, 0);
+    opt(fd, SOL_SOCKET, SO_PRIORITY, 100, 4, "root 100");
+    opt(fd, SOL_SOCKET, SO_PRIORITY, -1, 4, "root -1");
+    int local[2] = {socket(AF_UNIX, SOCK_STREAM, 0), socket(AF_UNIX, SOCK_DGRAM, 0)};
+    unix_checks("root", local);
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (setgid(65534) || setuid(65534)) _exit(1);
+        static const int priorities[] = {0, 6, 7, -1, 0x7fffffff};
+        for (size_t i = 0; i < sizeof priorities / sizeof *priorities; i++) {
+            opt(fd, SOL_SOCKET, SO_PRIORITY, priorities[i], 4, "nobody IPv4");
+            opt(v6, SOL_SOCKET, SO_PRIORITY, priorities[i], 4, "nobody IPv6");
+        }
+        opt(fd, SOL_SOCKET, SO_PRIORITY, 7, 3, "nobody 3 bytes");
+        /* Those root has set, and new ones. */
+        unix_checks("nobody", local);
+        int own[2] = {socket(AF_UNIX, SOCK_STREAM, 0), socket(AF_UNIX, SOCK_DGRAM, 0)};
+        unix_checks("nobody, own", own);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = -1;
+    waitpid(child, &status, 0);
+    printf("child=%d\n", status);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 99;
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (!strcmp(argv[1], "ip-ttl")) return ttl_rows();
     if (!strcmp(argv[1], "ip-mark")) return mark_rows();
+    if (!strcmp(argv[1], "ip-option-checks")) return check_rows();
     if (!strcmp(argv[1], "ip-dontroute")) return dontroute_rows();
     if (!strcmp(argv[1], "ip-cmsg")) return cmsg_rows();
     if (!strcmp(argv[1], "ip-pktinfo")) return pktinfo_rows();

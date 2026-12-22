@@ -1400,6 +1400,13 @@ kernel.
   refuses the first five options both ways with `EOPNOTSUPP`, as Linux
   takes them only on AF_UNIX.
 
+- Some options of an AF_UNIX socket need a capability in the user namespace
+  that owns its network namespace, and are `EPERM` without it:
+  `SO_SNDBUFFORCE` and `SO_RCVBUFFORCE` need `CAP_NET_ADMIN`; `SO_MARK`, and
+  an `SO_PRIORITY` outside 0 to 6, `CAP_NET_ADMIN` or `CAP_NET_RAW`. Turning
+  `SO_DEBUG` on needs `CAP_NET_ADMIN` in the first user namespace, and is
+  `EACCES` without it. A negative `SO_BUSY_POLL` is `EINVAL`.
+
 - `SO_RCVTIMEO` and `SO_SNDTIMEO` (and their `_NEW` forms) limit how long a
   blocking `recv`, `read`, `send` or `write` on the socket waits, as on
   Linux: past the limit it gives `EAGAIN`, or what it moved, and
@@ -10104,7 +10111,14 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `wmem_max` and `rmem_max` (212992), doubled; a new `IP_TOS` sets
     `SO_PRIORITY` from its TOS bits too (`rt_tos2priority`), and takes one
     byte for an `int` (`do_ip_setsockopt`); a datagram socket takes its two
-    bits of ECN, and TCP keeps its own (`__ip_sock_set_tos`).
+    bits of ECN, and TCP keeps its own (`__ip_sock_set_tos`). A negative
+    length is `EINVAL` at every level, and at `SOL_SOCKET` a length under an
+    `int`'s (`EINVAL`) and a bad pointer (`EFAULT`) are told of before the
+    name is looked at, but for `SO_BINDTODEVICE`. `SO_PRIORITY` is 0 to 6,
+    or any value with `CAP_NET_RAW` or `CAP_NET_ADMIN` (`EPERM` else).
+    `IPV6_V6ONLY` of a null pointer is 0. A level the socket does not have
+    reads as `EOPNOTSUPP` on an IPv4 socket and as `ENOPROTOOPT` on an IPv6
+    one.
     `SO_TIMESTAMP`, its kin
     and `SO_TIMESTAMPING` are set and read back as on AF_UNIX sockets, and
     `SOF_TIMESTAMPING_OPT_ID` needs a TCP socket's connection (`EINVAL`
