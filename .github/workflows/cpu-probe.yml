@@ -26,7 +26,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/stage"
           gcc -static -O2 -Wall -Wextra -o "$RUNNER_TEMP/stage/affinity" ci/cpu-probe/affinity.c
           gcc -static -O2 -Wall -Wextra -o "$RUNNER_TEMP/stage/deadline" ci/cpu-probe/deadline.c
-          cp ci/cpu-probe/probe.sh ci/cpu-probe/probe2.sh "$RUNNER_TEMP/stage/"
+          cp ci/cpu-probe/probe.sh ci/cpu-probe/probe2.sh ci/cpu-probe/probe3.sh "$RUNNER_TEMP/stage/"
       - run: bash ci/latest-kernel/kernel.sh "$RUNNER_TEMP/kernel"
       - run: bash ci/latest-kernel/image.sh "$RUNNER_TEMP/kernel" "$RUNNER_TEMP/disk" 6G "$RUNNER_TEMP/stage" "$GITHUB_WORKSPACE"
       - name: Boot with 4 CPUs, then with 4 of 6 possible
