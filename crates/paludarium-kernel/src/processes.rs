@@ -266,7 +266,7 @@ impl Drop for TaskCharge {
 }
 
 const SIGHUP: i32 = 1;
-const SIGCONT: i32 = 18;
+pub(crate) const SIGCONT: i32 = 18;
 const SIGSTOP: i32 = 19;
 /// RLIMIT_CPU ... RLIMIT_RTTIME.
 pub(crate) const RLIMITS: usize = 16;
@@ -1913,7 +1913,7 @@ impl Processes {
                     .get(&orphan)
                     .is_some_and(|entry| entry.status.is_some())
                     && self.traces.tracer_of(orphan).is_none()
-                    && Self::notify_parent(&entries, orphan, false);
+                    && Self::notify_parent(&mut entries, orphan, false);
             }
             // The exiting init of a nested PID namespace reaps a child that
             // has already exited itself, as zap_pid_ns_processes does.
@@ -1941,7 +1941,7 @@ impl Processes {
             // Its tracer hears of the exit first; its parent once the
             // tracer has waited for it or let it go (`EXIT_TRACE`).
             self.traced_exit(&entries, pid, tracer);
-        } else if Self::notify_parent(&entries, pid, self.traces.tracer_of(pid).is_some()) {
+        } else if Self::notify_parent(&mut entries, pid, self.traces.tracer_of(pid).is_some()) {
             self.release(&mut entries, pid);
         }
         self.changed.notify();
@@ -2001,7 +2001,7 @@ impl Processes {
         if entries
             .get(&pid)
             .is_some_and(|entry| entry.status.is_some())
-            && Self::notify_parent(&entries, pid, false)
+            && Self::notify_parent(&mut entries, pid, false)
         {
             self.release(&mut entries, pid);
         }
@@ -2186,9 +2186,11 @@ impl Processes {
     /// reaped at once (true), and with SIGCHLD ignored the parent gets no
     /// signal. A child made with `CLONE_AUTOREAP` is also reaped at once and
     /// sends no signal. One `traced` is neither: its tracer waits for it.
+    /// SIGCONT as the exit signal continues a stopped parent, whose own
+    /// parent sees that.
     /// A child reaped this way does not add its CPU time to the parent's
     /// children's, as in Linux, where only a wait adds it.
-    fn notify_parent(entries: &BTreeMap<u32, Entry>, pid: u32, traced: bool) -> bool {
+    fn notify_parent(entries: &mut BTreeMap<u32, Entry>, pid: u32, traced: bool) -> bool {
         let Some(entry) = entries.get(&pid) else {
             return false;
         };
@@ -2227,6 +2229,8 @@ impl Processes {
             _ => (signals::CLD_EXITED, 0),
         };
         if !(reap && ignored) {
+            let continues =
+                number == SIGCONT && parent.status.is_none() && parent.group.is_stopped();
             let cpu = entry.group.process_times();
             parent.group.notify_exit(
                 number,
@@ -2239,6 +2243,10 @@ impl Processes {
                 },
                 entry.maker,
             );
+            if continues {
+                let parent = entry.parent;
+                Self::report_continue(entries, parent);
+            }
         }
         reap
     }
@@ -3222,6 +3230,52 @@ impl Processes {
             ..signals::PendingSignal::user(number, 0)
         }
     }
+    /// Lets the parent of process `pid`, which a SIGCONT has continued, see
+    /// that in its wait, and sends it SIGCHLD unless it ignores it or asked
+    /// for SA_NOCLDSTOP.
+    fn report_continue(entries: &mut BTreeMap<u32, Entry>, pid: u32) {
+        let Some(entry) = entries.get_mut(&pid) else {
+            return;
+        };
+        entry.stop_report = None;
+        entry.continue_report = true;
+        let (parent, maker) = (entry.parent, entry.maker);
+        let child = signals::ChildSignal {
+            pid,
+            uid: entry.group.task_ids(pid, pid).uid,
+            status: 18,
+            cpu: entry.group.process_times(),
+        };
+        if let Some(parent) = entries.get(&parent)
+            && parent.group.wants_stop_notices()
+        {
+            let pid = parent.space.number(pid);
+            parent.group.notify_child(
+                signals::CLD_CONTINUED,
+                signals::ChildSignal { pid, ..child },
+                maker,
+            );
+        }
+    }
+    /// Continues `group` if it is stopped, for a SIGCONT that no process
+    /// sends (a timer's): its parent sees it as one from [`Self::signal`].
+    /// Under the table's lock, as [`Self::job_stop`].
+    pub(crate) fn continue_group(&self, group: &ThreadGroup) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if !group.resume() {
+            return;
+        }
+        let pid = entries
+            .iter()
+            .find(|(_, entry)| {
+                entry.status.is_none() && std::ptr::eq(Arc::as_ptr(&entry.group), group)
+            })
+            .map(|(&pid, _)| pid);
+        if let Some(pid) = pid {
+            Self::report_continue(&mut entries, pid);
+        }
+        self.changed.notify();
+    }
     /// Sends `signal` to `pid`, or to its thread `thread`.
     fn deliver(
         entries: &mut BTreeMap<u32, Entry>,
@@ -3283,25 +3337,7 @@ impl Processes {
         if number == 18 && entry.status.is_none() && entry.group.is_stopped() {
             send(&entry.group)?;
             entry.group.job_continue();
-            entry.stop_report = None;
-            entry.continue_report = true;
-            let (parent, maker) = (entry.parent, entry.maker);
-            let child = signals::ChildSignal {
-                pid,
-                uid: entry.group.task_ids(pid, pid).uid,
-                status: 18,
-                cpu: entry.group.process_times(),
-            };
-            if let Some(parent) = entries.get(&parent)
-                && parent.group.wants_stop_notices()
-            {
-                let pid = parent.space.number(pid);
-                parent.group.notify_child(
-                    signals::CLD_CONTINUED,
-                    signals::ChildSignal { pid, ..child },
-                    maker,
-                );
-            }
+            Self::report_continue(entries, pid);
             return Ok(());
         }
         // Whether it ends the whole process from the moment it is sent, as
