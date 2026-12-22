@@ -86,6 +86,7 @@ impl Super {
         paludarium_vfs::Kept(
             Arc::clone(this) as Arc<dyn std::any::Any + Send + Sync>,
             Some(Arc::new(move || shown.options().shown())),
+            None,
         )
     }
     /// The user namespace that owns it (`s_user_ns`): its PID

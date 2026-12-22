@@ -4203,7 +4203,8 @@ kernel.
   `EBUSY` (a working directory or a root entered before a mount was moved
   on top stays on the mount under it, and one in a mount moved, beneath
   another too, stays on that mount, as on Linux), unless `MNT_DETACH` takes it and those on it away at once, their
-  open files still reading and writing, each apart from the mount it was
+  open files still reading and writing, named from the mount's root in
+  `/proc/<pid>/fd` and `maps`, each apart from the mount it was
   on (`umount_mnt`): a working directory or a root on one stays there,
   where names from it still lead, and `getcwd` marks it `(unreachable)`
   when the root is not on it. Each is on the mount it was entered on, as
@@ -6220,8 +6221,8 @@ kernel.
   lookup (procfs finds no name it does not have, `ENOENT`, where a name
   that is there is `EEXIST` to make), the trailing slash (`ENOTDIR`,
   `EISDIR`), the permission to write the directory and then `EPERM`, as
-  procfs and devpts have no such operation, nor here the kernel's own
-  names in `/dev` (a name root adds there goes on as on any file system);
+  procfs and devpts have no such operation (a name in `/dev` itself goes on
+  as on any file system);
   `link` and `rename` between
   `/proc`, `/dev` and another file system are `EXDEV` first. The
   permission is procfs's own: a process's and a thread's directory are
@@ -10808,7 +10809,11 @@ one only with an `--allow-net`.
   regular file, `symlink`, an `open` with `O_CREAT`), and removes, links
   and renames them, as devtmpfs does: they stay for the whole machine,
   numbered past the kernel's own, and `/dev` lists them after its own
-  names; another user gets `EACCES` from `/dev`'s mode. A name made,
+  names; another user gets `EACCES` from `/dev`'s mode. The kernel's own
+  devices and links there (`/dev/null`, `/dev/fd`) may be removed, linked,
+  renamed, swapped and replaced too: a device stays what it is under any
+  name, and one that is open works on once its last name is gone, as
+  `/dev/null (deleted)`. A name made,
   removed or renamed in a bind mount of `/dev` (or of `/proc`) is one of
   that directory itself, so the same rules hold there.
 - `linkat` takes `AT_SYMLINK_FOLLOW`, which follows a symbolic link the old

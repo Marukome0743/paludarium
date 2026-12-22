@@ -112,7 +112,7 @@ fn top<'a>(raw: &[u8], p: &[u8]) -> Option<&'a [u8]> {
     let written = raw.iter().rposition(|&b| b != b'/').map_or(0, |i| i + 1);
     let last = raw[..written].rsplit(|&b| b == b'/').next().unwrap_or(&[]);
     let named = paludarium_vfs::normalize_path(&p[..end]).ok()?;
-    let mounted = super::Generated::of(&named).root() || named == b"/sys";
+    let mounted = super::Generated::at_start(&named).root() || named == b"/sys";
     (mounted && last != b"." && last != b"..").then_some(b"/")
 }
 
@@ -120,7 +120,7 @@ fn top<'a>(raw: &[u8], p: &[u8]) -> Option<&'a [u8]> {
 fn holder(dir: &[u8]) -> Option<Holder> {
     let under =
         |base: &[u8]| dir == base || dir.starts_with(base) && dir.get(base.len()) == Some(&b'/');
-    let kind = super::Generated::of(dir);
+    let kind = super::Generated::at_start(dir);
     if kind.in_proc() {
         Some(Holder::Proc)
     } else if under(b"/dev/pts") {
@@ -246,7 +246,20 @@ fn deletable(c: &Context<'_>, name: &Name, dir: &FileStat, victim: &FileStat) ->
     if is_directory(victim) && kind(c, &name.path) == Kind::Immutable {
         return Err(Errno::EPERM);
     }
+    // `may_delete`, whose sticky bit root may give `/dev`.
+    if name.holder == Holder::Dev {
+        crate::permissions::may_delete(&c.process.credentials, dir, victim)?;
+    }
     Ok(())
+}
+/// Whether the file at `path` from the machine's root is a node or a link
+/// the kernel makes in `/dev`, which root may rename, remove and link as
+/// any other name there.
+fn node(c: &Context<'_>, path: &[u8]) -> bool {
+    c.files
+        .dev_names
+        .entry(path)
+        .is_some_and(crate::devices::is_node)
 }
 
 /// Whether the name is one in `/dev` (or in a directory added there) that
@@ -256,8 +269,8 @@ fn deletable(c: &Context<'_>, name: &Name, dir: &FileStat, victim: &FileStat) ->
 fn added(c: &Context<'_>, name: &Name) -> bool {
     name.holder == Holder::Dev
         && name.last == Last::Name
-        && crate::devices::entry(&name.path).is_none()
-        && (name.dir == b"/dev" || crate::devices::entry(&name.dir).is_none())
+        && c.files.dev_names.entry(&name.path).is_none()
+        && (name.dir == b"/dev" || c.files.dev_names.entry(&name.dir).is_none())
         && !mount_point(c, name)
 }
 
@@ -281,31 +294,32 @@ fn mount_point(c: &Context<'_>, name: &Name) -> bool {
 }
 
 /// `unlink` (`directory_call` false) and `rmdir` of the name `raw` resolves to
-/// at `p`, when it is in a generated directory: Linux's error, or `EPERM`
-/// for a name the kernel makes in `/dev`, which devtmpfs would let root
-/// remove. None for a name elsewhere, or one in `/dev` the kernel does not
-/// make ([`added`]), whose call goes on.
-pub(crate) fn remove(c: &Context<'_>, raw: &[u8], p: &[u8], directory_call: bool) -> Option<Errno> {
+/// at `p`, when it is in a generated directory: Linux's error, or `Ok` for
+/// a node the kernel makes in `/dev`, which every check lets go. None for a
+/// name elsewhere, or one in `/dev` the kernel does not make ([`added`]),
+/// whose call goes on to its checks.
+pub(crate) fn remove(
+    c: &Context<'_>,
+    raw: &[u8],
+    p: &[u8],
+    directory_call: bool,
+) -> Option<Result<(), Errno>> {
     if let Some(top) = top(raw, p) {
         // `may_delete_dentry` in the root's directory, then the mount on
         // the name: `unlink` finds a directory (`EISDIR`), `rmdir` a mount
         // point (`EBUSY`).
-        return Some(match c.files.fs().metadata(top, true) {
+        return Some(Err(match c.files.fs().metadata(top, true) {
             Err(e) => e,
             Ok(stat) => permission(&c.process.credentials, &stat, MAY_WRITE | MAY_EXEC)
                 .err()
                 .unwrap_or(if directory_call { EBUSY } else { Errno::EISDIR }),
-        });
+        }));
     }
     let name = name(raw, p)?;
     if added(c, &name) {
         return None;
     }
-    Some(
-        removed(c, &name, directory_call)
-            .err()
-            .unwrap_or(Errno::EPERM),
-    )
+    Some(removed(c, &name, directory_call))
 }
 
 fn removed(c: &Context<'_>, name: &Name, directory_call: bool) -> Result<(), Errno> {
@@ -339,10 +353,13 @@ fn removed(c: &Context<'_>, name: &Name, directory_call: bool) -> Result<(), Err
         (false, true) => return Err(Errno::EISDIR),
         _ => {}
     }
-    if name.holder == Holder::Dev && mount_point(c, name) {
+    if name.holder != Holder::Dev {
+        return Err(Errno::EPERM);
+    }
+    if mount_point(c, name) {
         return Err(EBUSY);
     }
-    Err(Errno::EPERM)
+    Ok(())
 }
 
 /// `mkdir` (`directory_call` true), `mknod` and `symlink` of the name
@@ -406,11 +423,11 @@ pub(crate) fn link_to(c: &Context<'_>, old: &[u8], raw: &[u8], p: &[u8]) -> Opti
         return Some(Errno::EEXIST);
     }
     let name = name(raw, p)?;
-    // A new name in `/dev` the kernel does not make, of a file that is not
-    // one of the kernel's: `filename_create` finds it there (`EEXIST`)
-    // before the mounts are compared, else the link goes on (`EXDEV`
-    // across mounts).
-    if added(c, &name) && crate::devices::entry(old).is_none() {
+    // A new name in `/dev` the kernel does not make, of a node or a file that
+    // is not one of the kernel's: `filename_create` finds it there
+    // (`EEXIST`) before the mounts are compared, else the link goes on
+    // (`EXDEV` across mounts).
+    if added(c, &name) && (c.files.dev_names.entry(old).is_none() || node(c, old)) {
         return match looked_up(c, &name) {
             Ok(Some(_)) => Some(Errno::EEXIST),
             // A file on another mount (`EXDEV`), before the permission.
@@ -474,20 +491,21 @@ pub(crate) fn link_from(
 
 /// `renameat2(old, new, flags)` of the names `old_raw` and `new_raw`
 /// resolve to at `old` and `new`, when either is in a generated directory:
-/// Linux's error (`EXDEV` between file systems), `0` for a name renamed
-/// onto itself, and else `EPERM` (devtmpfs would rename it as root). None
-/// when neither is.
+/// Linux's error (`EXDEV` between file systems), [`Renamed::Itself`] for a
+/// name renamed onto itself, and [`Renamed::Node`] when one is a node the
+/// kernel makes in `/dev` and every check lets the rename go. None when
+/// neither is, or when the call goes on to its checks.
 pub(crate) fn rename(
     c: &Context<'_>,
     (old_raw, old): (&[u8], &[u8]),
     (new_raw, new): (&[u8], &[u8]),
     flags: u32,
-) -> Option<Result<u64, Errno>> {
+) -> Option<Result<Renamed, Errno>> {
     let old_name = name(old_raw, old);
     let new_name = name(new_raw, new);
     // Names root added to `/dev`, and names elsewhere: the rename goes on
     // as on any file system (`EXDEV` across mounts); one of the kernel's
-    // own names on either side stays its own.
+    // own names on either side is checked here.
     let plain = |name: &Option<Name>, raw: &[u8], p: &[u8]| {
         name.as_ref()
             .map_or(top(raw, p).is_none(), |name| added(c, name))
@@ -519,6 +537,15 @@ pub(crate) fn rename(
     ))
 }
 
+/// What a rename that [`rename`] lets go is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Renamed {
+    /// Of a name onto itself, which changes nothing.
+    Itself,
+    /// Of a node in `/dev`, or onto one, still to be made.
+    Node,
+}
+
 /// `renameat2` where `/proc` or `/dev` itself is a name, in the root's
 /// directory, and the other is not in a generated directory: both are on
 /// the root's file system or it is `EXDEV`; a name onto itself is `0`; the
@@ -529,7 +556,7 @@ fn renamed_top(
     (old_raw, old): (&[u8], &[u8]),
     (new_raw, new): (&[u8], &[u8]),
     flags: u32,
-) -> Result<u64, Errno> {
+) -> Result<Renamed, Errno> {
     let creds = &c.process.credentials;
     let fs = c.files.fs();
     let normal = |p: &[u8]| paludarium_vfs::normalize_path(p).unwrap_or_else(|_| p.to_vec());
@@ -577,7 +604,7 @@ fn renamed_top(
         return Err(Errno::ENOTDIR);
     }
     if new_file.is_some() && old == new {
-        return Ok(0);
+        return Ok(Renamed::Itself);
     }
     let writable = |dir: &[u8]| -> Result<(), Errno> {
         permission(creds, &fs.metadata(dir, true)?, MAY_WRITE | MAY_EXEC)
@@ -619,7 +646,7 @@ fn renamed(
     new: Option<&Name>,
     paths: (&[u8], &[u8]),
     flags: u32,
-) -> Result<u64, Errno> {
+) -> Result<Renamed, Errno> {
     // `filename_parentat` of each, then their mounts.
     let old_dir = match old {
         Some(name) => Some(directory(c, name)?),
@@ -670,7 +697,7 @@ fn renamed(
     }
     // `vfs_rename`: a name onto itself changes nothing.
     if new_file.is_some() && old.path == new.path {
-        return Ok(0);
+        return Ok(Renamed::Itself);
     }
     let directory_rename = is_directory(&old_file);
     deletable(c, old, &old_dir, &old_file)?;
@@ -690,10 +717,13 @@ fn renamed(
             }
         }
     }
-    if old.holder == Holder::Dev && (mount_point(c, old) || mount_point(c, new)) {
+    if old.holder != Holder::Dev {
+        return Err(Errno::EPERM);
+    }
+    if mount_point(c, old) || mount_point(c, new) {
         return Err(EBUSY);
     }
-    Err(Errno::EPERM)
+    Ok(Renamed::Node)
 }
 
 /// An open with `O_CREAT` (`flags`) of the name `raw` resolves to at `p`,

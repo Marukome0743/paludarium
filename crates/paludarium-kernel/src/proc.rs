@@ -563,9 +563,10 @@ pub(crate) fn takes_no_mount(path: &[u8]) -> bool {
 /// Whether the last name of `path` is a link of a process's or a thread's
 /// directory to a file on another mount (`exe`, `cwd`, `root`, and those in
 /// `fd`, `map_files` and `ns`), or of a place in `/dev`.
-pub(crate) fn leads_out(path: &[u8]) -> bool {
+pub(crate) fn leads_out(names: &crate::devtmpfs::Names, path: &[u8]) -> bool {
     let Some(rest) = path.strip_prefix(b"/proc/") else {
-        return crate::devices::entry(path)
+        return names
+            .entry(path)
             .is_some_and(|entry| matches!(entry, crate::devices::Entry::Link(_)));
     };
     let mut names = rest.rsplit(|&b| b == b'/').filter(|name| !name.is_empty());
@@ -3355,6 +3356,7 @@ mod tests {
 
     #[test]
     fn links_out_of_proc_and_places_no_mount_goes_on_are_told_by_their_names() {
+        let names = crate::devtmpfs::Names::new(None, &std::sync::Arc::default());
         for task in ["self", "thread-self", "7", "7/task/8", "self/task/8"] {
             for (name, out, refused) in [
                 ("exe", true, false),
@@ -3370,14 +3372,14 @@ mod tests {
                 ("comm", false, false),
             ] {
                 let path = format!("/proc/{task}/{name}");
-                assert_eq!(leads_out(path.as_bytes()), out, "{path}");
+                assert_eq!(leads_out(&names, path.as_bytes()), out, "{path}");
                 assert_eq!(takes_no_mount(path.as_bytes()), refused, "{path}");
             }
         }
         // `/proc/net` itself is a link to a directory that takes one.
         assert!(!takes_no_mount(b"/proc/net"));
         assert!(takes_no_mount(b"/proc/net/dev"));
-        assert!(!leads_out(b"/proc/sys/kernel/root"));
+        assert!(!leads_out(&names, b"/proc/sys/kernel/root"));
     }
 
     #[test]

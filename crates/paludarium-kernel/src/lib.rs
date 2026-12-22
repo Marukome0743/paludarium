@@ -50,7 +50,10 @@ mod bpf_verifier;
 mod deadlines;
 #[cfg(test)]
 mod dev_mounts_tests;
+#[cfg(test)]
+mod dev_names_tests;
 mod devices;
+mod devtmpfs;
 mod dnotify;
 mod epoll;
 mod events;
@@ -92,6 +95,8 @@ mod memfd;
 mod mempolicy;
 #[cfg(test)]
 mod mempolicy_tests;
+#[cfg(test)]
+mod mountpoint_tests;
 mod mounts;
 mod mqueue;
 #[cfg(test)]

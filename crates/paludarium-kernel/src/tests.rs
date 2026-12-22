@@ -26396,6 +26396,7 @@ fn the_path_calls_go_through_a_link_into_the_generated_files() {
         let mut results = Vec::new();
         for path in [direct, through] {
             let p = put(&mut f, 0x100, path);
+            let kept = keep_name(&mut f, path);
             let call = |f: &mut Fixture, n: u64, args: &[u64]| f.ret(n, args) as i64;
             results.push([
                 call(&mut f, 89, &[p, buf, 64]),
@@ -26421,9 +26422,10 @@ fn the_path_calls_go_through_a_link_into_the_generated_files() {
             ]);
             let _ = f.ret(87, &[other]);
             // What the calls made in `/dev` goes, so that the next path
-            // finds what the first did (the kernel's names stay).
+            // finds what the first did.
             let _ = f.ret(84, &[p]);
             let _ = f.ret(87, &[p]);
+            put_name_back(&mut f, kept, path);
         }
         assert_eq!(
             results[0],
@@ -26482,6 +26484,8 @@ fn the_name_calls_go_through_a_link_into_the_generated_directories() {
             for dir in [direct, through] {
                 let p = put(&mut f, 0x100, &[dir, b"/", name].concat());
                 let q = put(&mut f, 0x200, &[dir, b"/y8"].concat());
+                let named = [dir, b"/", name].concat();
+                let kept = keep_name(&mut f, &named);
                 let call = |f: &mut Fixture, n: u64, args: &[u64]| f.ret(n, args) as i64;
                 results.push([
                     call(&mut f, 83, &[p, 0o755]),
@@ -26496,6 +26500,7 @@ fn the_name_calls_go_through_a_link_into_the_generated_directories() {
                     call(&mut f, 82, &[file, p]),
                     call(&mut f, 82, &[p, file]),
                 ]);
+                put_name_back(&mut f, kept, &named);
             }
             assert_eq!(
                 results[0],
@@ -26506,6 +26511,28 @@ fn the_name_calls_go_through_a_link_into_the_generated_directories() {
             );
         }
     }
+}
+
+/// Links the name `path` to one beside it that [`put_name_back`] takes it
+/// back from, if root may: a name of the kernel's in `/dev`, which no call
+/// makes again once it is removed.
+fn keep_name(f: &mut Fixture, path: &[u8]) -> bool {
+    let (path, kept) = (put(f, 0xe00, path), put(f, 0xe80, &beside(path)));
+    f.ret(86, &[path, kept]) == 0
+}
+fn put_name_back(f: &mut Fixture, kept: bool, path: &[u8]) {
+    if !kept {
+        return;
+    }
+    let (path, kept) = (put(f, 0xe00, path), put(f, 0xe80, &beside(path)));
+    let _ = f.ret(84, &[path]);
+    let _ = f.ret(87, &[path]);
+    assert_eq!(f.ret(82, &[kept, path]), 0);
+}
+/// The name `kept` in the directory of `path`.
+fn beside(path: &[u8]) -> Vec<u8> {
+    let end = path.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+    [&path[..end], b"kept"].concat()
 }
 
 /// The path calls that change a file the kernel generates in `/dev` or
@@ -26647,6 +26674,8 @@ fn a_link_in_a_new_root_into_a_bind_of_proc_finds_what_its_path_finds() {
             for dir in [direct, through] {
                 let p = put(&mut f, 0x100, &[dir, b"/", name].concat());
                 let q = put(&mut f, 0x200, &[dir, b"/y8"].concat());
+                let named = [dir, b"/", name].concat();
+                let kept = keep_name(&mut f, &named);
                 let call = |f: &mut Fixture, n: u64, args: &[u64]| f.ret(n, args) as i64;
                 let opened = call(&mut f, 2, &[p, 0, 0]);
                 if opened >= 0 {
@@ -26669,6 +26698,7 @@ fn a_link_in_a_new_root_into_a_bind_of_proc_finds_what_its_path_finds() {
                     call(&mut f, 82, &[p, q]),
                     call(&mut f, 82, &[file, p]),
                 ]);
+                put_name_back(&mut f, kept, &named);
             }
             let label = format!(
                 "{}/{}",
@@ -27785,8 +27815,9 @@ fn the_name_calls_give_linux_s_errors_in_the_generated_directories() {
             [21, 39, 17, 17, 17, 17, EXDEV, EXDEV, 16],
         ),
         (
+            // Root removes it, and makes a directory of its name.
             b"/dev/null",
-            [1, 20, 17, 17, 17, 17, EXDEV, EXDEV, 1],
+            [0, 2, 0, 17, 17, 17, EXDEV, EXDEV, 0],
             [13, 13, 17, 17, 17, 17, EXDEV, EXDEV, 13],
         ),
         // As root, devtmpfs makes the name (the open first), removes it,
@@ -27808,6 +27839,7 @@ fn the_name_calls_give_linux_s_errors_in_the_generated_directories() {
                 sibling.extend_from_slice(b"y8");
             }
             let q = put(f, 0x200, &sibling);
+            let kept = keep_name(f, name);
             let call = |f: &mut Fixture, n: u64, args: &[u64]| -(f.ret(n, args) as i64).min(0);
             let opened = f.ret(2, &[p, 0o301, 0o644]) as i64;
             let got = [
@@ -27829,11 +27861,12 @@ fn the_name_calls_give_linux_s_errors_in_the_generated_directories() {
                 String::from_utf8_lossy(name),
                 if nobody { "nobody" } else { "root" }
             );
-            // What root made in `/dev` goes (the kernel's names stay).
+            // What root made in `/dev` goes, and the kernel's name is back.
             for path in [q, p] {
                 let _ = f.ret(84, &[path]);
                 let _ = f.ret(87, &[path]);
             }
+            put_name_back(f, kept, name);
         }
     };
     run(&mut f, false);
@@ -28063,9 +28096,8 @@ fn root_makes_and_removes_names_in_dev_for_the_whole_machine() {
     // A device node is `EPERM`, as elsewhere: no device stands behind it.
     let node = put(&mut f, 0x480, b"/dev/added-node");
     assert_eq!(f.ret(133, &[node, 0o020_644, 0x103]), errno(Errno::EPERM));
-    // A name the kernel makes is still there and stays its own.
+    // A name the kernel makes is still there.
     assert_eq!(f.ret(83, &[null, 0o755]), errno(Errno::EEXIST));
-    assert_eq!(f.ret(87, &[null]), errno(Errno::EPERM));
     // The added names have inodes of their own.
     let added = [inode(&mut f, dir), inode(&mut f, link), inode(&mut f, fifo)];
     for own in [inode(&mut f, dev), inode(&mut f, null)] {
@@ -28098,7 +28130,7 @@ fn root_makes_and_removes_names_in_dev_for_the_whole_machine() {
         );
     }
     // Links and renames among them, as on any file system; across mounts
-    // `EXDEV`, and one of the kernel's own names stays its own.
+    // `EXDEV`.
     let hard = put(&mut f, 0x3c0, b"/dev/added/hard");
     let moved = put(&mut f, 0x400, b"/dev/added-moved");
     let tmp = put(&mut f, 0x440, b"/tmp/added");
@@ -28107,7 +28139,6 @@ fn root_makes_and_removes_names_in_dev_for_the_whole_machine() {
     assert_eq!(f.ret(86, &[file, tmp]), errno(Errno(18)));
     assert_eq!(f.ret(82, &[fifo, moved]), 0);
     assert_eq!(f.ret(82, &[moved, tmp]), errno(Errno(18)));
-    assert_eq!(f.ret(82, &[moved, null]), errno(Errno::EPERM));
     assert_eq!(f.ret(82, &[moved, fifo]), 0);
     assert_eq!(f.ret(87, &[hard]), 0);
     assert_eq!(f.ret(87, &[file]), 0);
@@ -28139,9 +28170,12 @@ fn a_bind_of_dev_makes_and_removes_the_names_of_dev_itself() {
     assert_eq!(whole(&mut f, b"/dev/made/file"), b"");
     assert_eq!(f.ret(82, &[made, moved]), 0);
     assert_eq!(f.ret(4, &[made_dev, out]), errno(Errno::ENOENT));
-    // The kernel's own names stay its own through the bind mount.
-    assert_eq!(f.ret(87, &[null]), errno(Errno::EPERM));
-    assert_eq!(f.ret(82, &[null, null_moved]), errno(Errno::EPERM));
+    // So is one of the kernel's that is renamed through it.
+    let dev_null = put(&mut f, 0x5c0, b"/dev/null");
+    assert_eq!(f.ret(82, &[null, null_moved]), 0);
+    assert_eq!(f.ret(4, &[dev_null, out]), errno(Errno::ENOENT));
+    assert_eq!(f.ret(82, &[null_moved, null]), 0);
+    assert_eq!(f.ret(4, &[dev_null, out]), 0);
     assert_eq!(f.ret(83, &[null, 0o755]), errno(Errno::EEXIST));
     // The mount's place itself is a mount point.
     assert_eq!(f.ret(84, &[d]), errno(Errno(16)));

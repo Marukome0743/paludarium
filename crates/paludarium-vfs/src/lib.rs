@@ -718,6 +718,13 @@ impl MemFs {
         let id = t.insert(path, Kind::Object(object), 0o100000 | (mode & 0o7777))?;
         Ok(lock(&*t.node(id)?).stat(id))
     }
+    /// Makes a node without contents at `path` with the whole mode `mode`,
+    /// its type too, as the kernel makes its own nodes in devtmpfs: `EEXIST`
+    /// when something is there.
+    pub fn make_node(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
+        lock(&self.tree).insert(path, Kind::Special, mode)?;
+        Ok(())
+    }
     /// Makes this a BPF file system. A missing name with a dot is `EPERM`
     /// wherever a walk looks it up, as `bpf_lookup` keeps such names in its
     /// directories for itself; one there is found as any other. The size of
@@ -844,9 +851,9 @@ pub use mount::MountedFs;
 mod namespace;
 pub use namespace::{
     EndHook, Escape, FIRST_NAMESPACE_ID, GeneratedAt, GeneratedBacking, GeneratedSource, InUse,
-    Kept, MemoryAt, MountChange, MountHook, MountPin, MountTable, NamespacedFs, NewTmpfs, Place,
-    Propagation, Reach, ReleaseHook, Settings, Show, Shown, SuperblockHook, Target, UNIQUE_OFFSET,
-    keeping_expiry, mount_flags, next_namespace_id,
+    Kept, MemoryAt, MountChange, MountHook, MountPin, MountTable, NamespacedFs, NewTmpfs,
+    ONLY_A_NAME, Place, Propagation, Reach, ReleaseHook, Settings, Show, Shown, SuperblockHook,
+    Target, UNIQUE_OFFSET, keeping_expiry, mount_flags, next_namespace_id,
 };
 
 mod open_file;

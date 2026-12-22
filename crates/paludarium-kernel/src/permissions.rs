@@ -32,7 +32,7 @@ const EROFS: Errno = Errno(30);
 /// `/dev/shm`, a tmpfs the mount table holds.
 fn generated(path: &[u8]) -> bool {
     let path = paludarium_vfs::normalize_path(path).unwrap_or_else(|_| path.to_vec());
-    crate::files::Generated::of(&path).mounted()
+    crate::files::Generated::at_start(&path).mounted()
 }
 /// `raw` without the slashes it ends in, but for a root.
 pub(crate) fn trimmed(raw: &[u8]) -> &[u8] {
@@ -139,11 +139,11 @@ pub(crate) fn want_write(files: &Files, path: &[u8], follow: bool) -> Result<(),
     let fs = files.fs();
     // One of the kernel's, on the mount the call came to it through; a link
     // it follows out of `/proc` leads to a file on another.
-    if crate::files::Generated::of(path).kernels() {
+    if crate::files::Generated::of(&files.dev_names, path).kernels() {
         let read_only = files
             .generated_flags(path)
             .is_some_and(|(_, read_only)| read_only);
-        return if read_only && !(follow && crate::proc::leads_out(path)) {
+        return if read_only && !(follow && crate::proc::leads_out(&files.dev_names, path)) {
             Err(EROFS)
         } else {
             Ok(())
@@ -170,7 +170,7 @@ pub(crate) fn want_write_parent(files: &Files, dir: u64, raw: &[u8]) -> Result<(
     };
     // A directory of the kernel's is by its own path, which the caller's
     // namespace may not have (a devtmpfs as its root): its mount says.
-    if crate::files::Generated::of(&parent).kernels() {
+    if crate::files::Generated::of(&files.dev_names, &parent).kernels() {
         return want_write(files, &parent, true);
     }
     match files.fs().metadata(&parent, true) {
@@ -294,7 +294,11 @@ pub(crate) fn may_create(creds: &Credentials, parent: &FileStat) -> Result<(), E
 /// (`check_sticky`) owning the file or the directory, or `CAP_FOWNER`
 /// (EPERM). Nothing goes from an append-only directory, nor goes an
 /// append-only or immutable file (EPERM).
-fn may_delete(creds: &Credentials, parent: &FileStat, file: &FileStat) -> Result<(), Errno> {
+pub(crate) fn may_delete(
+    creds: &Credentials,
+    parent: &FileStat,
+    file: &FileStat,
+) -> Result<(), Errno> {
     permission(creds, parent, MAY_WRITE | MAY_EXEC)?;
     if attributes::append_only(parent) {
         return Err(Errno::EPERM);
@@ -514,7 +518,8 @@ pub(crate) fn walk(
         // The kernel's own files are checked where it makes them; a name
         // root added to `/dev`, and what is below it, is walked as on any
         // file system, from `/dev`'s own mode.
-        if crate::files::generated(&here) && !added_below_dev(&here, &part) {
+        if crate::files::generated(&files.dev_names, &here) && !added_below_dev(files, &here, &part)
+        {
             return Ok(Found::default());
         }
         // `/dev` as the kernel shows it, with any mode root gave it.
@@ -546,7 +551,7 @@ pub(crate) fn walk(
         // `/dev` on the way to a name root added there is walked into.
         let into_added = pending
             .last()
-            .is_some_and(|next| added_below_dev(&candidate, next));
+            .is_some_and(|next| added_below_dev(files, &candidate, next));
         // `/dev` itself is searched with any mode root gave it, on the way
         // to any name there, the kernel's own as well.
         if candidate == b"/dev" && !pending.is_empty() {
@@ -556,7 +561,7 @@ pub(crate) fn walk(
                 MAY_EXEC,
             )?;
         }
-        if crate::files::generated(&candidate) && !into_added {
+        if crate::files::generated(&files.dev_names, &candidate) && !into_added {
             return Ok(Found::default());
         }
         let stat = if into_added {
@@ -625,10 +630,10 @@ fn nullfs(files: &Files, path: &[u8]) -> bool {
 /// Whether `part` names, in `here`, a name of `/dev` the kernel does not
 /// make (one root added, or none yet), rather than one of its own, a mount
 /// on `/dev` (`shm`, `pts`, `mqueue`) or `.` and `..`.
-fn added_below_dev(here: &[u8], part: &[u8]) -> bool {
+fn added_below_dev(files: &Files, here: &[u8], part: &[u8]) -> bool {
     here == b"/dev"
         && !matches!(part, b"." | b".." | b"shm" | b"pts" | b"mqueue")
-        && crate::devices::entry(&[b"/dev/", part].concat()).is_none()
+        && files.dev_names.entry(&[b"/dev/", part].concat()).is_none()
 }
 
 /// [`walk`] with the thread's credentials. Root skips it while no file may

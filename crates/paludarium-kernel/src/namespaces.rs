@@ -509,6 +509,7 @@ impl Namespace {
             kept: Some(paludarium_vfs::Kept(
                 Arc::clone(self) as Arc<dyn std::any::Any + Send + Sync>,
                 None,
+                None,
             )),
             backing: None,
         }

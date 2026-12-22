@@ -3,7 +3,7 @@
 //! links into `/proc/self/fd` that Linux systems have
 //! there (`fd`, `stdin`, `stdout`, `stderr`), and the pseudo-terminals'
 //! `ptmx` and devpts directory `pts` ([`crate::pty`]).
-use paludarium_host::{DirectoryEntry, FileHandle, FileStat, Host};
+use paludarium_host::{FileHandle, FileStat, Host};
 use paludarium_types::Errno;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -77,6 +77,32 @@ fn inode(entry: Entry) -> u64 {
         .position(|&(_, e)| e == entry)
         .map_or(DIRECTORY_INODE, |i| i as u64 + 2)
 }
+/// Whether `entry` is one of devtmpfs's own files, the nodes and the
+/// links, which root may rename or remove: no directory, nor a file of a
+/// file system mounted there.
+pub(crate) fn is_node(entry: Entry) -> bool {
+    match entry {
+        Entry::Device(_) | Entry::Link(_) | Entry::Userfaultfd | Entry::Tty => true,
+        Entry::Ptmx { devpts } => !devpts,
+        _ => false,
+    }
+}
+/// The nodes a machine starts with ([`is_node`]): each one's name in `/dev`
+/// and its inode, in the inodes' order.
+pub(crate) fn nodes() -> impl Iterator<Item = (&'static [u8], u64, Entry)> {
+    NAMES
+        .iter()
+        .filter(|&&(_, entry)| is_node(entry))
+        .map(|&(name, entry)| (name, inode(entry), entry))
+}
+/// The node with inode `number`, whatever its names are.
+pub(crate) fn numbered(number: u64) -> Option<Entry> {
+    let at = usize::try_from(number.checked_sub(2)?).ok()?;
+    let (_, entry) = *NAMES.get(at)?;
+    is_node(entry).then_some(entry)
+}
+/// What `path` names in `/dev` with the names a machine starts with;
+/// [`crate::devtmpfs::Names::entry`] knows them as they are now.
 pub(crate) fn entry(path: &[u8]) -> Option<Entry> {
     if path == b"/dev" || path == b"/dev/" {
         return Some(Entry::Directory);
@@ -109,19 +135,6 @@ pub(crate) fn entry(path: &[u8]) -> Option<Entry> {
     }
     NAMES.iter().find(|(n, _)| *n == name).map(|&(_, e)| e)
 }
-/// A path through one of the links, with the link replaced by its target
-/// (`/dev/fd/3` is `/proc/self/fd/3`); `None` for any other path, and for a
-/// link itself.
-pub(crate) fn through_link(path: &[u8]) -> Option<Vec<u8>> {
-    let name = path.strip_prefix(b"/dev/")?;
-    NAMES.iter().find_map(|&(link, entry)| {
-        let Entry::Link(target) = entry else {
-            return None;
-        };
-        let rest = name.strip_prefix(link)?;
-        (rest.first() == Some(&b'/')).then(|| [target, rest].concat())
-    })
-}
 /// `/dev`'s `stat`: a 0755 directory.
 pub(crate) fn directory_stat() -> FileStat {
     FileStat {
@@ -140,6 +153,8 @@ pub(crate) struct Changes {
 }
 #[derive(Clone, Copy, Default)]
 struct Changed {
+    /// How many names it has, once that is not one.
+    links: Option<u64>,
     /// The permission bits (the low 12 of `st_mode`).
     mode: Option<u32>,
     uid: Option<u32>,
@@ -164,8 +179,14 @@ impl Changes {
             uid: changed.uid.unwrap_or(stat.uid),
             gid: changed.gid.unwrap_or(stat.gid),
             mtime_ns: changed.mtime_ns.unwrap_or(stat.mtime_ns),
+            links: changed.links.unwrap_or(stat.links),
             ..stat
         }
+    }
+    /// Keeps the number of names node `entry` has now.
+    pub(crate) fn set_links(&self, entry: Entry, links: u64) {
+        let mut nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+        nodes.entry(stat(entry).inode).or_default().links = Some(links);
     }
     /// Keeps a new mode (its permission bits), owner, group or
     /// modification time of `entry`; `None` leaves one as it is.
@@ -288,33 +309,6 @@ pub(crate) fn stat(entry: Entry) -> FileStat {
         Entry::Slave(_) | Entry::Mqueue | Entry::Queue => FileStat::default(),
     }
 }
-/// `/dev`'s entries: `.`, `..` (the root, with inode `root`), then the
-/// devices and links by name. The directories other file systems are
-/// mounted on (`pts`, `shm`, `mqueue`) are not nodes of the kernel's
-/// ([`crate::files::Files::dev_names`] has them).
-pub(crate) fn entries(root: u64) -> Vec<DirectoryEntry> {
-    const DT_CHR: u8 = 2;
-    const DT_DIR: u8 = 4;
-    const DT_LNK: u8 = 10;
-    let named = NAMES.iter().filter_map(|&(name, entry)| {
-        let kind = match entry {
-            Entry::Pts | Entry::Mqueue => return None,
-            Entry::Link(_) => DT_LNK,
-            _ => DT_CHR,
-        };
-        Some((name, inode(entry), kind))
-    });
-    [(&b"."[..], DIRECTORY_INODE, DT_DIR), (b"..", root, DT_DIR)]
-        .into_iter()
-        .chain(named)
-        .map(|(name, inode, kind)| DirectoryEntry {
-            name: name.to_vec(),
-            inode,
-            kind,
-        })
-        .collect()
-}
-
 /// An open memory device: null reads nothing, zero and full read zeros,
 /// random and urandom read the host's random bytes; full refuses writes with
 /// ENOSPC, and the others take them all.
@@ -490,36 +484,7 @@ mod device_tests {
         assert_eq!(entry(b"/dev/zero"), Some(Entry::Device(Kind::Zero)));
         assert_eq!(entry(b"/dev/stdin"), Some(Entry::Link(b"/proc/self/fd/0")));
         assert_eq!(entry(b"/dev/zeros"), None);
-        assert_eq!(
-            through_link(b"/dev/fd/3"),
-            Some(b"/proc/self/fd/3".to_vec())
-        );
-        assert_eq!(through_link(b"/dev/fd"), None);
-        assert_eq!(through_link(b"/dev/fdx/3"), None);
-        let listed = entries(7);
-        let names: Vec<_> = listed.iter().map(|e| e.name.clone()).collect();
-        assert_eq!(
-            names[..4],
-            [
-                b".".to_vec(),
-                b"..".to_vec(),
-                b"fd".to_vec(),
-                b"full".to_vec()
-            ]
-        );
-        // Each entry's inode is the one its stat reports.
-        assert_eq!(listed[1].inode, 7);
-        assert_eq!(listed[0].inode, directory_stat().inode);
-        // `pts`, `mqueue` and `shm`, which others are mounted on, are none
-        // of them.
-        for name in [&b"pts"[..], b"mqueue", b"shm"] {
-            assert!(!listed.iter().any(|e| e.name == name));
-        }
         assert_eq!(entry(b"/dev/shm"), None);
-        for e in &listed[2..] {
-            let path = [&b"/dev/"[..], &e.name].concat();
-            assert_eq!(stat(entry(&path).unwrap()).inode, e.inode);
-        }
     }
 }
 

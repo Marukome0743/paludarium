@@ -668,8 +668,9 @@ fn fsmount_gives_a_namespace_of_devtmpfs() {
     assert_eq!(e.call(87, [below, 0, 0, 0, 0, 0]), 0);
     assert_eq!(e.call(84, [dir, 0, 0, 0, 0, 0]), 0);
     assert_eq!(e.call(STAT, [renamed, BUF, 0, 0, 0, 0]), -2);
-    // The kernel's own names stay its own.
-    assert_eq!(e.call(87, [null, 0, 0, 0, 0, 0]), -1);
+    // Root removes the kernel's own names too.
+    assert_eq!(e.call(87, [null, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(e.call(STAT, [null, BUF, 0, 0, 0, 0]), -2);
 }
 
 /// `umount2` with `MNT_DETACH` of the root of a namespace `FSMOUNT_NAMESPACE`

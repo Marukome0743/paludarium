@@ -516,13 +516,10 @@ still follow 7.0 and are moving to master
   as `/proc/self/cwd`) from its target.
   `fchroot` of a removed directory's descriptor is `ENOENT`, where Linux
   makes it the root.
-- **Names in `/dev`, in part**: root makes, removes, links and renames
-  names of its own in `/dev` for the whole machine, as devtmpfs keeps them,
-  but the kernel's own names there (`/dev/null` and the like) can be
-  neither removed nor renamed, nor replaced by a rename (`EPERM`), where
-  Linux's root may. A character or block device node is `EPERM` there as
-  elsewhere. A new devtmpfs mount holds the same names, the kernel's and
-  root's, as it is `/dev`'s superblock mounted again.
+- **Device nodes in `/dev`**: root cannot make a character or block device
+  node there, as elsewhere (`mknod` is `EPERM`), so a node of the kernel's
+  whose last name root removed (`/dev/null` and the like) does not come
+  back.
 - **Changing the generated files, in part**: `/dev`, its devices and its
   links keep a new mode, owner and modification time for the whole machine,
   as devtmpfs's inodes do, and a pseudo-terminal's slave keeps its own.
@@ -2136,9 +2133,6 @@ still follow 7.0 and are moving to master
   `MNT_EXPIRE`'s mark is cleared by a lookup that ends on the mount and by
   the close of a file on it, but not by a lookup that only passes through
   it, as Linux's every `mntput` does.
-  A directory of the host that is mounted on through one mount of it can be
-  removed or renamed through another (a bind mount and the `--mount` it was
-  made from), where Linux gives `EBUSY`. This is being implemented.
   The mounts from start-up (the root and each `--mount`) cannot be
   unmounted: `umount2` gives `EINVAL` when one is locked (in a mount
   namespace a new user namespace made, where the root is locked too, as
@@ -2164,9 +2158,7 @@ still follow 7.0 and are moving to master
   it. A move or a `pivot_root` takes the roots and working directories
   along, but an open descriptor keeps the path it was opened at for what it
   does by path (`fchdir`, a lookup from it).
-  Mounts are kept by their mount
-  points' paths: `rmdir` of a directory that is a mount point in another
-  namespace leaves that mount there, where Linux detaches it. A detached
+  A detached
   mount's open files keep working, and so does a working directory or a
   root on it, but a descriptor of a directory in it is used by its path,
   which no longer leads there (`fchdir` to it, a lookup from it). For the
@@ -2177,7 +2169,8 @@ still follow 7.0 and are moving to master
   top away, it is on the mount it entered again, as on Linux. A mount ID is the lowest free one
   from 21, and the root's parent is shown as 1. A bind mount keeps its source by
   path: when its source is removed it shows nothing, where Linux keeps the deleted
-  directory and mountinfo marks it `//deleted`. A descriptor's mount ID (`statx` with
+  directory and mountinfo marks it `//deleted`, as is done here for a device
+  node of `/dev`. A descriptor's mount ID (`statx` with
   `AT_EMPTY_PATH`, fdinfo) is found by the path it was opened by, and so
   is the mount of a descriptor's events for fanotify's mount marks
   (`FAN_MARK_MOUNT`); once that path no longer leads to the file's file

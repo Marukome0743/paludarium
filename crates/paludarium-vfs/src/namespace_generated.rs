@@ -46,6 +46,11 @@ pub struct GeneratedSource {
     /// None for a file system that holds no other names.
     pub backing: Option<GeneratedBacking>,
 }
+/// Set in the mode of a name in a [`GeneratedBacking`] that the kernel
+/// itself finds the file by, a node in its own `/dev`: a walk sees it, to
+/// remove, rename or link it, and whoever asks for its status here, once
+/// the kernel found none by the path, finds none (`ENOENT`).
+pub const ONLY_A_NAME: u32 = 1 << 31;
 /// The file system behind a [`GeneratedSource`] ([`GeneratedSource::backing`]),
 /// one for the whole machine.
 #[derive(Clone)]
@@ -57,11 +62,14 @@ impl std::fmt::Debug for GeneratedBacking {
 }
 /// What the kernel keeps with a file system it makes the files of, and
 /// what shows the file system's own options in mountinfo as they are now
-/// (`,hidepid=invisible`), none for no options of its own.
+/// (`,hidepid=invisible`), none for no options of its own; and what gives
+/// the root of a mount of one file there as mountinfo shows it now, none for
+/// one no call renames or removes.
 #[derive(Clone)]
 pub struct Kept(
     pub Arc<dyn std::any::Any + Send + Sync>,
     pub Option<Arc<dyn Fn() -> String + Send + Sync>>,
+    pub Option<Arc<dyn Fn() -> Vec<u8> + Send + Sync>>,
 );
 impl std::fmt::Debug for Kept {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

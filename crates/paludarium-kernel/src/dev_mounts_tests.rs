@@ -27,7 +27,6 @@ const RDWR_NOCTTY: u64 = 0o402;
 const TIOCSPTLCK: u64 = 0x4004_5431;
 const TIOCGPTPEER: u64 = 0x5441;
 
-const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
 const EBUSY: i64 = -16;
 const ENODEV: i64 = -19;
@@ -154,10 +153,10 @@ fn another_mount_of_dev_alone_shows_its_empty_mount_points() {
     assert_eq!(devtmpfs(&mut e, "/tmp/d"), 0);
     assert_eq!(names(&mut e, "/tmp/d/shm"), ["x"]);
     assert_eq!(e.on(RMDIR, "/tmp/d/shm/x", [0, 0]), 0);
-    // The kernel's own names stay there, as in `/dev`.
-    for (from, to) in [("null", "new"), ("shm/../null", "new"), ("zero", "null")] {
+    // Root renames the kernel's own names there, as in `/dev`.
+    for (from, to) in [("null", "new"), ("shm/../new", "null")] {
         let (from, to) = (format!("/tmp/d/{from}"), format!("/tmp/d/{to}"));
-        assert_eq!(e.two(RENAME, &from, &to), EPERM, "{from} {to}");
+        assert_eq!(e.two(RENAME, &from, &to), 0, "{from} {to}");
     }
     is_bare(&mut e, "/tmp/d");
     // The kernel's own is as it was.
