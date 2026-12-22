@@ -2046,7 +2046,8 @@ still follow 7.0 and are moving to master
   too. A proc file system may be mounted, or moved
   with `move_mount`, on the generated `/proc` itself. Once Linux's checks
   before them pass, any other mount on or a move of the generated `/proc` or
-  `/dev` (or a file in them, but for `/dev/shm` and what is below it),
+  `/dev` (or a file in them, but for `/dev/shm`, the names root made in
+  `/dev` and what is below these),
   `pidns` on a new proc file system, `open_tree`'s copy
   of a link itself in `/proc` or `/dev`
   (`AT_SYMLINK_NOFOLLOW`), and a namespace with `/proc` or `/dev` as its
@@ -2135,6 +2136,9 @@ still follow 7.0 and are moving to master
   `MNT_EXPIRE`'s mark is cleared by a lookup that ends on the mount and by
   the close of a file on it, but not by a lookup that only passes through
   it, as Linux's every `mntput` does.
+  A directory of the host that is mounted on through one mount of it can be
+  removed or renamed through another (a bind mount and the `--mount` it was
+  made from), where Linux gives `EBUSY`. This is being implemented.
   The mounts from start-up (the root and each `--mount`) cannot be
   unmounted: `umount2` gives `EINVAL` when one is locked (in a mount
   namespace a new user namespace made, where the root is locked too, as
