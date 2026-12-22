@@ -6559,7 +6559,6 @@ impl Kernel {
             }
             crate::files::exec_program(&c, dir, &raw, a[3])?
         };
-        let creds = &thread.state.credentials;
         // What runs: a path's program, whose scripts are followed below, or
         // the bytes of a file only a descriptor holds (`image`), which, if a
         // script, hands over to its interpreter by path.
@@ -6569,8 +6568,11 @@ impl Kernel {
         let mut opened = None;
         let (start, program, mut unread, image) = match program {
             crate::files::Program::Path(path) => {
+                let mut c = self.exec_context(thread, mem, n);
+                let creds = &c.process.credentials;
                 let (program, readable) =
-                    crate::permissions::exec(&self.files, creds, dir, &raw, &path)?;
+                    crate::permissions::exec(c.files, creds, dir, &raw, &path)?;
+                break_leases_at(&mut c, &path)?;
                 opens
                     .0
                     .push(exec_opened(&self.files, &path, reported_open()));
@@ -6584,8 +6586,11 @@ impl Kernel {
                 entry,
                 removed,
             } => {
+                let mut c = self.exec_context(thread, mem, n);
+                let creds = &c.process.credentials;
                 let (stat, readable, device) =
-                    check_held(&self.files, creds, &file, removed.as_deref())?;
+                    check_held(c.files, creds, &file, removed.as_deref())?;
+                c.break_leases((device, stat.inode))?;
                 // `do_open_execat` opens the descriptor's file again.
                 opens.0.push(crate::inotify::Closing::of_handle(
                     &self.files.caches,
@@ -6668,20 +6673,12 @@ impl Kernel {
                         if interpreter.is_empty() {
                             return Err(Errno::EACCES);
                         }
-                        let c = self.exec_context(thread, mem, n);
-                        let find = |name: &[u8]| crate::files::exec_interpreter(&c, name);
-                        let creds = &c.process.credentials;
-                        let (first, program) = take_interpreter(
-                            c.files,
-                            creds,
-                            &interpreter,
-                            find(&interpreter)?,
-                            &mut unread,
-                            opens,
-                        )?;
+                        let mut c = self.exec_context(thread, mem, n);
+                        let found = c.find(&interpreter)?;
+                        let (first, program) =
+                            take_interpreter(&mut c, &interpreter, found, &mut unread, opens)?;
                         let (loaded, program) = follow_scripts(
-                            c.files,
-                            (creds, &find),
+                            &mut c,
                             (interpreter, first),
                             program,
                             &mut unread,
@@ -6740,12 +6737,9 @@ impl Kernel {
                 Some(denied.closing(opens.0.pop().flatten())),
             ),
             None => {
-                let c = self.exec_context(thread, mem, n);
+                let mut c = self.exec_context(thread, mem, n);
                 let (loaded, program) = follow_scripts(
-                    c.files,
-                    (&c.process.credentials, &|name| {
-                        crate::files::exec_interpreter(&c, name)
-                    }),
+                    &mut c,
                     (named_first, Running::Path(first)),
                     program,
                     &mut unread,
@@ -6961,7 +6955,9 @@ impl Kernel {
         // permission (EACCES), and an unreadable one makes the program as
         // dumpable as `fs.suid_dumpable` says (`would_dump`). Its set-ID
         // bits do not count.
-        let c = self.exec_context(thread, mem, 59);
+        let fs = self.files.fs();
+        let fs = &*fs;
+        let mut c = self.exec_context(thread, mem, 59);
         let mut interpreter = |name: &[u8]| {
             // An empty name finds the working directory.
             if name.is_empty() {
@@ -6978,6 +6974,7 @@ impl Kernel {
                     let creds = &c.process.credentials;
                     let (stat, may_read, device) =
                         check_held(c.files, creds, &file, removed.as_deref())?;
+                    c.break_leases((device, stat.inode))?;
                     let closing = Arc::new(Mutex::new(crate::inotify::Closing::of_handle(
                         &c.files.caches,
                         &c.files.fs(),
@@ -7024,6 +7021,7 @@ impl Kernel {
                 name,
                 &path,
             )?;
+            break_leases_at(&mut c, &path)?;
             // Its mappings keep the open, which closes with the last of them
             // (`vm_file`), before they let go of the file. Opened before its
             // denial of writes is taken, it tells its open and close even
@@ -7048,7 +7046,6 @@ impl Kernel {
             let keep = crate::program_name::ProgramName::of(c.files, &path).keep(Some(keep));
             Ok((path.into(), Some(keep)))
         };
-        let fs = &*c.files.fs();
         let loaded_image = crate::inotify::unopened(|| match &held {
             Some((bytes, name, _)) => paludarium_loader::load_file_with(
                 fs,
@@ -7557,8 +7554,43 @@ fn unread_by(file: Option<&paludarium_host::FileStat>, may_read: bool) -> Vec<(u
         .into_iter()
         .collect()
 }
-/// Gives the file an interpreter's name leads to.
-type FindInterpreter<'a> = &'a dyn Fn(&[u8]) -> Result<crate::files::Program, Errno>;
+/// Where exec finds and opens the files it runs.
+pub(crate) trait ExecFiles {
+    fn files(&self) -> &crate::files::Files;
+    fn credentials(&self) -> &crate::credentials::Credentials;
+    /// The file an interpreter's name leads to.
+    fn find(&self, name: &[u8]) -> Result<crate::files::Program, Errno>;
+    /// Breaks the leases of the file `key` that exec's open of it to read
+    /// conflicts with, and waits for them ([`crate::leases::opening`]).
+    fn break_leases(&mut self, key: crate::page_cache::Key) -> Result<(), Errno>;
+}
+impl ExecFiles for crate::syscalls::Context<'_> {
+    fn files(&self) -> &crate::files::Files {
+        self.files
+    }
+    fn credentials(&self) -> &crate::credentials::Credentials {
+        &self.process.credentials
+    }
+    fn find(&self, name: &[u8]) -> Result<crate::files::Program, Errno> {
+        crate::files::exec_interpreter(self, name)
+    }
+    fn break_leases(&mut self, key: crate::page_cache::Key) -> Result<(), Errno> {
+        crate::leases::opening(self, key)
+    }
+}
+/// [`ExecFiles::break_leases`] of the file at `path`, before exec's open of
+/// it is told of and denies writes to it (`do_dentry_open`'s `break_lease`).
+fn break_leases_at(c: &mut dyn ExecFiles, path: &[u8]) -> Result<(), Errno> {
+    let files = c.files();
+    if !crate::leases::any(&files.caches) {
+        return Ok(());
+    }
+    let Ok(stat) = files.fs().metadata(path, true) else {
+        return Ok(());
+    };
+    let key = (files.fs().device(path), stat.inode);
+    c.break_leases(key)
+}
 /// A file exec runs on its way to the program: one a path names, or one only
 /// a descriptor holds (a memfd, a removed file), which an interpreter's name
 /// leads to through a descriptor's link.
@@ -7580,8 +7612,7 @@ pub(crate) enum Running {
 /// when it may not be read ([`unread_by`]). A path's denial is given back at
 /// once and taken again if it is the program that runs.
 fn take_interpreter(
-    files: &crate::files::Files,
-    credentials: &crate::credentials::Credentials,
+    c: &mut dyn ExecFiles,
     name: &[u8],
     found: crate::files::Program,
     unread: &mut Vec<(u32, u32)>,
@@ -7589,8 +7620,15 @@ fn take_interpreter(
 ) -> Result<(Running, Option<paludarium_host::FileStat>), Errno> {
     match found {
         crate::files::Program::Path(loaded) => {
-            let (program, may_read) =
-                crate::permissions::exec(files, credentials, -100i64 as u64, name, &loaded)?;
+            let (program, may_read) = crate::permissions::exec(
+                c.files(),
+                c.credentials(),
+                -100i64 as u64,
+                name,
+                &loaded,
+            )?;
+            break_leases_at(c, &loaded)?;
+            let files = c.files();
             opens.0.push(exec_opened(files, &loaded, reported_open()));
             drop(deny_writes(files, &loaded)?);
             *unread = unread_by(program.as_ref(), may_read);
@@ -7603,7 +7641,9 @@ fn take_interpreter(
             removed,
         } => {
             let (stat, may_read, device) =
-                check_held(files, credentials, &file, removed.as_deref())?;
+                check_held(c.files(), c.credentials(), &file, removed.as_deref())?;
+            c.break_leases((device, stat.inode))?;
+            let files = c.files();
             opens.0.push(crate::inotify::Closing::of_handle(
                 &files.caches,
                 &files.fs(),
@@ -7642,11 +7682,10 @@ fn held_image(
 /// script runs its interpreter, which may be a script too, with the arguments
 /// [`splice_script`] gives it. Returns the file loaded and its status, whose
 /// set-ID bits are the ones exec takes; `unread` holds the owner and group of
-/// the one loaded when it may not be read ([`unread_by`]). `find` gives the
-/// file an interpreter's name leads to ([`crate::files::exec_interpreter`]).
+/// the one loaded when it may not be read ([`unread_by`]). `c` finds the
+/// interpreters and opens them.
 pub(crate) fn follow_scripts(
-    files: &crate::files::Files,
-    (credentials, find): (&crate::credentials::Credentials, FindInterpreter<'_>),
+    c: &mut dyn ExecFiles,
     (mut named, mut loaded): (Vec<u8>, Running),
     mut program: Option<paludarium_host::FileStat>,
     unread: &mut Vec<(u32, u32)>,
@@ -7660,7 +7699,7 @@ pub(crate) fn follow_scripts(
             opened.read();
         }
         let head = |loaded: &Running| match loaded {
-            Running::Path(path) => read_head(files, path),
+            Running::Path(path) => read_head(c.files(), path),
             Running::Held { file, .. } => {
                 let mut head = [0; SCRIPT_HEAD];
                 read_from(&**file, &mut head).ok().map(|got| (head, got))
@@ -7673,7 +7712,7 @@ pub(crate) fn follow_scripts(
         let Some((interpreter, argument)) = script_interpreter(&head)? else {
             // The program `load_elf_binary` takes reads more of itself.
             let reads = match &loaded {
-                Running::Path(path) => elf_reads(&head, &path_reader(files, path)),
+                Running::Path(path) => elf_reads(&head, &path_reader(c.files(), path)),
                 Running::Held { file, .. } => elf_reads(&head, &handle_reader(&**file)),
             };
             for got in reads {
@@ -7691,14 +7730,8 @@ pub(crate) fn follow_scripts(
         }
         // The script's own denial, if it holds one, ends once its
         // interpreter is open.
-        (loaded, program) = take_interpreter(
-            files,
-            credentials,
-            &interpreter,
-            find(&interpreter)?,
-            unread,
-            opens,
-        )?;
+        let found = c.find(&interpreter)?;
+        (loaded, program) = take_interpreter(c, &interpreter, found, unread, opens)?;
         named = interpreter;
         // `exec_binprm` takes six handlers at most.
         if depth == MAX_SCRIPT_DEPTH && program.is_some() {
