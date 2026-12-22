@@ -9389,5 +9389,49 @@ fn an_epoll_lists_a_host_connection_at_the_time_its_bytes_came() {
     }
 }
 
+/// `SO_SNDBUF` and `SO_RCVBUF` of every kind of socket take at most
+/// `wmem_max` and `rmem_max`, a negative value being past them. The values
+/// are what Linux 7.4 gave.
+#[test]
+fn buffers_are_at_most_the_limits_of_linux_master() {
+    let mut f = network_fixture(&[]);
+    // TCP, UDP over IPv4 and IPv6, AF_UNIX, AF_NETLINK and AF_MCTP.
+    let kinds = [
+        [2, 1, 0],
+        [2, 2, 0],
+        [10, 2, 0],
+        [1, 1, 0],
+        [1, 2, 0],
+        [16, 3, 0],
+        [45, 2, 0],
+    ];
+    for [family, kind, protocol] in kinds {
+        let fd = f.ret(41, [family, kind, protocol, 0, 0, 0]);
+        assert!((fd as i64) >= 0, "family {family}: {fd:#x}");
+        for (option, least) in [(7, 4608), (8, 2304)] {
+            for (value, kept) in [
+                (0, least),
+                (2304, 4608),
+                (212_992, 425_984),
+                (212_993, 425_986),
+                (4_194_303, 8_388_606),
+                (4_194_304, 8_388_608),
+                (4_194_305, 8_388_608),
+                (-1, 8_388_608),
+            ] {
+                f.mem
+                    .write(GuestAddr(DATA + 0x300), &i32::to_le_bytes(value))
+                    .unwrap();
+                assert_eq!(f.ret(54, [fd, 1, option, DATA + 0x300, 4, 0]), 0);
+                assert_eq!(
+                    int_option(&mut f, fd, 1, option),
+                    (0, kept),
+                    "family {family}, type {kind}, option {option}, {value}"
+                );
+            }
+        }
+    }
+}
+
 #[path = "socket_memory_tests.rs"]
 mod socket_memory_tests;

@@ -170,6 +170,8 @@ pub(crate) struct ReadinessHub {
     pub deadlines: Arc<crate::deadlines::Deadlines>,
     /// The memory limit the sockets' bytes count against, if there is one.
     pub memory: std::sync::OnceLock<Arc<SocketMemory>>,
+    /// What a socket's buffers may be (`/proc/sys/net/core`).
+    pub buffers: crate::net_core::BufferLimits,
 }
 impl ReadinessHub {
     /// Counts `bytes` a socket queues against the memory limit, until the
