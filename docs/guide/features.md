@@ -6945,7 +6945,10 @@ kernel.
     212992; each takes an `int` from the least buffer, 2304 to receive and
     4608 to send (`EINVAL`). A socket of any kind but TCP starts with the
     defaults, also where they are past the maximums, which hold back
-    `SO_SNDBUF` and `SO_RCVBUF` alone. A TCP connection's window scale
+    `SO_SNDBUF` and `SO_RCVBUF` alone. `SO_SNDBUFFORCE` and
+    `SO_RCVBUFFORCE` pass them on every kind of socket, for whoever has
+    `CAP_NET_ADMIN` over the machine (`EPERM` otherwise, also for the root
+    of a user namespace), and take a negative size as 0. A TCP connection's window scale
     covers `rmem_max` too.
   - IPv4's `forwarding` (`ip_forward` is `all`'s) needs `CAP_NET_ADMIN`
     of the writer (`EPERM`, `devinet_sysctl_forward`); `all`'s, when it

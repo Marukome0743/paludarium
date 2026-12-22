@@ -2,6 +2,7 @@
 //! `/proc/sys/net/core`. They are the machine's: Linux keeps one of each for
 //! every network namespace, and only the first one's files take a write.
 
+use paludarium_types::Errno;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 /// Linux master's `net.core.wmem_max` and `rmem_max` at first.
@@ -79,11 +80,26 @@ impl BufferLimits {
     }
 }
 
-/// `value` as a buffer size: at most `max`, which a negative one is past,
-/// and half of `INT_MAX`, doubled for Linux's bookkeeping, and at least
-/// `least`.
+/// Whether `credentials` may use `SO_SNDBUFFORCE` and `SO_RCVBUFFORCE`:
+/// `CAP_NET_ADMIN` over the machine, not over the socket's own network
+/// namespace (`EPERM`).
+pub(crate) fn may_force(credentials: &crate::credentials::Credentials) -> Result<(), Errno> {
+    const CAP_NET_ADMIN: u64 = 1 << 12;
+    if credentials.capable(CAP_NET_ADMIN) {
+        Ok(())
+    } else {
+        Err(Errno::EPERM)
+    }
+}
+
+/// `value` as a buffer size: at most `max`, which a negative one is past
+/// (without a `max` it is 0), and half of `INT_MAX`, doubled for Linux's
+/// bookkeeping, and at least `least`.
 fn kept(value: i32, max: Option<i32>, least: i32) -> i32 {
     let most = max.map_or(i32::MAX / 2, |max| max.min(i32::MAX / 2));
-    let value = if value < 0 { most } else { value.min(most) };
+    let value = match max {
+        Some(_) if value < 0 => most,
+        _ => value.clamp(0, most),
+    };
     (value * 2).max(least)
 }

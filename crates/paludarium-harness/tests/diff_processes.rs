@@ -448,9 +448,10 @@ mod linux {
             } else {
                 config
             };
-            // Its sockets and /proc/sys/net are the first network namespace's,
-            // which has none without a policy. This one allows no host.
-            let config = if mode == "net-core-files" {
+            // Their sockets and /proc/sys/net are the first network
+            // namespace's, which has none without a policy. This one allows no
+            // host.
+            let config = if matches!(mode, "buffer-force" | "net-core-files") {
                 config.with_network(paludarium::NetworkPolicy::new())
             } else {
                 config
@@ -692,6 +693,8 @@ mod linux {
         bpf_prog_zero_spills => ("bpf-prog-zero-spills", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_queue => ("bpf-queue", "bpf", root),
+        // SO_SNDBUFFORCE and SO_RCVBUFFORCE (CAP_NET_ADMIN), then as another user.
+        buffer_force => ("buffer-force", "buffer-force", root),
         clone_high_bits => ("clone-high-bits", "process"),
         clone_parent => ("clone-parent", "clone-parent"),
         clone_sighand => ("clone-sighand", "process"),
