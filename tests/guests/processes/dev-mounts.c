@@ -66,10 +66,15 @@ static void directory(const char *dir, const char *name) {
         closedir(d);
     }
     printf("  %s stat=%d", name, s);
-    if (!s)
-        printf(" mode=%o uid=%d gid=%d nlink=%d dev-as-top=%d entries=%s type=%lx", st.st_mode, (int)st.st_uid,
-               (int)st.st_gid, (int)st.st_nlink, st.st_dev == top.st_dev,
-               st.st_dev != top.st_dev ? "its own" : entries == 2 ? "none" : "some", statfs(path, &fs) ? 0L : (long)fs.f_type);
+    if (!s) {
+        printf(" mode=%o uid=%d gid=%d type=%lx", st.st_mode, (int)st.st_uid, (int)st.st_gid,
+               statfs(path, &fs) ? 0L : (long)fs.f_type);
+        /* What is in a file system of its own is the machine's. */
+        if (st.st_dev != top.st_dev)
+            printf(" its own");
+        else
+            printf(" dev's nlink=%d entries=%s", (int)st.st_nlink, entries == 2 ? "none" : "some");
+    }
     printf("\n");
 }
 static void below(const char *label, const char *dir) {
@@ -86,21 +91,33 @@ static void below(const char *label, const char *dir) {
     printf("  shm file access=%d\n", failed(access(path, F_OK)));
 }
 /* The mounts at or below this program's directory: root, place and type (the
-   flags of /dev's are the machine's), but for what else is mounted in /dev. */
+   flags of /dev's are the machine's). They are in the order of their places,
+   and those at one place in the order they were made: the mounts on /dev are in
+   the order the machine's init made them. What else it mounted in /dev is left
+   out. */
 static void mounts(const char *label) {
+    static struct { char place[256], text[600]; } found[64];
+    int n = 0;
     char line[1024];
     FILE *f = fopen("/proc/self/mountinfo", "r");
-    printf("%s mounts:", label);
-    while (f && fgets(line, sizeof line, f)) {
+    while (f && n < 64 && fgets(line, sizeof line, f)) {
         char root[256], place[256], *kind = strstr(line, " - ");
         if (sscanf(line, "%*d %*d %*s %255s %255s", root, place) != 2) continue;
         if (strncmp(place, base, strlen(base)) || !kind) continue;
+        const char *names[] = {"d", "p", "f", "dev", "ptmx", "pts", "shm", "mqueue"}, *last = strrchr(place, '/') + 1;
+        int known = 0;
+        for (int i = 0; i < 8; i++) known |= !strcmp(last, names[i]);
+        if (!known) continue;
         kind += 3;
-        if (strstr(place, "hugepages")) continue;
         kind[strcspn(kind, " ")] = 0;
-        printf(" [%s %s %s]", root, place + strlen(base), kind);
+        int to = n++;
+        for (; to > 0 && strcmp(found[to - 1].place, place) > 0; to--) found[to] = found[to - 1];
+        strcpy(found[to].place, place);
+        snprintf(found[to].text, sizeof found[to].text, " [%s %s %s]", root, place + strlen(base), kind);
     }
     if (f) fclose(f);
+    printf("%s mounts:", label);
+    for (int i = 0; i < n; i++) printf("%s", found[i].text);
     printf("\n");
 }
 static void unmount(const char *name) { printf("umount %s=%d\n", name, failed(umount2(at(name), MNT_DETACH))); }
