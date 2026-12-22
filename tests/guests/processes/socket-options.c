@@ -4,6 +4,7 @@
    of its own (so as root). */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sched.h>
@@ -223,6 +224,70 @@ static void bounds(void) {
         close(fd);
     }
 }
+/* The buffer limits' files, and what SO_SNDBUF and SO_RCVBUF give of sizes at
+   and about them. */
+static void file_is(const char *path) {
+    char text[64] = "";
+    int fd = open(path, O_RDONLY);
+    long n = fd < 0 ? -errno : result(read(fd, text, sizeof text - 1));
+    if (fd >= 0) close(fd);
+    text[strcspn(text, "\n")] = 0;
+    int w = open(path, O_WRONLY);
+    printf("file %s: read=%ld '%s' write open=%ld\n", path, n, text, w < 0 ? -(long)errno : 0L);
+    if (w >= 0) close(w);
+}
+static void buffer_rows(const char *where) {
+    static const int sizes[] = {0, 2304, 106496, 212991, 212992, 212993, 425984, 4194303, 4194304, 4194305, 8388608, 1073741824, -1};
+    static const struct {
+        const char *name;
+        int family, type;
+    } all[] = {{"tcp4", AF_INET, SOCK_STREAM}, {"udp4", AF_INET, SOCK_DGRAM}, {"udp6", AF_INET6, SOCK_DGRAM}, {"unix", AF_UNIX, SOCK_STREAM}, {"unixdgram", AF_UNIX, SOCK_DGRAM}, {"netlink", 16, SOCK_RAW}, {"mctp", 45, SOCK_DGRAM}};
+    printf("== %s\n", where);
+    file_is("/proc/sys/net/core/wmem_max");
+    file_is("/proc/sys/net/core/rmem_max");
+    file_is("/proc/sys/net/core/wmem_default");
+    file_is("/proc/sys/net/core/rmem_default");
+    for (size_t k = 0; k < sizeof all / sizeof *all; k++)
+        for (int name = SO_SNDBUF; name <= SO_RCVBUF; name++) {
+            int fd = socket(all[k].family, all[k].type, 0), got = -1;
+            socklen_t size = sizeof got;
+            if (fd < 0) {
+                printf("%s: %d\n", all[k].name, -errno);
+                break;
+            }
+            getsockopt(fd, SOL_SOCKET, name, &got, &size);
+            printf("%s %s: new=%d", all[k].name, name == SO_SNDBUF ? "SO_SNDBUF" : "SO_RCVBUF", got);
+            for (size_t i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+                long r = result(setsockopt(fd, SOL_SOCKET, name, &sizes[i], sizeof sizes[i]));
+                getsockopt(fd, SOL_SOCKET, name, &got, &size);
+                printf(" %d=%ld>%d", sizes[i], r, got);
+            }
+            printf("\n");
+            close(fd);
+        }
+}
+static void write_file(const char *path, const char *value) {
+    int fd = open(path, O_WRONLY);
+    printf("write %s %s: %ld\n", path, value, fd < 0 ? -(long)errno : result(write(fd, value, strlen(value))));
+    if (fd >= 0) close(fd);
+}
+static int buffers(void) {
+    int first = open("/proc/self/ns/net", O_RDONLY);
+    buffer_rows("first namespace");
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    buffer_rows("new namespace");
+    int new = open("/proc/self/ns/net", O_RDONLY);
+    /* Whether the first namespace's limit is the new one's. */
+    printf("setns=%ld\n", result(setns(first, CLONE_NEWNET)));
+    write_file("/proc/sys/net/core/wmem_max", "300000");
+    write_file("/proc/sys/net/core/rmem_max", "310000");
+    printf("setns=%ld\n", result(setns(new, CLONE_NEWNET)));
+    buffer_rows("new namespace, the first's limits 300000 and 310000");
+    printf("setns=%ld\n", result(setns(first, CLONE_NEWNET)));
+    write_file("/proc/sys/net/core/wmem_max", "4194304");
+    write_file("/proc/sys/net/core/rmem_max", "4194304");
+    return 0;
+}
 static int sweep(void) {
     for (size_t k = 0; k < sizeof kinds / sizeof *kinds; k++)
         for (size_t l = 0; l < sizeof levels / sizeof *levels; l++)
@@ -231,6 +296,7 @@ static int sweep(void) {
 }
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
+    if (!strcmp(argv[1], "buffers")) return buffers();
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     fflush(stdout);
     int status = 2;

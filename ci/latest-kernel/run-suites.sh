@@ -3,7 +3,8 @@
 cd "$(cat /vm/workspace)" || exit 1
 uname -a
 g=target/guests/processes/socket-options
-sudo -n "$PWD/$g" more > /vm/logs/probe-native.txt 2>&1
+sed "s/^/early /" /early-sysctls > /vm/logs/probe-native.txt
+sudo -n "$PWD/$g" buffers >> /vm/logs/probe-native.txt 2>&1
 echo "native ended with $?" | tee /dev/console
-timeout 300 target/debug/paludarium "$g" more > /vm/logs/probe-emulated.txt 2>&1
+timeout 300 target/debug/paludarium "$g" buffers > /vm/logs/probe-emulated.txt 2>&1
 echo "emulated ended with $?" | tee /dev/console
