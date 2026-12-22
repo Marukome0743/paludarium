@@ -13,7 +13,7 @@ timeout --foreground "$limit" qemu-system-x86_64 -accel kvm -cpu host -smp "$SMP
   -nodefaults -no-user-config -display none -no-reboot -nic none -device virtio-rng-pci -serial stdio \
   -drive "file=$disk,format=raw,if=virtio,cache=unsafe,aio=threads" \
   -kernel "$kernel/vmlinuz" -initrd "$kernel/initramfs.gz" \
-  -append "console=ttyS0 quiet panic=-1" < /dev/null || echo "QEMU ended with $?"
+  -append "console=ttyS0 quiet panic=-1 probe=$GROUP" < /dev/null || echo "QEMU ended with $?"
 echo "QEMU ran for $((SECONDS - started)) s"
 mkdir -p "$results"
 mnt="$(mktemp -d)"
