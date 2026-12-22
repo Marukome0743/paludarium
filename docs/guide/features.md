@@ -5140,7 +5140,19 @@ kernel.
     bad prefix, scope, kind, gateway or preferred source, and for an IPv6
     route with `RTA_FLOWLABEL`, `RTA_VIA` or `RTM_F_CLONED`; `ENODEV` for
     another device, for IPv4 one there is not; `ENETDOWN` while its device
-    is down, but for an IPv4 route of host scope). `RTM_DELROUTE` removes the first route that matches what it
+    is down, but for an IPv4 route of host scope). An IPv6 unicast route
+    through `lo` but to `::1` is a rejecting one, as Linux makes it
+    (`fib6_is_reject`): `/proc/net/ipv6_route` gives it `RTF_REJECT` and
+    `RTF_NONEXTHOP` alone, and a datagram or SYN it takes is sent and
+    dropped (`ip6_pkt_discard_out`), counted in `Ip6OutNoRoutes`, and
+    answered through the loopback by ICMPv6's no route from the address
+    it left from. A UDP socket asking for errors queues that and takes it
+    as its pending error (`udpv6_err`); a connecting TCP socket keeps it
+    as its soft error, which `SO_ERROR` takes once, and fails with
+    `ENETUNREACH` as its SYN, sent again a second later, meets the same
+    (`tcp_v6_err`), or a later one, where its `IPV6_MINHOPCOUNT` then
+    refused that. A disconnect leaves the soft error, and a connection
+    that opens clears it. `RTM_DELROUTE` removes the first route that matches what it
     names (`ESRCH` for none), a kernel's too, which a change of an address
     or `lo` coming up brings back. Taking `lo` down removes IPv4's routes
     through it but those of host scope, and every IPv6 route. Removing an
@@ -10356,7 +10368,9 @@ one only with an `--allow-net`.
 - **Resets**, as on Linux: closing a socket with unread input or a zero
   `SO_LINGER` time, disconnecting with `AF_UNSPEC`, or closing a listener
   with connections it has not handed out resets the peer (`ECONNRESET`
-  after the bytes it holds); bytes sent to a peer that has closed are
+  after the bytes it holds). The disconnected socket has `ECONNRESET`
+  pending too, unless both sides had closed; so has one disconnected or
+  shut down while it was connecting. Bytes sent to a peer that has closed are
   answered with a reset, so the next send is `EPIPE`.
 - **Lingering**, as Linux's `tcp_close`: with a nonzero `SO_LINGER` time,
   closing a socket's last descriptor (`close`, `close_range`, `dup2` over

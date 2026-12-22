@@ -73,6 +73,7 @@ const FIRST_OPEN_PORT: u16 = 1024;
 const EADDRNOTAVAIL: Errno = Errno(99);
 const ENETUNREACH: Errno = Errno(101);
 const ECONNABORTED: Errno = Errno(103);
+const ECONNRESET: Errno = Errno(104);
 const EISCONN: Errno = Errno(106);
 const ENOTCONN: Errno = Errno(107);
 const EALREADY: Errno = Errno(114);
@@ -159,9 +160,12 @@ impl Fail {
     }
     /// When its next timeout comes, if that comes before it fails.
     fn next_timeout(&self) -> Option<u64> {
+        self.at_timeout().filter(|&at| at < self.at)
+    }
+    /// When the timeout after those it has had comes.
+    fn at_timeout(&self) -> Option<u64> {
         let seconds = SYN_RETRIES.get(self.timeouts)?;
-        let at = self.start.saturating_add(seconds * 1_000_000_000);
-        (at < self.at).then_some(at)
+        Some(self.start.saturating_add(seconds * 1_000_000_000))
     }
     /// When something next happens to it: a timeout, a try, or its failure.
     fn due(&self) -> u64 {
@@ -194,6 +198,19 @@ impl Fail {
         (self.at, self.error) = match syn {
             Some(syn) => (after(syn + ARP_TIMEOUT), EHOSTUNREACH),
             None => (after(SYN_TIMEOUT), ETIMEDOUT),
+        };
+    }
+    /// The socket took no notice of the no route its SYN sent again at `at`
+    /// brought back ([`InetSocket::open_rejected`]): the next brings
+    /// another; after the last, the handshake's tries run out.
+    fn rejected_again(&mut self) {
+        self.timeouts += 1;
+        (self.at, self.error) = match self.at_timeout() {
+            Some(at) => (at, ENETUNREACH),
+            None => (
+                self.start.saturating_add(SYN_TIMEOUT * 1_000_000_000),
+                ETIMEDOUT,
+            ),
         };
     }
 }
@@ -664,10 +681,8 @@ impl Network {
     /// [`Self::route4_through`] says), while `lo` is down too where one of
     /// host scope has stayed, and a broadcast one, as `127.255.255.255`'s
     /// of the local table, or a unicast one to the limited broadcast
-    /// address, sends a broadcast out through `lo`; an IPv6 one is
-    /// `ENETUNREACH`, where
-    /// Linux's, a rejecting one (`fib6_is_reject`), sends nothing and
-    /// answers with ICMPv6's no route. Before all that, a group or the
+    /// address, sends a broadcast out through `lo`; an IPv6 one but to
+    /// `::1` is a rejecting one ([`Dest::Rejected`]). Before all that, a group or the
     /// limited broadcast address from a source `from` of a device's goes
     /// out through that device without a route, as
     /// `ip_route_output_key_hash_rcu` takes the source's device for them.
@@ -718,6 +733,7 @@ impl Network {
                     Ok(Dest::Veth(index, cast))
                 }
                 Kind::Local | Kind::Anycast => Err(ENETUNREACH),
+                _ if route.rejects() => Ok(Dest::Rejected),
                 _ if self.isolated => Err(ENETUNREACH),
                 _ => Ok(Dest::Away),
             };
@@ -768,6 +784,7 @@ impl Network {
                                 Err(ENETUNREACH)
                             };
                         }
+                        Ok((route, _)) if route.rejects() => return Ok(Dest::Rejected),
                         found => found.map(|_| None),
                     },
                 };
@@ -906,7 +923,7 @@ impl Network {
     ) -> Option<Kept6> {
         let to = match dest {
             Dest::Here(to) => to,
-            Dest::Veth(..) => to,
+            Dest::Veth(..) | Dest::Rejected => to,
             Dest::Away => return None,
         };
         let IpAddr::V6(ip) = to.ip() else {
@@ -2271,6 +2288,18 @@ impl Network {
             IpAddr::V6(ip) => addresses.local6(ip),
         }
     }
+    /// An IPv6 packet from `from` of `past` bytes past its IPv6 header,
+    /// dropped by a rejecting route ([`Dest::Rejected`]), which no route
+    /// took (`ip6_pkt_drop`): ICMPv6's no route goes back to `from`
+    /// through the loopback, quoting it (`icmp6_send`).
+    fn rejected(&self, from: IpAddr, past: usize, now: Option<u64>) {
+        let lo = crate::netdev::LOOPBACK_INDEX;
+        self.mib.no_route(true, 1);
+        self.output(from, now);
+        self.count(lo, &[frames::error(true, past, 0)]);
+        self.mib.icmp_out(true, dest_unreach(true), 1);
+        self.mib.icmp_in(true, dest_unreach(true), 1);
+    }
     /// A packet goes out through the loopback to `to` at the host's
     /// monotonic `now` ([`crate::interface::Addresses::output`]).
     fn output(&self, to: IpAddr, now: Option<u64>) {
@@ -2799,6 +2828,9 @@ struct State {
     noted: bool,
     /// `sk_err`: the pending error, which `SO_ERROR` takes.
     error: Option<Errno>,
+    /// `sk_err_soft` of a connection that is not on the loopback's link,
+    /// which `SO_ERROR` takes after `error`.
+    soft_error: Option<Errno>,
     read_shut: bool,
     /// A read has met the peer's end, which moves Linux's `copied_seq`
     /// past its FIN (`tcp_recvmsg`'s `found_fin_ok`).
@@ -3223,6 +3255,10 @@ enum Dest {
     Away,
     /// Out through the namespace's veth end of this index.
     Veth(i32, Cast),
+    /// Into an IPv6 route that Linux made a rejecting one
+    /// ([`crate::interface::Route6::rejects`]): it is sent and dropped,
+    /// and ICMPv6's no route comes back through the loopback.
+    Rejected,
 }
 /// The type of a route out through a veth end ([`Network::route`]), whose
 /// flags (`RTCF_BROADCAST`, `RTCF_MULTICAST`) TCP refuses
@@ -3388,6 +3424,10 @@ enum Unreachable {
     /// The neighbour gave up (`ICMP_HOST_UNREACH`, `ICMPV6_ADDR_UNREACH`),
     /// from this namespace's own address the datagram went from.
     Host(IpAddr),
+    /// A rejecting route dropped it (`ICMPV6_NOROUTE`), from this
+    /// namespace's own address the datagram went from: not a hard error
+    /// (`icmpv6_err_convert`).
+    NoRoute(IpAddr),
 }
 /// Where an answer goes out: through the veth end `index`, by a lookup with
 /// the device `oif` named (0 for none).
@@ -3500,14 +3540,16 @@ impl State {
     fn source(&self) -> Option<IpAddr> {
         self.bound.filter(|_| !self.device_source).map(|b| b.ip())
     }
-    /// Notes the failure of the stream, once.
+    /// Notes the failure of the stream, once, and that one that opened has
+    /// no soft error of the tries before it (`tcp_ack`).
     fn note(&mut self) {
-        if !self.noted
-            && let Some(stream) = &self.stream
-            && let Phase::Failed(error) = stream.phase()
-        {
-            self.noted = true;
-            self.error = Some(error);
+        match self.stream.as_ref().map(|stream| stream.phase()) {
+            Some(Phase::Failed(error)) if !self.noted => {
+                self.noted = true;
+                self.error = Some(error);
+            }
+            Some(Phase::Open) => self.soft_error = None,
+            _ => {}
         }
     }
 }
@@ -4204,7 +4246,10 @@ impl InetSocket {
             return Some(error);
         }
         let joined = Self::joined(&self.lock());
-        joined.and_then(|(link, side)| link.take_soft_error(side))
+        match joined {
+            Some((link, side)) => link.take_soft_error(side),
+            None => self.lock().soft_error.take(),
+        }
     }
     /// Makes `error` the pending error without reporting it, as
     /// `do_recvmmsg` writes `sk_err`.
@@ -4421,6 +4466,7 @@ impl InetSocket {
         let errno = match which {
             Unreachable::Port => ECONNREFUSED,
             Unreachable::Host(_) => EHOSTUNREACH,
+            Unreachable::NoRoute(_) => ENETUNREACH,
         };
         if if v4 {
             options.receive_errors
@@ -4431,6 +4477,7 @@ impl InetSocket {
                 // The destination answers from the address it was sent to.
                 Unreachable::Port => (if v4 { 3 } else { 4 }, to.ip()),
                 Unreachable::Host(from) => (if v4 { 1 } else { 3 }, from),
+                Unreachable::NoRoute(from) => (0, from),
             };
             let kept = &bytes[..bytes.len().min(icmp_room(v4))];
             // The error is still the pending one where the queue has no
@@ -5122,7 +5169,7 @@ impl InetSocket {
                     )?;
                     let to = match dest {
                         Dest::Here(to) => Some(to),
-                        Dest::Away | Dest::Veth(..) => None,
+                        Dest::Away | Dest::Veth(..) | Dest::Rejected => None,
                     };
                     // The handshake's first segment goes out through the
                     // loopback, whatever answers it.
@@ -5131,6 +5178,7 @@ impl InetSocket {
                     }
                     let opened = match dest {
                         Dest::Here(to) => self.open_loopback(&mut s, to, &options)?,
+                        Dest::Rejected => Some(self.open_rejected(&mut s, plain_to, &options)?),
                         Dest::Away => None,
                         // `tcp_v4_connect` takes no broadcast or multicast
                         // route, and `tcp_v6_connect` no multicast address.
@@ -5208,6 +5256,7 @@ impl InetSocket {
                         old.close();
                     }
                     s.noted = false;
+                    s.error = None;
                     s.read_shut = false;
                     s.eof_read = false;
                     s.counts = Counts::new(self.now(), &options);
@@ -5459,24 +5508,26 @@ impl InetSocket {
                 s.kept6 = kept;
                 corked_to(s, to);
             }
-            // Out through a veth end, from the address its route leaves
-            // from, which Linux's `__mkroute_output` takes from no
-            // loopback address (`EINVAL`).
-            Dest::Veth(index, cast) => {
+            // Out through a veth end, or into a rejecting route, from the
+            // address its route leaves from, which Linux's
+            // `__mkroute_output` takes from no loopback address (`EINVAL`).
+            Dest::Veth(..) | Dest::Rejected => {
                 let from =
                     self.datagram_source(s, (to, oif, options.route_scope(false)), options)?;
                 if to.is_ipv6() && from.ip().is_unspecified() {
                     return Err(EADDRNOTAVAIL);
                 }
-                if to.is_ipv4()
-                    && plain(from.ip()).is_loopback()
-                    && index != crate::netdev::LOOPBACK_INDEX
-                {
-                    return Err(Errno::EINVAL);
-                }
-                // `ip4_datagram_connect`.
-                if cast == Cast::Broadcast && !options.broadcast {
-                    return Err(Errno::EACCES);
+                if let Dest::Veth(index, cast) = route {
+                    if to.is_ipv4()
+                        && plain(from.ip()).is_loopback()
+                        && index != crate::netdev::LOOPBACK_INDEX
+                    {
+                        return Err(Errno::EINVAL);
+                    }
+                    // `ip4_datagram_connect`.
+                    if cast == Cast::Broadcast && !options.broadcast {
+                        return Err(Errno::EACCES);
+                    }
                 }
                 let name = name(from);
                 self.ports().connect(&self.this, name, Some(to));
@@ -6193,6 +6244,51 @@ impl InetSocket {
                 page: hold,
             };
             self.unicast_out(out, reach);
+            return Ok(bytes.len());
+        }
+        // Into a rejecting route: sent, and dropped before any device has
+        // it, so with no stamp; ICMPv6's no route comes back from the
+        // address it left from (`ip6_pkt_discard_out`), which the socket
+        // takes as a datagram's error ([`Self::unreachable`]).
+        if matches!(route, Dest::Rejected) {
+            let mtu = carried(true, arrival::LO_MTU);
+            if bytes.len() > 65_527 {
+                if Self::too_long(&mut s, &options, plain_to, mtu) {
+                    drop(s);
+                    self.report_error();
+                }
+                return Err(EMSGSIZE);
+            }
+            let scope = options.route_scope(dont_route);
+            let from = self.datagram_source(&mut s, (plain_to, oif, scope), &options)?;
+            if from.ip().is_unspecified() {
+                return Err(EADDRNOTAVAIL);
+            }
+            sendable(&mut s)?;
+            let hold = copied(true, mtu, segment)?;
+            fits(true, mtu)?;
+            if corks {
+                let cork = (hold, mtu, segment);
+                s.cork = Some(Cork::new(to, bytes, (raw_control, ids), cork, true));
+                return Ok(bytes.len());
+            }
+            let mut sent = self.sent(
+                &mut s,
+                (from, plain_to),
+                (&options, &control),
+                ids,
+                (crate::netdev::LOOPBACK_INDEX, 0),
+            );
+            let marks = Self::marks(&mut s, &options, &control);
+            Self::passed_keys(&mut s, &options, &control, marks.is_some(), &step);
+            sent.segment = segments(segment, bytes.len(), true, arrival::LO_MTU)?;
+            drop(s);
+            self.network
+                .rejected(from.ip(), frames::UDP + bytes.len(), self.now());
+            let lo = crate::netdev::LOOPBACK_INDEX;
+            let packet = IcmpPacket::about(&sent, self.network.stack_ttl(true, lo, 0));
+            let back = (crate::netdev::LOOPBACK_OIF, packet);
+            self.unreachable(Unreachable::NoRoute(from.ip()), plain_to, bytes, back);
             return Ok(bytes.len());
         }
         if let Dest::Here(dest) = route {
@@ -7036,13 +7132,25 @@ impl InetSocket {
                 let (mib, waited) = (&self.network.mib, fail.waited());
                 mib.icmp_out(v6, dest_unreach(v6), waited);
                 mib.icmp_in(v6, dest_unreach(v6), waited);
-                if client.hears_unreachable(&fail) {
+                if client.hears_unreachable(fail.from) {
                     // The first ends the connection, which the others then
                     // do not find.
                     mib.icmp_unheard(v6, waited.saturating_sub(1));
                     break;
                 }
                 fail.goes_on();
+            }
+            // The SYN sent again at each timeout is dropped as the first
+            // was, and ICMPv6's no route that answers it ends a connection
+            // that takes it then ([`InetSocket::open_rejected`]).
+            while fail.at <= now && fail.error == ENETUNREACH {
+                self.network.mib.tcp_ext(TcpExt::Timeouts, 1);
+                self.network.mib.syn_sent_again(true);
+                self.network.rejected(fail.from, frames::SYN, Some(now));
+                if client.hears_unreachable(fail.from) {
+                    break;
+                }
+                fail.rejected_again();
             }
             if fail.at <= now {
                 if fail.error == ETIMEDOUT {
@@ -7137,14 +7245,15 @@ impl InetSocket {
             drop(kept);
         }
     }
-    /// Whether this connecting socket takes ICMP's host unreachable for
-    /// `fail`: that goes to its address through the loopback with the
+    /// Whether this connecting socket from `from` takes an ICMP error that
+    /// its SYN brought back, as ICMP's host unreachable or ICMPv6's no
+    /// route: that goes to its address through the loopback with the
     /// default TTL or hop limit, which must not be less than it takes
     /// (`tcp_v6_err`, and `tcp_v4_err` as in Linux master since
     /// 9fdd3fac63fb).
-    fn hears_unreachable(&self, fail: &Fail) -> bool {
+    fn hears_unreachable(&self, from: IpAddr) -> bool {
         let options = *self.options();
-        let own = plain(fail.from);
+        let own = plain(from);
         let least = if own.is_ipv4() {
             options.min_ttl
         } else {
@@ -7846,6 +7955,34 @@ impl InetSocket {
         let from = self.loopback_source(s, to, options)?;
         Ok(self.join(&self.network, s, (bound, from), to, options, (None, None)))
     }
+    /// A connection to `to` into a rejecting route ([`Dest::Rejected`]),
+    /// from the address its route leaves from on a port bound now, as on
+    /// the loopback ([`Self::loopback_source`]), `EADDRNOTAVAIL` for none:
+    /// its SYN is dropped, and ICMPv6's no route comes back while
+    /// `connect` holds the socket, which keeps it as its soft error
+    /// (`tcp_v6_err`). The SYN sent again at the first timeout meets the
+    /// same, which then ends it with `ENETUNREACH`. While the socket's
+    /// `IPV6_MINHOPCOUNT`, as it is when each comes, refuses those errors,
+    /// it goes on trying until the handshake times out.
+    fn open_rejected(
+        &self,
+        s: &mut State,
+        to: SocketAddr,
+        options: &Options,
+    ) -> Result<Arc<Stream>, Errno> {
+        let bound = s.bound;
+        let from = self.loopback_source(s, to, options)?;
+        if from.ip().is_unspecified() {
+            self.give_back(s, bound);
+            return Err(EADDRNOTAVAIL);
+        }
+        self.network.rejected(from.ip(), frames::SYN, self.now());
+        if self.hears_unreachable(from.ip()) {
+            s.soft_error = Some(ENETUNREACH);
+        }
+        let failing = (SYN_RETRIES[0], ENETUNREACH);
+        Ok(self.unanswered(to, from.ip(), options, failing, (None, None)))
+    }
     /// A connection to `to` out through the veth end `index`, or `lo`,
     /// from the address its route leaves from on a port bound now, as on
     /// the loopback ([`Self::loopback_source`]); `EINVAL` from a loopback
@@ -8340,15 +8477,26 @@ impl InetSocket {
         stream.fail(ECONNREFUSED);
         s.stream = Some(stream);
         s.noted = false;
+        s.error = None;
         s.read_shut = false;
         s.connection = Connection::Connecting;
         Err(EINPROGRESS)
     }
     /// Makes the socket as new, as Linux's `tcp_disconnect`: a loopback
     /// connection is reset, a listener stops, and only a port the guest
-    /// bound itself is kept.
+    /// bound itself is kept, and the soft error. One that was connecting, or
+    /// connected and not closed on both sides, has `ECONNRESET` pending.
     fn renew(&self, s: &mut State) {
         let old = std::mem::take(s);
+        s.soft_error = old.soft_error;
+        s.error = old.stream.as_ref().and_then(|stream| {
+            let ends = match stream.phase() {
+                Phase::Connecting => true,
+                Phase::Open => !closed(stream),
+                Phase::Failed(_) => false,
+            };
+            ends.then_some(ECONNRESET)
+        });
         if old.listen.is_some() {
             self.ports().stop_listening(&self.this);
         }
