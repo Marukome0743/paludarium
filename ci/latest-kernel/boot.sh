@@ -26,3 +26,7 @@ if [ ! -s "$results/finished" ]; then
   echo "The virtual machine did not get through every suite (its limit is $limit s)."
   exit 1
 fi
+for side in native emulated; do
+  echo "== probe $side"
+  sed "s/^/PROBE-$side /" "$results/logs/probe-$side.txt"
+done
