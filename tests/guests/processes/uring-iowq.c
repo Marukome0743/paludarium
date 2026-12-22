@@ -183,6 +183,48 @@ static void affinity(struct ring *r) {
     printf("unaff %ld\n", reg(r->fd, IORING_UNREGISTER_IOWQ_AFF, NULL, 0));
 }
 
+/* The words affinity_bounds asks sched_getaffinity for. */
+#define OWN_WORDS 64
+
+/* IORING_REGISTER_IOWQ_AFF of `len` bytes with only bit `cpu` set. The buffer
+   holds the largest mask sched_getaffinity fills in `OWN_WORDS`, with room for
+   the bits affinity_bounds sets past it; a bit or length beyond the buffer is
+   refused here (-1000, no errno) and never written or read. */
+static long only_bit(int fd, int cpu, unsigned len) {
+    static uint64_t bits[OWN_WORDS + 2];
+    if (cpu < 0 || (unsigned)cpu / 64 >= sizeof bits / 8 || len > sizeof bits) return -1000;
+    memset(bits, 0, sizeof bits);
+    bits[cpu / 64] |= 1ull << (cpu % 64);
+    return reg(fd, IORING_REGISTER_IOWQ_AFF, bits, len);
+}
+
+/* A mask is read only as far as the words for every CPU that may come up,
+   whose size sched_getaffinity returns: bits past them are not seen, so an
+   unreadable page after them does not fault, and a bit in them for a CPU that
+   cannot come up is not refused either. */
+static void affinity_bounds(struct ring *r) {
+    static uint64_t own[OWN_WORDS];
+    long size = syscall(SYS_sched_getaffinity, 0, sizeof own, own);
+    if (size <= 0 || size % 8) {
+        printf("sched_getaffinity %ld\n", size);
+        return;
+    }
+    int last = (int)(8 * size) - 1;
+    printf("aff-last-bit %ld\n", only_bit(r->fd, last, (unsigned)size));
+    printf("aff-past-read %ld\n", only_bit(r->fd, last + 1, (unsigned)size + 8));
+    printf("aff-far-past-read %ld\n", only_bit(r->fd, last + 70, 512));
+    /* The page after `guard`'s first is made unreadable. */
+    static char guard[8192] __attribute__((aligned(4096)));
+    if (mprotect(guard + 4096, 4096, PROT_NONE)) return;
+    uint64_t *end = (uint64_t *)(guard + 4096 - size);
+    memset(end, 0, (size_t)size);
+    end[0] = 1;
+    printf("aff-page-after %ld\n", reg(r->fd, IORING_REGISTER_IOWQ_AFF, end, 4096));
+    printf("aff-short-page %ld\n",
+           reg(r->fd, IORING_REGISTER_IOWQ_AFF, end + 1, (unsigned)size));
+    mprotect(guard + 4096, 4096, PROT_READ | PROT_WRITE);
+}
+
 static long clock_reg(struct ring *r, unsigned id, unsigned resv) {
     unsigned c[4] = {id, 0, 0, resv};
     return reg(r->fd, IORING_REGISTER_CLOCK, c, 0);
@@ -264,6 +306,7 @@ int main(int argc, char **argv) {
     limits(&r);
     threads(&r);
     affinity(&r);
+    affinity_bounds(&r);
     clocks(&r);
     fresh();
     exec(argv[2]);
