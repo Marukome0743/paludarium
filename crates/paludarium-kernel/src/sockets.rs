@@ -3239,11 +3239,6 @@ const SO_BPF_EXTENSIONS: u32 = 48;
 const SO_ATTACH_BPF: u32 = 50;
 /// `net.core.wmem_default` and `rmem_default`, a socket's buffers at first.
 const DEFAULT_BUFFER: i32 = 212_992;
-/// `net.core.wmem_max` and `rmem_max`, the most `SO_SNDBUF` takes.
-const MAX_BUFFER: u32 = 212_992;
-/// `SOCK_MIN_SNDBUF` and `SOCK_MIN_RCVBUF`.
-const MIN_SEND_BUFFER: i32 = 4608;
-const MIN_RECEIVE_BUFFER: i32 = 2304;
 
 /// The `SOL_SOCKET` options of one end that its `setsockopt` keeps, as
 /// Linux's `sk_setsockopt` stores them. `SO_OOBINLINE` acts here, and
@@ -3400,16 +3395,6 @@ impl Default for Options {
         }
     }
 }
-/// A socket buffer size as `SO_SNDBUF` or `SO_RCVBUF` sets it: capped at
-/// `MAX_BUFFER` unless forced, doubled for Linux's bookkeeping, and at least
-/// `least`.
-pub(crate) fn buffer_size(value: i32, forced: bool, least: i32) -> i32 {
-    let value = value.cast_unsigned();
-    let value = if forced { value } else { value.min(MAX_BUFFER) };
-    i32::try_from(value.saturating_mul(2))
-        .unwrap_or(i32::MAX)
-        .max(least)
-}
 /// `setsockopt(fd, level, name, value, len)` on a socket pair, as Linux's
 /// `sk_setsockopt`: a socket pair has only `SOL_SOCKET` options
 /// (EOPNOTSUPP for another level), an `int` value of fewer than 4 bytes is
@@ -3523,6 +3508,7 @@ fn set_option_on(
         SO_RCVTIMEO | SO_SNDTIMEO | SO_RCVTIMEO_NEW | SO_SNDTIMEO_NEW => read_words(c, a[3], 16)?,
         _ => Vec::new(),
     };
+    let limits = &c.files.readiness.buffers;
     let mut options = socket
         .options
         .lock()
@@ -3542,7 +3528,7 @@ fn set_option_on(
         SO_RCVLOWAT => options.receive_low_water = if value < 0 { i32::MAX } else { value.max(1) },
         SO_BSDCOMPAT => {}
         SO_SNDBUF | SO_SNDBUFFORCE => {
-            options.send_buffer = buffer_size(value, name == SO_SNDBUFFORCE, MIN_SEND_BUFFER);
+            options.send_buffer = limits.send(value, name == SO_SNDBUFFORCE);
             socket.pair.send_buffers[socket.side].store(
                 usize::try_from(options.send_buffer).unwrap_or(0),
                 Ordering::SeqCst,
@@ -3551,7 +3537,7 @@ fn set_option_on(
             socket.pair.hub.changed();
         }
         SO_RCVBUF | SO_RCVBUFFORCE => {
-            options.receive_buffer = buffer_size(value, name == SO_RCVBUFFORCE, MIN_RECEIVE_BUFFER);
+            options.receive_buffer = limits.receive(value, name == SO_RCVBUFFORCE);
         }
         SO_LINGER => {
             let seconds = i32::from_le_bytes(raw[4..8].try_into().map_err(|_| Errno::EFAULT)?);
