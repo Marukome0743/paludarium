@@ -1504,6 +1504,31 @@ impl NamespacedFs {
             .iter()
             .position(|e| e.runtime() && e.parent == id && e.id() != id && e.point == loc.path)
     }
+    /// Whether something is mounted on the file at `loc`, there or where
+    /// another mount in this namespace shows it (`is_local_mountpoint`, as
+    /// each mount of a file system has its one dentry of the file).
+    fn mounted_on(&self, entries: &[Entry], loc: &Loc) -> bool {
+        if self.covering(entries, loc).is_some() {
+            return true;
+        }
+        let on = self.entry(entries, loc);
+        // Whether two mounts of the lower file system show the same files
+        // is not known here.
+        if !matches!(on.backing, Backing::Memory(_) | Backing::Generated(_)) {
+            return false;
+        }
+        let place = on.inside(&loc.path);
+        entries
+            .iter()
+            .filter(|e| e.runtime() && !detached(&e.point) && e.parent != e.id())
+            .any(|e| {
+                entries.iter().any(|parent| {
+                    parent.id() == e.parent
+                        && parent.same_files(on)
+                        && parent.inside(&e.point) == place
+                })
+            })
+    }
     /// Into the topmost mount on `loc` (`handle_mounts`).
     fn cross(&self, entries: &[Entry], mut loc: Loc) -> Loc {
         while let Some(i) = self.covering(entries, &loc) {
@@ -2237,11 +2262,23 @@ impl NamespacedFs {
             recurse,
             ..Copied::default()
         };
-        let mut new = self.copies(&entries, &from, parent.id(), &to.path, of)?;
+        let new = self.copies(&entries, &from, parent.id(), &to.path, of)?;
         let directory = |loc: &Loc| self.is_directory(&entries, loc);
         if directory(&from)? != directory(&to)? {
             return Err(Errno::ENOTDIR);
         }
+        self.grafted(&entries, &to, new)
+    }
+    /// Attaches `new`, the copies a bind mount makes, at `to`: on a shared
+    /// mount each is shared too, in a new peer group if it was in none, and
+    /// they spread to its peers.
+    fn grafted(
+        &self,
+        entries: &Arc<Vec<Entry>>,
+        to: &Loc,
+        mut new: Vec<Entry>,
+    ) -> Result<(), Errno> {
+        let parent = self.entry(entries, to);
         if parent.group != 0 {
             for e in &mut new {
                 if e.group == 0 {
@@ -2250,7 +2287,7 @@ impl NamespacedFs {
                 e.unbindable = false;
             }
         }
-        let spreads = self.propagated(&entries, parent, &to.path, &new, &BTreeSet::new());
+        let spreads = self.propagated(entries, parent, &to.path, &new, &BTreeSet::new());
         self.attached(new, spreads)
     }
     /// Takes away each detached tree whose root nothing holds any more, as
@@ -2296,7 +2333,15 @@ impl NamespacedFs {
             drops,
             ..Copied::default()
         };
-        let mut new = self.copies(&entries, &from, 0, b"/", of)?;
+        let new = self.copies(&entries, &from, 0, b"/", of)?;
+        let (point, pin) = self.detached_tree(new)?;
+        pin.keep_while_detached(kept);
+        Ok((point, pin))
+    }
+    /// Puts `new`, the copies `open_tree` makes with the first at `/`, in
+    /// the table as a detached tree of their own: its path and the pin that
+    /// keeps it.
+    fn detached_tree(&self, mut new: Vec<Entry>) -> Result<(Vec<u8>, MountPin), Errno> {
         let id = new[0].id();
         let point = [&b"/\0"[..], id.to_string().as_bytes()].concat();
         for e in &mut new {
@@ -2304,7 +2349,6 @@ impl NamespacedFs {
         }
         new[0].parent = id;
         let pin = MountPin::new(&new[0].token, false);
-        pin.keep_while_detached(kept);
         self.table.update(|entries| {
             entries.extend(new);
             Ok(())
@@ -4074,7 +4118,7 @@ impl HostFs for NamespacedFs {
         let entries = self.table.snapshot();
         self.trailing_directory(&entries, path)?;
         let loc = self.walk(&entries, path, false, false, false)?;
-        if self.covering(&entries, &loc).is_some() {
+        if self.mounted_on(&entries, &loc) {
             return Err(EBUSY);
         }
         let (fs, at) = self.backing(&entries, &loc);
@@ -4152,7 +4196,7 @@ impl HostFs for NamespacedFs {
         if from.at != to.at {
             return Err(EXDEV);
         }
-        if self.covering(&entries, &from).is_some() || self.covering(&entries, &to).is_some() {
+        if self.mounted_on(&entries, &from) || self.mounted_on(&entries, &to) {
             return Err(EBUSY);
         }
         let id = self.id_of(&entries, &from);

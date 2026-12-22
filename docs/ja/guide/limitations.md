@@ -1644,15 +1644,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   Linux が `/proc` と `/dev` の下に持つマウントのうち、表にあるのは `/proc`
   と `/dev` 自身、`/dev/pts` の devpts、`/dev/shm` の tmpfs、`/dev/mqueue` の mqueue で、
   `/proc/sys/fs/binfmt_misc` はありません。init が `/sys` の下にするマウント
-  （`/sys/fs/cgroup` の cgroup2 など）もありません。`/proc` や `/dev`（またはその中の
-  ディレクトリ）のバインドマウントは、そこのディレクトリに生成されるものと `/dev/pts`、
-  `/dev/shm`、`/dev/mqueue` の中身を見せます。Linux では空のマウントポイントです。`MS_REC` でもマウントは付いて
-  きません。`open_tree` の写しも、`AT_RECURSIVE` があっても同じです。権限の低い所有者の名前空間では、`MS_REC` のない `/dev` のバインドマウントは
-  Linux がロックされた `/dev/shm` のために断るのと同じく `EINVAL` ですが、`/proc` や
-  `/dev/pts` のものは作ります。Linux は下のロックされたマウントのために断ります（`EINVAL`）。
-  `MS_REC` があれば、Linux と同じくどれも作ります。
-  `/dev/shm` をアンマウントすると、その名前は見つからず（`ENOENT`）、`/dev` の一覧にも出ません。Linux では
-  devtmpfs の空のディレクトリが見えます。
+  （`/sys/fs/cgroup` の cgroup2 など）もありません。権限の低い所有者の名前空間では、`MS_REC` のない
+  `/proc` のバインドマウントを作ります。Linux は、`binfmt_misc` のようなロックされた
+  マウントが下にあれば断ります（`EINVAL`）。
   ファイルシステムのコンテキストが作るのは、`mount` と同じく tmpfs、BPF、proc の
   ファイルシステムと、カーネル自身の devtmpfs をもう一度マウントするものだけで、記録する
   メッセージはパラメーターとマウントし直しのものだけです。起動したときからある

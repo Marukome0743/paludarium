@@ -3864,8 +3864,14 @@ kernel.
   `fdinfo`, `map_files` or `net` (`ENOENT`, once what would be mounted is
   checked), as Linux's lookups never keep one (`proc_splice_unmountable`),
   whichever mount of `/proc` shows it.
-  No mount below a generated directory is in the table, so none is locked
-  (`has_locked_children`) and `MS_REC` brings none along.
+  A bind mount of `/dev` without `MS_REC` shows devtmpfs's own empty
+  directories at `pts`, `shm` and `mqueue`, and so does a new mount of type
+  `devtmpfs`, and `/dev/shm` once its tmpfs is unmounted: names can be made
+  in them, and one with a mount on it in the caller's namespace is in use by
+  each of `/dev`'s mounts (`EBUSY` to remove or rename). With `MS_REC` the
+  mounts on `/dev` come along; without, a locked one is `EINVAL`
+  (`has_locked_children`). `open_tree`'s copy is the same, with
+  `AT_RECURSIVE` for the mounts.
 
 - `mount` with `MS_REMOUNT` and `MS_BIND` changes a mount's flags alone, as
   Linux's `do_reconfigure_mnt`: the target is the root of a mount of the
@@ -7650,12 +7656,15 @@ kernel.
   make them. Each open of `/dev/ptmx` (5:2, mode 0666, root's and group 5,
   `tty`, as udev leaves it; also devpts's own `/dev/pts/ptmx`, mode 0 and
   root's, which without `CAP_DAC_OVERRIDE` opens with `EACCES`) makes a
-  pair, whose master's `fstat` is the node it was opened through, and whose
-  slave is `/dev/pts/<n>`, the lowest free number: a character device (136:n, mode 0620, group 5, owned by
+  pair (through another mount of `/dev`, a terminal of the devpts mounted on
+  `pts` beside `ptmx` there: `ENODEV` with none on it, `ENOENT` for a bind
+  mount of `/dev/ptmx` alone), whose master's `fstat` is the node it was
+  opened through, and whose slave is `/dev/pts/<n>`, the lowest free number: a character device (136:n, mode 0620, group 5, owned by
   the opener) that `/dev/pts` lists while the master is open. The slave is
   locked until `TIOCSPTLCK` unlocks it, which with `TIOCGPTN` and
   `TIOCGPTLCK` makes `posix_openpt`, `grantpt`, `unlockpt`, `ptsname` and
-  `openpty` work, and `TIOCGPTPEER` opens it from the master; a locked
+  `openpty` work, and `TIOCGPTPEER` opens it from the master, in the
+  devpts of the mount the master was opened through; a locked
   slave, or one whose master closed, opens with `EIO`.
   - What the master writes is the slave's input, and what the slave writes
     the master reads. The slave's line discipline edits a canonical line

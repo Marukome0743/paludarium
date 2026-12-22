@@ -217,12 +217,24 @@ struct Reached {
 /// The mount a file of the kernel's was reached through.
 #[derive(Clone, Debug)]
 pub(crate) enum Through {
-    /// Its flags ([`paludarium_vfs::mount_flags`]) and whether it is
-    /// read-only, as the walk found them.
-    Mount { flags: u32, read_only: bool },
+    /// Its flags ([`paludarium_vfs::mount_flags`]), whether it is read-only
+    /// and the file's place there, as the walk found them.
+    Mount {
+        flags: u32,
+        read_only: bool,
+        place: Vec<u8>,
+    },
     /// The one at the place a descriptor was opened through, looked at only
     /// when it is asked for.
     Place(Vec<u8>),
+}
+impl Through {
+    /// The file's place there.
+    pub(crate) fn into_place(self) -> Vec<u8> {
+        match self {
+            Self::Mount { place, .. } | Self::Place(place) => place,
+        }
+    }
 }
 thread_local! {
     /// The files the running system call reached through mounts, the last

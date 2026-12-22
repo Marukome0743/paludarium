@@ -3239,9 +3239,13 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `ENOTDIR`、ない名前は `ENOENT` です。プロセスやスレッドの `fd`、`fdinfo`、
   `map_files`、`net` の中の名前には、どの `/proc` のマウントから見ても、何もマウントできません
   （載せるものを確かめたあとで `ENOENT`）。Linux の名前引きがそこの項目を残さないからです
-  （`proc_splice_unmountable`）。生成されるディレクトリより
-  下のマウントは表にないので、ロックされたもの（`has_locked_children`）はなく、`MS_REC`
-  で付いてくるものもありません。
+  （`proc_splice_unmountable`）。`MS_REC` のない `/dev` のバインドマウントは、
+  `pts`、`shm`、`mqueue` に devtmpfs 自身の空のディレクトリを見せます。型 `devtmpfs` の
+  新しいマウントと、tmpfs をアンマウントしたあとの `/dev/shm` も同じです。そこには名前を作れます。
+  呼び出し元の名前空間で何かがマウントされているディレクトリは、`/dev` のどのマウントから
+  見ても使用中です（消すのも名前を変えるのも `EBUSY`）。`MS_REC` があれば `/dev` の上の
+  マウントも付いてきて、なければロックされたものがあると `EINVAL`（`has_locked_children`）です。
+  `open_tree` の写しも、`AT_RECURSIVE` で同じになります。
 
 - `MS_REMOUNT` と `MS_BIND` 付きの `mount` は、Linux の `do_reconfigure_mnt` と同じく
   マウントのフラグだけを変えます。ターゲットは呼び出し元の名前空間のマウントのルートで
@@ -6412,13 +6416,15 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - **疑似端末**は、Linux の devpts、`pty.c`、N_TTY の行規則と同じに動きます。
   `/dev/ptmx`（5:2、モード 0666、udev が残すとおり root とグループ 5（`tty`）のもの。devpts 自身の
   `/dev/pts/ptmx`（モード 0、root のもの。`CAP_DAC_OVERRIDE` がなければ `EACCES`）も）を開くたびに
-  組が 1 つできます。マスターの `fstat` は、開くときに通ったノードのものです。
+  組が 1 つできます。`/dev` のほかのマウントを通すと、そこで `ptmx` の隣の `pts` にマウントされた
+  devpts の端末になります。何もマウントされていなければ `ENODEV`、`/dev/ptmx` だけの
+  バインドマウントなら `ENOENT` です。マスターの `fstat` は、開くときに通ったノードのものです。
   そのスレーブは空いている最も小さい番号の `/dev/pts/<n>` です。
   スレーブはキャラクタデバイス（136:n、モード 0620、グループ 5、持ち主は開いた
   ユーザー）で、マスターが開いている間 `/dev/pts` に並びます。スレーブは
   `TIOCSPTLCK` で解くまでロックされています。これと `TIOCGPTN`、`TIOCGPTLCK` で
   `posix_openpt`、`grantpt`、`unlockpt`、`ptsname`、`openpty` が動き、
-  `TIOCGPTPEER` はマスターからスレーブを開きます。ロックされたスレーブや、マスターが
+  `TIOCGPTPEER` はマスターから、マスターを開いたマウントの devpts にあるスレーブを開きます。ロックされたスレーブや、マスターが
   閉じたスレーブを開くと `EIO` です。
   - マスターが書いたものはスレーブの入力になり、スレーブが書いたものをマスターが
     読みます。スレーブの行規則は、カノニカルモードの行を編集し（`VERASE`、`VWERASE`、

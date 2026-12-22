@@ -1479,6 +1479,9 @@ pub(crate) struct Master {
     /// The node it was opened through, `/dev/ptmx` or devpts's own
     /// `/dev/pts/ptmx`, which its `fstat` shows.
     node: crate::devices::Node,
+    /// Where that node is, when it was opened through a mount other than
+    /// the kernel's own: the slave's directory is found from there.
+    place: Option<Vec<u8>>,
 }
 impl Drop for Master {
     /// `pty_close` of the master: the slave hangs up, its name goes, and
@@ -1519,12 +1522,18 @@ impl Slave {
 }
 
 /// Opens `/dev/ptmx`, or with `devpts` `/dev/pts/ptmx`: a new pair, whose
-/// locked slave's number `TIOCGPTN` gives.
+/// locked slave's number `TIOCGPTN` gives. With `place`, `ptmx` is at that
+/// path in another mount, and devtmpfs's needs a devpts beside it there
+/// (`devpts_acquire`, [`paludarium_vfs::NamespacedFs::devpts_of`]).
 pub(crate) fn open_master(
     c: &mut Context<'_>,
     flags: u32,
     devpts: bool,
+    place: Option<Vec<u8>>,
 ) -> Result<Arc<dyn FileHandle>, Errno> {
+    if !devpts && let Some(place) = &place {
+        c.files.namespaced().devpts_of(place, false)?;
+    }
     let terminal =
         c.files
             .devpts
@@ -1533,6 +1542,7 @@ pub(crate) fn open_master(
         terminal,
         flags: AtomicU32::new(flags & (3 | NONBLOCK)),
         node: crate::devices::Node::new(crate::devices::Entry::Ptmx { devpts }, &c.files.dev_nodes),
+        place,
     }))
 }
 
@@ -2398,10 +2408,23 @@ fn terminal_ioctl(
             }
             let flags = arg as u32;
             let fd = c.files.reserve(c.group.nofile())?;
+            // The slave in the devpts the master finds now, by the mount it
+            // was opened through (`devpts_mntget`).
+            let place = match side {
+                Side::Master(master) => master.place.as_deref(),
+                Side::Slave(_) => None,
+            };
+            let devpts = place
+                .map(|place| c.files.namespaced().devpts_of(place, true))
+                .transpose()
+                .inspect_err(|_| c.files.unreserve(fd))?;
             match open_slave(c, &terminal, flags, false) {
                 Ok(slave) => {
                     let path = format!("/dev/pts/{}", terminal.index).into_bytes();
-                    c.files.fill_opened(fd, slave, path, flags & 0x80000 != 0);
+                    let shown = devpts
+                        .map(|dir| [&dir[..], format!("/{}", terminal.index).as_bytes()].concat());
+                    c.files
+                        .fill_shown(fd, slave, (path, shown), flags & 0x80000 != 0);
                     Ok(u64::from(fd))
                 }
                 Err(e) => {

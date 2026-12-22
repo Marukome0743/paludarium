@@ -2078,18 +2078,10 @@ still follow 7.0 and are moving to master
   `/proc` and `/dev`, the table has `/proc` and `/dev` themselves, devpts
   on `/dev/pts`, the tmpfs on `/dev/shm` and mqueue on `/dev/mqueue`, not
   `/proc/sys/fs/binfmt_misc`, and it has none of those its init mounts
-  under `/sys` (such as cgroup2 on `/sys/fs/cgroup`). A bind mount of `/proc` or `/dev` (or a
-  directory in them) still shows what is generated in those directories, and
-  what is in `/dev/pts`, `/dev/shm` and `/dev/mqueue`, where Linux shows
-  their empty mount points, and
-  with `MS_REC` takes no mount along; `open_tree`'s copy of them is the
-  same, with `AT_RECURSIVE`. In a namespace of a less privileged owner a
-  bind mount of `/dev` without `MS_REC` is `EINVAL`, as Linux refuses it for
-  its locked `/dev/shm`, but one of `/proc` or `/dev/pts` is made, where
-  Linux refuses it for its locked mounts below (`EINVAL`); with `MS_REC`
-  each is made, as on Linux. Once `/dev/shm` is unmounted, its name is not
-  found there (`ENOENT`) nor listed in `/dev`, where Linux shows devtmpfs's
-  empty directory. A file system context makes only a tmpfs, a BPF, a
+  under `/sys` (such as cgroup2 on `/sys/fs/cgroup`). In a namespace of a less
+  privileged owner a bind mount of `/proc` without `MS_REC` is made, where
+  Linux refuses it (`EINVAL`) if it has a locked mount below, as
+  `binfmt_misc`'s. A file system context makes only a tmpfs, a BPF, a
   proc file system and the kernel's own devtmpfs again, as `mount` does,
   and logs no message but those of its parameters and of a
   reconfiguration; one of a superblock from start-up
