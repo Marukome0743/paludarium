@@ -213,9 +213,10 @@ pub(crate) enum Directory {
     Vm,
     /// `user`, of the limits of the user namespace of who looks ([`USER`]).
     User,
-    /// `net`, and in it `ipv4`, `ipv6`, their `conf` and a device's
-    /// directory in each, and IPv6's `icmp`.
+    /// `net`, and in it `core` ([`crate::net_core`]), `ipv4`, `ipv6`, their
+    /// `conf` and a device's directory in each, and IPv6's `icmp`.
     Net,
+    Core,
     Ipv4,
     Ipv6,
     Icmp6,
@@ -238,6 +239,7 @@ impl Directory {
         matches!(
             self,
             Self::Net
+                | Self::Core
                 | Self::Ipv4
                 | Self::Ipv6
                 | Self::Icmp6
@@ -1337,6 +1339,8 @@ pub(crate) enum Entry {
     Constant(Constant),
     Uts(Uts),
     Net(Net),
+    /// A file of `/proc/sys/net/core`, the machine's.
+    Core(crate::net_core::File),
     /// `/proc/sys/vm/drop_caches`.
     DropCaches,
     /// `/proc/sys/kernel/pid_max`, the reader's PID namespace's.
@@ -1384,6 +1388,7 @@ fn net_entry(rest: &[u8], network: &crate::inet::Network) -> Option<Entry> {
     let directory = |d| Some(Entry::Directory(d));
     match rest {
         b"" => return directory(Directory::Net),
+        b"/core" => return directory(Directory::Core),
         b"/ipv4" => return directory(Directory::Ipv4),
         b"/ipv6" => return directory(Directory::Ipv6),
         b"/ipv4/conf" => return directory(Directory::Conf4),
@@ -1409,6 +1414,9 @@ fn net_entry(rest: &[u8], network: &crate::inet::Network) -> Option<Entry> {
         b"/ipv4/neigh" => return directory(Directory::Neigh(false)),
         b"/ipv6/neigh" => return directory(Directory::Neigh(true)),
         _ => {}
+    }
+    if let Some(name) = rest.strip_prefix(b"/core/") {
+        return child(Directory::Core, name, Some(network));
     }
     let neigh = if let Some(rest) = rest.strip_prefix(b"/ipv4/neigh/") {
         Some((false, rest))
@@ -1593,7 +1601,11 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
             (b"unprivileged_userfaultfd", DT_REG),
             (b"user_reserve_kbytes", DT_REG),
         ],
-        Directory::Net => vec![(b"ipv4", DT_DIR), (b"ipv6", DT_DIR)],
+        Directory::Net => vec![(b"core", DT_DIR), (b"ipv4", DT_DIR), (b"ipv6", DT_DIR)],
+        Directory::Core => crate::net_core::FILES
+            .iter()
+            .map(|&(name, _)| (name, DT_REG))
+            .collect(),
         Directory::Ipv4 => vec![
             (b"conf", DT_DIR),
             (b"fib_multipath_hash_fields", DT_REG),
@@ -1739,7 +1751,7 @@ fn parent(directory: Directory) -> Option<Directory> {
         Directory::Yama | Directory::Keys | Directory::Random | Directory::Seccomp => {
             Directory::Kernel
         }
-        Directory::Ipv4 | Directory::Ipv6 => Directory::Net,
+        Directory::Core | Directory::Ipv4 | Directory::Ipv6 => Directory::Net,
         Directory::Conf4 => Directory::Ipv4,
         Directory::Conf6 | Directory::Icmp6 => Directory::Ipv6,
         Directory::Device4(_) => Directory::Conf4,
@@ -1786,10 +1798,15 @@ fn child(
             _ => None,
         },
         Directory::Net => match name {
+            b"core" => dir(Directory::Core),
             b"ipv4" => dir(Directory::Ipv4),
             b"ipv6" => dir(Directory::Ipv6),
             _ => None,
         },
+        Directory::Core => crate::net_core::FILES
+            .iter()
+            .find(|(known, _)| *known == name)
+            .map(|&(_, file)| Entry::Core(file)),
         Directory::Ipv4 => match name {
             b"conf" => dir(Directory::Conf4),
             b"fib_multipath_hash_fields" => Some(Entry::Net(Net::HashFields(false))),
@@ -1970,6 +1987,12 @@ fn net_owner(c: &Context<'_>) -> (u32, u32) {
         user.kernel_of(Kind::User, 0).unwrap_or(0),
         user.kernel_of(Kind::Group, 0).unwrap_or(0),
     )
+}
+
+/// Whether the caller's network namespace is the first, the machine's own.
+fn first_network(c: &Context<'_>) -> bool {
+    c.network()
+        .is_some_and(|network| network.cookie() == crate::namespaces::NET_NS_INIT_ID)
 }
 
 /// The caller's IPC namespace.
@@ -2194,6 +2217,21 @@ fn shown(c: &Context<'_>, entry: Entry) -> FileStat {
                     c.network()
                         .map_or(0, |network| net_line(&network, file).len()),
                 )
+            }
+        }
+        // Outside the first network namespace no one writes them
+        // (`netns_core_table_dup`).
+        Entry::Core(_) => {
+            let (uid, gid) = net_owner(c);
+            FileStat {
+                mode: if first_network(c) {
+                    0o100_644
+                } else {
+                    0o100_444
+                },
+                uid,
+                gid,
+                ..crate::proc::stat(0)
             }
         }
         Entry::Aio(aio) => FileStat {
@@ -2553,6 +2591,16 @@ pub(crate) fn open(
             }),
             Writers::NetAdmin(Arc::clone(&c.group.namespaces(c.tid).net)),
         ),
+        // As the namespace's own, but one of the machine's, which no one
+        // writes from another namespace than the first.
+        Entry::Core(file) => (
+            Value::Core(Arc::clone(&c.files.readiness), file),
+            if first_network(c) {
+                Writers::NetAdmin(Arc::clone(&c.group.namespaces(c.tid).net))
+            } else {
+                Writers::None
+            },
+        ),
         Entry::Fanotify(file) => (
             Value::Fanotify(Arc::clone(&c.files.caches.notify.fan), file),
             Writers::Root,
@@ -2709,6 +2757,8 @@ enum Value {
     /// and the host that draws a UUID.
     Constant(Constant, Arc<Machine>, Arc<dyn paludarium_host::Host>),
     Net(NetFile),
+    /// The machine's buffer limits, which every socket looks at.
+    Core(Arc<ReadinessHub>, crate::net_core::File),
     /// The machine's `vm.drop_caches`, which drops from its caches.
     DropCaches(Arc<Machine>, Arc<crate::page_cache::PageCaches>),
     /// The `kernel.pid_max` of the PID namespace of who opened it.
@@ -3102,6 +3152,7 @@ impl Value {
             Self::Kernel(ipc, file) => kernel_line(ipc, *file),
             Self::Machine(machine, file) => machine.line(*file),
             Self::Net(net) => net_line(&net.network, net.file),
+            Self::Core(hub, file) => line(hub.buffers.get(*file)),
             Self::DropCaches(machine, _) => line(machine.drop_caches()),
             Self::PidMax(pid) => line(pid.pid_max() as i32),
             Self::NsLastPid(processes) => {
@@ -3168,6 +3219,13 @@ impl Value {
             // `proc_dointvec_minmax` from 0 or 1 to `INT_MAX`.
             Self::Keys(limits, file) => {
                 let (value, least) = file.of(limits);
+                let (written, consumed) = parse(buf, Some((least, i32::MAX)))?;
+                value.store(written, Ordering::SeqCst);
+                Ok(consumed)
+            }
+            // `proc_dointvec_minmax` from the least buffer to `INT_MAX`.
+            Self::Core(hub, file) => {
+                let (value, least) = hub.buffers.of(*file);
                 let (written, consumed) = parse(buf, Some((least, i32::MAX)))?;
                 value.store(written, Ordering::SeqCst);
                 Ok(consumed)
@@ -3676,6 +3734,7 @@ mod tests {
             Directory::Random,
             Directory::Seccomp,
             Directory::Net,
+            Directory::Core,
             Directory::Ipv4,
             Directory::Ipv6,
             Directory::Icmp6,

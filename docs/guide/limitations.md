@@ -872,10 +872,11 @@ still follow 7.0 and are moving to master
   latest kernel's job (`unix-rights-notrunc`), not on 7.0, and unit tests
   check it.
 - **The most `SO_SNDBUF` and `SO_RCVBUF` take**: it is Linux master's
-  default `wmem_max` and `rmem_max` (4194304), whatever the host sets. An
-  older kernel or a machine that sets its own has another limit, so the
-  differential tests print no size past it, and the unit tests check it with
-  the values Linux 7.4 gave.
+  default `wmem_max` and `rmem_max` (4194304) until the guest writes those
+  files, whatever the host sets. An older kernel or a machine that sets its
+  own has another limit, so the differential tests print no size past it,
+  only that sockets follow the files (`net-core-files`), and the unit tests
+  check the sizes with the values Linux 7.4 gave.
 - **The thread pidfds of AF_UNIX sockets**: `SO_PASSPIDFD_THREAD`,
   `SCM_PIDFD_THREAD` and `SO_PEERPIDFD_THREAD` follow Linux master
   (be3a5e06b9a1, e10899b2a0); Linux 7.0, the CI runners' kernel, has none
@@ -2654,6 +2655,7 @@ still follow 7.0 and are moving to master
   (Docker turns forwarding on, Ubuntu reverse path filtering to 2); it
   takes `accept_local`, `send_redirects`, `shared_media` and
   `route_localnet` to be as built, which have no files. `/proc/sys/net` has only `ip_forward`,
+  the four buffer files of `core`,
   `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
   `fib_multipath_hash_fields`, `fib_multipath_use_neigh`,
   `tcp_shrink_window`, `tcp_notsent_lowat`, `auto_flowlabels`, `ip_default_ttl`, the

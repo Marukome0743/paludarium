@@ -707,10 +707,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   de1c489b57c1）。CI のランナーのカーネルの Linux 7.0 は `ENOPROTOOPT` で断ります。
   差分テストは、これを 7.0 では比べず、最新のカーネルのジョブ（`unix-rights-notrunc`）で
   だけ比べます。ユニットテストでも確かめています。
-- **`SO_SNDBUF` と `SO_RCVBUF` の最大**：ホストの設定によらず、Linux master の既定の
-  `wmem_max` と `rmem_max`（4194304）です。古いカーネルや、独自の値を設定したマシンでは
-  上限が違うので、差分テストはそれを超える大きさを表示しません。ユニットテストが、
-  Linux 7.4 で得た値と比べて確かめています。
+- **`SO_SNDBUF` と `SO_RCVBUF` の最大**：ホストの設定によらず、ゲストが
+  ファイルに書くまでは Linux master の既定の `wmem_max` と `rmem_max`（4194304）です。古いカーネルや、独自の値を設定したマシンでは
+  上限が違うので、差分テストはそれを超える大きさを表示せず、ソケットがファイルに
+  従うことだけを比べます（`net-core-files`）。大きさは、ユニットテストが Linux 7.4 で得た値と
+  比べて確かめています。
 - **AF_UNIX のソケットのスレッドの pidfd**：`SO_PASSPIDFD_THREAD`・`SCM_PIDFD_THREAD`・
   `SO_PEERPIDFD_THREAD` は Linux master に従います（be3a5e06b9a1、e10899b2a0）。CI の
   ランナーのカーネルの Linux 7.0 にはどれもなく、これらのオプションを `ENOPROTOOPT` で
@@ -2122,6 +2123,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   受け継ぎ、ホストが変えていることがあります（Docker は転送を入れ、Ubuntu は逆経路の
   フィルターを 2 にします）。ファイルのない `accept_local`、`send_redirects`、
   `shared_media`、`route_localnet` は組み込みの値とします。`/proc/sys/net` にあるのは、`ip_forward`、
+  `core` の 4 つのバッファーのファイル、
   `fib_multipath_hash_seed`、`fib_multipath_hash_policy`、`fib_multipath_hash_fields`、
   `fib_multipath_use_neigh`、`tcp_shrink_window`、`tcp_notsent_lowat`、`auto_flowlabels`、
   `ip_default_ttl`、`ipv4/neigh` と `ipv6/neigh` の近隣の表のパラメーター、ICMP の制限（`icmp_msgs_per_sec` と

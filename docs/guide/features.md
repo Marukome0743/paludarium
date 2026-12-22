@@ -6942,7 +6942,8 @@ kernel.
   `ipv6/auto_flowlabels`, the neighbour tables' parameters of
   `ipv4/neigh/<device>` and `ipv6/neigh/<device>`, and ICMP's limits:
   `ipv4/icmp_msgs_burst`, `icmp_msgs_per_sec`, `icmp_ratelimit` and
-  `icmp_ratemask`, and `ipv6/icmp/ratelimit` and `ratemask`. They and their
+  `icmp_ratemask`, and `ipv6/icmp/ratelimit` and `ratemask`, and the
+  machine's socket buffer limits in `core`. They and their
   directories belong to the root of the user namespace that owns the
   network namespace; the files are 0644, which root and whoever has
   `CAP_NET_ADMIN` over that namespace may open to write
@@ -6952,6 +6953,15 @@ kernel.
   IPv4 `all` and `default` and starts IPv6's as built
   (`devconf_inherit_init_net` at 0), and its `lo` takes its `default`. As
   the handlers:
+  - `core/rmem_default`, `rmem_max`, `wmem_default` and `wmem_max` are the
+    machine's, one of each for every network namespace: a new one shows
+    them with mode 0444, and no one opens them to write there (`EACCES`).
+    The maximums start at Linux master's 4194304 and the defaults at
+    212992; each takes an `int` from the least buffer, 2304 to receive and
+    4608 to send (`EINVAL`). A socket of any kind but TCP starts with the
+    defaults, also where they are past the maximums, which hold back
+    `SO_SNDBUF` and `SO_RCVBUF` alone. A TCP connection's window scale
+    covers `rmem_max` too.
   - IPv4's `forwarding` (`ip_forward` is `all`'s) needs `CAP_NET_ADMIN`
     of the writer (`EPERM`, `devinet_sysctl_forward`); `all`'s, when it
     changes, sets `default`'s and every device's, while `default`'s
@@ -10097,7 +10107,7 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     keeps it in a byte), each over the socket's own, to a group too; another level's are passed
     over, and a type that Linux knows not of the family's level or of
     `SOL_SOCKET` is `EINVAL`. `SO_SNDBUF` and `SO_RCVBUF` are at most the default
-    `wmem_max` and `rmem_max` of Linux master (4194304), doubled; a new `IP_TOS` sets
+    `net.core.wmem_max` and `rmem_max` (below), doubled; a new `IP_TOS` sets
     `SO_PRIORITY` from its TOS bits too (`rt_tos2priority`), and takes one
     byte for an `int` (`do_ip_setsockopt`); a datagram socket takes its two
     bits of ECN, and TCP keeps its own (`__ip_sock_set_tos`).

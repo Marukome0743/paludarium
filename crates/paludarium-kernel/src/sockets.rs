@@ -2,6 +2,7 @@
 //! `O_ASYNC` sends. Buffers and peer lifetime belong to the Kernel.
 use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, PRI, ReadinessHub};
 use crate::fasync::{FileOwner, Notice, O_ASYNC, Reason, Registration};
+use crate::net_core::File;
 use crate::socket_memory::HeldBytes;
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::{FileHandle, FileStat};
@@ -5029,10 +5030,14 @@ impl SocketPairEnd {
             return Err(Errno(94)); // ESOCKTNOSUPPORT
         }
         let inodes: [u64; 2] = std::array::from_fn(|_| crate::files::anonymous_inode());
+        let send_buffer = hub.buffers.get(File::SendDefault);
+        let receive_buffer = hub.buffers.get(File::ReceiveDefault);
         let pair = Arc::new(Pair {
             peers: Mutex::new([const { None }; 2]),
             sent: [Arc::default(), Arc::default()],
-            send_buffers: [AtomicUsize::new(SEND_WINDOW), AtomicUsize::new(SEND_WINDOW)],
+            send_buffers: std::array::from_fn(|_| {
+                AtomicUsize::new(usize::try_from(send_buffer).unwrap_or(0))
+            }),
             kind: kind & 0xf,
             window: AtomicUsize::new(SEND_WINDOW),
             pipe: AtomicBool::new(false),
@@ -5055,7 +5060,11 @@ impl SocketPairEnd {
                 inode: inodes[side],
                 attributes: Attributes::new(0o140777),
                 xattrs: SocketXattrs::default(),
-                options: Mutex::default(),
+                options: Mutex::new(Options {
+                    send_buffer,
+                    receive_buffer,
+                    ..Options::default()
+                }),
                 unix: std::sync::OnceLock::new(),
                 unconnected: AtomicBool::new(false),
                 sent: Arc::clone(&pair.sent[side]),
