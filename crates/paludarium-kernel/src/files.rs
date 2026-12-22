@@ -5150,7 +5150,7 @@ fn read_at(file: &Arc<dyn FileHandle>, offset: u64, b: &mut [u8]) -> Result<usiz
 }
 /// A positioned write by `writer`, falling back like [`read_at`]; a sysctl
 /// checks its writer again there ([`crate::sysctl::write_as`]), and with
-/// none (`copy_file_range`) only as it was opened.
+/// none only as it was opened.
 pub(crate) fn write_at(
     file: &Arc<dyn FileHandle>,
     offset: u64,
@@ -5313,6 +5313,7 @@ fn copy_bytes(
     output: &Arc<dyn FileHandle>,
     to: u64,
     count: u64,
+    writer: &crate::credentials::Credentials,
 ) -> Result<u64, Errno> {
     let mut piece = buffer(usize::try_from(count).unwrap_or(usize::MAX).min(1 << 20))?;
     let pipefuls = crate::memfd::growth_sealed(output);
@@ -5323,7 +5324,9 @@ fn copy_bytes(
             want = want.min(16 * 4096 - ((from + done) % 4096) as usize);
         }
         let copied = read_at(input, from + done, &mut piece[..want]).and_then(|read| {
-            let written = locked(output, || write_at(output, to + done, &piece[..read], None))?;
+            let written = locked(output, || {
+                write_at(output, to + done, &piece[..read], Some(writer))
+            })?;
             Ok((read, written))
         });
         let (read, written) = match copied {
@@ -5641,7 +5644,14 @@ fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if count == 0 {
         return Ok(0);
     }
-    let copied = copy_bytes(&input.file, from, &output.file, to, count)?;
+    let copied = copy_bytes(
+        &input.file,
+        from,
+        &output.file,
+        to,
+        count,
+        &c.process.credentials,
+    )?;
     if copied > 0 {
         crate::permissions::remove_set_ids(&c.process.credentials, &*output.file);
     }
@@ -5724,7 +5734,7 @@ fn send(
     } else if output.stat()?.mode & 0o170000 == REGULAR {
         let to = output.seek(0, 1)?;
         let count = count.min(size_room(c, to)?);
-        let sent = copy_bytes(&input, from, &output, to, count)?;
+        let sent = copy_bytes(&input, from, &output, to, count, &c.process.credentials)?;
         if sent > 0 {
             crate::permissions::remove_set_ids(&c.process.credentials, &*output);
         }

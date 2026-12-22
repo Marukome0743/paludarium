@@ -42831,8 +42831,11 @@ static int pid_max_case(void) {
    for CAP_CHECKPOINT_RESTORE or CAP_SYS_ADMIN: nobody without them gets
    EPERM, nobody with CAP_CHECKPOINT_RESTORE alone sets it. A namespace
    made in A (B) has its own: B's init sets B's, and A's goes on by the
-   numbers A gives B's tasks. The case runs as root (natively through
-   sudo) to make the namespaces. */
+   numbers A gives B's tasks. A file A opened is of whoever reads or
+   writes it: B's of B, and so is the right to write it: the init of a
+   namespace (C) that a user namespace of its own owns sets C's through it
+   with the capabilities it has there alone. The case runs as root
+   (natively through sudo) to make the namespaces. */
 #define LP_FILE "/proc/sys/kernel/ns_last_pid"
 #define LP_CHECKPOINT_RESTORE (1ULL << 40)
 static long lp_write(const char *text) {
@@ -42882,6 +42885,60 @@ static long lp_write_as_nobody(uint64_t caps, const char *text) {
     waitpid(kid, NULL, 0);
     return r;
 }
+/* The file as A opened it, read and written from its start. */
+static int lp_opened = -1;
+static long long lp_opened_read(void) {
+    char buf[64];
+    long r = pread(lp_opened, buf, sizeof buf - 1, 0);
+    if (r < 0) return -errno;
+    buf[r] = 0;
+    return atoll(buf);
+}
+static long lp_opened_write(const char *text) {
+    long r = pwrite(lp_opened, text, strlen(text), 0);
+    return r < 0 ? -errno : r;
+}
+/* The same by sendfile, from a memfd of `text`. */
+static long lp_opened_send(const char *text) {
+    int from = (int)syscall(SYS_memfd_create, "last-pid", 0);
+    if (from < 0 || pwrite(from, text, strlen(text), 0) < 0) return -999;
+    off_t at = 0;
+    long r = sendfile(lp_opened, from, &at, strlen(text));
+    r = r < 0 ? -errno : r;
+    close(from);
+    return r;
+}
+/* What the init of `name` reads and sets through that file. */
+static void lp_through(const char *name, const char *text) {
+    long long last = lp_opened_read();
+    long set = lp_opened_write(text);
+    printf("%s: A's file last=%lld set=%ld", name, last, set);
+    last = lp_opened_read();
+    pid_t kid = lp_child();
+    printf(" last=%lld child=%d last=%lld\n", last, kid, lp_opened_read());
+    fflush(stdout);
+}
+/* A process that makes C, with a user namespace that owns it. */
+static int lp_owned(void) {
+    if (unshare(CLONE_NEWUSER | CLONE_NEWPID)) {
+        printf("C: unshare=%d\n", -errno);
+        fflush(stdout);
+        return 0;
+    }
+    /* Still in A, whose owner it has no capability over any more. */
+    long written = lp_opened_write("300");
+    long sent = lp_opened_send("300");
+    printf("C: before=%ld sendfile=%ld\n", written, sent);
+    fflush(stdout);
+    pid_t init = fork();
+    if (init == 0) {
+        lp_through("C", "30");
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(init, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 5;
+}
 /* B's init. */
 static int lp_inner(void) {
     long long last = lp_read();
@@ -42890,6 +42947,7 @@ static int lp_inner(void) {
     pid_t kid = lp_child();
     printf(" child=%d last=%lld\n", kid, lp_read());
     fflush(stdout);
+    lp_through("B", "70");
     return 0;
 }
 /* A's init. */
@@ -42909,14 +42967,23 @@ static int lp_outer(void) {
     long nobody = lp_write_as_nobody(0, "200");
     long restorer = lp_write_as_nobody(LP_CHECKPOINT_RESTORE, "200");
     printf("A: nobody=%ld restorer=%ld last=%lld\n", nobody, restorer, lp_read());
+    lp_opened = open(LP_FILE, O_RDWR | O_CLOEXEC);
+    printf("A: opened=%d last=%lld\n", lp_opened >= 0, lp_opened_read());
+    fflush(stdout);
+    pid_t owned = fork();
+    if (owned == 0) _exit(lp_owned());
+    int status = 0;
+    waitpid(owned, &status, 0);
+    printf("A: C's maker=%d status=%d last=%lld\n", owned, WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+           lp_opened_read());
     fflush(stdout);
     if (unshare(CLONE_NEWPID)) return 4;
     pid_t init = fork();
     if (init == 0) _exit(lp_inner());
-    int status = 0;
     waitpid(init, &status, 0);
     printf("A: B's init=%d status=%d last=%lld\n", init, WIFEXITED(status) ? WEXITSTATUS(status) : -1,
            lp_read());
+    printf("A: opened last=%lld\n", lp_opened_read());
     fflush(stdout);
     return 0;
 }
