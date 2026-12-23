@@ -2,7 +2,7 @@
 # Probe only, as root in the virtual machine.
 W="$(cat /vm/workspace)"
 uname -r
-name=handle-mounts
+name=handle-seven
 for run in 1 2; do timeout 60 "$W/$name" > "/vm/$name.$run" 2>&1; echo "== $name run $run status $?"; done
 cat "/vm/$name.1"
 cmp "/vm/$name.1" "/vm/$name.2" && echo "== $name both runs the same"
