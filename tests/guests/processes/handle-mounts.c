@@ -233,24 +233,92 @@ static void leader(int root) {
     pthread_create(&thread, NULL, without_leader, NULL);
     pthread_exit(NULL);
 }
-static void landlock(int root) {
-    int below = make("ruled/file", "ruled"), beside = make("beside", "beside");
-    struct handle a = handle_of(root, "ruled/file"), b = handle_of(root, "beside");
+/* Ends in a domain that lets files be read only below `ruled`. */
+static void only_below(const char *ruled) {
     unsigned long long read_file = 1 << 2;
     int rules = (int)syscall(SYS_landlock_create_ruleset, &read_file, sizeof read_file, 0);
     struct __attribute__((packed)) {
         unsigned long long access;
         int parent;
-    } rule = {read_file, open("ruled", O_PATH)};
+    } rule = {read_file, open(ruled, O_PATH)};
     if (syscall(SYS_landlock_add_rule, rules, 1, &rule, 0)) printf("no rule: %d\n", errno);
-    unlink("ruled/file");
-    unlink("beside");
     prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
     if (syscall(SYS_landlock_restrict_self, rules, 0)) printf("not restricted: %d\n", errno);
+}
+static void landlock(int root) {
+    int below = make("ruled/file", "ruled"), beside = make("beside", "beside");
+    struct handle a = handle_of(root, "ruled/file"), b = handle_of(root, "beside");
+    unlink("ruled/file");
+    unlink("beside");
+    only_below("ruled");
     tell("removed below a rule", by(root, &a, O_RDONLY));
     tell("removed beside it", by(root, &b, O_RDONLY));
     close(below);
     close(beside);
+}
+/* Which folders of a removed file a rule may be on: those it was in, not
+ * what their paths lead to since. */
+static void parents(int root) {
+    static const char *const ways[] = {"its own folder, covered", "the folder bound over it", "the folder above both",
+        "a new folder at its place", "its own folder, renamed", "the folder it moved into", "the folder it moved out of",
+        "a detached mount", "above a detached mount", "a temporary file's folder", "a new folder at a temporary file's"};
+    for (int way = 0; way < 11; way++) {
+        fflush(stdout);
+        pid_t pid = fork();
+        if (pid) {
+            waitpid(pid, NULL, 0);
+            continue;
+        }
+        if (unshare(CLONE_NEWNS)) printf("no namespace: %d\n", errno);
+        char top[16];
+        snprintf(top, sizeof top, "p%d", way);
+        mkdir(top, 0755);
+        if (chdir(top)) printf("no %s: %d\n", top, errno);
+        mkdir("in", 0755);
+        mkdir("in/d", 0755);
+        mkdir("other", 0755);
+        if (way == 7 || way == 8) tmpfs("in/d");
+        int at = way == 7 || way == 8 ? open("in/d", O_RDONLY | O_DIRECTORY) : root;
+        int temporary = way >= 9;
+        int fd = temporary ? open("in/d", O_TMPFILE | O_RDWR, 0644) : make("in/d/f", "secret");
+        if (temporary && write(fd, "secret", 6) != 6) printf("not written: %d\n", errno);
+        struct handle h = temporary ? handle_of(fd, "") : handle_of(AT_FDCWD, "in/d/f");
+        if (!temporary) unlink("in/d/f");
+        const char *rule = "in/d";
+        int before = -1;
+        if (way == 0) {
+            before = open("in/d", O_PATH);
+            if (mount("other", "in/d", NULL, MS_BIND, NULL)) printf("not bound: %d\n", errno);
+        } else if (way == 1) {
+            if (mount("other", "in/d", NULL, MS_BIND, NULL)) printf("not bound: %d\n", errno);
+        } else if (way == 2) {
+            if (mount("other", "in/d", NULL, MS_BIND, NULL)) printf("not bound: %d\n", errno);
+            rule = "in";
+        } else if (way == 3 || way == 10) {
+            rmdir("in/d");
+            mkdir("in/d", 0755);
+        } else if (way == 4) {
+            rename("in/d", "in/e");
+            rule = "in/e";
+        } else if (way == 5 || way == 6) {
+            rename("in/d", "other/d");
+            rule = way == 5 ? "other" : "in";
+        } else if (way == 7) {
+            before = dup(at);
+            umount2("in/d", MNT_DETACH);
+        } else if (way == 8) {
+            umount2("in/d", MNT_DETACH);
+            rule = "in";
+        }
+        char link[32];
+        if (before >= 0) {
+            snprintf(link, sizeof link, "/proc/self/fd/%d", before);
+            rule = link;
+        }
+        only_below(rule);
+        tell(ways[way], by(at, &h, O_RDONLY));
+        exit(0);
+    }
 }
 static void child(void (*run)(int), int root) {
     fflush(stdout);
@@ -287,6 +355,7 @@ int main(void) {
     child(slots, root);
     child(leader, root);
     child(landlock, root);
+    child(parents, root);
     close(root);
     if (chdir("/") || umount2(dir, MNT_DETACH) || rmdir(dir)) printf("left something: %d\n", errno);
     return 0;
