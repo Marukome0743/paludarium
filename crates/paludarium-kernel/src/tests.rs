@@ -19455,6 +19455,136 @@ mod inotify {
         let writer = f.ret(304, &[at, DATA + 0x200, 0o4001]);
         assert_eq!(writer, errno(Errno(6)));
     }
+    /// A FIFO that a mount covers, or that lost its name, is one file to its
+    /// open ends and to the descriptors that hold its node alone, whichever
+    /// changes it.
+    #[test]
+    fn a_fifo_out_of_sight_shows_every_change_to_all_that_hold_it() {
+        for removed in [false, true] {
+            fifo_out_of_sight(removed);
+        }
+    }
+    fn fifo_out_of_sight(removed: bool) {
+        const O_PATH: u64 = 0o10000000;
+        const EMPTY: u64 = 0x1000;
+        let mut f = fixture();
+        let dir = put(&f, DATA, b"/tmp/i");
+        let name = put(&f, DATA + 0x40, b"/tmp/i/p");
+        let none = put(&f, DATA + 0x80, b"");
+        assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+        assert_eq!(f.ret(133, &[name, 0o010644, 0]), 0);
+        encode_handle(&mut f, b"/tmp/i/p", DATA + 0x200);
+        let at = f.ret(2, &[dir, 0o200000]);
+        let end = f.ret(2, &[name, 2]);
+        if removed {
+            assert_eq!(f.ret(87, &[name]), 0);
+        } else {
+            mount_tmpfs(&mut f, b"/tmp/i");
+        }
+        let path = f.ret(304, &[at, DATA + 0x200, O_PATH]);
+        let other = f.ret(304, &[at, DATA + 0x200, O_PATH]);
+        // The mode, owner, group and modification time.
+        let shown = |f: &mut Fixture, fd: u64| {
+            assert_eq!(f.ret(5, &[fd, DATA + 0x400]), 0);
+            let word = |at: u64| f.mem.read_u64(GuestAddr(DATA + 0x400 + at)).unwrap();
+            let (owner, group) = (word(24) >> 32, word(32) & 0xffff_ffff);
+            (word(24) & 0o7777, owner, group, word(88))
+        };
+        assert_eq!(f.ret(91, &[end, 0o640]), 0);
+        assert_eq!(f.ret(93, &[end, 5, 6]), 0);
+        for fd in [end, path, other] {
+            let (mode, owner, group, _) = shown(&mut f, fd);
+            assert_eq!((mode, owner, group), (0o640, 5, 6), "{removed} {fd}");
+        }
+        let times = [7u64, 0, 8, 0].map(u64::to_le_bytes).concat();
+        f.mem.write(GuestAddr(DATA + 0x300), &times).unwrap();
+        assert_eq!(f.ret(452, &[path, none, 0o600, EMPTY]), 0);
+        assert_eq!(f.ret(260, &[path, none, 1, 2, EMPTY]), 0);
+        assert_eq!(f.ret(280, &[path, none, DATA + 0x300, EMPTY]), 0);
+        for fd in [end, path, other] {
+            assert_eq!(shown(&mut f, fd), (0o600, 1, 2, 8), "{removed} {fd}");
+        }
+        // With no end left, they still do, and an open asks the mode they show.
+        assert_eq!(f.ret(3, &[end]), 0);
+        assert_eq!(f.ret(452, &[path, none, 0o604, EMPTY]), 0);
+        assert_eq!(shown(&mut f, other), (0o604, 1, 2, 8));
+        let again = f.ret(304, &[at, DATA + 0x200, O_PATH]);
+        assert_eq!(shown(&mut f, again), (0o604, 1, 2, 8));
+    }
+    /// A handle's open that empties a file finds its mount read-only before it
+    /// asks the file's mode, and one that writes its superblock alone.
+    #[test]
+    fn a_handle_finds_its_mount_read_only_before_the_files_mode() {
+        const MS_BIND: u64 = 4096;
+        const READ_ONLY: u64 = 1 | 32;
+        for (superblock, denied) in [(false, Errno::EACCES), (true, Errno(30))] {
+            let mut f = fixture();
+            for (i, path) in [&b"/tmp/i"[..], b"/tmp/o"].into_iter().enumerate() {
+                let at = put(&f, DATA + 0x40 * i as u64, path);
+                assert_eq!(f.ret(83, &[at, 0o755]), 0);
+            }
+            let (dir, other) = (DATA, DATA + 0x40);
+            mount_tmpfs(&mut f, b"/tmp/i");
+            let fd = written(&mut f, b"/tmp/i/f", b"secret");
+            assert_eq!(f.ret(93, &[fd, 5, 5]), 0);
+            assert_eq!(f.ret(3, &[fd]), 0);
+            encode_handle(&mut f, b"/tmp/i/f", DATA + 0x200);
+            assert_eq!(f.ret(165, &[dir, other, 0, MS_BIND, 0]), 0);
+            let bind = if superblock { 0 } else { MS_BIND };
+            assert_eq!(f.ret(165, &[0, other, 0, READ_ONLY | bind, 0]), 0);
+            let at = f.ret(2, &[other, 0o200000]);
+            assert_eq!(f.ret(161, &[dir]), 0);
+            // Without CAP_DAC_OVERRIDE.
+            let (header, data) = (DATA + 0x300, DATA + 0x320);
+            f.mem
+                .write(GuestAddr(header), &0x2008_0522u64.to_le_bytes())
+                .unwrap();
+            let caps = [!2u32, !0, 0, 0x1ff, 0x1ff, 0].map(u32::to_le_bytes);
+            f.mem.write(GuestAddr(data), &caps.concat()).unwrap();
+            assert_eq!(f.ret(126, &[header, data]), 0);
+            for (flags, error) in [(0o1000, Errno(30)), (0o1002, Errno(30)), (2, denied)] {
+                let opened = f.ret(304, &[at, DATA + 0x200, flags]);
+                assert_eq!(opened, errno(error), "{superblock} {flags:o}");
+            }
+        }
+    }
+    /// A file open for writing on the old root, detached since, keeps its
+    /// superblock from being made read-only through another mount of it.
+    #[test]
+    fn a_writer_on_a_detached_old_root_keeps_its_superblock_writable() {
+        const MS_BIND: u64 = 4096;
+        const MNT_DETACH: u64 = 2;
+        let mut f = fixture();
+        let tmp = put(&f, DATA, b"/tmp");
+        let root = f.ret(2, &[tmp, 0o200000]);
+        let new = put(&f, DATA + 0x40, b"/tmp/n");
+        assert_eq!(f.ret(83, &[new, 0o755]), 0);
+        mount_tmpfs(&mut f, b"/tmp/n");
+        let old = put(&f, DATA + 0x80, b"/tmp/n/old");
+        let bind = put(&f, DATA + 0xc0, b"/tmp/n/w");
+        for at in [old, bind] {
+            assert_eq!(f.ret(83, &[at, 0o755]), 0);
+        }
+        assert_eq!(f.ret(165, &[tmp, bind, 0, MS_BIND, 0]), 0);
+        let fd = written(&mut f, b"/tmp/f", b"secret");
+        assert_eq!(f.ret(3, &[fd]), 0);
+        encode_handle(&mut f, b"/tmp/f", DATA + 0x200);
+        assert_eq!(f.ret(155, &[new, old]), 0);
+        let old = put(&f, DATA + 0x80, b"/old");
+        assert_eq!(f.ret(166, &[old, MNT_DETACH]), 0);
+        // The bind mount's holds the file.
+        let name = put(&f, DATA + 0x100, b"/w/f");
+        let holder = f.ret(2, &[name, 0]);
+        assert_eq!(f.ret(87, &[name]), 0);
+        let writer = f.ret(304, &[root, DATA + 0x200, 2]);
+        assert!(writer < 1 << 20, "{writer:x}");
+        let bind = put(&f, DATA + 0xc0, b"/w");
+        let read_only = [0, bind, 0, 1 | 32, 0];
+        assert_eq!(f.ret(165, &read_only), errno(Errno(16)));
+        assert_eq!(f.ret(3, &[writer]), 0);
+        assert_eq!(f.ret(165, &read_only), 0);
+        assert_eq!(f.ret(3, &[holder]), 0);
+    }
     /// `pivot_root` moves the mounts from start-up: a rule above where one is
     /// now is above its files too, by a descriptor from before.
     #[test]

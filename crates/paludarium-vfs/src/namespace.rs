@@ -388,6 +388,29 @@ impl Drop for MountPin {
         }
     }
 }
+/// What a file open for writing holds of its mount while it is open, which
+/// keeps the superblock from being made read-only.
+pub struct MountWriter(Writes);
+enum Writes {
+    Mount {
+        _pin: MountPin,
+    },
+    /// On a mount from start-up that left its namespace, which nothing pins.
+    Left(Arc<SuperState>),
+}
+impl From<MountPin> for MountWriter {
+    /// Of `pin`, one that writes.
+    fn from(pin: MountPin) -> Self {
+        Self(Writes::Mount { _pin: pin })
+    }
+}
+impl Drop for MountWriter {
+    fn drop(&mut self) {
+        if let Writes::Left(state) = &self.0 {
+            state.writers.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
 impl std::fmt::Debug for MountPin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "MountPin({})", self.0.token().id)
@@ -2131,17 +2154,21 @@ impl NamespacedFs {
         let (_, state, read_only) = gone.iter().rev().find(|(of, ..)| *of == device)?;
         Some(left(state, *read_only))
     }
-    /// What keeps the mount that `pin` keeps, or the one of `device` from
-    /// start-up, for a file open for writing on it: none for one from
-    /// start-up that left.
+    /// What a file open for writing holds of the mount that `pin` keeps, or of
+    /// the one of `device` from start-up, one that left this namespace too.
     #[must_use]
-    pub fn writer_on(&self, pin: Option<&MountPin>, device: u64) -> Option<MountPin> {
+    pub fn writer_on(&self, pin: Option<&MountPin>, device: u64) -> Option<MountWriter> {
         if let Some(pin) = pin {
-            return Some(pin.writer());
+            return Some(pin.writer().into());
         }
         let entries = self.table.snapshot();
-        let i = Self::index_of(&entries, None, device)?;
-        Some(MountPin::new(&entries[i].token, true))
+        if let Some(i) = Self::index_of(&entries, None, device) {
+            return Some(MountPin::new(&entries[i].token, true).into());
+        }
+        let gone = lock(&self.table.left);
+        let (_, state, _) = gone.iter().rev().find(|(of, ..)| *of == device)?;
+        state.writers.fetch_add(1, Ordering::SeqCst);
+        Some(MountWriter(Writes::Left(Arc::clone(state))))
     }
     /// Whether the mount that `pin` keeps is a tmpfs's, one that is in no
     /// namespace any more too.

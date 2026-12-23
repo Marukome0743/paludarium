@@ -4471,6 +4471,14 @@ fn fifo_named(c: &Context<'_>, path: &[u8], stat: &FileStat) -> bool {
             .metadata(path, false)
             .is_ok_and(|now| now.inode == stat.inode)
 }
+/// The device and inode of the FIFO that `file`, of status `stat`, is of:
+/// none for another file, and for a pipe that no path opened.
+fn fifo_key(file: &Arc<dyn FileHandle>, stat: &FileStat) -> Option<(u64, u64)> {
+    if stat.mode & 0o170000 != 0o010000 {
+        return None;
+    }
+    Some((file.opened_device()?, stat.inode))
+}
 /// The node of the FIFO `file`, opened at `path`, takes the mode and owner
 /// its open ends now have, while that path still names it (`fchmod`,
 /// `fchown`). The ends have changed already, as one inode does on Linux, so
@@ -4480,6 +4488,10 @@ fn fifo_node_takes_attributes(c: &Context<'_>, file: &Arc<dyn FileHandle>, path:
     let Ok(stat) = file.stat() else {
         return;
     };
+    // Its other ends, and the descriptors that hold its node alone.
+    if let Some(key) = fifo_key(file, &stat) {
+        crate::fifo::set_attributes(c, key, &stat);
+    }
     if !fifo_named(c, path, &stat) {
         return;
     }
@@ -4511,7 +4523,11 @@ fn set_descriptor_times(
     if fifo_named(c, &d.path, stat) {
         c.files.fs().set_times(&d.path, false, atime, mtime)?;
     }
-    file.set_times(atime, mtime)
+    file.set_times(atime, mtime)?;
+    if let Some(key) = fifo_key(file, stat) {
+        crate::fifo::set_times(c, key, mtime);
+    }
+    Ok(())
 }
 /// `futimesat(dirfd, path, times)` and `utimes(path, times)`, as Linux's
 /// `do_futimesat`: two `struct timeval`s (`EFAULT`), each with fewer than a
@@ -8637,6 +8653,9 @@ fn open_held(
             Errno(40)
         });
     }
+    if let Some(on) = &on {
+        on.may_open(device, &stat, flags)?;
+    }
     may_open_linked(c, &stat, flags)?;
     let landlock = landlock_held(c, (device, stat.inode), on.as_deref(), &stat, flags)?;
     // As [`open_with`]: fanotify's groups are asked, and its watches told,
@@ -11252,6 +11271,39 @@ impl FileHandle for PathOnly {
             Shown::File(file) => file.stat(),
             Shown::Stat(stat) => Ok(*stat),
             Shown::Node(node) => Ok(node.stat()),
+        }
+    }
+    fn set_mode(&self, mode: u32) -> Result<(), Errno> {
+        match &self.file {
+            Shown::File(file) => file.set_mode(mode),
+            Shown::Stat(_) => Err(Errno::EPERM),
+            Shown::Node(node) => {
+                node.change(|stat| stat.mode = stat.mode & 0o170000 | mode & 0o7777);
+                Ok(())
+            }
+        }
+    }
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
+        match &self.file {
+            Shown::File(file) => file.set_owner(uid, gid),
+            Shown::Stat(_) => Err(Errno::EPERM),
+            Shown::Node(node) => {
+                node.change(|stat| {
+                    stat.uid = uid.unwrap_or(stat.uid);
+                    stat.gid = gid.unwrap_or(stat.gid);
+                });
+                Ok(())
+            }
+        }
+    }
+    fn set_times(&self, atime: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        match &self.file {
+            Shown::File(file) => file.set_times(atime, mtime),
+            Shown::Stat(_) => Err(Errno::EPERM),
+            Shown::Node(node) => {
+                node.change(|stat| stat.mtime_ns = mtime.unwrap_or(stat.mtime_ns));
+                Ok(())
+            }
         }
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {

@@ -58,6 +58,16 @@ impl Fifos {
         nodes.push(Arc::downgrade(&node));
         node
     }
+    /// Changes the status that each held node of the FIFO `key` shows, as it
+    /// is one inode on Linux.
+    fn change(&self, key: (u64, u64), change: &dyn Fn(&mut FileStat)) {
+        let nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+        let held: Vec<_> = nodes.iter().filter_map(Weak::upgrade).collect();
+        drop(nodes);
+        for node in held.iter().filter(|node| node.key == key) {
+            node.change(change);
+        }
+    }
     /// A node of the FIFO `key` that a descriptor holds.
     fn held(&self, key: (u64, u64)) -> Option<Arc<Node>> {
         let nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -69,17 +79,25 @@ impl Fifos {
 }
 
 /// Shows the modification time `mtime` set on the node `key` in the
-/// FIFO's open ends too, as they are that node's inode on Linux.
+/// FIFO's open ends and held nodes too, as they are that node's inode on
+/// Linux.
 pub(crate) fn set_times(c: &Context<'_>, key: (u64, u64), mtime: Option<i128>) {
     let fifos = c.processes.fifos();
     let mut table = fifos.lock();
     if let Some(end) = table.get_mut(&key).and_then(|f| f.live().pop()) {
         let _ = end.set_times(None, mtime);
     }
+    drop(table);
+    if let Some(mtime) = mtime {
+        fifos.change(key, &|stat| stat.mtime_ns = mtime);
+        c.files.caches.change_kept(key, |file| {
+            let _ = file.set_times(None, Some(mtime));
+        });
+    }
 }
 
 /// Shows the mode and owner the node `key` now has in the FIFO's open
-/// ends too, as they are that node's inode on Linux.
+/// ends and held nodes too, as they are that node's inode on Linux.
 pub(crate) fn set_attributes(c: &Context<'_>, key: (u64, u64), node: &FileStat) {
     let fifos = c.processes.fifos();
     let mut table = fifos.lock();
@@ -87,6 +105,14 @@ pub(crate) fn set_attributes(c: &Context<'_>, key: (u64, u64), node: &FileStat) 
         let _ = end.set_owner(Some(node.uid), Some(node.gid));
         let _ = end.set_mode(node.mode & 0o7777);
     }
+    drop(table);
+    fifos.change(key, &|stat| {
+        (stat.mode, stat.uid, stat.gid) = (node.mode, node.uid, node.gid);
+    });
+    c.files.caches.change_kept(key, |file| {
+        let _ = file.set_owner(Some(node.uid), Some(node.gid));
+        let _ = file.set_mode(node.mode & 0o7777);
+    });
 }
 
 /// An open description of the FIFO whose node is `key`, and its name, for a
@@ -177,7 +203,7 @@ pub(crate) fn node_of(
         key: (closing.device(), stat.inode),
         place: closing.place(),
         on: on.or_else(|| closing.on()),
-        stat,
+        stat: Mutex::new(stat),
     }))
 }
 /// The node of the FIFO `key` that only such a descriptor holds, as a file
@@ -194,7 +220,7 @@ pub(crate) fn held_node(
         key,
         place: Arc::clone(&held.place),
         on: on.or_else(|| held.on()),
-        stat: held.stat,
+        stat: Mutex::new(held.stat()),
     }))
 }
 /// A FIFO's node, which an `O_PATH` descriptor holds ([`node_of`]).
@@ -203,7 +229,7 @@ pub(crate) struct Node {
     key: (u64, u64),
     place: Arc<Mutex<crate::page_cache::Place>>,
     on: Option<Arc<crate::page_cache::OnMount>>,
-    stat: FileStat,
+    stat: Mutex<FileStat>,
 }
 impl Node {
     pub(crate) fn device(&self) -> u64 {
@@ -216,7 +242,12 @@ impl Node {
         crate::page_cache::Place::name(&self.place)
     }
     pub(crate) fn stat(&self) -> FileStat {
-        self.stat
+        *self.stat.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Changes the status it shows; [`set_attributes`] and [`set_times`] tell
+    /// the FIFO's other nodes and its ends.
+    pub(crate) fn change(&self, change: impl FnOnce(&mut FileStat)) {
+        change(&mut self.stat.lock().unwrap_or_else(PoisonError::into_inner));
     }
 }
 impl Drop for Node {
@@ -245,12 +276,15 @@ pub(crate) fn open_nameless(
 }
 /// What stamps the time of a write on the FIFO at `path`, whose node
 /// `node` describes: the coarse time now ([`coarse_now`]), unless the FIFO
-/// shows it already (Linux's `inode_needs_update_time`), which its node
-/// takes too while `path` still names it, as the node is the pipe's inode
-/// on Linux. No `IN_ATTRIB` reports it, as the write's own event does.
-fn stamp(c: &Context<'_>, path: &[u8], node: &FileStat) -> Stamp {
+/// shows it already (Linux's `inode_needs_update_time`), which its node,
+/// `key`, takes too while `path` still names it or a descriptor holds it, as
+/// the node is the pipe's inode on Linux. No `IN_ATTRIB` reports it, as the
+/// write's own event does.
+fn stamp(c: &Context<'_>, path: &[u8], key: (u64, u64), node: &FileStat) -> Stamp {
+    let fifos = Arc::downgrade(&c.processes.fifos());
     let host = Arc::clone(c.shared_host);
     let fs = c.files.fs();
+    let caches = Arc::clone(&c.files.caches);
     let path = path.to_vec();
     let inode = node.inode;
     Box::new(move |shown| {
@@ -260,6 +294,13 @@ fn stamp(c: &Context<'_>, path: &[u8], node: &FileStat) -> Stamp {
         }
         if fs.metadata(&path, false).is_ok_and(|n| n.inode == inode) {
             let _ = crate::inotify::unnoticed(|| fs.set_times(&path, false, None, Some(now)));
+        } else {
+            caches.change_kept(key, |file| {
+                let _ = file.set_times(None, Some(now));
+            });
+        }
+        if let Some(fifos) = fifos.upgrade() {
+            fifos.change(key, &|stat| stat.mtime_ns = now);
         }
         Some(now)
     })
@@ -297,7 +338,7 @@ fn join(
             Some(open) => open.open_again(flags)?,
             None => {
                 let [reader, _] = PipeEnd::fifo(node, Arc::clone(&c.files.readiness))?;
-                reader.stamp_writes(stamp(c, path, node));
+                reader.stamp_writes(stamp(c, path, key, node));
                 // Past the hard page limit: `ENOMEM`, as `fifo_open`.
                 reader
                     .start_within(

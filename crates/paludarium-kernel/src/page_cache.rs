@@ -723,6 +723,17 @@ impl PageCaches {
             self.last_closed(key);
         }
     }
+    /// Changes the removed FIFO `key` by the handle kept of it, if one is:
+    /// its open ends have a status of their own. Watches hear of the call
+    /// that asks for this, not of the change here.
+    pub(crate) fn change_kept(&self, key: Key, change: impl FnOnce(&dyn FileHandle)) {
+        let nameless = self.nameless.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept = nameless.get(&key).map(|(file, _)| Arc::clone(file));
+        drop(nameless);
+        if let Some(file) = kept {
+            crate::inotify::unnoticed(|| change(&*file));
+        }
+    }
     /// Lets go of the handle kept of file `key` once nothing else holds
     /// the file.
     pub(crate) fn let_go(&self, key: Key) {
@@ -1861,7 +1872,7 @@ pub(crate) struct CoherentFile {
     read: Option<ReadAccess>,
     /// What its mount's count of writers holds for it while it lasts
     /// (`mnt_get_write_access`).
-    writer: Option<paludarium_vfs::MountPin>,
+    writer: Option<paludarium_vfs::MountWriter>,
     /// For a description the guest opened, whether for writing: its last
     /// close is `IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE` (`fsnotify_close`).
     opened: Option<bool>,
@@ -1980,8 +1991,32 @@ impl OnMount {
         let read_only = self.space.read_only_on(self.pin.as_ref(), device)?;
         Some(read_only.mount)
     }
+    /// `EROFS` for an open with `flags` that this mount, one of `device`,
+    /// refuses before the file's mode is asked, of a regular file: one that
+    /// empties it on a read-only mount (`mnt_want_write`), and one that writes
+    /// it on a read-only superblock (`sb_permission`).
+    pub(crate) fn may_open(
+        &self,
+        device: u64,
+        stat: &paludarium_host::FileStat,
+        flags: u32,
+    ) -> Result<(), Errno> {
+        const O_PATH: u32 = 0o10000000;
+        const O_DIRECTORY: u32 = 0o200000;
+        let cuts = flags & O_TRUNC != 0;
+        if stat.mode & 0o170000 != REGULAR
+            || flags & (O_PATH | O_DIRECTORY) != 0
+            || !(cuts || flags & 3 != 0)
+        {
+            return Ok(());
+        }
+        match self.space.read_only_on(self.pin.as_ref(), device) {
+            Some(on) if on.superblock || cuts && on.mount => Err(EROFS),
+            _ => Ok(()),
+        }
+    }
     /// What a file open for writing on this mount, one of `device`, holds.
-    fn writer(&self, device: u64) -> Option<paludarium_vfs::MountPin> {
+    fn writer(&self, device: u64) -> Option<paludarium_vfs::MountWriter> {
         self.space.writer_on(self.pin.as_ref(), device)
     }
     /// Whether this is a tmpfs mount, in a namespace or not.
@@ -2085,7 +2120,7 @@ impl CoherentFile {
             self.writer = match (&self.device, &self.decoded) {
                 (device, Some(on)) => on.writer(device.number()),
                 (Device::Mount(fs, _, place, ..), None) => {
-                    fs.mount_writer(&Place::at(place).0, true)
+                    fs.mount_writer(&Place::at(place).0, true).map(Into::into)
                 }
                 (Device::Fixed(_), None) => None,
             };

@@ -995,16 +995,18 @@ static void in_chroot(int root, int way, int held) {
 static void old_root(int root, int removed, int way) {
     (void)root;
     static const char *const ways[] = {"from before", "from after", "from before, detached"};
-    const char *f = "/handle-mounts-file";
-    unlink(f);
-    close(make(f, "secret"));
+    char f[] = "/handle-mounts-XXXXXX", bound[64], after[64];
+    int made = mkstemp(f);
+    if (made < 0 || write(made, "secret", 6) != 6 || fchmod(made, 0644) || close(made)) printf("not made: %d\n", errno);
+    snprintf(bound, sizeof bound, "cover/w%s", f);
+    snprintf(after, sizeof after, "/w%s", f);
     struct handle h = handle_of(AT_FDCWD, f);
     int at = open("/", O_RDONLY | O_DIRECTORY);
     tmpfs("cover");
     mkdir("cover/old", 0755);
     mkdir("cover/w", 0755);
     bind_to("/", "cover/w");
-    int held = open("cover/w/handle-mounts-file", O_RDONLY);
+    int held = open(bound, O_RDONLY);
     if (removed) unlink(f);
     if (syscall(SYS_pivot_root, "cover", "cover/old") || chdir("/")) printf("not pivoted: %d\n", errno);
     if (remount_read_only("/old")) printf("not read-only: %d\n", errno);
@@ -1015,7 +1017,70 @@ static void old_root(int root, int removed, int way) {
     fstat(held, &s);
     printf("the old root, read-only, %s, removed %d: %d, truncated %d, %d bytes left\n", ways[way], removed, written, cut,
         (int)s.st_size);
-    unlink("/w/handle-mounts-file");
+    unlink(after);
+}
+/* The mode, owner, group and time of modification a descriptor shows. */
+static void show(const char *what, int fd) {
+    struct stat s = {0};
+    int why = fstat(fd, &s) ? errno : 0;
+    printf(" %s %d %o %d %d %d", what, why, s.st_mode & 07777, (int)s.st_uid, (int)s.st_gid, s.st_mtime == 8);
+}
+/* What changes a FIFO shows to all that hold it, with an open end or not. */
+static void changed_fifo(int root, int way, int with_end) {
+    (void)root;
+    static const char *const ways[] = {"in sight", "covered", "removed"};
+    mkfifo("in/d/p", 0644);
+    struct handle h = handle_of(AT_FDCWD, "in/d/p");
+    int at = open("in/d", O_RDONLY | O_DIRECTORY), end = open("in/d/p", O_RDWR);
+    if (way == 1) tmpfs("in/d");
+    if (way == 2) unlink("in/d/p");
+    int path = by(at, &h, O_PATH), other = by(at, &h, O_PATH);
+    printf("a fifo %s, an end %d:", ways[way], with_end);
+    if (with_end) {
+        int why = fchmod(end, 0640) || fchown(end, 5, 6) ? errno : 0;
+        printf(" by its end %d,", why);
+        show("path", path);
+    } else {
+        close(end);
+    }
+    const struct timespec times[2] = {{7, 0}, {8, 0}};
+    int mode = syscall(452, path, "", 0600, AT_EMPTY_PATH) ? errno : 0;
+    int owner = fchownat(path, "", 1, 2, AT_EMPTY_PATH) ? errno : 0;
+    int time = syscall(SYS_utimensat, path, "", times, AT_EMPTY_PATH) ? errno : 0;
+    printf(", by its path %d %d %d,", mode, owner, time);
+    show("path", path);
+    show(", other", other);
+    if (with_end) {
+        show(", end", end);
+        close(end);
+        show(", closed", other);
+    }
+    if (setgroups(0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) printf(" no user: %d", errno);
+    printf(", a user's open %d\n", bad(through(other, O_RDONLY | O_NONBLOCK)));
+}
+/* A file another owns, on a read-only mount or superblock, opened without
+ * CAP_DAC_OVERRIDE. */
+static void read_only_first(int root, int superblock, int chrooted) {
+    (void)root;
+    tmpfs("in/d");
+    int fd = make("in/d/f", "secret");
+    if (fchown(fd, 5, 5)) printf("no owner: %d\n", errno);
+    close(fd);
+    struct handle h = handle_of(AT_FDCWD, "in/d/f");
+    bind_to("in/d", "other/b");
+    int how = MS_REMOUNT | MS_RDONLY | (superblock ? 0 : MS_BIND);
+    if (mount(NULL, "other/b", NULL, how, NULL)) printf("not read-only: %d\n", errno);
+    int at = open("other/b", O_RDONLY | O_DIRECTORY);
+    if (chrooted && chroot("in/d")) printf("no chroot: %d\n", errno);
+    struct { unsigned version; int pid; } header = {0x20080522, 0};
+    unsigned caps[6];
+    if (syscall(SYS_capget, &header, caps)) printf("no capabilities: %d\n", errno);
+    caps[0] &= ~2u;
+    if (syscall(SYS_capset, &header, caps)) printf("capabilities kept: %d\n", errno);
+    static const int flags[] = {O_RDONLY | O_TRUNC, O_RDWR | O_TRUNC, O_RDWR, O_RDONLY};
+    printf("read-only, superblock %d, chroot %d:", superblock, chrooted);
+    for (int i = 0; i < 4; i++) printf(" %d", bad(by(at, &h, flags[i])));
+    printf("\n");
 }
 static int closing;
 static pthread_barrier_t both;
@@ -1061,9 +1126,13 @@ static void on_mounts(int root) {
             apart(old_root, root, b, way);
         }
     }
+    for (int way = 0; way < 3; way++) {
+        for (int end = 0; end < 2; end++) apart(changed_fifo, root, way, end);
+    }
     for (int a = 0; a < 2; a++) {
         for (int b = 0; b < 2; b++) {
             apart(unopened_fifo, root, a, b);
+            apart(read_only_first, root, a, b);
             apart(first_mount, root, a, b);
         }
         apart(closed_meanwhile, root, a, 0);
