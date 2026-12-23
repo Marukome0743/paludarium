@@ -509,6 +509,9 @@ impl FileSystem for MemFs {
         };
         MountedFs::new(same).failfs_rooted()
     }
+    fn memory_directories(&self, inode: u64) -> Option<Vec<u64>> {
+        lock(&self.tree).directories_above(inode)
+    }
     fn memory_paths(&self, anchor: &[u8], inode: u64) -> Vec<Vec<u8>> {
         let t = lock(&self.tree);
         match t.resolve(anchor, true) {

@@ -329,6 +329,11 @@ pub trait FileHandle: Send + Sync {
     fn opened_device(&self) -> Option<u64> {
         None
     }
+    /// The mount the description was opened through, as the kernel keeps
+    /// it: none for a handle that keeps no mount.
+    fn opened_mount(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        None
+    }
     /// Where the file is now and whether that name was taken away, as the
     /// dentry the description was opened by tells it (`d_path`): none for a
     /// handle that does not follow its file's renames and removals.

@@ -267,6 +267,9 @@ impl FileSystem for MountedFs {
             failfs: self.failfs,
         }))
     }
+    fn memory_directories(&self, inode: u64) -> Option<Vec<u64>> {
+        lock(&self.base.tree).directories_above(inode)
+    }
     /// The in-memory root's file, where `anchor` is on that root: the paths
     /// that no mount covers.
     fn memory_paths(&self, anchor: &[u8], inode: u64) -> Vec<Vec<u8>> {

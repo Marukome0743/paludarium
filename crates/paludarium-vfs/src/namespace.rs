@@ -232,9 +232,10 @@ struct Token {
     /// Its ID unique until the machine ends (`mnt_id_unique`).
     unique: u64,
     numbers: Arc<Numbers>,
-    /// The superblock of a tmpfs mount, which its open files keep (only
-    /// held).
-    _superblock: Option<Arc<Superblock>>,
+    /// The superblock of a tmpfs mount, which its open files keep.
+    superblock: Option<Arc<Superblock>>,
+    /// The inode of its root on that superblock, for a bind mount.
+    root: OnceLock<u64>,
     /// How many [`MountPin`]s hold it: Linux's `mnt_count` less the
     /// parent's and the lookup's own references.
     pins: AtomicUsize,
@@ -289,7 +290,8 @@ impl Token {
             id,
             unique,
             numbers: Arc::clone(numbers),
-            _superblock: superblock,
+            superblock,
+            root: OnceLock::new(),
             pins: AtomicUsize::new(0),
             writers: AtomicUsize::new(0),
             state,
@@ -431,6 +433,10 @@ impl Drop for Superblock {
     }
 }
 impl Superblock {
+    /// The inode of the file at `path` in it.
+    fn inode(&self, path: &[u8]) -> Option<u64> {
+        Some(self.fs.metadata(path, false).ok()?.inode)
+    }
     fn device(&self) -> u64 {
         self.minor & 0xff | (self.minor & !0xff) << 12
     }
@@ -622,13 +628,17 @@ impl Entry {
             (true, group) => (0, group),
             (false, group) => (group, self.master),
         };
+        let token = Token::new(
+            Numbers::take(&numbers.ids, 21),
+            numbers,
+            self.memory().cloned(),
+            Arc::clone(&self.token.state),
+        );
+        if let Some(top) = self.memory().and_then(|sb| sb.inode(&root)) {
+            token.root.get_or_init(|| top);
+        }
         Self {
-            token: Token::new(
-                Numbers::take(&numbers.ids, 21),
-                numbers,
-                self.memory().cloned(),
-                Arc::clone(&self.token.state),
-            ),
+            token,
             parent,
             point,
             backing: match &self.backing {
@@ -674,6 +684,12 @@ pub struct Place {
     path: Vec<u8>,
 }
 impl Place {
+    fn superblock(&self) -> Option<&Superblock> {
+        match &self.backing {
+            Backing::Memory(sb) => Some(sb),
+            Backing::Boot { .. } | Backing::Lower { .. } | Backing::Generated(_) => None,
+        }
+    }
     /// Where it is once a rename moved `old` to `new` (places on one file
     /// system), if it is `old` or below it: what Linux's `d_move` does to
     /// the dentries there.
@@ -2019,6 +2035,101 @@ impl NamespacedFs {
             backing: e.backing.clone(),
             path: e.inside(&loc.path),
         })
+    }
+    /// The files a mount of `superblock` shows, the machine's own without.
+    fn files_of<'a>(&'a self, superblock: Option<&'a Superblock>) -> &'a dyn FileSystem {
+        superblock.map_or(&*self.lower, |sb| &*sb.fs)
+    }
+    /// The inodes of the directories above `place` in its file system, from
+    /// its own to the root.
+    #[must_use]
+    pub fn directories_at(&self, place: &Place) -> Vec<u64> {
+        let fs = self.files_of(place.superblock());
+        let up = |at: &[u8]| (at != b"/").then(|| parent_path(at));
+        std::iter::successors(up(&place.path), |at| up(at))
+            .map_while(|at| Some(fs.metadata(&at, false).ok()?.inode))
+            .collect()
+    }
+    /// The directories above the one numbered `inode` on the in-memory file
+    /// system of `place`, as they are now: `None` once it is removed.
+    #[must_use]
+    pub fn directories_above(&self, place: &Place, inode: u64) -> Option<Vec<u64>> {
+        self.files_of(place.superblock()).memory_directories(inode)
+    }
+    /// The directories above the file numbered `inode` on the in-memory file
+    /// system of the mount that `pin` keeps, the machine's own without one.
+    #[must_use]
+    pub fn directories_on(&self, pin: Option<&MountPin>, inode: u64) -> Option<Vec<u64>> {
+        let superblock = pin.and_then(|pin| pin.0.token().superblock.as_deref());
+        self.files_of(superblock).memory_directories(inode)
+    }
+    /// What a walk up comes to (`follow_up` at each mount's root) from a
+    /// file on the mount that `pin` keeps, without one on the mount of
+    /// `device` from start-up, as the devices and inodes of directories:
+    /// those of `inside`, the ones above the file in its file system from
+    /// the nearest on, up to the mount's root, and then, by where the mounts
+    /// are now and whatever covers them, those above each mount.
+    #[must_use]
+    pub fn climb(&self, pin: Option<&MountPin>, device: u64, inside: &[u64]) -> Vec<(u64, u64)> {
+        let token = pin.map(|pin| pin.0.token());
+        let entries = self.table.snapshot();
+        let number = |e: &Entry| match &e.backing {
+            Backing::Memory(sb) => sb.device(),
+            Backing::Generated(fs) => fs.0.device,
+            Backing::Boot { device, .. } | Backing::Lower { device, .. } => *device,
+        };
+        let mut mount = entries.iter().find(|e| match token {
+            Some(token) => e.token.unique == token.unique,
+            None => !e.hidden && e.memory().is_none() && number(e) == device,
+        });
+        // On the mount `e`, at `path` in it.
+        let inode = |e: &Entry, path: &[u8]| {
+            let at = e
+                .runtime()
+                .then(|| entries.iter().position(|o| o.id() == e.id()));
+            let loc = Loc {
+                at: at.flatten(),
+                path: path.to_vec(),
+            };
+            Some(self.lstat(&entries, &loc).ok()?.inode)
+        };
+        let root = match (mount, token) {
+            (Some(e), _) => inode(e, &e.point),
+            // One no longer mounted, whose root is its file system's unless
+            // it is a bind mount.
+            (None, Some(token)) => match (token.root.get(), &token.superblock) {
+                (Some(&root), _) => Some(root),
+                (None, Some(sb)) => sb.inode(b"/"),
+                (None, None) => None,
+            },
+            (None, None) => None,
+        };
+        // A bind mount's root may not be above the file: the walk comes to
+        // the file system's root, and goes on from the mount's.
+        let end = inside.iter().position(|&at| Some(at) == root);
+        let (inside, beside) = match (end, root) {
+            (Some(end), _) => (&inside[..=end], None),
+            (None, Some(root)) => (inside, Some(root)),
+            (None, None) => (&inside[..0], None),
+        };
+        let mut found: Vec<_> = inside
+            .iter()
+            .copied()
+            .chain(beside)
+            .map(|at| (device, at))
+            .collect();
+        while let Some(e) = mount.filter(|e| e.parent != e.id()) {
+            let up = Self::by_id(&entries, e.parent).filter(|up| !up.hidden);
+            if let Some(up) = up {
+                let mut at = e.point.clone();
+                while at != up.point && at != b"/" {
+                    at = parent_path(&at);
+                    found.extend(inode(up, &at).map(|inode| (number(up), inode)));
+                }
+            }
+            mount = up;
+        }
+        found
     }
     /// Each path from the machine's root at which a mount of this table
     /// shows `old`, with what the same mount shows of `new` (a place on the

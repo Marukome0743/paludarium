@@ -309,6 +309,12 @@ pub trait FileSystem: HostFs {
     fn memory_paths(&self, _anchor: &[u8], _inode: u64) -> Vec<Vec<u8>> {
         Vec::new()
     }
+    /// The inodes of the directories above the one numbered `inode` on the
+    /// in-memory file system here, or above a file by its first name, from
+    /// the nearest to the root: `None` when no name links it.
+    fn memory_directories(&self, _inode: u64) -> Option<Vec<u64>> {
+        None
+    }
     fn read_file(&self, path: &[u8]) -> Result<Arc<[u8]>, Errno> {
         let f = self.open(path, 0, 0)?;
         if f.stat()?.mode & 0o170000 == 0o040000 {
@@ -550,6 +556,30 @@ impl Tree {
             }
         }
         found
+    }
+    /// The directories above node `id`, by its first name breadth first,
+    /// from the nearest to the root.
+    fn directories_above(&self, id: u64) -> Option<Vec<u64>> {
+        self.node(id).ok()?;
+        let mut up = std::collections::HashMap::new();
+        let mut queue = VecDeque::from([1]);
+        while let Some(at) = queue.pop_front() {
+            if at == id {
+                return Some(
+                    std::iter::successors(up.get(&id), |at| up.get(*at))
+                        .copied()
+                        .collect(),
+                );
+            }
+            let Ok(node) = self.node(at) else { continue };
+            if let Kind::Dir(children) = &lock(&node).kind {
+                for &child in children.values() {
+                    up.entry(child).or_insert(at);
+                    queue.push_back(child);
+                }
+            }
+        }
+        None
     }
     fn node(&self, id: u64) -> Result<Arc<Mutex<Node>>, Errno> {
         self.nodes.get(&id).cloned().ok_or(Errno::ENOENT)

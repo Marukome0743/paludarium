@@ -1362,6 +1362,15 @@ impl Files {
         let home = self.home.lock().unwrap_or_else(PoisonError::into_inner);
         home.as_ref().map(crate::page_cache::Hold::device)
     }
+    /// The mount the working directory, at `path`, is on.
+    fn cwd_mount(&self, path: &[u8]) -> Arc<crate::page_cache::OnMount> {
+        let home = self.home.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = home.as_ref().map(crate::page_cache::Hold::pin);
+        drop(home);
+        let pin = held.unwrap_or_else(|| self.fs().mount_pin(path));
+        let space = self.namespaced();
+        Arc::new(crate::page_cache::OnMount { space, pin })
+    }
     /// The working directory, a path from the machine's root, for a call
     /// that takes it as its file (`AT_EMPTY_PATH` with `AT_FDCWD`):
     /// `EOPNOTSUPP` in failfs, where every operation fails.
@@ -4150,7 +4159,7 @@ fn descriptor_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host:
         return Ok(pseudo_fs(PID_FS_MAGIC));
     }
     let stat = d.file.stat()?;
-    if let Some(place) = fifo_place(c, d, &stat) {
+    if let Some(place) = special_place(c, d, &stat) {
         return c.files.fs().statfs(&place);
     }
     Ok(match stat.mode & 0o170000 {
@@ -4164,12 +4173,13 @@ fn descriptor_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host:
             .or_else(|_| c.files.fs().statfs(b"/"))?,
     })
 }
-/// Where the file system of a fifo `d` opened by its name is (`stat` its
-/// file's): its path while that still names it, else the mount of its
-/// device, as a removed or renamed fifo is still a file of that file
-/// system; only `pipe`'s fifos are pipefs's. `None` for any other file.
-fn fifo_place(c: &Context<'_>, d: &Descriptor, stat: &FileStat) -> Option<Vec<u8>> {
-    if stat.mode & 0o170000 != 0o010000 || d.path.first() != Some(&b'/') {
+/// Where the file system of a fifo or a socket file `d` opened by its name is
+/// (`stat` its file's): its path while that still names it, else the mount
+/// of its device, as a removed or renamed one is still a file of that file
+/// system; only `pipe`'s fifos are pipefs's, and only `socket`'s sockets
+/// sockfs's. `None` for any other file.
+fn special_place(c: &Context<'_>, d: &Descriptor, stat: &FileStat) -> Option<Vec<u8>> {
+    if !matches!(stat.mode & 0o170000, 0o010000 | 0o140000) || d.path.first() != Some(&b'/') {
         return None;
     }
     let fs = c.files.fs();
@@ -4291,7 +4301,11 @@ fn descriptor_statfs_flags(
     if memfd {
         return 0x20;
     }
-    let place = d.file.stat().ok().and_then(|stat| fifo_place(c, d, &stat));
+    let place = d
+        .file
+        .stat()
+        .ok()
+        .and_then(|stat| special_place(c, d, &stat));
     mount_statfs_flags(c, stats, place.as_deref().unwrap_or(&d.path), true)
 }
 /// Linux's 120-byte `struct statfs` of the file system on `device`, with
@@ -8189,11 +8203,14 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     }
     // Whether the anchor is on a mount of the caller's mount namespace.
     let mut own = true;
+    // The mount it is on.
+    let mut on = None;
     let mount = match a[0] as i32 {
         FD_PIDFS_ROOT => HandleMount::Pidfs(None),
         FD_NSFS_ROOT => HandleMount::Nsfs,
         -100 => {
             let cwd = c.files.cwd_path()?;
+            on = Some(c.files.cwd_mount(&cwd));
             // A removed one, or one on a mount another covers by now, is
             // still on its mount.
             let device = c.files.cwd_device().unwrap_or_else(|| device(c, &cwd));
@@ -8220,6 +8237,7 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                 HandleMount::Nsfs
             } else {
                 own = !opened_elsewhere(c, &d);
+                on = d.file.opened_mount().and_then(|on| on.downcast().ok());
                 // The mount it was opened on, whatever its path leads to now.
                 let device = match d.file.opened_device() {
                     Some(device) if !generated(&d.path) => device,
@@ -8335,7 +8353,7 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                 return open_nameless(
                     c,
                     (device, inode),
-                    &anchor,
+                    (&anchor, on),
                     (connectable, directory),
                     directories,
                     flags,
@@ -8356,6 +8374,7 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             // `file_open_root` of the file itself: as the last component of
             // an open, `O_CREAT` finds it there (`EEXIST` with `O_EXCL`,
             // `EISDIR` for a directory), and a symbolic link is not followed.
+            let asked = flags;
             let flags = path_flags(flags);
             if flags & O_CREAT != 0 {
                 if flags & O_EXCL != 0 {
@@ -8364,6 +8383,12 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                 if is_directory {
                     return Err(Errno::EISDIR);
                 }
+            }
+            // Landlock goes up from the file along the anchor's mount, which
+            // may be another than the one the name is on.
+            if c.process.credentials.landlock.handles_fs() {
+                let file = open_path(c, &p, O_PATH | O_NOFOLLOW, 0)?.0;
+                return open_itself(c, (file, p), (device, on), asked);
             }
             let link = stat.mode & 0o170000 == 0o120000;
             let flags = flags & !(O_CREAT | O_EXCL) | if link { O_NOFOLLOW } else { 0 };
@@ -8388,15 +8413,13 @@ fn decoded_directory(c: &Context<'_>, stat: &FileStat) -> bool {
 fn open_nameless(
     c: &mut Context<'_>,
     key: (u64, u64),
-    anchor: &[u8],
+    (anchor, on): (&[u8], Option<Arc<crate::page_cache::OnMount>>),
     (connectable, directory): (bool, bool),
     directories: Option<crate::mounts::HandleReach>,
     asked: u32,
 ) -> Result<u64, Errno> {
     const O_CREAT: u32 = 0o100;
     const O_EXCL: u32 = 0o200;
-    const O_NOFOLLOW: u32 = 0o400000;
-    const O_CLOEXEC: u32 = 0o2000000;
     let (file, path) = match crate::fifo::description(c, key) {
         Some(found) => found,
         None => {
@@ -8426,6 +8449,23 @@ fn open_nameless(
             return Err(Errno::EISDIR);
         }
     }
+    open_itself(c, (file, path), (key.0, on), asked)
+}
+/// Opens with the flags `asked` the file that `file` holds, last at `path`,
+/// for a handle of `device` decoded on the mount `on`, and gives its
+/// descriptor.
+fn open_itself(
+    c: &mut Context<'_>,
+    (file, path): (Arc<dyn FileHandle>, Vec<u8>),
+    on: (u64, Option<Arc<crate::page_cache::OnMount>>),
+    asked: u32,
+) -> Result<u64, Errno> {
+    const O_CREAT: u32 = 0o100;
+    const O_EXCL: u32 = 0o200;
+    const O_NOFOLLOW: u32 = 0o400000;
+    const O_CLOEXEC: u32 = 0o2000000;
+    let flags = path_flags(asked);
+    let stat = file.stat()?;
     let fd = c.files.reserve(c.group.nofile())?;
     let file = match file.link_target() {
         Some(target) => Arc::new(LinkPath {
@@ -8440,7 +8480,7 @@ fn open_nameless(
         path,
         ..Descriptor::unnamed(file, false)
     };
-    let opened = open_held(c, held, flags & !(O_CREAT | O_EXCL | O_NOFOLLOW));
+    let opened = open_held(c, held, on, flags & !(O_CREAT | O_EXCL | O_NOFOLLOW));
     match opened {
         Ok(mut opened) => {
             opened.opened = Some(asked & OPEN_SHOWN);
@@ -8455,16 +8495,31 @@ fn open_nameless(
     }
 }
 /// Opens with `flags` the file that `d` holds itself, as `do_open` opens the
-/// dentry a file handle decoded to: no name leads there, so no walk, no link
-/// of `/proc` and no table of descriptors has a part in it.
-fn open_held(c: &mut Context<'_>, d: Descriptor, flags: u32) -> Result<Descriptor, Errno> {
+/// dentry a file handle decoded to, of `device`, on the mount `on`: no name
+/// leads there, so no walk, no link of `/proc` and no table of descriptors
+/// has a part in it.
+fn open_held(
+    c: &mut Context<'_>,
+    d: Descriptor,
+    (device, on): (u64, Option<Arc<crate::page_cache::OnMount>>),
+    flags: u32,
+) -> Result<Descriptor, Errno> {
     const O_DIRECTORY: u32 = 0o200000;
     if flags & 3 == 3 {
         return Err(Errno::EINVAL);
     }
     let stat = d.file.stat()?;
+    // A symbolic link itself is opened with `O_PATH` alone, whatever a rule
+    // allows.
+    if flags & O_PATH == 0 && stat.mode & 0o170000 == 0o120000 {
+        return Err(if flags & O_DIRECTORY != 0 {
+            Errno::ENOTDIR
+        } else {
+            Errno(40)
+        });
+    }
     may_open_linked(c, &stat, flags)?;
-    let landlock = landlock_held(c, &d, &stat, flags)?;
+    let landlock = landlock_held(c, (device, stat.inode), on.as_deref(), &stat, flags)?;
     // As [`open_with`]: fanotify's groups are asked, and its watches told,
     // once every other check has passed.
     let (opened, pending) = crate::fanotify::asked_by(c, |c| {
@@ -8488,35 +8543,31 @@ fn open_held(c: &mut Context<'_>, d: Descriptor, flags: u32) -> Result<Descripto
         ..Descriptor::unnamed(file, false)
     })
 }
-/// Landlock's check of an open with `flags` of the file `d` holds, of
-/// status `stat`, by the directories it is or was last in, and the rights
-/// its description keeps.
+/// Landlock's check of an open with `flags` of the file `itself`, of status
+/// `stat`, that a handle decoded to on the mount `on`, by the directories a
+/// walk up from it comes to, and the rights its description keeps.
 fn landlock_held(
     c: &Context<'_>,
-    d: &Descriptor,
+    itself: crate::landlock::Object,
+    on: Option<&crate::page_cache::OnMount>,
     stat: &FileStat,
     flags: u32,
 ) -> Result<u64, Errno> {
     const O_TRUNC: u32 = 0o1000;
-    if flags & O_PATH != 0 || c.process.credentials.landlock == Default::default() {
+    // A memfd is on no mount that a rule could be on.
+    if flags & O_PATH != 0
+        || c.process.credentials.landlock == Default::default()
+        || itself.0 == crate::memfd::DEVICE
+    {
         return Ok(crate::landlock::FS);
     }
-    // A file on no mount, as a memfd is, is under no rule.
-    let (Some(device), Some(_)) = (d.file.opened_device(), d.file.dentry_path()) else {
-        return Ok(crate::landlock::FS);
-    };
-    let itself = (device, stat.inode);
-    // The directories themselves, not what their paths lead to now.
-    let above = c.files.caches.directories_above(itself);
-    let identity = |p: &[u8]| {
-        if p == d.path {
-            return Some(itself);
-        }
-        above.iter().find(|(at, _)| at == p).map(|(_, key)| *key)
-    };
+    let mut objects = vec![itself];
+    if let Some(on) = on {
+        objects.extend(c.files.caches.directories_above(itself, on));
+    }
     let mode = flags & 3;
     let asked = (mode != 1, mode != 0, false);
-    let rights = crate::landlock::open_known(c, &identity, &d.path, stat, asked)?;
+    let rights = crate::landlock::open_beneath(c, &objects, stat, asked)?;
     if flags & O_TRUNC != 0
         && stat.mode & 0o170000 == 0o100000
         && rights & crate::landlock::TRUNCATE == 0
@@ -11015,6 +11066,12 @@ impl FileHandle for PathOnly {
             Shown::Stat(_) => None,
         }
     }
+    fn opened_mount(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        match &self.file {
+            Shown::File(file) => file.opened_mount(),
+            Shown::Stat(_) => None,
+        }
+    }
     fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
         match &self.file {
             Shown::File(file) => file.dentry_path(),
@@ -11134,6 +11191,9 @@ impl FileHandle for DetachedRoot {
     }
     fn opened_device(&self) -> Option<u64> {
         self.file.opened_device()
+    }
+    fn opened_mount(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.file.opened_mount()
     }
     fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
         self.file.dentry_path()
@@ -13764,6 +13824,8 @@ fn reopen_descriptor(
         }
         _ => match current_path_in(&*h.fs, &d, stat.inode) {
             Some(path) => open_path(c, &path, flags, mode),
+            // A socket's file of no name, whose inode has no open.
+            None if stat.mode & 0o170000 == 0o140000 && flags & O_PATH == 0 => Err(ENXIO),
             // A FIFO of no name: the pipe its node is, or with `O_PATH` the
             // node alone.
             None if stat.mode & 0o170000 == 0o010000 => {

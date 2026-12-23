@@ -70,6 +70,9 @@ pub(crate) struct PageCaches {
     /// running program and a FIFO's description keep none: what a file
     /// handle opens ([`Self::nameless`]). They go with the last holder.
     nameless: Mutex<HashMap<Key, Nameless>>,
+    /// Held while a rename moves the directories removed files are in
+    /// ([`Above::now`]).
+    along: Mutex<()>,
     /// The places of the open files the kernel keeps itself
     /// ([`crate::inotify::Closing`]: a FIFO opened by its path, the files
     /// exec opens), by their file, which renames move as they move a
@@ -109,6 +112,10 @@ impl Hold {
     /// The device of the file it holds.
     pub(crate) fn device(&self) -> u64 {
         self.key.0
+    }
+    /// What keeps its mount.
+    pub(crate) fn pin(&self) -> Option<paludarium_vfs::MountPin> {
+        self.pin.clone()
     }
     /// Another hold on the same file, as `copy_fs_struct` takes one.
     pub(crate) fn copy(&self) -> Hold {
@@ -150,66 +157,48 @@ type Open = (Weak<dyn FileHandle>, Device, OnceLock<Key>);
 /// its device and place.
 type Nameless = (Arc<dyn FileHandle>, Device);
 
-/// The directories a file with no name left is in, from its own up to the
-/// root, each with its path and the unique ID of its mount: another
-/// directory may be at that path since, on a mount over it or made there
-/// anew. Renames keep them to where they move the file.
+/// The mount an open description, or a working directory, is on: the mount
+/// namespace's files that it was opened in, and what keeps the mount, none for
+/// one from start-up while no other mount is.
+pub(crate) struct OnMount {
+    pub(crate) space: Arc<paludarium_vfs::NamespacedFs>,
+    pub(crate) pin: Option<paludarium_vfs::MountPin>,
+}
+
+/// The directories a file with no name left is in, by their inodes from its
+/// own up to the root of its file system: another directory may be at the
+/// path of one since, on a mount over it or made there anew. A rename moves
+/// the directories that still have a name, so only the removed ones and
+/// where the last of them was are kept as they were.
+#[derive(Clone)]
 struct Above {
-    fs: std::sync::Weak<dyn FileSystem>,
-    directories: Vec<(Vec<u8>, Key, Option<u64>)>,
+    space: Weak<paludarium_vfs::NamespacedFs>,
+    at: paludarium_vfs::Place,
+    directories: Vec<u64>,
 }
 impl Above {
-    /// Those above `path`, a path from the root of `fs`.
-    fn of(fs: &Arc<dyn FileSystem>, path: &[u8]) -> Self {
-        let up = |at: &[u8]| (at != b"/").then(|| crate::landlock::parent(at).to_vec());
-        Above {
-            fs: Arc::downgrade(fs),
-            directories: std::iter::successors(up(path), |at| up(at))
-                .map_while(|at| {
-                    let inode = fs.metadata(&at, false).ok()?.inode;
-                    let key = (fs.device(&at), inode);
-                    let mount = fs.mount_unique(&at);
-                    Some((at, key, mount))
-                })
-                .collect(),
-        }
+    /// Those above `path`, a path from the root of `space`.
+    fn of(space: &Arc<paludarium_vfs::NamespacedFs>, path: &[u8]) -> Option<Self> {
+        let at = space.place_of(path).ok()?;
+        Some(Above {
+            space: Arc::downgrade(space),
+            directories: space.directories_at(&at),
+            at,
+        })
     }
-    /// These once a rename moved one of them, or the file, so that the file
-    /// is at `path`, `rest` below what moved: those that moved along, at
-    /// their new paths, and those above them now.
-    fn moved(mut self, path: &[u8], rest: &[u8]) -> Self {
-        let along = rest.iter().filter(|&&b| b == b'/').count();
-        self.directories.truncate(along);
-        let Some(top) = path.strip_suffix(rest) else {
-            return self;
-        };
-        let mut at = path;
-        for (named, ..) in &mut self.directories {
-            at = crate::landlock::parent(at);
-            *named = at.to_vec();
-        }
-        if let Some(fs) = self.fs.upgrade() {
-            self.directories.extend(Above::of(&fs, top).directories);
+    /// Those it is in now.
+    fn now(mut self) -> Self {
+        if let Some(space) = self.space.upgrade() {
+            let named = self.directories.iter().enumerate().find_map(|(i, &at)| {
+                let above = space.directories_above(&self.at, at)?;
+                Some((i, above))
+            });
+            if let Some((i, above)) = named {
+                self.directories.truncate(i + 1);
+                self.directories.extend(above);
+            }
         }
         self
-    }
-    /// Those that a walk up from the file comes to with `mounts` in its
-    /// namespace: it leaves a mount only where that is mounted.
-    fn reached(&self, mounts: &[MountPoint]) -> Vec<(Vec<u8>, Key)> {
-        let mut last: Option<&(Vec<u8>, Key, Option<u64>)> = None;
-        self.directories
-            .iter()
-            .take_while(|directory| {
-                last.replace(directory)
-                    .filter(|(_, _, mount)| *mount != directory.2)
-                    .is_none_or(|(root, _, left)| {
-                        mounts
-                            .iter()
-                            .any(|mount| Some(mount.unique) == *left && mount.path == *root)
-                    })
-            })
-            .map(|(path, key, _)| (path.clone(), *key))
-            .collect()
     }
 }
 /// Where an open description's file is, as Linux's dentry keeps it, which
@@ -738,11 +727,14 @@ impl PageCaches {
             drop(gone);
         }
     }
-    /// The directories the file `key`, which has no name left, is in
-    /// ([`Above::reached`]).
-    pub(crate) fn directories_above(&self, key: Key) -> Vec<(Vec<u8>, Key)> {
+    /// The directories, by device and inode, that a walk up from the file
+    /// `key` on the mount `on` comes to, whatever is at their paths: those it
+    /// is in, or was last in once it has no name
+    /// ([`paludarium_vfs::NamespacedFs::climb`]).
+    pub(crate) fn directories_above(&self, key: Key, on: &OnMount) -> Vec<Key> {
+        let space = &on.space;
         let of = |device: &Device| match device {
-            Device::Mount(_, _, place, _, whole) => Some((Arc::clone(place), Arc::clone(whole))),
+            Device::Mount(_, _, place, ..) => Some(Arc::clone(place)),
             Device::Fixed(_) => None,
         };
         let kept = {
@@ -750,23 +742,28 @@ impl PageCaches {
             nameless.get(&key).and_then(|(_, device)| of(device))
         };
         // A file `O_TMPFILE` made is only among the open ones.
-        let found = kept.or_else(|| {
-            let opens = self.opens.lock().unwrap_or_else(PoisonError::into_inner);
-            opens
-                .values()
-                .filter(|(_, _, found)| found.get() == Some(&key))
-                .find_map(|(_, device, _)| of(device))
+        let places = kept.map_or_else(
+            || {
+                let opens = self.opens.lock().unwrap_or_else(PoisonError::into_inner);
+                opens
+                    .values()
+                    .filter(|(_, _, found)| found.get() == Some(&key))
+                    .filter_map(|(_, device, _)| of(device))
+                    .collect()
+            },
+            |place| vec![place],
+        );
+        let above = places.iter().find_map(|place| {
+            let place = place.lock().unwrap_or_else(PoisonError::into_inner);
+            place.above.clone()
         });
-        let Some((place, whole)) = found else {
-            return Vec::new();
+        let inside = match above {
+            Some(above) => above.now().directories,
+            None => space
+                .directories_on(on.pin.as_ref(), key.1)
+                .unwrap_or_default(),
         };
-        // Before the place is locked: a look at the mounts may end some.
-        let mounts = whole.mounts();
-        let place = place.lock().unwrap_or_else(PoisonError::into_inner);
-        place
-            .above
-            .as_ref()
-            .map_or_else(Vec::new, |above| above.reached(&mounts))
+        space.climb(on.pin.as_ref(), key.0, &inside)
     }
     /// What tells the watches of an open with `flags` of the FIFO `key`,
     /// which lost its name, at its last place, and later of its close.
@@ -1077,6 +1074,7 @@ impl PageCaches {
     /// entry that the rename replaced is unlinked, keeping its name. One
     /// out of its mount that comes back under its root is at it again.
     fn renamed(
+        &self,
         Moving {
             places,
             entries,
@@ -1125,14 +1123,14 @@ impl PageCaches {
             {
                 place.moved(&to, &rest, goes(true, &rest));
                 if place.above.is_some() {
-                    along.push((shared, rest));
+                    along.push(shared);
                 }
             } else if let Some((rest, to)) = first(backward, &place.path) {
                 if exchange {
                     if moves_entry(&rest, place.unlinked) {
                         place.moved(&to, &rest, goes(false, &rest));
                         if place.above.is_some() {
-                            along.push((shared, rest));
+                            along.push(shared);
                         }
                     }
                 } else if rest.is_empty() {
@@ -1180,14 +1178,12 @@ impl PageCaches {
                 place.out = None;
             }
         }
-        // Looked up with no place locked.
-        for (place, rest) in along {
+        // Looked up with no place locked, one rename after another.
+        let _one = self.along.lock().unwrap_or_else(PoisonError::into_inner);
+        for place in along {
             let lock = || place.lock().unwrap_or_else(PoisonError::into_inner);
-            let (above, path) = {
-                let mut place = lock();
-                (place.above.take(), place.path.clone())
-            };
-            let above = above.map(|above| above.moved(&path, &rest));
+            let above = lock().above.clone();
+            let above = above.map(Above::now);
             lock().above = above;
         }
     }
@@ -2217,6 +2213,15 @@ impl FileHandle for CoherentFile {
     fn opened_device(&self) -> Option<u64> {
         Some(self.device.number())
     }
+    fn opened_mount(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        match &self.device {
+            Device::Mount(_, _, _, pin, whole) => Some(Arc::new(OnMount {
+                space: self.caches.namespaced_of(whole)?,
+                pin: pin.clone(),
+            })),
+            Device::Fixed(_) => None,
+        }
+    }
     fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
         let Device::Mount(_, _, place, ..) = &self.device else {
             return None;
@@ -2485,7 +2490,10 @@ impl CoherentFs {
             None => Arc::new(Mutex::new(Place::new(&self.inner, path))),
         };
         let entry = entry_path(&*self.inner, path);
-        let above = Above::of(&self.whole, entry.as_deref().unwrap_or(path));
+        let above = self
+            .caches
+            .namespaced_of(&self.whole)
+            .and_then(|space| Above::of(&space, entry.as_deref().unwrap_or(path)));
         {
             let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(entry) = entry {
@@ -2493,7 +2501,7 @@ impl CoherentFs {
             }
             place.unresolved = None;
             place.unlinked = true;
-            place.above = Some(above);
+            place.above = above;
         }
         let device = Device::Mount(
             Arc::clone(&self.inner),
@@ -2820,7 +2828,10 @@ impl HostFs for CoherentFs {
         let mut place = Place::opened_at(&self.inner, &path);
         place.unresolved = None;
         place.unlinked = true;
-        place.above = Some(Above::of(&self.whole, &path));
+        place.above = self
+            .caches
+            .namespaced_of(&self.whole)
+            .and_then(|space| Above::of(&space, &path));
         let file = CoherentFile {
             inner,
             caches: Arc::clone(&self.caches),
@@ -2886,7 +2897,7 @@ impl HostFs for CoherentFs {
         self.lost_name(losing);
         self.name_gone(ending);
         if let Some(places) = places {
-            PageCaches::renamed(&places, false);
+            self.caches.renamed(&places, false);
         }
         if let Some(moved) = moved {
             notify.renamed(&moved, 0, &|key| self.caches.held(key));
@@ -2910,7 +2921,8 @@ impl HostFs for CoherentFs {
         self.lost_name(losing);
         self.name_gone(ending);
         if let Some(places) = places {
-            PageCaches::renamed(&places, flags & crate::inotify::EXCHANGE != 0);
+            self.caches
+                .renamed(&places, flags & crate::inotify::EXCHANGE != 0);
         }
         if let Some(moved) = moved {
             notify.renamed(&moved, flags, &|key| self.caches.held(key));

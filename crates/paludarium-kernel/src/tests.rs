@@ -19033,6 +19033,152 @@ mod inotify {
             assert_eq!(f.ret(3, &[held]), 0);
         }
     }
+    /// The walk up from a file a handle opens goes along the mount of the
+    /// handle's anchor, where that is now, whatever covers the folders.
+    #[test]
+    fn landlock_goes_up_from_a_handles_file_along_its_mount() {
+        const MS_BIND: u64 = 4096;
+        const MS_MOVE: u64 = 8192;
+        const O_NONBLOCK: u64 = 0o4000;
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Way {
+            Fifo,
+            Covered,
+            Bound,
+            Elsewhere,
+            Outside,
+            Moved,
+        }
+        for (way, rule, readable) in [
+            (Way::Fifo, &b"/tmp/i"[..], true),
+            (Way::Fifo, b"/tmp/o", false),
+            (Way::Covered, b"/tmp/i", true),
+            (Way::Covered, b"/tmp/i/d", false),
+            (Way::Bound, b"/tmp/o", true),
+            (Way::Bound, b"/tmp/i", false),
+            (Way::Elsewhere, b"/tmp/i", true),
+            (Way::Elsewhere, b"/tmp/o", false),
+            (Way::Outside, b"/tmp/i", true),
+            (Way::Outside, b"/tmp/o", true),
+            (Way::Outside, b"/tmp/c", false),
+            (Way::Moved, b"/tmp/o", true),
+            (Way::Moved, b"/tmp/i", false),
+        ] {
+            let mut f = fixture();
+            let tmp = put(&f, DATA, b"/tmp");
+            for name in [
+                &b"/tmp/i"[..],
+                b"/tmp/i/d",
+                b"/tmp/o",
+                b"/tmp/o/b",
+                b"/tmp/c",
+            ] {
+                let name = put(&f, DATA + 0x40, name);
+                assert_eq!(f.ret(83, &[name, 0o755]), 0);
+            }
+            let dir = put(&f, DATA + 0x40, b"/tmp/i/d");
+            let point = put(&f, DATA + 0x80, b"/tmp/o/b");
+            let cover = put(&f, DATA + 0xc0, b"/tmp/c");
+            let name = put(&f, DATA + 0x100, b"/tmp/i/d/f");
+            if way == Way::Moved {
+                mount_tmpfs(&mut f, b"/tmp/i/d");
+            }
+            let held = if way == Way::Fifo {
+                assert_eq!(f.ret(133, &[name, 0o010644, 0]), 0);
+                f.ret(2, &[name, 2])
+            } else {
+                written(&mut f, b"/tmp/i/d/f", b"secret")
+            };
+            encode_handle(&mut f, b"/tmp/i/d/f", DATA + 0x200);
+            // For a file outside it, of another folder than the rules'.
+            let beside = put(&f, DATA + 0x140, b"/tmp/x");
+            assert_eq!(f.ret(83, &[beside, 0o755]), 0);
+            let source = match way {
+                Way::Bound | Way::Elsewhere => Some(dir),
+                Way::Outside => Some(beside),
+                _ => None,
+            };
+            if let Some(source) = source {
+                assert_eq!(f.ret(165, &[source, point, 0, MS_BIND, 0]), 0);
+            }
+            let anchor = match way {
+                Way::Bound | Way::Outside => point,
+                Way::Moved => dir,
+                _ => tmp,
+            };
+            let at = f.ret(2, &[anchor, 0o200000]);
+            if way == Way::Covered {
+                assert_eq!(f.ret(165, &[cover, dir, 0, MS_BIND, 0]), 0);
+            } else {
+                assert_eq!(f.ret(87, &[name]), 0);
+            }
+            if way == Way::Moved {
+                assert_eq!(f.ret(165, &[dir, point, 0, MS_MOVE, 0]), 0);
+            }
+            read_only_below(&mut f, rule);
+            let found = f.ret(304, &[at, DATA + 0x200, O_NONBLOCK]);
+            if readable {
+                assert!(found < 1 << 20, "{way:?} {rule:?}: {found:x}");
+            } else {
+                assert_eq!(found, errno(Errno::EACCES), "{way:?}");
+            }
+            assert_eq!(f.ret(3, &[held]), 0);
+        }
+    }
+    /// A symbolic link is `ELOOP` whatever the rules allow, a socket's file
+    /// `ENXIO` once they allow it, and a file that still has its name is
+    /// under the mount of the handle's anchor, a detached one too.
+    #[test]
+    fn a_handles_file_that_does_not_open_and_a_detached_bind_mount() {
+        const O_PATH_NOFOLLOW: u64 = 0o10400000;
+        const MS_BIND: u64 = 4096;
+        const MNT_DETACH: u64 = 2;
+        let refused = errno(Errno::EACCES);
+        for (kind, rule, expected) in [
+            ("link", &b"/tmp/i"[..], errno(Errno(40))),
+            ("link", b"/tmp/o", errno(Errno(40))),
+            ("socket", b"/tmp/i", errno(Errno(6))),
+            ("socket", b"/tmp/o", refused),
+            ("detached", b"/tmp/i", refused),
+        ] {
+            let mut f = fixture();
+            let tmp = put(&f, DATA, b"/tmp");
+            let dir = put(&f, DATA + 0x40, b"/tmp/i");
+            let other = put(&f, DATA + 0x80, b"/tmp/o");
+            let below = put(&f, DATA + 0xc0, b"/tmp/i/d");
+            let name = put(&f, DATA + 0x100, b"/tmp/i/d/f");
+            for at in [dir, other, below] {
+                assert_eq!(f.ret(83, &[at, 0o755]), 0);
+            }
+            let made = match kind {
+                "link" => f.ret(88, &[other, name]),
+                "socket" => f.ret(133, &[name, 0o140644, 0]),
+                _ => f.ret(133, &[name, 0o100644, 0]),
+            };
+            assert_eq!(made, 0);
+            let held = f.ret(2, &[name, O_PATH_NOFOLLOW]);
+            assert!(held < 1 << 20, "{held:x}");
+            // By its descriptor (`AT_EMPTY_PATH`).
+            let (handle, id) = (DATA + 0x200, DATA + 0x2c0);
+            let empty = put(&f, DATA + 0x140, b"");
+            f.mem
+                .write(GuestAddr(handle), &128u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(f.ret(303, &[held, empty, handle, id, 0x1000]), 0);
+            let at = if kind == "detached" {
+                assert_eq!(f.ret(165, &[below, other, 0, MS_BIND, 0]), 0);
+                let at = f.ret(2, &[other, 0o200000]);
+                assert_eq!(f.ret(166, &[other, MNT_DETACH]), 0);
+                at
+            } else {
+                assert_eq!(f.ret(87, &[name]), 0);
+                f.ret(2, &[tmp, 0o200000])
+            };
+            read_only_below(&mut f, rule);
+            let found = f.ret(304, &[at, handle, 0]);
+            assert_eq!(found, expected, "{kind} {rule:?}");
+        }
+    }
     #[test]
     fn a_landlock_rule_is_on_the_folder_of_a_detached_mount() {
         const MNT_DETACH: u64 = 2;
