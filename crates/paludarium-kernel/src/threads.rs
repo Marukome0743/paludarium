@@ -1,6 +1,7 @@
 //! Shared process termination, signal dispositions, registry and futex queues.
 //! Each worker owns its Kernel thread context; no process lock spans CPU/I/O/wait.
 use crate::credentials::TaskIds;
+use crate::scheduling::Wake;
 use crate::targets::{Sent, Targets, Tif};
 use crate::{
     AltStack, Kernel, Next, SignalAction, SignalInbox, Thread, ThreadState, futex::Futexes, signals,
@@ -2165,6 +2166,15 @@ impl ThreadGroup {
             sched.absolute_deadline()
         })
     }
+    /// Where thread `tid`, a deadline task, stands, with the CPU time it has
+    /// used counted ([`crate::scheduling::Sched::dl_charge`]).
+    pub(crate) fn deadline_now(&self, tid: u32) -> crate::scheduling::Dl {
+        let cpu = self.last_thread_cpu(tid).unwrap_or(0);
+        self.change_sched(tid, |sched| {
+            sched.dl_charge(cpu);
+            sched.dl
+        })
+    }
     /// Thread `tid` is a deadline task now, or is not, as its waits are to
     /// know without a lock ([`crate::Usage::deadline`]).
     pub(crate) fn mark_deadline(&self, tid: u32, deadline: bool) {
@@ -2173,27 +2183,42 @@ impl ThreadGroup {
                 .store(deadline, std::sync::atomic::Ordering::SeqCst);
         }
     }
-    /// Thread `tid`, a deadline task, wakes at `now` from a wait it started
-    /// with `asleep` of CPU time ([`crate::scheduling::Sched::dl_wake`]);
-    /// its CPU time counts from `awake`, so that a host clock that counts
-    /// the wait does not charge it. Returns when its next period starts if
-    /// it has no runtime left, for it to wait until then
-    /// ([`Self::deadline_replenish`]).
-    pub(crate) fn deadline_woke(&self, tid: u32, now: u64, asleep: u64, awake: u64) -> Option<u64> {
+    /// A wait of thread `tid`, a deadline task, which it started with
+    /// `asleep` of CPU time, has ended; its CPU time counts from `awake`, so
+    /// that a host clock that counts the wait does not charge it. Whether it
+    /// has woken, its system call's end tells ([`Self::deadline_throttle`]).
+    /// Returns when its next period starts if it has no runtime left, for it
+    /// to wait until then ([`Self::deadline_replenish`]).
+    pub(crate) fn deadline_waited(&self, tid: u32, asleep: u64, awake: u64) -> Option<u64> {
         self.change_sched(tid, |sched| {
             if !sched.deadline_policy() {
                 return None;
             }
-            sched.dl_wake(now, asleep);
+            sched.dl_charge(asleep);
             sched.dl.cpu = sched.dl.cpu.max(awake);
-            sched.dl_throttled_until()
+            // One made a deadline task as it slept has no period to wait for.
+            let until = sched
+                .dl_throttled_until()
+                .filter(|_| sched.dl.deadline != 0);
+            sched.dl.wake = match until {
+                Some(_) => Wake::Counted,
+                None => Wake::Waited,
+            };
+            until
         })
     }
     /// Thread `tid`, a deadline task, has used `cpu` of CPU time: when its
     /// next period starts if it has no runtime left
     /// ([`crate::scheduling::Sched::dl_throttled_until`]).
-    pub(crate) fn deadline_throttle(&self, tid: u32, cpu: u64) -> Option<u64> {
+    /// A wake-up still to be counted ([`Wake`]) is, as of `now`.
+    pub(crate) fn deadline_throttle(&self, tid: u32, now: u64, cpu: u64) -> Option<u64> {
         self.change_sched(tid, |sched| {
+            if sched.dl.wake == Wake::Set {
+                sched.dl.cpu = cpu;
+            }
+            if sched.dl.wake != Wake::Counted {
+                sched.dl_wake(now, cpu);
+            }
             sched.dl_charge(cpu);
             sched.dl_throttled_until()
         })
@@ -2323,13 +2348,20 @@ impl ThreadGroup {
     pub(crate) fn set_login(&self, tid: u32, value: Login) {
         self.tasks().entry(tid).login = Some(value);
     }
-    /// The bandwidth the group's deadline threads take, but `except`'s.
+    /// The inbox of thread `tid`, which tells whether it is blocked.
+    pub(crate) fn inbox_of(&self, tid: u32) -> Option<Arc<SignalInbox>> {
+        let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
+        members.get(&tid).cloned()
+    }
+    /// The bandwidth the group's deadline threads take, but `except`'s and
+    /// those that ended, which count as ones that left.
     pub(crate) fn deadline_bandwidth(&self, except: Option<u32>) -> u64 {
         self.tasks()
             .by_tid
             .iter()
             .filter(|&(&tid, _)| Some(tid) != except)
             .filter_map(|(_, task)| task.sched.as_ref())
+            .filter(|sched| !sched.ended)
             .map(crate::scheduling::Sched::bandwidth)
             .sum()
     }
@@ -3456,6 +3488,23 @@ impl Kernel {
             .leave_sem_undo_list(tid, self.process.pid, self.wall_seconds());
         self.group.leave_shm(tid);
     }
+    /// Thread `tid`, which ends, counts in the machine's share of deadline
+    /// tasks until its 0-lag time if it is one ([`crate::scheduling::Left`]).
+    fn leave_deadline(&self, tid: u32) {
+        let sysctls = &self.processes.sysctls;
+        let _share = sysctls.rt_share();
+        sysctls.dl_left().ends(&(Arc::downgrade(&self.group), tid));
+        if !self.group.sched(tid).deadline_policy() {
+            return;
+        }
+        let now = self.host.clock(ClockId::Monotonic).unwrap_or(0);
+        let cpu = self.group.last_thread_cpu(tid).unwrap_or(0);
+        self.group.change_sched(tid, |sched| {
+            sched.dl_charge(cpu);
+            sysctls.dl_left().leaves(sched, now, false, None);
+            sched.ended = true;
+        });
+    }
     /// The time of day in seconds, for System V semaphores' times.
     pub(crate) fn wall_seconds(&self) -> i64 {
         self.host
@@ -3593,6 +3642,7 @@ impl Kernel {
             }
         }
         self.leave_ipc(thread.tid);
+        self.leave_deadline(thread.tid);
         // Its CPU time is told for good, to the perf events that count it
         // and to the wait for its process (`__exit_signal`).
         thread.state.cpu.used.retire();

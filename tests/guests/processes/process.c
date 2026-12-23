@@ -41381,11 +41381,336 @@ static int ipc_sysctl_case(void) {
     result("more", reaped(more));
     return 0;
 }
+/* The deadline-left case: when tasks that left SCHED_DEADLINE stop counting
+   in the machine's share. Tasks of 500 ms in each second fill it, asleep; the
+   first uses 100 ms and leaves, so its 0-lag time is 100 ms later, or is made
+   normal long asleep. `room` is how many more tasks are admitted then. */
+#define DLEFT_MORE 3
+static struct dleft { volatile int act, done, ready; } *dleft_say;
+static pid_t dleft_kid[256];
+static int dleft_full;
+static int dleft_set(pid_t pid, int policy) {
+    struct {
+        uint32_t size, policy;
+        uint64_t flags;
+        int32_t nice;
+        uint32_t priority;
+        uint64_t runtime, deadline, period;
+    } attr = {.size = 48, .policy = policy};
+    if (policy) attr.runtime = 500000000, attr.deadline = attr.period = 1000000000;
+    return syscall(SYS_sched_setattr, pid, &attr, 0) ? errno : 0;
+}
+static void *dleft_thread(void *unused) {
+    for (;;) pause();
+    return unused;
+}
+static pid_t dleft_fork(void) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        printf("fork: %d\n", errno);
+        for (int i = 0; i < 256; i++)
+            if (dleft_kid[i] > 0) kill(dleft_kid[i], SIGKILL);
+        exit(1);
+    }
+    return pid;
+}
+static void dleft_child(int threads) {
+    pthread_t other;
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (threads && pthread_create(&other, NULL, dleft_thread, NULL)) _exit(94);
+    if (threads) dleft_say->ready = 1;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    for (;;) {
+        sigwaitinfo(&set, NULL);
+        struct timespec from, now;
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &from);
+        do clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
+        while ((now.tv_sec - from.tv_sec) * 1000000000L + now.tv_nsec - from.tv_nsec < 100000000);
+        if (dleft_say->act == 1) dleft_set(0, 0);
+        dleft_say->done = 1;
+        if (dleft_say->act == 2) _exit(0);
+        if (dleft_say->act == 3) syscall(SYS_exit, 0);
+    }
+}
+static void dleft_file(const char *text) {
+    char line[32];
+    int fd = open("/proc/sys/kernel/sched_rt_runtime_us", (text ? O_WRONLY : O_RDONLY) | O_CLOEXEC);
+    long n = text ? write(fd, text, strlen(text)) : read(fd, line, sizeof line);
+    printf(" %s=%ld", text ? "write" : "read", n < 0 ? -errno : text ? n : (long)(n > 0));
+    close(fd);
+}
+static void dleft_start(const char *name) {
+    dleft_full = 0, dleft_say->ready = 0;
+    fflush(stdout);
+    for (int i = 0; i < 250; i++) {
+        if (!(dleft_kid[i] = dleft_fork())) dleft_child(!i);
+        /* A deadline task makes no thread. */
+        while (!dleft_say->ready) usleep(500);
+        if (dleft_set(dleft_kid[i], 6)) {
+            dleft_full = i;
+            break;
+        }
+    }
+    for (int i = 1; i < DLEFT_MORE; i++)
+        if (!(dleft_kid[dleft_full + i] = dleft_fork())) dleft_child(0);
+    usleep(50000);
+    printf("%s:", name);
+}
+static void dleft_use(int act) {
+    dleft_say->act = act, dleft_say->done = 0;
+    kill(dleft_kid[0], SIGUSR1);
+    while (!dleft_say->done) usleep(500);
+}
+static void dleft_room(void) {
+    int n = 0;
+    while (n < DLEFT_MORE && !dleft_set(dleft_kid[dleft_full + n], 6)) n++;
+    printf(" room=%d", n);
+}
+static void dleft_end(void) {
+    printf("\n");
+    for (int i = 0; i < dleft_full + DLEFT_MORE; i++) {
+        kill(dleft_kid[i], SIGKILL), waitpid(dleft_kid[i], NULL, 0);
+        dleft_kid[i] = 0;
+    }
+    usleep(300000);
+    char line[32];
+    int fd = open("/proc/sys/kernel/sched_rt_runtime_us", O_RDONLY | O_CLOEXEC);
+    if (read(fd, line, sizeof line) < 1) printf("unread\n");
+    close(fd);
+}
+static int deadline_left_case(void) {
+    /* Its children end with it, and leave no deadline task to a later case. */
+    alarm(25);
+    dleft_say = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &set, NULL);
+    static const char *acts[] = {"", "leaves", "exits", "exits before its thread"};
+    for (int act = 1; act < 4; act++) {
+        dleft_start(acts[act]);
+        dleft_use(act);
+        dleft_room();
+        usleep(300000);
+        dleft_room();
+        dleft_end();
+    }
+    for (int i = 0; i < 2; i++) {
+        dleft_start("made normal asleep");
+        dleft_set(dleft_kid[0], 0);
+        dleft_room();
+        usleep(300000);
+        dleft_room();
+        printf(" again=%d", dleft_set(dleft_kid[0], 6));
+        dleft_file(i ? "x" : NULL);
+        dleft_room();
+        dleft_end();
+    }
+    dleft_start("leaves and returns");
+    dleft_use(1);
+    printf(" again=%d", dleft_set(dleft_kid[0], 6));
+    dleft_file(NULL);
+    printf(" again=%d", dleft_set(dleft_kid[0], 6));
+    dleft_room();
+    dleft_end();
+    for (int i = 0; i < 2; i++) {
+        dleft_start("leaves, then a read");
+        dleft_use(1);
+        dleft_file(NULL);
+        usleep(300000);
+        if (i) dleft_file(NULL);
+        dleft_room();
+        dleft_end();
+    }
+    return 0;
+}
+/* The deadline-wake case: what a task has, by sched_getattr with
+   SCHED_GETATTR_FLAG_DL_DYNAMIC, as it wakes: made a deadline task, or given
+   other parameters, before it slept or by its parent while it did. Times are
+   in ms, rounded to 10; `kept` is whether the deadline is the one before. */
+struct dwake { int err; int64_t now, runtime, deadline; };
+static struct dwake *dwake_seen;
+static int dwake_said[2];
+static int dwake_set(pid_t pid, int runtime, int deadline, int period) {
+    struct {
+        uint32_t size, policy;
+        uint64_t flags;
+        int32_t nice;
+        uint32_t priority;
+        uint64_t runtime, deadline, period;
+    } attr = {.size = 48, .policy = runtime ? 6 : 0};
+    attr.runtime = runtime * 1000000ULL;
+    attr.deadline = deadline * 1000000ULL, attr.period = period * 1000000ULL;
+    return syscall(SYS_sched_setattr, pid, &attr, 0) ? errno : 0;
+}
+static struct dwake dwake_get(pid_t pid, int flags) {
+    uint64_t attr[6] = {0};
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    struct dwake seen = {.now = now.tv_sec * 1000000000LL + now.tv_nsec};
+    seen.err = syscall(SYS_sched_getattr, pid, attr, 48, flags) ? errno : 0;
+    seen.runtime = attr[3], seen.deadline = attr[4];
+    return seen;
+}
+/* Returns once it sleeps. */
+static void dwake_sleeps(pid_t pid) {
+    char path[32], stat[256] = {0};
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    for (;;) {
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        ssize_t n = read(fd, stat, sizeof stat - 1);
+        close(fd);
+        if (n < 1) _exit(91);
+        stat[n] = 0;
+        if (strstr(stat, ") S ")) return;
+        sched_yield();
+    }
+}
+/* What it has as it wakes; it sleeps again once this returns. */
+static struct dwake dwake_wake(pid_t pid) {
+    char byte;
+    kill(pid, SIGUSR1);
+    if (read(dwake_said[0], &byte, 1) != 1) _exit(90);
+    struct dwake seen = *dwake_seen;
+    dwake_sleeps(pid);
+    return seen;
+}
+static long dwake_ms(int64_t ns) {
+    return (ns + (ns < 0 ? -5000000 : 5000000)) / 10000000 * 10;
+}
+/* Whether a time is within 3 ms of one that is shown: every one is a multiple
+   of 10 ms but for how late this machine ran the tasks. */
+static int dwake_near(int64_t ns) {
+    int64_t off = ns - dwake_ms(ns) * 1000000;
+    return off > -3000000 && off < 3000000;
+}
+static int dwake_sharp(struct dwake seen, int64_t from) {
+    return seen.err || (dwake_near(seen.now - from) && dwake_near(seen.deadline - seen.now));
+}
+static pid_t dwake_fork(void) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) {
+        printf("fork: %d\n", errno);
+        exit(1);
+    }
+    if (!pid) prctl(PR_SET_PDEATHSIG, SIGKILL);
+    return pid;
+}
+/* Ends a task of a deadline of at most `ms`, and counts the deadline tasks
+   anew past it. */
+static void dwake_end(pid_t pid, int ms) {
+    char line[32];
+    kill(pid, SIGKILL), waitpid(pid, NULL, 0);
+    usleep((ms + 20) * 1000);
+    int fd = open("/proc/sys/kernel/sched_rt_runtime_us", O_RDONLY | O_CLOEXEC);
+    if (read(fd, line, sizeof line) < 1) printf("unread\n");
+    close(fd);
+}
+/* How many more times rows that ran late are measured, in all. */
+static int dwake_again = 12;
+static void dwake_show(const char *when, struct dwake seen, int64_t from) {
+    long runtime = dwake_ms(seen.runtime), at = dwake_ms(seen.now - from);
+    long left = dwake_ms(seen.deadline - seen.now);
+    printf(" %s: err=%d", when, seen.err);
+    if (!seen.err) printf(" runtime=%ld at=%ld left=%ld", runtime, at, left);
+}
+static int deadline_wake_case(void) {
+    alarm(25);
+    static const char *names[] = {"never", "before", "left, deadline passed", "left, deadline to come", "other parameters"};
+    static const int kinds[][3] = {{50, 100, 100}, {20, 50, 100}};
+    static const int waits[] = {30, 60, 130};
+    dwake_seen = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (pipe(dwake_said)) return 1;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &set, NULL);
+    for (int flags = 0; flags < 3; flags++) printf("normal, flags %d: %d\n", flags, dwake_get(0, flags).err);
+    for (int flags = 0; flags < 3; flags++) printf("no thread, flags %d: %d\n", flags, dwake_get(4000000, flags).err);
+    for (int how = 0; how < 5; how++)
+        for (int kind = 0; kind < 2; kind++)
+            for (int wait = 0; wait < 3; wait++)
+                for (;;) {
+                    const int *k = kinds[kind];
+                    pid_t pid = dwake_fork();
+                    if (!pid)
+                        for (;;) {
+                            sigwaitinfo(&set, NULL);
+                            *dwake_seen = dwake_get(0, 1);
+                            if (write(dwake_said[1], "", 1) != 1) _exit(92);
+                        }
+                    dwake_sleeps(pid);
+                    int err = 0;
+                    if (how == 1) err = dwake_set(pid, k[0], k[1], k[2]);
+                    if (how == 2) dwake_set(pid, 10, 20, 20);
+                    if (how > 2) dwake_set(pid, 10, 300, 300);
+                    if (how) dwake_wake(pid);
+                    if (how == 2) usleep(30000);
+                    if (how == 2 || how == 3) dwake_set(pid, 0, 0, 0);
+                    int64_t from = dwake_get(0, 0).now;
+                    if (how != 1) err = dwake_set(pid, k[0], k[1], k[2]);
+                    struct dwake asleep = dwake_get(pid, 1);
+                    usleep(waits[wait] * 1000);
+                    int late = dwake_get(0, 0).now - from > waits[wait] * 1000000LL + 3000000;
+                    struct dwake woke = dwake_wake(pid);
+                    dwake_end(pid, how > 2 ? 300 : 100);
+                    if ((late || !dwake_sharp(woke, from)) && dwake_again-- > 0) continue;
+                    long left = dwake_ms(asleep.runtime);
+                    printf("%s %d/%d/%d, %d: %d asleep=%ld", names[how], k[0], k[1], k[2], waits[wait], err, left);
+                    dwake_show("woke", woke, from);
+                    int64_t moved = woke.deadline - asleep.deadline;
+                    printf(" kept=%d\n", moved > -2000000 && moved < 2000000);
+                    break;
+                }
+    /* A write of three parts, and a splice that waits for data and then for
+       room, sleep twice: the first wake-up starts a period and the second,
+       before its deadline, keeps it. */
+    for (int spliced = 0; spliced < 2; spliced++)
+        for (;;) {
+            int parts[2], data[2];
+            char part[4096], all[3 * 4096] = {0};
+            if (pipe(parts) || pipe(data) || fcntl(parts[1], F_SETPIPE_SZ, 4096) != 4096) return 1;
+            if (spliced && write(parts[1], all, 4096) != 4096) return 1;
+            pid_t pid = dwake_fork();
+            if (!pid) {
+                sigwaitinfo(&set, NULL);
+                ssize_t moved = spliced ? splice(data[0], NULL, parts[1], NULL, 4096, 0)
+                                        : write(parts[1], all, sizeof all);
+                if (moved != (spliced ? 4096 : (ssize_t)sizeof all)) _exit(93);
+                *dwake_seen = dwake_get(0, 1);
+                if (write(dwake_said[1], "", 1) != 1) _exit(92);
+                pause();
+            }
+            dwake_sleeps(pid);
+            int err = dwake_set(pid, 20, 50, 100);
+            kill(pid, SIGUSR1);
+            usleep(130000);
+            dwake_sleeps(pid);
+            int64_t from = dwake_get(0, 0).now;
+            if (spliced ? write(data[1], all, 4096) != 4096 : read(parts[0], part, sizeof part) != sizeof part) return 1;
+            usleep(20000);
+            dwake_sleeps(pid);
+            if (read(parts[0], part, sizeof part) != sizeof part || read(dwake_said[0], part, 1) != 1) return 1;
+            struct dwake woke = *dwake_seen;
+            dwake_end(pid, 100);
+            close(parts[0]), close(parts[1]), close(data[0]), close(data[1]);
+            if (!dwake_sharp(woke, from) && dwake_again-- > 0) continue;
+            printf("%s: %d", spliced ? "splice" : "three parts", err);
+            dwake_show("woke", woke, from);
+            printf("\n");
+            break;
+        }
+    return 0;
+}
 /* The kernel-sysctl case: the machine's perf_event_paranoid,
    perf_event_mlock_kb, unprivileged_bpf_disabled, sched_rt_period_us and
-   sched_rt_runtime_us, read, and refused to another user's write.
-   Root writes only to the last two, what they refuse whatever they hold: these are the machine's own, the test runner's on
-   native Linux. perf_event_paranoid's value is not printed: Debian's and
+   sched_rt_runtime_us, read, and refused to another user's write. They are
+   the machine's own, the test runner's on native Linux, so root writes only
+   to the last two, and only values that both refuse whatever they hold.
+   perf_event_paranoid's value is not printed: Debian's and
    Ubuntu's kernels default to more than Linux's 2; nor is
    perf_event_mlock_kb's, which a host may tune, only that it is above 0, nor
    sched_rt_runtime_us's, which differs between kernels. */
@@ -60490,6 +60815,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "msg")) return msg_case();
     if (!strcmp(mode, "ipc-sysctl")) return ipc_sysctl_case();
     if (!strcmp(mode, "sysvipc-proc")) return sysvipc_case();
+    if (!strcmp(mode, "deadline-left")) return deadline_left_case();
+    if (!strcmp(mode, "deadline-wake")) return deadline_wake_case();
     if (!strcmp(mode, "kernel-sysctl")) return kernel_sysctl_case();
     if (!strcmp(mode, "sysctl-constants")) return sysctl_constants_case();
     if (!strcmp(mode, "sysctl-limits")) return sysctl_limits_case();

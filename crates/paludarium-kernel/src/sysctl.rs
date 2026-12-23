@@ -905,6 +905,9 @@ pub(crate) struct Machine {
     /// admits a deadline task holds this until it is one, so that no write
     /// finds the tasks fitting in a share they are about to outgrow.
     rt_share: Mutex<crate::scheduling::RtShare>,
+    /// What tasks that left `SCHED_DEADLINE` still take of it, locked with
+    /// it held.
+    dl_left: Mutex<crate::scheduling::Left>,
     unprivileged_userfaultfd: AtomicI32,
     /// `vm.overcommit_memory`, 0 at first (`OVERCOMMIT_GUESS`).
     overcommit_memory: AtomicI32,
@@ -962,6 +965,7 @@ impl Default for Machine {
             perf_event_paranoid: AtomicI32::new(crate::perf::PARANOID),
             unprivileged_bpf_disabled: AtomicI32::new(crate::bpf::UNPRIVILEGED_DISABLED),
             rt_share: Mutex::default(),
+            dl_left: Mutex::default(),
             unprivileged_userfaultfd: AtomicI32::new(0),
             threads_max: AtomicI32::new(THREADS_MAX),
             overcommit_memory: AtomicI32::new(0),
@@ -1122,6 +1126,10 @@ impl Machine {
     /// `kernel.sched_rt_runtime_us` and `kernel.sched_rt_period_us`.
     pub(crate) fn rt_share(&self) -> MutexGuard<'_, crate::scheduling::RtShare> {
         self.rt_share.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// What the tasks that left `SCHED_DEADLINE` still take.
+    pub(crate) fn dl_left(&self) -> MutexGuard<'_, crate::scheduling::Left> {
+        self.dl_left.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// Yama's `ptrace_scope`: 0 adds nothing to the attach checks, 1 lets
     /// in only an ancestor, a ptracer the target named or one with
@@ -2235,7 +2243,10 @@ fn fanotify_line(limits: &crate::fanotify::Limits, file: Fanotify) -> Vec<u8> {
 
 /// The status of `entry`, as Linux's `proc_sys_make_inode` gives it: an
 /// inode of its own ([`inode`]), and for a file a size of 0, whatever its
-/// value's length, so that `copy_file_range` from it copies nothing.
+/// value's length, so that `copy_file_range` from it copies nothing. A
+/// file of a namespace is the calling thread's namespace's, as Linux looks
+/// the name up in the tables of who walks (`current`),
+/// not of who mounted `/proc`.
 pub(crate) fn stat(c: &Context<'_>, entry: Entry) -> FileStat {
     let mut stat = shown(c, entry);
     stat.inode = inode(entry);
@@ -2574,20 +2585,13 @@ pub(crate) fn open(
         return Err(Errno::EACCES);
     }
     let credentials = &c.process.credentials;
-    let may_write = writers.allow(credentials);
     if flags & 3 != 0 && !writers.may_open(credentials) {
         return Err(Errno::EACCES);
     }
-    let net_admin = writers.net_admin(credentials);
     Ok(Arc::new(SettingFile {
         position_lock: Mutex::default(),
         status: crate::files::StatusFlags::opened(flags),
         value,
-        admin: credentials.capable(crate::credentials::CAP_SYS_ADMIN),
-        ptrace: credentials.capable(crate::credentials::CAP_SYS_PTRACE),
-        rawio: credentials.may_map_low(),
-        net_admin,
-        may_write,
         writers,
         stat: stat(c, entry),
         position: Mutex::new(0),
@@ -2607,11 +2611,7 @@ fn setting(c: &Context<'_>, entry: Entry) -> Option<(Value, Writers)> {
         ),
         // The machine's: root's, which only root may open to write.
         Entry::Kernel(file @ (Kernel::SchedRtPeriodUs | Kernel::SchedRtRuntimeUs)) => (
-            Value::RtShare(
-                Arc::downgrade(c.processes),
-                crate::cpus::online_count(c.host),
-                file,
-            ),
+            Value::RtShare(Arc::downgrade(c.processes), Arc::clone(c.shared_host), file),
             Writers::Root,
         ),
         Entry::Kernel(file) if !file.ipc() => (
@@ -2799,7 +2799,7 @@ pub(crate) fn write_as(
     writer: &crate::credentials::Credentials,
 ) -> Option<Result<usize, Errno>> {
     let setting = file.as_any()?.downcast_ref::<SettingFile>()?;
-    Some(setting.write_by(buf, Some(writer)))
+    Some(setting.write_by(buf, writer))
 }
 
 /// What an open sysctl file shows.
@@ -2831,7 +2831,11 @@ enum Value {
     /// The machine's `kernel.sched_rt_period_us` or
     /// `kernel.sched_rt_runtime_us`, with the processes, whose deadline
     /// tasks a write must leave room for, and how many CPUs they have.
-    RtShare(Weak<crate::processes::Processes>, usize, Kernel),
+    RtShare(
+        Weak<crate::processes::Processes>,
+        Arc<dyn paludarium_host::Host>,
+        Kernel,
+    ),
     /// How many of an item each user of a user namespace may have: that of
     /// who opened it, or the first.
     User(Arc<Ledger>, Arc<Namespace>, Item),
@@ -3216,9 +3220,12 @@ impl Value {
             Self::Keys(limits, file) => keys_line(limits, *file),
             Self::Kernel(ipc, file) => kernel_line(ipc, *file),
             Self::Machine(machine, file) => machine.line(*file),
-            Self::RtShare(processes, _, file) => {
+            Self::RtShare(processes, host, file) => {
                 let processes = processes.upgrade().ok_or(Errno(3))?;
-                processes.sysctls.line(*file)
+                let line = processes.sysctls.line(*file);
+                let _share = processes.sysctls.rt_share();
+                processes.recount_deadline(&**host);
+                line
             }
             Self::Net(net) => net_line(&net.network, net.file),
             Self::DropCaches(machine, _) => line(machine.drop_caches()),
@@ -3317,17 +3324,20 @@ impl Value {
             }
             // `sched_rt_handler`: the share the write leaves is checked as a
             // whole, and refused leaves both files as they were.
-            Self::RtShare(processes, cpus, file) => {
+            Self::RtShare(processes, host, file) => {
                 let processes = processes.upgrade().ok_or(Errno(3))?;
-                let (value, consumed) = parse(buf, None)?;
                 let mut share = processes.sysctls.rt_share();
+                let taken = processes.deadline_taken(&**host, None);
+                // A write that is refused recounts too.
+                processes.recount_deadline(&**host);
+                let (value, consumed) = parse(buf, None)?;
                 let mut new = *share;
                 if *file == Kernel::SchedRtRuntimeUs {
                     new.runtime = value;
                 } else {
                     new.period = value;
                 }
-                new.check(*cpus, processes.deadline_bandwidth(None))?;
+                new.check(crate::cpus::online_count(&**host), taken)?;
                 *share = new;
                 Ok(consumed)
             }
@@ -3398,22 +3408,10 @@ struct SettingFile {
     /// Its `f_pos_lock` ([`FileHandle::position_lock`]).
     position_lock: Mutex<()>,
     value: Value,
-    /// Who may write it, and whether the opener had `CAP_SYS_ADMIN`, for a
-    /// write that does not say who makes it.
+    /// Who may write it, asked again of each writer.
     writers: Writers,
-    admin: bool,
-    /// Whether the opener had `CAP_SYS_PTRACE`, which `ptrace_scope` asks
-    /// of a write that does not say who makes it.
-    ptrace: bool,
-    /// Whether the opener had `CAP_SYS_RAWIO`, which `mmap_min_addr` asks
-    /// of a write that does not say who makes it.
-    rawio: bool,
-    /// Whether the opener had `CAP_NET_ADMIN` over the network namespace,
-    /// for a write of `/proc/sys/net` that does not say who makes it.
-    net_admin: bool,
-    /// Whether the opener may write it, which `kernel.ns_last_pid` asks
-    /// of a write that does not say who makes it.
-    may_write: bool,
+    /// Its status at the open, of the opener's namespaces ([`stat`]), as the
+    /// inode Linux found then is.
     stat: FileStat,
     position: Mutex<u64>,
     flags: u32,
@@ -3426,44 +3424,35 @@ impl SettingFile {
         self.position.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// A write by `writer`, checked again as Linux's `proc_sys_call_handler`
-    /// does (`EPERM`), or, for none, by the opener.
+    /// does (`EPERM`).
     fn write_by(
         &self,
         buf: &[u8],
-        writer: Option<&crate::credentials::Credentials>,
+        writer: &crate::credentials::Credentials,
     ) -> Result<usize, Errno> {
         if self.flags & 3 == 0 {
             return Err(Errno::EBADF);
         }
-        let (admin, ptrace, rawio, net_admin) = match writer {
-            Some(credentials) => {
-                if !self.writers.allow(credentials) {
-                    return Err(Errno::EPERM);
-                }
-                (
-                    credentials.capable(crate::credentials::CAP_SYS_ADMIN),
-                    credentials.capable(crate::credentials::CAP_SYS_PTRACE),
-                    credentials.may_map_low(),
-                    self.writers.net_admin(credentials),
-                )
-            }
-            None if matches!(self.writers, Writers::PidRestorer(_)) && !self.may_write => {
-                return Err(Errno::EPERM);
-            }
-            None => (self.admin, self.ptrace, self.rawio, self.net_admin),
-        };
+        if !self.writers.allow(writer) {
+            return Err(Errno::EPERM);
+        }
         // `yama_dointvec_minmax`, `bpf_unpriv_handler` and
         // `mmap_min_addr_handler` ask before the value's handler looks at
         // what is written or where.
-        match self.value {
-            Value::Machine(_, Kernel::PtraceScope) if !ptrace => return Err(Errno::EPERM),
-            Value::Machine(_, Kernel::MmapMinAddr) if !rawio => return Err(Errno::EPERM),
-            Value::Machine(_, Kernel::UnprivilegedBpfDisabled) if !admin => {
-                return Err(Errno::EPERM);
+        let may = match self.value {
+            Value::Machine(_, Kernel::PtraceScope) => {
+                writer.capable(crate::credentials::CAP_SYS_PTRACE)
             }
-            _ => {}
+            Value::Machine(_, Kernel::MmapMinAddr) => writer.may_map_low(),
+            Value::Machine(_, Kernel::UnprivilegedBpfDisabled) => {
+                writer.capable(crate::credentials::CAP_SYS_ADMIN)
+            }
+            _ => true,
+        };
+        if !may {
+            return Err(Errno::EPERM);
         }
-        let written = self.take(buf, net_admin);
+        let written = self.take(buf, self.writers.net_admin(writer));
         if written.is_ok() {
             self.value.touched();
         }
@@ -3476,12 +3465,14 @@ impl SettingFile {
         }
         // `sched_rt_handler` checks the share after a write that sets
         // nothing too.
-        if let Value::RtShare(processes, cpus, _) = &self.value
+        if let Value::RtShare(processes, host, _) = &self.value
             && (buf.is_empty() || *position != 0)
         {
             let processes = processes.upgrade().ok_or(Errno(3))?;
             let share = processes.sysctls.rt_share();
-            share.check(*cpus, processes.deadline_bandwidth(None))?;
+            let taken = processes.deadline_taken(&**host, None);
+            processes.recount_deadline(&**host);
+            share.check(crate::cpus::online_count(&**host), taken)?;
         }
         if buf.is_empty() {
             return Ok(0);
@@ -3558,9 +3549,10 @@ impl FileHandle for SettingFile {
         *position += count as u64;
         Ok(count)
     }
-    /// A write that does not say who makes it, checked at the open only.
-    fn write(&self, buf: &[u8]) -> Result<usize, Errno> {
-        self.write_by(buf, None)
+    /// Refused: a write is checked against its writer, whom [`write`] and
+    /// [`write_as`] name. No system call comes this way.
+    fn write(&self, _: &[u8]) -> Result<usize, Errno> {
+        Err(Errno::EPERM)
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)

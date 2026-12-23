@@ -49,6 +49,9 @@ pub(crate) struct Clamp {
     pub user: bool,
 }
 
+/// `SCHED_GETATTR_FLAG_DL_DYNAMIC`: what a deadline task has left now.
+pub(crate) const FLAG_DYNAMIC: u32 = 1;
+
 /// Where a deadline task stands: the absolute deadline of its current
 /// period, in nanoseconds of the monotonic clock, the runtime it has left
 /// before then, and its CPU time when that was last brought up to date.
@@ -61,6 +64,23 @@ pub(crate) struct Dl {
     pub deadline: u64,
     pub runtime: i64,
     pub cpu: u64,
+    /// Whether a wake-up is still to be counted.
+    pub wake: Wake,
+}
+
+/// What is left to count of a deadline task's wake-up. A system call waits
+/// in parts and looks between them, so only its end tells which part ended
+/// the sleep: the wake-up counts ([`Sched::dl_wake`]) as the task goes back
+/// to its own code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Wake {
+    #[default]
+    Counted,
+    /// A wait of it has ended, and has left its time out of the CPU time.
+    Waited,
+    /// Another task set its attributes while it slept, in a wait that may
+    /// not know of it: its time is still to be left out too.
+    Set,
 }
 
 /// A thread's scheduling attributes and I/O priority.
@@ -78,6 +98,9 @@ pub(crate) struct Sched {
     pub dl_flags: u64,
     /// Where a deadline task stands in its periods ([`Dl`]).
     pub dl: Dl,
+    /// The task has ended. A leader's attributes stay to be read until its
+    /// process is reaped, but take none of the machine's share.
+    pub ended: bool,
     /// The normal policy's slice `sched_setattr` asked for (`custom_slice`).
     pub slice: Option<u64>,
     /// `uclamp_req`: the minimum and the maximum.
@@ -106,6 +129,7 @@ impl Default for Sched {
             period: 0,
             dl_flags: 0,
             dl: Dl::default(),
+            ended: false,
             slice: None,
             clamps: [
                 Clamp {
@@ -180,6 +204,7 @@ impl Sched {
             deadline: now.saturating_add(self.deadline),
             runtime: self.dl_budget(),
             cpu,
+            wake: Wake::Counted,
         };
     }
     /// The CPU time the task has used since it was last brought up to date
@@ -231,11 +256,18 @@ impl Sched {
     /// with more runtime left than its density lets it use by then, it
     /// starts a new period; but a task whose deadline is shorter than its
     /// period keeps a deadline not yet passed, and its runtime is cut to
-    /// what its density allows until then.
+    /// what its density allows until then; past it, but before its next
+    /// period, it is throttled until that starts. One made a deadline task
+    /// as it slept has no deadline yet, and starts its first period.
     /// A task that has no runtime left is throttled: it wakes only at its
     /// next period ([`Self::dl_throttled_until`]), with none of this.
     pub(crate) fn dl_wake(&mut self, now: u64, cpu: u64) {
         if !self.deadline_policy() {
+            return;
+        }
+        self.dl.wake = Wake::Counted;
+        if self.dl.deadline == 0 {
+            self.dl_new_period(now, cpu);
             return;
         }
         self.dl_charge(cpu);
@@ -245,6 +277,13 @@ impl Sched {
         let passed = self.dl.deadline < now;
         if !passed && !self.dl_overflows(now) {
             return;
+        }
+        if passed && self.deadline < self.period {
+            let next = self.dl.deadline.saturating_sub(self.deadline);
+            if now < next.saturating_add(self.period) {
+                self.dl.runtime = 0;
+                return;
+            }
         }
         if !passed && self.deadline != self.period {
             let laxity = self.dl.deadline - now;
@@ -259,22 +298,45 @@ impl Sched {
     /// at `now`, its CPU time `cpu`. What it used as a deadline task counts
     /// first. A task made a deadline task, or one whose parameters change,
     /// starts a new period if its deadline has passed and keeps it
-    /// otherwise; the same attributes again change nothing. A task that
+    /// otherwise; the same attributes again change nothing. One `asleep`
+    /// keeps what it had, none at first, until it wakes ([`Self::dl_wake`]).
+    /// A task that
     /// was a deadline task before keeps the deadline and runtime it had
     /// then, as Linux keeps them when it leaves the class, but the CPU it
     /// used in between is not charged. Returns the absolute deadline when
     /// it changed, for its waits to move.
-    pub(crate) fn dl_set_from(&mut self, was: &mut Sched, now: u64, cpu: u64) -> Option<u64> {
+    pub(crate) fn dl_set_from(
+        &mut self,
+        was: &mut Sched,
+        now: u64,
+        cpu: u64,
+        asleep: bool,
+    ) -> Option<u64> {
         was.dl_charge(cpu);
         self.dl = was.dl;
         if !was.deadline_policy() {
             self.dl.cpu = cpu;
         }
         let params = |sched: &Sched| (sched.policy, sched.runtime, sched.deadline, sched.period);
-        if self.deadline_policy() && params(was) != params(self) && self.dl.deadline < now {
-            self.dl_new_period(now, cpu);
+        // One that never was a deadline task has no deadline yet (0), also
+        // as the clock starts from 0.
+        let passed = self.dl.deadline == 0 || self.dl.deadline < now;
+        if self.deadline_policy() && params(was) != params(self) {
+            self.dl.wake = if asleep { Wake::Set } else { Wake::Counted };
+            if passed && !asleep {
+                self.dl_new_period(now, cpu);
+            }
         }
         (self.absolute_deadline() != was.absolute_deadline()).then(|| self.absolute_deadline())
+    }
+    /// The 0-lag time of a deadline task, which counts in the machine's
+    /// share until then once it has left: its deadline, less the time its
+    /// share takes to give the runtime it has left. Later than the deadline
+    /// for one that used more than it had.
+    fn zero_lag(&self) -> u64 {
+        let left =
+            i128::from(self.dl.runtime) * i128::from(self.period) / i128::from(self.runtime.max(1));
+        u64::try_from(i128::from(self.dl.deadline) - left).unwrap_or(0)
     }
     /// Whether the runtime left, over the time left to the deadline, is
     /// more than the runtime over the relative deadline. Both sides are
@@ -387,6 +449,71 @@ pub(crate) struct RtShare {
     pub period: i32,
 }
 
+/// Which task a deadline task that left was: its thread group and ID.
+type Who = (std::sync::Weak<crate::ThreadGroup>, u32);
+
+/// A task that left `SCHED_DEADLINE` and still counts, until `until`.
+#[derive(Debug)]
+struct Leaving {
+    until: u64,
+    share: i64,
+    /// Which one, while it may become a deadline task again.
+    who: Option<Who>,
+}
+
+impl Leaving {
+    fn is(&self, who: &Who) -> bool {
+        self.who
+            .as_ref()
+            .is_some_and(|(group, tid)| *tid == who.1 && group.ptr_eq(&who.0))
+    }
+}
+
+/// What the tasks that left `SCHED_DEADLINE` still take of the machine's
+/// share, by their bandwidth ([`Sched::bandwidth`]).
+#[derive(Debug, Default)]
+pub(crate) struct Left {
+    leaving: Vec<Leaving>,
+    /// What tasks made normal as they slept past their 0-lag time left
+    /// behind, until the next recount; less what a recount before the
+    /// 0-lag time of a task left out, which comes off again at that time.
+    stale: i64,
+}
+
+impl Left {
+    /// What they take at `now`, which can be below 0.
+    pub(crate) fn taken(&mut self, now: u64) -> i64 {
+        self.leaving.retain(|task| task.until > now);
+        self.stale + self.leaving.iter().map(|task| task.share).sum::<i64>()
+    }
+    /// The task `was` leaves at `now`: it counts until its 0-lag time, and
+    /// one `asleep` past that until the next recount.
+    pub(crate) fn leaves(&mut self, was: &Sched, now: u64, asleep: bool, who: Option<Who>) {
+        let (until, share) = (was.zero_lag(), was.bandwidth() as i64);
+        if until > now {
+            self.leaving.push(Leaving { until, share, who });
+        } else if asleep {
+            self.stale += share;
+        }
+    }
+    /// The task `who` is a deadline task again, and counts as one.
+    pub(crate) fn returns(&mut self, who: &Who) {
+        self.leaving.retain(|task| !task.is(who));
+    }
+    /// The task `who` ends: another that is given its ID is not it.
+    pub(crate) fn ends(&mut self, who: &Who) {
+        for task in self.leaving.iter_mut().filter(|task| task.is(who)) {
+            task.who = None;
+        }
+    }
+    /// Only the deadline tasks there are count at `now`. A task whose
+    /// 0-lag time is still to come is taken off again then.
+    pub(crate) fn recount(&mut self, now: u64) {
+        self.stale = 0;
+        self.stale = -self.taken(now);
+    }
+}
+
 /// Linux master's.
 impl Default for RtShare {
     fn default() -> Self {
@@ -397,28 +524,36 @@ impl Default for RtShare {
     }
 }
 
+/// Whether `taken` by deadline tasks and what the fair servers of `cpus`
+/// CPUs keep fit in `whole`. A sum below 0, which a share taken off twice
+/// can leave ([`Left`]), fits in nothing: Linux's is unsigned.
+fn fits(taken: i64, cpus: usize, whole: u64) -> bool {
+    let servers = ratio(FAIR_SERVER_PERIOD, FAIR_SERVER_RUNTIME) * cpus as u64;
+    u64::try_from(taken.saturating_add_unsigned(servers)).is_ok_and(|sum| sum <= whole)
+}
+
 impl RtShare {
-    /// The bandwidth deadline tasks may take on a machine with `cpus` CPUs
-    /// online: this share of each, less its fair server's. `None` without a
-    /// limit.
-    pub(crate) fn deadline_capacity(self, cpus: usize) -> Option<u64> {
-        let runtime = u64::try_from(self.runtime).ok()?;
-        let share = ratio(self.period as u64, runtime);
-        Some(share.saturating_sub(ratio(FAIR_SERVER_PERIOD, FAIR_SERVER_RUNTIME)) * cpus as u64)
+    /// Whether deadline tasks may take `sum` in all on a machine with
+    /// `cpus` CPUs online: this share of each, less its fair server's.
+    /// Without a limit they may take anything.
+    pub(crate) fn admits(self, cpus: usize, sum: i64) -> bool {
+        let Ok(runtime) = u64::try_from(self.runtime) else {
+            return true;
+        };
+        fits(sum, cpus, ratio(self.period as u64, runtime) * cpus as u64)
     }
     /// Whether a write may make this the machine's share: `EINVAL` for a
     /// runtime below -1 or above the period, or a period that is not above
     /// 0; `EBUSY` when `taken`, the bandwidth of the machine's deadline
     /// tasks, and its CPUs' fair servers do not fit in it. No limit counts
     /// as the whole of each CPU here.
-    pub(crate) fn check(self, cpus: usize, taken: u64) -> Result<(), Errno> {
+    pub(crate) fn check(self, cpus: usize, taken: i64) -> Result<(), Errno> {
         if self.period < 1 || !(-1..=self.period).contains(&self.runtime) {
             return Err(Errno::EINVAL);
         }
         let share = u64::try_from(self.runtime)
             .map_or(1 << 20, |runtime| ratio(self.period as u64, runtime));
-        let servers = ratio(FAIR_SERVER_PERIOD, FAIR_SERVER_RUNTIME) * cpus as u64;
-        if share * (cpus as u64) < taken + servers {
+        if !fits(taken, cpus, share * cpus as u64) {
             return Err(Errno(16)); // EBUSY
         }
         Ok(())
@@ -478,6 +613,15 @@ pub(crate) struct Target {
     pub base_slice: u64,
 }
 
+/// What a deadline task must fit in: the machine's `share` of its `cpus`
+/// CPUs, of which the other tasks take `others` ([`Left`] too).
+#[derive(Clone, Copy)]
+pub(crate) struct Room {
+    pub share: RtShare,
+    pub cpus: usize,
+    pub others: i64,
+}
+
 /// The change [`set`] decided on: the new attributes, and the new nice
 /// value for a normal policy.
 pub(crate) struct Change {
@@ -491,15 +635,13 @@ pub(crate) struct Change {
 /// (`EINVAL`), then, for a change of anything, the deadline admission:
 /// `EPERM` for a thread that may not run on every CPU, with CAP_SYS_NICE
 /// too, and `EBUSY` when the
-/// bandwidth of every deadline task would pass `capacity` (the deadline
-/// servers' share and the others' already taken off). Without a capacity
-/// ([`RtShare::deadline_capacity`]) neither is asked.
+/// bandwidth of every deadline task would pass the machine's share (`room`).
+/// Without a limit neither is asked.
 pub(crate) fn set(
     target: &Target,
     attr: &Attr,
     may_nice: bool,
-    others_bandwidth: u64,
-    capacity: Option<u64>,
+    room: Room,
 ) -> Result<Change, Errno> {
     let current = target.sched;
     let (policy, reset_on_fork) = match attr.policy {
@@ -547,9 +689,7 @@ pub(crate) fn set(
             nice: None,
         });
     }
-    if policy == SCHED_DEADLINE
-        && let Some(capacity) = capacity
-    {
+    if policy == SCHED_DEADLINE && room.share.runtime >= 0 {
         if !target.every_cpu {
             return Err(Errno::EPERM);
         }
@@ -560,7 +700,7 @@ pub(crate) fn set(
         };
         let wanted = ratio(period, attr.runtime);
         let unchanged_bandwidth = current.deadline_policy() && wanted == current.bandwidth();
-        if !unchanged_bandwidth && others_bandwidth + wanted > capacity {
+        if !unchanged_bandwidth && !room.share.admits(room.cpus, room.others + wanted as i64) {
             return Err(Errno(16)); // EBUSY
         }
     }
@@ -714,6 +854,15 @@ pub(crate) fn best_ioprio(a: u16, b: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The default share of 4 CPUs, of which no other task takes any.
+    const NOBODY: Room = Room {
+        share: RtShare {
+            runtime: 1_000_000,
+            period: 1_000_000,
+        },
+        cpus: 4,
+        others: 0,
+    };
 
     /// A deadline task with runtime 10, deadline 30 and period `period`,
     /// whose period started at 1000 with its CPU time 0.
@@ -754,7 +903,7 @@ mod tests {
             ..Attr::default()
         };
         let set_by_root = |target: &Target, attr: &Attr| {
-            set(target, attr, true, 0, Some(u64::MAX)).map(|change| change.sched.policy)
+            set(target, attr, true, NOBODY).map(|change| change.sched.policy)
         };
         assert_eq!(set_by_root(&target, &deadline), Err(Errno::EPERM));
         assert_eq!(set_by_root(&target, &fifo), Ok(SCHED_FIFO));
@@ -780,12 +929,16 @@ mod tests {
             deadline: 100_000_000,
             ..Attr::default()
         };
-        let each = ratio(attr.deadline, attr.runtime);
+        let each = ratio(attr.deadline, attr.runtime) as i64;
         let default = RtShare::default();
         let taken = |share: RtShare, cpus| {
-            let capacity = share.deadline_capacity(cpus);
+            let room = |others| Room {
+                share,
+                cpus,
+                others,
+            };
             (0..4096)
-                .find(|n| set(&target, &attr, true, n * each, capacity).is_err())
+                .find(|n| set(&target, &attr, true, room(n * each)).is_err())
                 .unwrap_or(4096)
         };
         assert_eq!([4, 3, 1].map(|cpus| taken(default, cpus)), [380, 285, 95]);
@@ -793,8 +946,10 @@ mod tests {
             &target,
             &attr,
             true,
-            380 * each,
-            default.deadline_capacity(4),
+            Room {
+                others: 380 * each,
+                ..NOBODY
+            },
         );
         assert_eq!(refused.err(), Some(Errno(16))); // EBUSY
         // With other values of the two files.
@@ -818,17 +973,25 @@ mod tests {
             every_cpu: false,
             ..target
         };
-        assert_eq!(
-            set(&bound, &attr, true, 0, Some(u64::MAX)).err(),
-            Some(Errno::EPERM)
-        );
-        assert!(set(&bound, &attr, true, 0, None).is_ok());
+        assert_eq!(set(&bound, &attr, true, NOBODY).err(), Some(Errno::EPERM));
+        let unlimited = Room {
+            share: RtShare {
+                runtime: -1,
+                ..default
+            },
+            ..NOBODY
+        };
+        assert!(set(&bound, &attr, true, unlimited).is_ok());
+        // A sum below 0, the servers' 5% of each CPU counted, fits in nothing.
+        let percent = |n: i64| n * (1 << 20) / 100;
+        assert!(default.admits(4, percent(-19)) && !default.admits(4, percent(-21)));
+        assert_eq!(default.check(4, percent(-21)), Err(Errno(16)));
     }
     /// What Linux 7.4 gave a write that leaves the two files with these
     /// values, on 4 CPUs.
     #[test]
     fn a_share_of_real_time_must_hold_the_tasks_and_servers_there_are() {
-        let half = ratio(100_000_000, 50_000_000);
+        let half = ratio(100_000_000, 50_000_000) as i64;
         let (ok, invalid, busy) = (Ok(()), Err(Errno::EINVAL), Err(Errno(16)));
         for (runtime, period, tasks, expected) in [
             (-1, 1_000_000, 0, ok),
@@ -871,6 +1034,20 @@ mod tests {
         sched.policy = SCHED_FIFO;
         assert_eq!(sched.absolute_deadline(), 0);
     }
+    /// The clock may read 0 as a program starts (the tests' virtual one).
+    #[test]
+    fn a_task_made_a_deadline_task_as_the_clock_starts_has_its_runtime() {
+        let mut normal = Sched::default();
+        let mut made = Sched {
+            policy: SCHED_DEADLINE,
+            runtime: 500_000,
+            deadline: 1_000_000,
+            period: 1_000_000,
+            ..Sched::default()
+        };
+        assert_eq!(made.dl_set_from(&mut normal, 0, 0, false), Some(1_000_000));
+        assert_eq!(made.dl_throttled_until(), None);
+    }
     /// A task that leaves the class and comes back before its deadline
     /// keeps that deadline and the runtime it had, as Linux keeps them,
     /// but what it ran in between is not charged; back after its deadline,
@@ -879,20 +1056,23 @@ mod tests {
     fn a_task_back_in_the_class_keeps_its_deadline_until_it_passes() {
         let mut normal = Sched::default();
         let mut made = deadline_task(100);
-        made.dl_set_from(&mut normal, 1000 << 10, 0);
+        made.dl_set_from(&mut normal, 1000 << 10, 0, false);
         // It used 4 of its 10, then left.
         let mut left = Sched {
             dl: made.dl,
             ..Sched::default()
         };
         let mut was = made;
-        assert_eq!(left.dl_set_from(&mut was, 1004 << 10, 4 << 10), Some(0));
+        assert_eq!(
+            left.dl_set_from(&mut was, 1004 << 10, 4 << 10, false),
+            Some(0)
+        );
         assert_eq!(left.dl.runtime, 6 << 10);
         // Back at 1010, having run 6 more meanwhile.
         let mut was = left;
         let mut back = made;
         assert_eq!(
-            back.dl_set_from(&mut was, 1010 << 10, 10 << 10),
+            back.dl_set_from(&mut was, 1010 << 10, 10 << 10, false),
             Some(1030 << 10)
         );
         assert_eq!((back.dl.deadline, back.dl.runtime), (1030 << 10, 6 << 10));
@@ -901,7 +1081,7 @@ mod tests {
         // Back after its deadline: a new period.
         let mut was = left;
         let mut late = made;
-        late.dl_set_from(&mut was, 1050 << 10, 50 << 10);
+        late.dl_set_from(&mut was, 1050 << 10, 50 << 10, false);
         assert_eq!((late.dl.deadline, late.dl.runtime), (1080 << 10, 10 << 10));
     }
 
@@ -913,7 +1093,7 @@ mod tests {
         let mut normal = Sched::default();
         let mut made = deadline_task(100);
         assert_eq!(
-            made.dl_set_from(&mut normal, 2000 << 10, 0),
+            made.dl_set_from(&mut normal, 2000 << 10, 0, false),
             Some(2030 << 10)
         );
         assert_eq!(made.dl.runtime, 10 << 10);
@@ -923,7 +1103,7 @@ mod tests {
             period: 200 << 10,
             ..made
         };
-        assert_eq!(longer.dl_set_from(&mut was, 2010 << 10, 0), None);
+        assert_eq!(longer.dl_set_from(&mut was, 2010 << 10, 0, false), None);
         assert_eq!(longer.dl.deadline, 2030 << 10);
         // Past it: a new period from now.
         let mut was = longer;
@@ -932,13 +1112,13 @@ mod tests {
             ..longer
         };
         assert_eq!(
-            shorter.dl_set_from(&mut was, 2040 << 10, 0),
+            shorter.dl_set_from(&mut was, 2040 << 10, 0, false),
             Some(2070 << 10)
         );
         // The same attributes again, past the deadline, keep it.
         let mut was = shorter;
         let mut same = shorter;
-        assert_eq!(same.dl_set_from(&mut was, 2080 << 10, 0), None);
+        assert_eq!(same.dl_set_from(&mut was, 2080 << 10, 0, false), None);
         assert_eq!(same.dl.deadline, 2070 << 10);
         // Leaving the policy takes the deadline away from its waits.
         let mut was = shorter;
@@ -946,7 +1126,7 @@ mod tests {
             policy: SCHED_FIFO,
             ..shorter
         };
-        assert_eq!(fifo.dl_set_from(&mut was, 2080 << 10, 0), Some(0));
+        assert_eq!(fifo.dl_set_from(&mut was, 2080 << 10, 0, false), Some(0));
     }
 
     /// The CPU it uses comes off its runtime. With none left it is throttled
@@ -1036,11 +1216,63 @@ mod tests {
         assert_eq!(sched.dl.deadline, 1030 << 10);
         // A third of the 15 left, in 20-bit fixed point: just under 5.
         assert_eq!(sched.dl.runtime, (5 << 10) - 1);
+        // Past it, it waits for its next period, which gives a whole one.
         sched.dl_wake(1040 << 10, 0);
+        assert_eq!(sched.dl_throttled_until(), Some(1100 << 10));
+        sched.dl_replenish(1100 << 10);
         assert_eq!(
             (sched.dl.deadline, sched.dl.runtime),
-            (1070 << 10, 10 << 10)
+            (1130 << 10, 10 << 10)
         );
+        // Past the next period too: a new one.
+        sched.dl_wake(1210 << 10, 0);
+        assert_eq!(
+            (sched.dl.deadline, sched.dl.runtime),
+            (1240 << 10, 10 << 10)
+        );
+    }
+
+    /// What Linux 7.4 gave a sleeping task that another made a deadline task
+    /// or gave new parameters: what it had until it wakes, and then a new
+    /// period, unless its old deadline is still to come.
+    #[test]
+    fn attributes_set_while_a_task_sleeps_count_from_its_wake_up() {
+        let mut normal = Sched::default();
+        let mut made = deadline_task(100);
+        made.dl = Dl::default();
+        assert_eq!(made.dl_set_from(&mut normal, 1000 << 10, 0, true), None);
+        assert_eq!((made.dl.deadline, made.dl.runtime), (0, 0));
+        made.dl_wake(1060 << 10, 0);
+        assert_eq!(
+            (made.dl.deadline, made.dl.runtime, made.dl.wake),
+            (1090 << 10, 10 << 10, Wake::Counted)
+        );
+        // New parameters before the deadline: it is kept, as it wakes too.
+        let mut was = made;
+        was.dl.runtime = 1 << 10;
+        let mut longer = Sched {
+            period: 200 << 10,
+            ..was
+        };
+        assert_eq!(longer.dl_set_from(&mut was, 1070 << 10, 0, true), None);
+        longer.dl_wake(1075 << 10, 0);
+        assert_eq!(
+            (longer.dl.deadline, longer.dl.runtime),
+            (1090 << 10, 1 << 10)
+        );
+        // Past it: kept until it wakes, here before its next period.
+        let mut was = longer;
+        let mut shorter = Sched {
+            period: 100 << 10,
+            ..was
+        };
+        assert_eq!(shorter.dl_set_from(&mut was, 1100 << 10, 0, true), None);
+        assert_eq!(
+            (shorter.dl.deadline, shorter.dl.runtime),
+            (1090 << 10, 1 << 10)
+        );
+        shorter.dl_wake(1110 << 10, 0);
+        assert_eq!(shorter.dl_throttled_until(), Some(1160 << 10));
     }
 
     #[test]
