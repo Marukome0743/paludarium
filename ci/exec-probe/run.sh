@@ -2,7 +2,7 @@
 # Probe only, as root in the virtual machine.
 W="$(cat /vm/workspace)"
 uname -r
-for name in own-mount; do
+for name in open-mode-3; do
   for run in 1 2; do timeout 90 "$W/$name" > "/vm/$name.$run" 2>&1; echo "== $name run $run status $?"; done
   echo "== begin $name"
   cat "/vm/$name.1"
