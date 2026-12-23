@@ -805,18 +805,19 @@ static void waiting(int root, int a, int b) {
     printf("fifo, waiting: umount %d, moved %d, the new mount %d, its own %d, closed %d, status %x\n", waits, moved, over,
         began, umount2("other/b", 0) ? errno : 0, status);
 }
-/* A mount that pivot_root moved, by a descriptor from before. */
+/* A file on a mount that pivot_root moved, by a descriptor from before. */
 static void pivoted(int root, int rule, int unused) {
-    (void)unused;
+    (void)root, (void)unused;
     static const char *const ruled[] = {"/", "/old", "/side"};
-    close(make("in/d/f", "secret"));
+    make("in/d/f", "secret");
     struct handle h = handle_of(AT_FDCWD, "in/d/f");
+    int at = open("in", O_RDONLY | O_DIRECTORY);
     tmpfs("cover");
     mkdir("cover/old", 0755);
     mkdir("cover/side", 0755);
     if (syscall(SYS_pivot_root, "cover", "cover/old") || chdir("/")) printf("not pivoted: %d\n", errno);
     only_below(ruled[rule]);
-    int fd = by(root, &h, O_RDONLY);
+    int fd = by(at, &h, O_RDONLY);
     printf("pivoted, rule on %s: %d\n", ruled[rule], fd < 0 ? fd : 0);
 }
 static void on_mounts(int root) {
