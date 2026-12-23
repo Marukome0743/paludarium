@@ -135,6 +135,7 @@ static void entered(void) {
     kill(child, SIGKILL);
     waitpid(child, NULL, 0);
 }
+static int above_gone; /* `..` leads to a removed folder: left out, see limitations.md. */
 static void look(const char *what, const char *link, ino_t meant) {
     static const char *const more[] = {"", "/", "/.", "/..", "/../beside", "/./..", "/beside"};
     char path[PATH_MAX], name[PATH_MAX];
@@ -143,6 +144,7 @@ static void look(const char *what, const char *link, ino_t meant) {
     printf("%s: \"%s\"", what, strncmp(name, dir, sizeof dir - 1) ? name : name + sizeof dir - 1);
     for (size_t i = 0; i < sizeof more / sizeof *more; i++) {
         struct stat s = {0};
+        if (above_gone && strstr(more[i], "..")) continue;
         snprintf(path, sizeof path, "%s%s", link, more[i]);
         int why = stat(path, &s) ? errno : 0, fd = open(path, O_RDONLY), opened = fd < 0 ? errno : 0;
         if (fd >= 0) close(fd);
@@ -175,7 +177,9 @@ static void replaced(void) {
     rmdir("moved/beside");
     int why = rmdir("moved") ? errno : 0;
     printf("removed above: %d\n", why);
+    above_gone = 1;
     look("the folder above removed", link, s.st_ino);
+    above_gone = 0;
     kill(child, SIGKILL);
     waitpid(child, NULL, 0);
     copy_program("program", 0755);
@@ -194,6 +198,55 @@ static void replaced(void) {
     unlink("program");
 }
 
+/* The working directory as calls take it by an empty path, or by ".": while
+ * it is there, once it is removed, and once another has its name. */
+static void itself(const char *where, int handles) {
+    static const char *const states[] = {"there", "removed", "replaced"};
+    static const char *const paths[] = {"", ".", NULL};
+    mkdir("base", 0700);
+    struct stat meant, s;
+    if (stat("base", &meant) || chdir("base")) printf("enter: %d\n", errno);
+    for (int state = 0; state < 3; state++) {
+        if (state == 1 && rmdir("../base")) printf("rmdir: %d\n", errno);
+        char path[PATH_MAX];
+        snprintf(path, sizeof path, "%s/base", !strcmp(where, "tmpfs") ? dir : "/tmp/removed-links-base");
+        if (state == 2 && mkdir(path, 0755)) printf("mkdir: %d\n", errno);
+        for (int i = 0; i < 3; i++) {
+            const char *way = paths[i];
+            printf("%s, %s, %s:", where, states[state], way ? *way ? way : "empty" : "null");
+            memset(&s, 0, sizeof s);
+            int why = syscall(SYS_newfstatat, AT_FDCWD, way, &s, AT_EMPTY_PATH) ? errno : 0;
+            int same = s.st_ino == meant.st_ino && s.st_dev == meant.st_dev;
+            printf(" stat %d same %d links %d mode %o", why, same, (int)s.st_nlink, s.st_mode);
+            struct statx x = {0};
+            why = syscall(SYS_statx, AT_FDCWD, way, AT_EMPTY_PATH, STATX_BASIC_STATS, &x) ? errno : 0;
+            same = x.stx_ino == meant.st_ino;
+            printf(" statx %d same %d links %d", why, same, (int)x.stx_nlink);
+            why = syscall(439, AT_FDCWD, way, R_OK, AT_EMPTY_PATH) ? errno : 0;
+            printf(" access %d", why);
+            why = syscall(452, AT_FDCWD, way, 0711, AT_EMPTY_PATH) ? errno : 0;
+            printf(" chmod %d", why);
+            why = syscall(SYS_fchownat, AT_FDCWD, way, 5, 6, AT_EMPTY_PATH) ? errno : 0;
+            printf(" chown %d", why);
+            const struct timespec times[2] = {{7, 0}, {8, 0}};
+            why = syscall(SYS_utimensat, AT_FDCWD, way, times, AT_EMPTY_PATH) ? errno : 0;
+            printf(" times %d", why);
+            why = fstatat(AT_FDCWD, "", &s, AT_EMPTY_PATH) ? errno : 0;
+            printf(" then %d %o %d %d %d", why, s.st_mode, (int)s.st_uid, (int)s.st_gid, (int)s.st_mtime);
+            if (handles) {
+                struct { struct file_handle h; unsigned char bytes[128]; } h = {.h = {.handle_bytes = 128}};
+                int mount = 0;
+                why = syscall(SYS_name_to_handle_at, AT_FDCWD, way, &h.h, &mount, AT_EMPTY_PATH) ? errno : 0;
+                printf(" handle %d", why);
+            }
+            printf("\n");
+            if (chmod("/proc/self/cwd", 0700) || chown("/proc/self/cwd", 0, 0)) printf("back: %d\n", errno);
+        }
+        if (state == 2) rmdir(path);
+    }
+    fflush(stdout);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "ran")) {
         printf("it ran\n");
@@ -206,6 +259,9 @@ int main(int argc, char **argv) {
     alarm(20);
     umask(0);
     if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) printf("no namespace: %d\n", errno);
+    if (mkdir("/tmp/removed-links-base", 0755) || chdir("/tmp/removed-links-base")) return 1;
+    itself("the root's", 0);
+    if (chdir("/") || rmdir("/tmp/removed-links-base")) printf("left the base behind: %d\n", errno);
     if (!mkdtemp(dir) || mount("t", dir, "tmpfs", 0, "mode=755") || chdir(dir)) return 1;
     static const struct { const char *name; mode_t folder, program; } modes[] = {{"open", 0755, 0755}, {"shut", 0700, 0711}};
     char link[64], what[64];
@@ -253,6 +309,8 @@ int main(int argc, char **argv) {
     }
     entered();
     replaced();
+    if (chdir(dir)) printf("back: %d\n", errno);
+    itself("tmpfs", 1);
     if (chdir("/") || umount2(dir, MNT_DETACH) || rmdir(dir)) printf("left something behind: %d\n", errno);
     return 0;
 }
