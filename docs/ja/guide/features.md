@@ -3297,6 +3297,28 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   スーパーブロックを設定し直し、`fsmount` でもう一度マウントします。`FSMOUNT_NAMESPACE` を付ければ
   新しいマウント名前空間のルートとしてマウントします。
 
+- 型が `sysfs` の `mount` と `fsopen("sysfs")` は、呼び出し元のネットワーク名前空間の sysfs を
+  マウントします。ファイルは `/sys` と同じです。そのネットワーク名前空間を持つユーザー名前空間での
+  `CAP_SYS_ADMIN` が要り（オプションを読む前に `EPERM`）、受け取るのは共通のフラグ（`ro`、`sync`
+  など）と `source` だけで、ほかのオプションは `EINVAL` です。
+  - **スーパーブロックは 1 つ**：ネットワーク名前空間ごとに 1 つで、デバイスも 1 つです。最初の
+    名前空間のものは、起動時から `/sys` にあります。読み出し専用にするかと、`sync`、`dirsync`、
+    `lazytime`（mountinfo に出ます）を決めるのは、それを作るマウントだけです。あとの
+    `MS_RDONLY` は、そのマウントだけを読み出し専用にします。`MS_REMOUNT` は `dirsync` のほかを
+    そのすべてのマウントで変え、`MS_REMOUNT | MS_BIND` は 1 つのマウントだけを変えます。
+    スーパーブロックは、マウント、開いているファイル、ファイルシステムのコンテキストのどれかが
+    持つあいだ残り、なくなるとその監視は終わります（`IN_UNMOUNT`）。`FSCONFIG_CMD_CREATE_EXCL` は、
+    すでにあるものを断ります（`EBUSY`。`w sysfs: reusing existing filesystem not allowed` を
+    記録します）。どれも持ち主は最初のユーザー名前空間なので、ほかのユーザー名前空間で `MS_BIND`
+    なしの `MS_REMOUNT` は、自分のネットワーク名前空間のものでも `EPERM` です。
+  - **場所**：ディレクトリーの上です（`ENOTDIR`）。同じスーパーブロックのマウントの根には、
+    `/sys` も含めて重ねられません（`EBUSY`）。
+  - **最初のユーザー名前空間が持たないマウント名前空間**では、すでに丸ごと見えている sysfs が
+    要り、新しいものはそのロックされた読み出し専用とアクセス時刻のフラグを保ちます（`EPERM`）。
+    そのとき `fsmount` は、proc ファイルシステムでも `e VFS: Mount too revealing` を記録します。
+  - `chmod`、`chown`、`utimensat` はファイルとディレクトリーを変え、マシンが終わるまで
+    どのマウントからもそう見えます。
+
 - `nosymfollow` のマウントにあるシンボリックリンクは、Linux の `pick_link` と同じく
   たどりません。途中でそれを通るパスや、最後のそれをたどるパスは `ELOOP` です。どの
   呼び出しでも同じで、どの `RESOLVE_*` フラグの `openat2`、ソケットへの `connect`、
@@ -3463,7 +3485,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
 
 - `fsopen`、`fsconfig`、`fsmount`、`fspick`（Linux master の `fs/fsopen.c`）は、
   ファイルシステムのコンテキストを通して tmpfs、BPF ファイルシステム、
-  proc ファイルシステムを作り、カーネル自身の devtmpfs をもう一度マウントします。コンテキストはディスクリプタ
+  proc ファイルシステムを作り、sysfs とカーネル自身の devtmpfs をもう一度マウントします。コンテキストはディスクリプタ
   （`anon_inode:[fscontext]`）で、`fsconfig` が中身を入れて操作します。
   `fsopen` はマウント名前空間に対する `CAP_SYS_ADMIN`（`EPERM`）と知っているフラグ
   （`EINVAL`）を求め、それら以外の型は `ENODEV` です。`fsconfig` はコマンドごとの
@@ -3475,8 +3497,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   作り（ユーザー名前空間に対する `CAP_SYS_ADMIN`、`EPERM`）、そのあとコンテキストは
   パラメーターを受け取りません（`EBUSY`）。proc ファイルシステムのユーザー名前空間は
   呼び出し元の PID 名前空間を持つものです。そのオプションは `mount` が proc に受け取るもの
-  です。`fsmount` はフラグとマウントの属性を確かめ（`EINVAL`）、proc ファイルシステムでは
-  次に `mount_too_revealing`（`EPERM`）と `mount` ができないもの（`EOPNOTSUPP`）を確かめ、
+  です。`fsmount` はフラグとマウントの属性を確かめ（`EINVAL`）、proc ファイルシステムと sysfs では
+  次に `mount_too_revealing`（`EPERM`）と、`mount` が proc でできないもの（`EOPNOTSUPP`）を確かめ、
   `open_tree` と同じ切り離された木にそれをマウントします（スーパーブロックを作る前は
   `EINVAL`、マウントしたあとは `EBUSY`）。`move_mount` でそれをつなげ（proc ファイル
   システムはカーネル自身の `/proc` の上にも。そのパスでも、`MOVE_MOUNT_T_EMPTY_PATH` を付けて
@@ -6763,7 +6785,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   写さず 0 を返します。バッファの大きさは 256 KiB（`CONFIG_LOG_BUF_SHIFT` が 18）で、
   未読のものはありません。
 
-- `sysfs` はファイルシステムの種類に番号を付けます。種類は `tmpfs`、`proc`、`sockfs`、`bpf`、
+- `sysfs` はファイルシステムの種類に番号を付けます。種類は `sysfs`、`tmpfs`、`proc`、`sockfs`、`bpf`、
   `pipefs`、`devpts`、`ext4`、`mqueue` で、paludarium が渡すファイルの種類（ホストの
   ファイルは `ext4`）を、Linux が登録する順に並べています。オプション 1 は名前の番号を、
   2 は番号の名前を、3 は種類の数を返します。知らないオプション、名前、番号は `EINVAL`
