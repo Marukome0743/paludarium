@@ -8,8 +8,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sched.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <grp.h>
@@ -45,8 +48,8 @@ static void rows(const char *what, const char *link) {
     ssize_t len = readlink(link, name, sizeof name - 1);
     why = len < 0 ? errno : 0;
     name[len < 0 ? 0 : len] = 0;
-    printf(" named \"%s\" %d access %d", strncmp(name, dir, sizeof dir - 1) ? name : name + sizeof dir - 1, why,
-           access(link, R_OK) ? errno : 0);
+    printf(" named \"%s\" %d", strncmp(name, dir, sizeof dir - 1) ? name : name + sizeof dir - 1, why);
+    printf(" access %d", access(link, R_OK) ? errno : 0);
     printf(" chmod %d\n", chmod(link, s.st_mode & 07777) ? errno : 0);
     for (size_t i = 0; i < sizeof ways / sizeof *ways; i++) {
         int fd = open(link, ways[i].flags, 0600);
@@ -104,6 +107,93 @@ static pid_t holder(const char *folder, const char *root, const char *program) {
     return child;
 }
 
+/* Entering a removed folder: by its descriptor and by another's link. */
+static void entered(void) {
+    mkdir("gone", 0755);
+    struct stat s, here;
+    int fd = open("gone", O_RDONLY | O_DIRECTORY);
+    fstat(fd, &s);
+    pid_t child = holder("gone", NULL, NULL);
+    rmdir("gone");
+    char link[64], name[PATH_MAX];
+    snprintf(link, sizeof link, "/proc/%d/cwd", (int)child);
+    for (int by_link = 0; by_link < 2; by_link++) {
+        int why = (by_link ? chdir(link) : fchdir(fd)) ? errno : 0;
+        printf("entered %s: %d", by_link ? "by link" : "by descriptor", why);
+        if (by_link) close(fd);
+        why = stat(".", &here) ? errno : 0;
+        printf(" stat %d same %d links %d", why, here.st_ino == s.st_ino, (int)here.st_nlink);
+        why = syscall(SYS_getcwd, name, sizeof name) < 0 ? errno : 0;
+        printf(" getcwd %d", why);
+        int new = open("new", O_CREAT | O_RDWR, 0600);
+        printf(" made in it %d", new < 0 ? errno : 0);
+        why = chdir("..") ? errno : 0;
+        printf(" left %d", why);
+        why = chdir(dir) ? errno : 0;
+        printf(" %d\n", why);
+    }
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+}
+static void look(const char *what, const char *link, ino_t meant) {
+    static const char *const more[] = {"", "/", "/.", "/..", "/../beside", "/./..", "/beside"};
+    char path[PATH_MAX], name[PATH_MAX];
+    ssize_t len = readlink(link, name, sizeof name - 1);
+    name[len < 0 ? 0 : len] = 0;
+    printf("%s: \"%s\"", what, strncmp(name, dir, sizeof dir - 1) ? name : name + sizeof dir - 1);
+    for (size_t i = 0; i < sizeof more / sizeof *more; i++) {
+        struct stat s = {0};
+        snprintf(path, sizeof path, "%s%s", link, more[i]);
+        int why = stat(path, &s) ? errno : 0, fd = open(path, O_RDONLY), opened = fd < 0 ? errno : 0;
+        if (fd >= 0) close(fd);
+        printf(" [%s] %d %d %d", more[i], why, s.st_ino == meant, opened);
+    }
+    printf("\n");
+}
+/* Another file at the removed one's name, and the folder above it moved and
+ * removed. */
+static void replaced(void) {
+    char link[64];
+    struct stat s;
+    mkdir("up", 0755);
+    mkdir("up/f", 0755);
+    mkdir("up/beside", 0755);
+    stat("up/f", &s);
+    pid_t child = holder("up/f", NULL, NULL);
+    snprintf(link, sizeof link, "/proc/%d/cwd", (int)child);
+    rename("up/f", "up/g");
+    look("renamed", link, s.st_ino);
+    rmdir("up/g");
+    mkdir("up/g", 0755);
+    look("a new folder there", link, s.st_ino);
+    rmdir("up/g");
+    close(open("up/g", O_CREAT | O_RDWR, 0600));
+    look("a new file there", link, s.st_ino);
+    unlink("up/g");
+    rename("up", "moved");
+    look("the folder above renamed", link, s.st_ino);
+    rmdir("moved/beside");
+    int why = rmdir("moved") ? errno : 0;
+    printf("removed above: %d\n", why);
+    look("the folder above removed", link, s.st_ino);
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+    copy_program("program", 0755);
+    stat("program", &s);
+    child = holder(NULL, NULL, "program");
+    snprintf(link, sizeof link, "/proc/%d/exe", (int)child);
+    if (linkat(AT_FDCWD, "program", AT_FDCWD, "second", 0)) printf("link: %d\n", errno);
+    unlink("program");
+    look("a program with another name", link, s.st_ino);
+    close(open("program", O_CREAT | O_RDWR, 0600));
+    look("a new file at its name", link, s.st_ino);
+    unlink("second");
+    look("a removed program", link, s.st_ino);
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+    unlink("program");
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "ran")) {
         printf("it ran\n");
@@ -115,7 +205,8 @@ int main(int argc, char **argv) {
     }
     alarm(20);
     umask(0);
-    if (!mkdtemp(dir) || chmod(dir, 0755) || chdir(dir)) return 1;
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) printf("no namespace: %d\n", errno);
+    if (!mkdtemp(dir) || mount("t", dir, "tmpfs", 0, "mode=755") || chdir(dir)) return 1;
     static const struct { const char *name; mode_t folder, program; } modes[] = {{"open", 0755, 0755}, {"shut", 0700, 0711}};
     char link[64], what[64];
     for (int m = 0; m < 2; m++) {
@@ -160,6 +251,8 @@ int main(int argc, char **argv) {
             waitpid(child, NULL, 0);
         }
     }
-    if (chdir("/") || rmdir(dir)) printf("left something behind: %d\n", errno);
+    entered();
+    replaced();
+    if (chdir("/") || umount2(dir, MNT_DETACH) || rmdir(dir)) printf("left something behind: %d\n", errno);
     return 0;
 }
