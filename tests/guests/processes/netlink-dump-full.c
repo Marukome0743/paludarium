@@ -17,7 +17,7 @@
 #define COUNT 8
 
 static long result(long r) { return r < 0 ? -errno : r; }
-static int fd;
+static int fd, quiet;
 /* RTM_GETLINK (18) with NLM_F_REQUEST and NLM_F_DUMP. */
 static void ask(const char *label) {
     struct {
@@ -26,7 +26,8 @@ static void ask(const char *label) {
         unsigned sequence, port;
         unsigned char family[16];
     } message = {.length = sizeof message, .type = 18, .flags = 0x301, .sequence = 1};
-    printf("%s: %ld\n", label, result(send(fd, &message, sizeof message, 0)));
+    long sent = result(send(fd, &message, sizeof message, 0));
+    if (sent != sizeof message || !quiet) printf("%s: %ld\n", label, sent);
 }
 /* What the socket gives until it has nothing: each message's type, a run of
    one type once, with an error's or an end's number. */
@@ -67,8 +68,12 @@ static void given(const char *label) {
     printf("\n");
 }
 static int queues[COUNT];
+/* What a call gives, where `quiet` leaves out one that works. */
+static void done(const char *label, long r) {
+    if (r || !quiet) printf("%s=%ld\n", label, r);
+}
 static void receive_buffer(int size) {
-    printf("SO_RCVBUF=%ld\n", result(setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof size)));
+    done("SO_RCVBUF", result(setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof size)));
 }
 /* The receive buffer takes COUNT reservations, and then is the least there
    is, which they fill. */
@@ -85,19 +90,18 @@ static void fill(void) {
         snprintf(name, sizeof name, "netlink-dump-full-%d", i);
         queues[i] = (int)syscall(SYS_mq_open, name, O_RDWR | O_CREAT | O_EXCL, 0600, NULL);
         syscall(SYS_mq_unlink, name);
-        printf("mq_notify=%ld\n", queues[i] < 0 ? (long)queues[i] : result(syscall(SYS_mq_notify, queues[i], &event)));
+        done("mq_notify", queues[i] < 0 ? (long)queues[i] : result(syscall(SYS_mq_notify, queues[i], &event)));
     }
     receive_buffer(1);
 }
-int main(void) {
-    setvbuf(stdout, NULL, _IOLBF, 0);
-    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET | CLONE_NEWIPC)));
-    fd = socket(AF_NETLINK, SOCK_RAW, 0);
+static void rows(void) {
     fill();
     ask("full");
     given("full");
     for (int i = 0; i < COUNT; i++) {
         char label[32];
+        /* One reservation alone in the least buffer is `one_left`'s. */
+        if (i == COUNT - 2) receive_buffer(65536);
         close(queues[i]);
         if (i == COUNT - 3) ask("second");
         snprintf(label, sizeof label, "closed %d", i + 1);
@@ -112,5 +116,20 @@ int main(void) {
     given("room, and nothing to read");
     ask("fourth");
     given("fourth");
+}
+/* The dump goes on beside the one reservation left in the least buffer. */
+static void one_left(void) {
+    fill();
+    ask("one left");
+    for (int i = 0; i < COUNT - 1; i++) close(queues[i]);
+    given("one left");
+}
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    quiet = argc > 1 && !strcmp(argv[1], "netlink-dump-full-latest");
+    done("unshare", result(unshare(CLONE_NEWNET | CLONE_NEWIPC)));
+    fd = socket(AF_NETLINK, SOCK_RAW, 0);
+    if (quiet) one_left();
+    else rows();
     return 0;
 }
