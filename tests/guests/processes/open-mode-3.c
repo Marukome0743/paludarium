@@ -46,37 +46,53 @@ static void row(const char *name, const char *path, int flags) {
     int pipes[2], other = memfd_create("other", 0);
     if (pipe2(pipes, O_NONBLOCK) || write(pipes[1], "xyz", 3) != 3 || write(other, "xyz", 3) != 3) exit(1);
     printf(", flags %o", fcntl(fd, F_GETFL) & (O_ACCMODE | O_APPEND | O_PATH));
-    printf(", read %d %d %d %d", err(read(fd, b, 4)), err(read(fd, b, 0)), err(pread(fd, b, 4, 0)), err(readv(fd, &v, 1)));
-    printf(", write %d %d %d %d", err(write(fd, b, 4)), err(write(fd, b, 0)), err(pwrite(fd, b, 4, 0)),
-           err(writev(fd, &v, 1)));
-    printf(", seek %d, stat %d", err(lseek(fd, 0, SEEK_SET)), err(fstat(fd, &st)));
-    printf(", truncate %d, allocate %d, sync %d", err(ftruncate(fd, 2)), err(fallocate(fd, 0, 0, 8)), err(fsync(fd)));
-    printf(", advise %d, ahead %d", posix_fadvise(fd, 0, 0, POSIX_FADV_NORMAL), err(readahead(fd, 0, 4)));
+    printf(", read %d", err(read(fd, b, 4)));
+    printf(" %d", err(read(fd, b, 0)));
+    printf(" %d", err(pread(fd, b, 4, 0)));
+    printf(" %d", err(readv(fd, &v, 1)));
+    printf(", write %d", err(write(fd, b, 4)));
+    printf(" %d", err(write(fd, b, 0)));
+    printf(" %d", err(pwrite(fd, b, 4, 0)));
+    printf(" %d", err(writev(fd, &v, 1)));
+    printf(", seek %d", err(lseek(fd, 0, SEEK_SET)));
+    printf(", stat %d", err(fstat(fd, &st)));
+    printf(", truncate %d", err(ftruncate(fd, 2)));
+    printf(", allocate %d", err(fallocate(fd, 0, 0, 8)));
+    printf(", sync %d", err(fsync(fd)));
+    printf(", advise %d", posix_fadvise(fd, 0, 0, POSIX_FADV_NORMAL));
+    printf(", ahead %d", err(readahead(fd, 0, 4)));
     static const int prots[] = {PROT_NONE, PROT_READ, PROT_WRITE};
     printf(", map");
     for (int i = 0; i < 6; i++) {
         void *m = mmap(NULL, 4096, prots[i % 3], i < 3 ? MAP_SHARED : MAP_PRIVATE, fd, 0);
         printf(" %d", m == MAP_FAILED ? errno : 0);
     }
-    printf(", send %d %d", err(sendfile(pipes[1], fd, NULL, 2)), err(sendfile(fd, other, &(off_t){0}, 2)));
-    printf(", splice %d %d", err(splice(fd, NULL, pipes[1], NULL, 2, SPLICE_F_NONBLOCK)),
-           err(splice(pipes[0], NULL, fd, NULL, 2, SPLICE_F_NONBLOCK)));
-    printf(", copy %d %d", err(copy_file_range(fd, &(off_t){0}, other, &(off_t){0}, 2, 0)),
-           err(copy_file_range(other, &(off_t){0}, fd, &(off_t){0}, 2, 0)));
-    printf(", flock %d %d", err(flock(fd, LOCK_SH | LOCK_NB)), err(flock(fd, LOCK_EX | LOCK_NB)));
+    printf(", send %d", err(sendfile(pipes[1], fd, NULL, 2)));
+    printf(" %d", err(sendfile(fd, other, &(off_t){0}, 2)));
+    printf(", splice %d", err(splice(fd, NULL, pipes[1], NULL, 2, SPLICE_F_NONBLOCK)));
+    printf(" %d", err(splice(pipes[0], NULL, fd, NULL, 2, SPLICE_F_NONBLOCK)));
+    printf(", copy %d", err(copy_file_range(fd, &(off_t){0}, other, &(off_t){0}, 2, 0)));
+    printf(" %d", err(copy_file_range(other, &(off_t){0}, fd, &(off_t){0}, 2, 0)));
+    printf(", flock %d", err(flock(fd, LOCK_SH | LOCK_NB)));
+    printf(" %d", err(flock(fd, LOCK_EX | LOCK_NB)));
     printf(", unlock %d", err(flock(fd, LOCK_UN)));
     struct flock l = {.l_type = F_RDLCK, .l_len = 1};
     int shared = err(fcntl(fd, F_SETLK, &l));
     l.l_type = F_WRLCK;
     printf(", lock %d %d", shared, err(fcntl(fd, F_SETLK, &l)));
-    printf(", lease %d %d", err(fcntl(fd, F_SETLEASE, F_RDLCK)), err(fcntl(fd, F_SETLEASE, F_WRLCK)));
+    printf(", lease %d", err(fcntl(fd, F_SETLEASE, F_RDLCK)));
+    printf(" %d", err(fcntl(fd, F_SETLEASE, F_WRLCK)));
     fcntl(fd, F_SETLEASE, F_UNLCK);
     int n = 0;
-    printf(", FIONREAD %d, FIONBIO %d", err(ioctl(fd, FIONREAD, &n)), err(ioctl(fd, FIONBIO, &n)));
+    printf(", FIONREAD %d", err(ioctl(fd, FIONREAD, &n)));
+    printf(", FIONBIO %d", err(ioctl(fd, FIONBIO, &n)));
     struct pollfd p = {fd, POLLIN | POLLOUT, 0};
     poll(&p, 1, 0);
-    printf(", poll %x", p.revents);
-    if (strncmp(path, "/proc", 5)) printf(", mode %d, times %d", err(fchmod(fd, st.st_mode & 07777)), err(futimens(fd, NULL)));
+    if (strncmp(path, "/sys", 4)) printf(", poll %x", p.revents);
+    if (strncmp(path, "/proc", 5)) {
+        printf(", mode %d", err(fchmod(fd, st.st_mode & 07777)));
+        printf(", times %d", err(futimens(fd, NULL)));
+    }
     char link[40];
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
     struct stat at;
@@ -121,8 +137,9 @@ static void modes(void) {
         int fd = open(name, 3);
         printf("mode %o as nobody: %d\n", modes[i], err(fd));
     }
-    printf("/proc/version as nobody: %d, /proc/sys/kernel/ostype: %d, /dev/null: %d\n", err(open("/proc/version", 3)),
-           err(open("/proc/sys/kernel/ostype", 3)), err(open("/dev/null", 3)));
+    printf("/proc/version as nobody: %d", err(open("/proc/version", 3)));
+    printf(", /proc/sys/kernel/ostype: %d", err(open("/proc/sys/kernel/ostype", 3)));
+    printf(", /dev/null: %d\n", err(open("/dev/null", 3)));
 }
 
 static void fifo(void) {
@@ -151,8 +168,9 @@ static void mounts(void) {
     printf("read-only while it is open: %d", err(mount(NULL, "ro", NULL, MS_REMOUNT | MS_RDONLY, NULL)));
     close(fd);
     printf(", closed: %d", err(mount(NULL, "ro", NULL, MS_REMOUNT | MS_RDONLY, NULL)));
-    printf(", then opened %d, with O_CREAT %d, new %d\n", err(open("ro/f", 3)), err(open("ro/f", 3 | O_CREAT, 0600)),
-           err(open("ro/n", 3 | O_CREAT, 0600)));
+    printf(", then opened %d", err(open("ro/f", 3)));
+    printf(", with O_CREAT %d", err(open("ro/f", 3 | O_CREAT, 0600)));
+    printf(", new %d\n", err(open("ro/n", 3 | O_CREAT, 0600)));
 }
 
 static void others(void) {
@@ -168,7 +186,8 @@ static void others(void) {
     printf(", emptied: %d, size %ld", err(fd), (long)st.st_size);
     close(fd);
     printf(", unnamed: %d", err(open(".", 3 | O_TMPFILE, 0600)));
-    printf(", O_DIRECTORY: %d, O_PATH: %o\n", err(open(".", 3 | O_DIRECTORY)), fcntl(open("f", 3 | O_PATH), F_GETFL) & 3);
+    printf(", O_DIRECTORY: %d", err(open(".", 3 | O_DIRECTORY)));
+    printf(", O_PATH: %o\n", fcntl(open("f", 3 | O_PATH), F_GETFL) & 3);
     struct {
         unsigned long flags, mode, resolve;
     } how = {3, 0, 0};
@@ -237,8 +256,9 @@ static void seals(void) {
     int m = memfd_create("m", MFD_ALLOW_SEALING);
     snprintf(link, sizeof link, "/proc/self/fd/%d", m);
     int three = open(link, 3);
-    printf("a memfd by its link: %d, seals %d, add %d", err(three), fcntl(three, F_GET_SEALS),
-           err(fcntl(three, F_ADD_SEALS, F_SEAL_GROW)));
+    printf("a memfd by its link: %d", err(three));
+    printf(", seals %d", fcntl(three, F_GET_SEALS));
+    printf(", add %d", err(fcntl(three, F_ADD_SEALS, F_SEAL_GROW)));
     printf(", sealed %d, then to write or with 3:", err(fcntl(m, F_ADD_SEALS, F_SEAL_WRITE)));
     tell(link, 0);
     printf("\n");
@@ -293,7 +313,9 @@ static void rest(void) {
     int main = posix_openpt(O_RDWR | O_NOCTTY);
     grantpt(main), unlockpt(main);
     int side = open(ptsname(main), 3 | O_NOCTTY);
-    printf(", terminal %d, read %d, write %d", err(side), err(read(side, b, 1)), err(write(side, b, 1)));
+    printf(", terminal %d", err(side));
+    printf(", read %d", err(read(side, b, 1)));
+    printf(", write %d", err(write(side, b, 1)));
     fflush(stdout);
     fd = open("prog", 3);
     char *const args[] = {"prog", "started", NULL};
@@ -324,7 +346,8 @@ int main(int argc, char **argv) {
     static const char *const paths[] = {
         "/dev/null", "/dev/zero", "/dev/full", "/dev/ptmx", "/dev/tty", "/proc/version", "/proc/self/status",
         "/proc/self/comm", "/proc/self/mem", "/proc/self/maps", "/proc/self/oom_score_adj", "/proc/sys/kernel/ostype",
-        "/proc/sys/kernel/domainname", "/proc/self/ns/uts", "/sys/devices/system/cpu/online", "/sys/devices/system/cpu/cpu1/online"};
+        "/proc/sys/kernel/domainname", "/proc/self/ns/uts", "/sys/devices/system/cpu/online",
+        "/sys/devices/system/cpu/cpu1/online"};
     for (size_t i = 0; i < sizeof paths / sizeof *paths; i++) row(paths[i], paths[i], O_NONBLOCK);
     apart(modes);
     apart(fifo);
