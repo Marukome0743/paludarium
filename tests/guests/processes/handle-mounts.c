@@ -320,6 +320,89 @@ static void parents(int root) {
         exit(0);
     }
 }
+/* The folders a rule may be on are those above the file up to the root of the
+ * mount the handle is opened on, and then those that mount is in now. */
+static const struct {
+    const char *what;
+    char kind;       /* 'f' a file, 'p' a FIFO that is open */
+    char linked;     /* it keeps its name */
+    char at;         /* the anchor: 'r' the root, 'b' the bind mount, 'm' the mount itself */
+    const char *source, *point; /* a bind mount made of one on the other */
+    const char *cover;          /* a folder that is covered */
+    const char *moved;          /* where the file system on in/d is moved */
+    const char *rule;
+} above[] = {
+    {"an open fifo, its folder", 'p', 0, 'r', NULL, NULL, NULL, NULL, "in"},
+    {"an open fifo, another folder", 'p', 0, 'r', NULL, NULL, NULL, NULL, "other"},
+    {"a covered name, the folder above", 'f', 1, 'r', NULL, NULL, "in/d", NULL, "in"},
+    {"a covered name, the covered folder", 'f', 1, 'r', NULL, NULL, "in/d", NULL, "before"},
+    {"a covered name, the folder over it", 'f', 1, 'r', NULL, NULL, "in/d", NULL, "in/d"},
+    {"a covered name, the folder over that above", 'f', 1, 'r', NULL, NULL, "in", NULL, "in"},
+    {"bound, removed, the bind's folder", 'f', 0, 'b', "in/d", "other/b", NULL, NULL, "other"},
+    {"bound, removed, its own folder", 'f', 0, 'b', "in/d", "other/b", NULL, NULL, "in/d"},
+    {"bound, removed, above its own folder", 'f', 0, 'b', "in/d", "other/b", NULL, NULL, "in"},
+    {"bound elsewhere, removed, the bind's folder", 'f', 0, 'r', "in/d", "other/b", NULL, NULL, "other"},
+    {"bound elsewhere, removed, above its folder", 'f', 0, 'r', "in/d", "other/b", NULL, NULL, "in"},
+    {"bound, linked, the bind's folder", 'f', 1, 'b', "in/d", "other/b", NULL, NULL, "other"},
+    {"bound, linked, above its own folder", 'f', 1, 'b', "in/d", "other/b", NULL, NULL, "in"},
+    {"bound elsewhere, linked, the bind's folder", 'f', 1, 'r', "in/d", "other/b", NULL, NULL, "other"},
+    {"bound elsewhere, linked, above its folder", 'f', 1, 'r', "in/d", "other/b", NULL, NULL, "in"},
+    {"bound above, removed, the bind's folder", 'f', 0, 'b', "in", "other/b", NULL, NULL, "other"},
+    {"bound above, removed, a folder between", 'f', 0, 'b', "in", "other/b", NULL, NULL, "in"},
+    {"outside the bind, removed, the bind's folder", 'f', 0, 'b', "beside", "other/b", NULL, NULL, "other"},
+    {"outside the bind, removed, the bound folder", 'f', 0, 'b', "beside", "other/b", NULL, NULL, "beside"},
+    {"outside the bind, removed, its own folder", 'f', 0, 'b', "beside", "other/b", NULL, NULL, "in"},
+    {"outside the bind, linked, the bind's folder", 'f', 1, 'b', "beside", "other/b", NULL, NULL, "other"},
+    {"outside the bind, linked, its own folder", 'f', 1, 'b', "beside", "other/b", NULL, NULL, "in"},
+    {"moved, removed, the new folder", 'f', 0, 'm', NULL, NULL, NULL, "other/b", "other"},
+    {"moved, removed, the old folder", 'f', 0, 'm', NULL, NULL, NULL, "other/b", "in"},
+    {"moved, removed, the mount's root", 'f', 0, 'm', NULL, NULL, NULL, "other/b", "other/b"},
+    {"moved, linked, the new folder", 'f', 1, 'm', NULL, NULL, NULL, "other/b", "other"},
+    {"moved, linked, the old folder", 'f', 1, 'm', NULL, NULL, NULL, "other/b", "in"},
+};
+static void mounted(int root) {
+    for (size_t i = 0; i < sizeof above / sizeof *above; i++) {
+        fflush(stdout);
+        pid_t pid = fork();
+        if (pid) {
+            waitpid(pid, NULL, 0);
+            continue;
+        }
+        if (unshare(CLONE_NEWNS)) printf("no namespace: %d\n", errno);
+        char top[16];
+        snprintf(top, sizeof top, "q%d", (int)i);
+        mkdir(top, 0755);
+        if (chdir(top)) printf("no %s: %d\n", top, errno);
+        mkdir("in", 0755);
+        mkdir("in/d", 0755);
+        mkdir("beside", 0755);
+        mkdir("other", 0755);
+        mkdir("other/b", 0755);
+        mkdir("cover", 0755);
+        if (above[i].moved) tmpfs("in/d");
+        if (above[i].kind == 'p') {
+            mkfifo("in/d/f", 0644);
+            open("in/d/f", O_RDWR);
+        } else {
+            make("in/d/f", "secret");
+        }
+        struct handle h = handle_of(AT_FDCWD, "in/d/f");
+        if (above[i].source && mount(above[i].source, above[i].point, NULL, MS_BIND, NULL)) printf("not bound: %d\n", errno);
+        int at = above[i].at == 'b' ? open(above[i].point, O_RDONLY | O_DIRECTORY)
+            : above[i].at == 'm'    ? open("in/d", O_RDONLY | O_DIRECTORY)
+                                    : root;
+        int before = open("in/d", O_PATH);
+        if (!above[i].linked) unlink("in/d/f");
+        if (above[i].cover && mount("cover", above[i].cover, NULL, MS_BIND, NULL)) printf("not covered: %d\n", errno);
+        if (above[i].moved && mount("in/d", above[i].moved, NULL, MS_MOVE, NULL)) printf("not moved: %d\n", errno);
+        char link[32];
+        snprintf(link, sizeof link, "/proc/self/fd/%d", before);
+        only_below(strcmp(above[i].rule, "before") ? above[i].rule : link);
+        int fd = by(at, &h, O_RDONLY | O_NONBLOCK);
+        printf("%s: %d\n", above[i].what, fd < 0 ? fd : 0);
+        exit(0);
+    }
+}
 static void child(void (*run)(int), int root) {
     fflush(stdout);
     pid_t pid = fork();
@@ -356,6 +439,7 @@ int main(void) {
     child(leader, root);
     child(landlock, root);
     child(parents, root);
+    child(mounted, root);
     close(root);
     if (chdir("/") || umount2(dir, MNT_DETACH) || rmdir(dir)) printf("left something: %d\n", errno);
     return 0;
