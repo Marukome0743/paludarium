@@ -31377,3 +31377,166 @@ fn mmap_and_mremap_check_a_lock_s_room_where_linux_does() {
         errno(Errno::EPERM)
     );
 }
+/// A file the kernel makes for shared memory keeps the keyrings of the
+/// credentials it was made with, or attached with, while a mapping of it is
+/// there; an open of it by its link has its own opener's.
+#[test]
+fn shared_memory_keeps_the_keyrings_of_the_credentials_it_was_made_with() {
+    use syscalls::nr;
+    const HUGE: u64 = 2 << 20;
+    // How many hold them after `make`, once the thread has new ones; this
+    // test is one.
+    fn held(
+        f: &mut Fixture,
+        make: impl FnOnce(&mut Fixture) -> u64,
+    ) -> (crate::keys::Keyrings, u64) {
+        f.kernel.group.own_keyrings(1);
+        let keyrings = f.kernel.group.keyrings(1);
+        let made = make(f);
+        assert!(made < 1 << 47, "{}", made as i64);
+        f.kernel.group.own_keyrings(1);
+        (keyrings, made)
+    }
+    let mut f = fixture();
+    f.thread.state.credentials.effective = u64::MAX >> 23;
+    // MAP_ANONYMOUS, shared, and with MAP_HUGETLB and MAP_NORESERVE both
+    // shared and private.
+    for (flags, len) in [(0x21, 0x3000), (0x44021, HUGE), (0x44022, HUGE)] {
+        let map = |f: &mut Fixture| f.ret(nr::MMAP, &[0, len, 3, flags, u64::MAX, 0]);
+        let (keyrings, at) = held(&mut f, map);
+        assert_eq!(keyrings.holders(), 2, "{flags:#x}");
+        assert_eq!(f.ret(nr::MUNMAP, &[at, len]), 0);
+        assert_eq!(keyrings.holders(), 1, "{flags:#x}");
+    }
+    // A private mapping has no file.
+    let map = |f: &mut Fixture| f.ret(nr::MMAP, &[0, 0x3000, 3, 0x22, u64::MAX, 0]);
+    assert_eq!(held(&mut f, map).0.holders(), 1);
+    // Nor does one of /dev/zero keep its file, which a shared one replaces
+    // with its own memory's.
+    for (flags, left) in [(2, 1), (1, 2)] {
+        f.mem.write(GuestAddr(DATA), b"/dev/zero\0").unwrap();
+        let (openers, fd) = held(&mut f, |f| f.ret(2, &[DATA, 2]));
+        let map = |f: &mut Fixture| f.ret(nr::MMAP, &[0, 0x1000, 3, flags, fd, 0]);
+        let (keyrings, at) = held(&mut f, map);
+        assert_eq!(
+            (openers.holders(), keyrings.holders()),
+            (2, left),
+            "{flags}"
+        );
+        assert_eq!(f.ret(3, &[fd]), 0);
+        assert_eq!(
+            (openers.holders(), keyrings.holders()),
+            (1, left),
+            "{flags}"
+        );
+        assert_eq!(f.ret(nr::MUNMAP, &[at, 0x1000]), 0);
+        assert_eq!(keyrings.holders(), 1, "{flags}");
+    }
+    // The link's open does not keep them.
+    let map = |f: &mut Fixture| f.ret(nr::MMAP, &[0, 0x1000, 3, 0x21, u64::MAX, 0]);
+    let (keyrings, at) = held(&mut f, map);
+    let link = format!("/proc/self/map_files/{at:x}-{:x}\0", at + 0x1000);
+    f.mem.write(GuestAddr(DATA), link.as_bytes()).unwrap();
+    let (openers, fd) = held(&mut f, |f| f.ret(2, &[DATA, 2]));
+    assert_eq!((keyrings.holders(), openers.holders()), (2, 2));
+    assert_eq!(f.ret(nr::MUNMAP, &[at, 0x1000]), 0);
+    assert_eq!((keyrings.holders(), openers.holders()), (1, 2));
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert_eq!(openers.holders(), 1);
+    // A memfd of huge pages: MFD_HUGETLB, mapped shared by other
+    // credentials, which it does not keep.
+    f.mem.write(GuestAddr(DATA), b"m\0").unwrap();
+    let (openers, fd) = held(&mut f, |f| f.ret(319, &[DATA, 4]));
+    let (keyrings, at) = held(&mut f, |f| f.ret(nr::MMAP, &[0, HUGE, 3, 0x4001, fd, 0]));
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert_eq!((keyrings.holders(), openers.holders()), (1, 2));
+    assert_eq!(f.ret(nr::MUNMAP, &[at, HUGE]), 0);
+    assert_eq!(openers.holders(), 1);
+    // A System V segment, and one of huge pages (SHM_HUGETLB and
+    // SHM_NORESERVE): shmget, shmat, shmctl's IPC_RMID and shmdt.
+    for (flags, len) in [(0o1600, 0x3000), (0o1600 | 0o14000, HUGE)] {
+        let (makers, id) = held(&mut f, |f| f.ret(29, &[0, len, flags]));
+        assert_eq!(makers.holders(), 2);
+        let (keyrings, at) = held(&mut f, |f| f.ret(30, &[id, 0, 0]));
+        assert_eq!(keyrings.holders(), 2);
+        assert_eq!(f.ret(31, &[id, 0, 0]), 0);
+        assert!(makers.holders() > 1 && keyrings.holders() == 2);
+        assert_eq!(f.ret(67, &[at]), 0);
+        assert_eq!((makers.holders(), keyrings.holders()), (1, 1));
+    }
+    // A pin of the pages, as a registered buffer of io_uring is, holds
+    // neither the files nor the attachment that shm_nattch counts.
+    let map = |f: &mut Fixture| f.ret(nr::MMAP, &[0, 0x1000, 3, 0x21, u64::MAX, 0]);
+    let (keyrings, at) = held(&mut f, map);
+    let pinned = f.mem.pin(GuestAddr(at), 8).unwrap();
+    assert_eq!(f.ret(nr::MUNMAP, &[at, 0x1000]), 0);
+    assert_eq!(keyrings.holders(), 1);
+    pinned.write(0, b"still");
+    let (makers, id) = held(&mut f, |f| f.ret(29, &[0, 0x1000, 0o1600]));
+    let (keyrings, at) = held(&mut f, |f| f.ret(30, &[id, 0, 0]));
+    let segment = f.mem.pin(GuestAddr(at), 8).unwrap();
+    assert_eq!(f.ret(67, &[at]), 0);
+    assert_eq!((makers.holders(), keyrings.holders()), (2, 1));
+    // shmctl's IPC_STAT.
+    assert_eq!(f.ret(31, &[id, 2, DATA]), 0);
+    let mut attached = [0; 8];
+    f.mem.read(GuestAddr(DATA + 88), &mut attached).unwrap();
+    assert_eq!(u64::from_le_bytes(attached), 0);
+    // A store through the pin is the segment's.
+    segment.write(0, b"pinned");
+    let at = f.ret(30, &[id, 0, 0]);
+    let mut bytes = [0; 6];
+    f.mem.read(GuestAddr(at), &mut bytes).unwrap();
+    assert_eq!(&bytes, b"pinned");
+    assert_eq!(f.ret(67, &[at]), 0);
+    assert_eq!(f.ret(31, &[id, 0, 0]), 0);
+    assert_eq!(makers.holders(), 1);
+}
+
+#[test]
+fn a_pin_of_a_files_page_keeps_its_cache_but_not_its_openers_keyrings() {
+    use syscalls::nr;
+    // Makes a memfd with MFD_ALLOW_SEALING, maps it and pins its page; its
+    // keyrings are no thread's afterwards.
+    fn made(f: &mut Fixture) -> (crate::keys::Keyrings, u64, u64, paludarium_mmu::Pinned) {
+        f.mem.write(GuestAddr(DATA), b"m\0").unwrap();
+        f.kernel.group.own_keyrings(1);
+        let keyrings = f.kernel.group.keyrings(1);
+        let fd = f.ret(319, &[DATA, 2]);
+        f.kernel.group.own_keyrings(1);
+        assert_eq!(f.ret(77, &[fd, 0x1000]), 0);
+        let at = f.ret(nr::MMAP, &[0, 0x1000, 3, 1, fd, 0]);
+        let pinned = f.mem.pin(GuestAddr(at), 8).unwrap();
+        (keyrings, fd, at, pinned)
+    }
+    let mut f = fixture();
+    let pread = |f: &mut Fixture, fd: u64| {
+        let mut bytes = [0; 6];
+        assert_eq!(f.ret(17, &[fd, DATA + 0x100, 6, 0]), 6);
+        f.mem.read(GuestAddr(DATA + 0x100), &mut bytes).unwrap();
+        bytes
+    };
+    let (_, fd, at, pinned) = made(&mut f);
+    assert_eq!(f.ret(nr::MUNMAP, &[at, 0x1000]), 0);
+    // What is stored through the pin is the file's, for reads and for a new
+    // mapping, and F_ADD_SEALS of F_SEAL_WRITE waits for the pin (EBUSY).
+    pinned.write(0, b"pinned");
+    assert_eq!(&pread(&mut f, fd), b"pinned");
+    let again = f.ret(nr::MMAP, &[0, 0x1000, 1, 1, fd, 0]);
+    pinned.write(0, b"stored");
+    let mut bytes = [0; 6];
+    f.mem.read(GuestAddr(again), &mut bytes).unwrap();
+    assert_eq!(&bytes, b"stored");
+    assert_eq!(f.ret(nr::MUNMAP, &[again, 0x1000]), 0);
+    assert_eq!(f.ret(72, &[fd, 1033, 8]), errno(Errno(16)));
+    pinned.write(0, b"ending");
+    drop(pinned);
+    assert_eq!(&pread(&mut f, fd), b"ending");
+    assert_eq!(f.ret(72, &[fd, 1033, 8]), 0);
+    // The pin does not hold the open file.
+    let (keyrings, fd, at, _pinned) = made(&mut f);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert_eq!(keyrings.holders(), 2);
+    assert_eq!(f.ret(nr::MUNMAP, &[at, 0x1000]), 0);
+    assert_eq!(keyrings.holders(), 1);
+}

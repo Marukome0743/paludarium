@@ -2276,19 +2276,23 @@ impl std::ops::Deref for Mapped {
 /// makes it.
 pub struct PinnedFrame {
     frame: Frame,
-    /// The shared memory or page cache the page is of, whose watchers hear
-    /// of a store ([`SharedPages::changed`]).
-    shared: Option<SharedPages>,
+    /// What a store moves on of the shared memory or page cache the page is
+    /// of. The memory itself, and with it the file it is of, does not live
+    /// for a pin.
+    shared: Option<SharedStores>,
+    /// What the memory's file keeps for a pin ([`PageSource::pinned`]).
+    _kept: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// The counters of the space that pinned it, for a private page.
     code: Arc<CodeCounters>,
 }
 
 impl PinnedFrame {
-    fn new(frame: Frame, shared: Option<SharedPages>, code: Arc<CodeCounters>) -> Self {
+    fn new(frame: Frame, shared: Option<&SharedPages>, code: Arc<CodeCounters>) -> Self {
         frame.pins.fetch_add(1, Ordering::Relaxed);
         PinnedFrame {
             frame,
-            shared,
+            shared: shared.map(SharedPages::stores),
+            _kept: shared.and_then(|pages| pages.source.as_ref()?.pinned()),
             code,
         }
     }
@@ -2351,7 +2355,7 @@ impl Pinned {
     pub fn write(&self, at: usize, data: &[u8]) {
         let mut done = 0;
         let mut fetched = false;
-        let mut shared: Vec<&SharedPages> = Vec::new();
+        let mut shared: Vec<&SharedStores> = Vec::new();
         for (frame, within, piece) in self.pieces(at, data.len()) {
             if let Some(bytes) = frame.frame.get() {
                 bytes.write(within, &data[done..done + piece]);
@@ -2363,9 +2367,7 @@ impl Pinned {
             }
             done += piece;
             match &frame.shared {
-                Some(pages) if !shared.iter().any(|seen| seen.id() == pages.id()) => {
-                    shared.push(pages)
-                }
+                Some(stores) if !shared.iter().any(|seen| seen.is(stores)) => shared.push(stores),
                 Some(_) => {}
                 None => fetched |= frame.frame.fetched(),
             }
@@ -2374,8 +2376,8 @@ impl Pinned {
         if fetched && let Some(frame) = self.frames.first() {
             frame.code.generation.fetch_add(1, Ordering::Release);
         }
-        for pages in shared {
-            pages.changed();
+        for stores in shared {
+            stores.changed();
         }
     }
 }
@@ -2465,8 +2467,12 @@ pub enum Backing<'a> {
     /// Zero-filled pages that `fork` shares (`MAP_SHARED | MAP_ANONYMOUS`),
     /// as [`AddressSpace::mark_shared`] makes them; the writes are those
     /// of the file mapped, `/dev/zero` open only for reading making them
-    /// [`SharedWrites::ReadOnly`].
-    SharedAnonymous(SharedWrites),
+    /// [`SharedWrites::ReadOnly`]. The mapping and its copies keep the
+    /// owner, if there is one, alive ([`SharedPages::with_owner`]).
+    SharedAnonymous(
+        SharedWrites,
+        Option<&'a Arc<dyn std::any::Any + Send + Sync>>,
+    ),
     /// `pages` from key `offset` on ([`AddressSpace::share_pages`]).
     Shared {
         pages: &'a SharedPages,
@@ -3113,6 +3119,12 @@ pub trait PageSource: Send + Sync {
     fn faults_remotely(&self) -> bool {
         true
     }
+    /// What a pin of one of the pages keeps alive after the mapping: a page
+    /// cache, whose file does not have the pinned page's bytes until the cache
+    /// writes them back. It is not the open file, which a pin does not hold.
+    fn pinned(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        None
+    }
     /// Whether the memory is a `memfd_secret` file's (Linux's
     /// `vma_is_secretmem`), whose pages the kernel may not reach: `get_user_pages`
     /// refuses them.
@@ -3334,13 +3346,17 @@ struct StoreTarget<'a> {
 }
 
 /// What a store to [`SharedPages`] moves on, without the frames, the
-/// source or the owner, which a thread's TLB must not keep alive.
+/// source or the owner, which a thread's TLB and a pin must not keep alive.
 struct SharedStores {
     generation: Arc<AtomicU64>,
     watchers: Arc<Watchers>,
 }
 
 impl SharedStores {
+    /// Whether both are of the same memory.
+    fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.generation, &other.generation)
+    }
     /// [`SharedPages::changed`].
     fn changed(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
@@ -4230,7 +4246,7 @@ impl AddressSpaceData {
             Err(fault) => return Some(Err(fault)),
         }
         let frame = Arc::clone(&lookup(&self.read_directory(), page)?.frame);
-        let shared = self.shared_at(page).map(|shared| shared.pages.clone());
+        let shared = self.shared_at(page).map(|shared| &shared.pages);
         Some(Ok(PinnedFrame::new(frame, shared, Arc::clone(&self.code))))
     }
     fn shared_at(&self, page: u64) -> Option<&SharedMapping> {
@@ -4268,13 +4284,15 @@ impl AddressSpaceData {
     /// Marks a newly created mapping as Linux MAP_SHARED, independently of VM sharing,
     /// with `writes` (`VM_SHARED` and `VM_MAYWRITE`, which `do_mmap` clears
     /// for a file open only for reading).
-    /// Its file charges `charge`'s pages to its charges while it lives.
+    /// Its file charges `charge`'s pages to its charges while it lives, and
+    /// the mapping keeps `owner` alive.
     fn mark_shared(
         &mut self,
         addr: GuestAddr,
         len: u64,
         charge: Option<(ShmemCharges, u64)>,
         writes: SharedWrites,
+        owner: Option<&Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Result<(), Errno> {
         let end = checked_range(addr, len)?;
         if !self
@@ -4307,6 +4325,9 @@ impl AddressSpaceData {
         let mut pages = SharedPages::with_frames(frames);
         if let Some((charges, charged)) = charge {
             pages = pages.charged(&charges, charged);
+        }
+        if let Some(owner) = owner {
+            pages = pages.with_owner(Arc::clone(owner));
         }
         self.shared.insert(
             addr.0,
@@ -11640,7 +11661,7 @@ impl AddressSpace {
     /// Marks a newly created mapping as Linux MAP_SHARED, independently of VM sharing.
     pub fn mark_shared(&self, addr: GuestAddr, len: u64) -> Result<(), Errno> {
         self.locked()
-            .mark_shared(addr, len, None, SharedWrites::Allowed)
+            .mark_shared(addr, len, None, SharedWrites::Allowed, None)
     }
     /// Makes the newly created mapping `[addr, addr+len)` show `pages` from
     /// key `offset` on, a file's page cache from that file offset, as a
@@ -11743,7 +11764,9 @@ impl AddressSpace {
         let at = data.map(Some(GuestAddr(at)), len, prot, kind)?;
         let attached = match backing {
             Backing::None => Ok(()),
-            Backing::SharedAnonymous(writes) => data.mark_shared(at, len, shmem, writes),
+            Backing::SharedAnonymous(writes, owner) => {
+                data.mark_shared(at, len, shmem, writes, owner)
+            }
             Backing::Shared {
                 pages,
                 offset,
@@ -13759,7 +13782,7 @@ mod tests {
                 3 * PAGE_SIZE - 1,
                 Prot::READ_WRITE,
                 MappingKind::Anonymous,
-                Backing::SharedAnonymous(SharedWrites::Allowed),
+                Backing::SharedAnonymous(SharedWrites::Allowed, None),
                 charge(room),
             )
         };

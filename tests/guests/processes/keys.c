@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/shm.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -1203,6 +1204,187 @@ static int case_holders_child(const char *serial) {
     return 0;
 }
 
+/* keys-proc-memory: the files the kernel makes for memory that a program
+   shares, which keep the credentials they were made with as an opened file
+   does. Each step is followed by new credentials, and its usage counts
+   those that something still holds. */
+#define HUGE_PAGE (2ul << 20)
+static void pm_step(const char *label, long want) {
+    ph_change();
+    pt_settled(label, want);
+}
+static void *pm_map(size_t size, int flags, int fd) {
+    void *at = mmap(NULL, size, PROT_READ | PROT_WRITE, flags, fd, 0);
+    if (at == MAP_FAILED) printf("mmap: errno %d\n", errno);
+    return at;
+}
+static void pm_anonymous(void) {
+    printf("shared anonymous memory\n");
+    char *at = pm_map(4 * 4096, MAP_SHARED | MAP_ANONYMOUS, -1);
+    if (at == MAP_FAILED) return;
+    pm_step("mapped", 2);
+    /* A child without the session keeps the memory. */
+    int hold[2];
+    if (pipe2(hold, O_CLOEXEC)) return;
+    ph_change();
+    pid_t child = fork();
+    if (!child) {
+        char c;
+        start_session();
+        close(hold[1]);
+        _exit(read(hold[0], &c, 1) != 0);
+    }
+    pt_settled("a child has it too", 3);
+    munmap(at, 3 * 4096);
+    pt_settled("one page left", 3);
+    munmap(at + 3 * 4096, 4096);
+    pt_settled("only the child maps it", 3);
+    close(hold[0]);
+    close(hold[1]);
+    waitpid(child, NULL, 0);
+    pt_settled("the child is gone", 1);
+}
+/* An open of the memory through its link has its opener's credentials, and
+   not those the memory was made with. */
+static void pm_link(void) {
+    printf("shared anonymous memory's link\n");
+    void *at = pm_map(4096, MAP_SHARED | MAP_ANONYMOUS, -1);
+    if (at == MAP_FAILED) return;
+    pm_step("mapped", 2);
+    char link[80];
+    unsigned long start = (unsigned long)at;
+    snprintf(link, sizeof link, "/proc/self/map_files/%lx-%lx", start, start + 4096);
+    int fd = open(link, O_RDWR | O_CLOEXEC);
+    printf("open: %d\n", fd < 0 ? errno : 0);
+    pm_step("opened", 3);
+    munmap(at, 4096);
+    pt_settled("unmapped", 2);
+    if (fd >= 0) close(fd);
+    pt_settled("closed", 1);
+}
+/* The row of a private mapping whose file is closed is the latest kernel's
+   alone (closed): 7.0 keeps the file with the mapping. */
+static void pm_zero(const char *label, int flags, long mapped, int closed) {
+    printf("%s\n", label);
+    int fd = open("/dev/zero", O_RDWR | O_CLOEXEC);
+    pm_step("opened", 2);
+    void *at = pm_map(4096, flags, fd);
+    pm_step("mapped", 1 + mapped);
+    close(fd);
+    if (closed) pt_settled("closed", mapped);
+    if (at != MAP_FAILED) munmap(at, 4096);
+    pt_settled("unmapped", 1);
+}
+static void pm_huge(const char *label, int flags) {
+    printf("%s\n", label);
+    void *at = pm_map(HUGE_PAGE, flags | MAP_ANONYMOUS | MAP_HUGETLB | MAP_NORESERVE, -1);
+    pm_step("mapped", 2);
+    if (at != MAP_FAILED) munmap(at, HUGE_PAGE);
+    pt_settled("unmapped", 1);
+}
+static void pm_huge_file(void) {
+    printf("a memfd of huge pages\n");
+    /* MFD_HUGETLB. */
+    int fd = (int)syscall(SYS_memfd_create, "m", 4);
+    pm_step("made", 2);
+    void *at = pm_map(HUGE_PAGE, MAP_SHARED | MAP_NORESERVE, fd);
+    pm_step("mapped", 2);
+    close(fd);
+    pt_settled("closed", 2);
+    if (at != MAP_FAILED) munmap(at, HUGE_PAGE);
+    pt_settled("unmapped", 1);
+}
+/* A segment has its maker's, and each attachment those that attached it. */
+static void pm_segment(const char *label, size_t size, int flags) {
+    printf("%s\n", label);
+    int id = shmget(IPC_PRIVATE, size, IPC_CREAT | 0600 | flags);
+    printf("shmget: %d\n", id < 0 ? errno : 0);
+    pm_step("made", 2);
+    void *first = shmat(id, NULL, 0);
+    pm_step("attached", 3);
+    void *second = shmat(id, NULL, SHM_RDONLY);
+    pm_step("attached again", 4);
+    printf("shmdt: %ld\n", e(shmdt(first)));
+    pt_settled("detached", 3);
+    printf("IPC_RMID: %ld\n", e(shmctl(id, IPC_RMID, NULL)));
+    pt_settled("removed", 3);
+    printf("shmdt: %ld\n", e(shmdt(second)));
+    pt_settled("detached again", 1);
+}
+/* The pages of a registered buffer stay, but not the files they are of. */
+static void pm_registered(int ring, const char *label, void *at) {
+    struct iovec buffer = {at, 4096};
+    /* IORING_REGISTER_BUFFERS. */
+    printf("register: %ld\n", e(syscall(SYS_io_uring_register, ring, 0, &buffer, 1)));
+    pt_usage(label);
+}
+static void pm_pinned(int ring) {
+    printf("registered buffers of io_uring\n");
+    void *at = pm_map(4096, MAP_SHARED | MAP_ANONYMOUS, -1);
+    if (at == MAP_FAILED) return;
+    pm_step("mapped", 2);
+    pm_registered(ring, "registered", at);
+    munmap(at, 4096);
+    pt_settled("unmapped", 1);
+    /* IORING_UNREGISTER_BUFFERS. */
+    printf("unregister: %ld\n", e(syscall(SYS_io_uring_register, ring, 1, NULL, 0)));
+    pt_usage("unregistered");
+    int fd = (int)syscall(SYS_memfd_create, "m", 0);
+    if (fd < 0 || ftruncate(fd, 4096)) printf("memfd: %d\n", errno);
+    pm_step("a memfd made", 2);
+    at = pm_map(4096, MAP_SHARED, fd);
+    if (at == MAP_FAILED) return;
+    pm_registered(ring, "registered", at);
+    close(fd);
+    pt_settled("closed", 2);
+    munmap(at, 4096);
+    pt_settled("unmapped", 1);
+    printf("unregister: %ld\n", e(syscall(SYS_io_uring_register, ring, 1, NULL, 0)));
+    pt_usage("unregistered");
+    int id = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
+    pm_step("a segment made", 2);
+    at = shmat(id, NULL, 0);
+    pm_step("attached", 3);
+    pm_registered(ring, "registered", at);
+    printf("shmdt: %ld\n", e(shmdt(at)));
+    pt_settled("detached", 2);
+    struct shmid_ds of;
+    memset(&of, 0, sizeof of);
+    printf("IPC_STAT: %ld", e(shmctl(id, IPC_STAT, &of)));
+    printf(" nattch %lu\n", (unsigned long)of.shm_nattch);
+    printf("IPC_RMID: %ld\n", e(shmctl(id, IPC_RMID, NULL)));
+    pt_settled("removed", 1);
+    printf("unregister: %ld\n", e(syscall(SYS_io_uring_register, ring, 1, NULL, 0)));
+    pt_usage("unregistered");
+}
+static int case_proc_memory_latest(void) {
+    start_session();
+    pt_session = id_of(SESSION, 0);
+    pt_usage("alone");
+    pm_zero("/dev/zero, private", MAP_PRIVATE, 1, 1);
+    return 0;
+}
+static int case_proc_memory(void) {
+    /* The ring's file keeps the credentials from before the session. */
+    char params[120] = {0};
+    int ring = (int)syscall(SYS_io_uring_setup, 1, params);
+    printf("ring: %d\n", ring < 0 ? errno : 0);
+    start_session();
+    pt_session = id_of(SESSION, 0);
+    pt_usage("alone");
+    pm_anonymous();
+    pm_link();
+    pm_zero("/dev/zero, shared", MAP_SHARED, 2, 1);
+    pm_zero("/dev/zero, private", MAP_PRIVATE, 1, 0);
+    pm_huge("shared huge pages", MAP_SHARED);
+    pm_huge("private huge pages", MAP_PRIVATE);
+    pm_huge_file();
+    pm_segment("a segment", 4 * 4096, 0);
+    pm_segment("a segment of huge pages", HUGE_PAGE, SHM_HUGETLB | SHM_NORESERVE);
+    pm_pinned(ring);
+    return 0;
+}
+
 /* keys-proc-landlock: a Landlock domain restricted with
    LANDLOCK_RESTRICT_SELF_TSYNC gives every thread of the process new
    credentials before the call returns: the threads that shared the
@@ -1370,6 +1552,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "keys-proc-files")) return case_proc_files();
     if (!strcmp(mode, "keys-proc-holders")) return case_proc_holders();
     if (!strcmp(mode, "keys-holders-child") && argc > 3) return case_holders_child(argv[3]);
+    if (!strcmp(mode, "keys-proc-memory")) return case_proc_memory();
+    if (!strcmp(mode, "keys-proc-memory-latest")) return case_proc_memory_latest();
     if (!strcmp(mode, "keys-proc-threads")) return case_proc_threads();
     if (!strcmp(mode, "keys-proc-landlock")) return case_proc_landlock();
     if (!strcmp(mode, "keys-proc-userns")) return case_proc_userns();
