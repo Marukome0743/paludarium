@@ -977,6 +977,8 @@ mod linux {
         net_dev_syn_lost => ("net-dev-syn-lost", "net-dev-tcp", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         net_dev_tcp => ("net-dev-tcp", "net-dev-tcp", root),
+        // Makes a network namespace, which needs CAP_SYS_ADMIN.
+        netlink_dump_full => ("netlink-dump-full", "netlink-dump-full", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         netlink_link_netns => ("netlink-link-netns", "netlink-options", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

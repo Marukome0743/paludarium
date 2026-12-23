@@ -3,6 +3,7 @@
 use super::*;
 use crate::socket_memory;
 use paludarium_mmu::MemoryMeter;
+use std::collections::BTreeMap;
 
 const SENDTO: u64 = 44;
 const RECVFROM: u64 = 45;
@@ -258,6 +259,219 @@ fn a_dump_peeked_at_the_memory_limit_goes_on_as_it_is_read() {
     assert_eq!(receive_bytes(&mut f, fd, 0x1000, 0), first);
     let rest = netlink_replies(&mut f, fd);
     assert_eq!(rest.last().unwrap().0, 3);
+}
+
+#[test]
+fn a_dump_whose_end_waits_for_memory_is_still_going_on() {
+    let (mut f, meter) = limited(&[], 60_000);
+    let fd = f.ret(41, [16, 3 | NONBLOCK, 0, 0, 0, 0]);
+    let ask = |f: &mut Fixture, seq| {
+        let len = netlink_request(f, DATA + 0x1000, 18, 0x301, seq, &[0; 16]);
+        assert_eq!(send(f, fd, len), len);
+    };
+    ask(&mut f, 1);
+    // The links are queued, and there is no room for the NLMSG_DONE.
+    let to = filled(&mut f, &meter);
+    assert!(receive_bytes(&mut f, fd, 0x1000, MSG_PEEK) as i64 > 0);
+    while receive_bytes(&mut f, to, 0x1000, 0) as i64 > 0 {}
+    // Another is refused (EBUSY), and the first ends.
+    ask(&mut f, 2);
+    let replies = netlink_replies(&mut f, fd);
+    let errors: Vec<_> = replies.iter().filter(|reply| reply.0 == 2).collect();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(
+        (errors[0].2, &errors[0].4[..4]),
+        (2, &(-16i32).to_le_bytes()[..])
+    );
+    let last = replies.last().unwrap();
+    assert_eq!((last.0, last.2), (3, 1));
+}
+
+/// Gives lo 200 IPv4 addresses, whose dump takes several parts, by the
+/// netlink socket `fd`.
+fn addressed(f: &mut Fixture, fd: u64) {
+    for last in 1..=200 {
+        // RTM_NEWADDR of 10.9.0.x/32.
+        let mut address = vec![2, 32, 0, 0, 1, 0, 0, 0];
+        address.extend([8, 0, 2, 0, 10, 9, 0, last]);
+        let len = netlink_request(f, DATA + 0x1000, 20, 0x405, 1, &address);
+        assert_eq!(send(f, fd, len), len);
+        assert_eq!(netlink_replies(f, fd)[0].4[..4], [0; 4]);
+    }
+}
+/// Where the longest read of a dump, 32 KiB, has room.
+fn long_buffer(f: &mut Fixture) -> u64 {
+    // mmap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS.
+    let at = f.ret(9, [0, 0x8000, 3, 0x22, u64::MAX, 0]);
+    assert_eq!(at % 0x1000, 0);
+    at
+}
+/// What `fd`'s datagrams, read into the `most` bytes at `at`, hold until it
+/// has none, by each request's sequence number: the bytes of its messages, whether its
+/// `NLMSG_DONE` came, and an `NLMSG_ERROR`'s number, if any; and whether one
+/// was `ENOBUFS`.
+fn dumps(
+    f: &mut Fixture,
+    fd: u64,
+    (at, most): (u64, u64),
+) -> (BTreeMap<u32, (usize, bool, i32)>, bool) {
+    let (mut out, mut lost) = (BTreeMap::new(), false);
+    loop {
+        let n = f.ret(RECVFROM, [fd, at, most, 0, 0, 0]);
+        if n == Errno(105).to_syscall_return() {
+            lost = true;
+            continue;
+        }
+        if n == Errno::EAGAIN.to_syscall_return() {
+            return (out, lost);
+        }
+        assert!(n <= most, "{}", n as i64);
+        let mut raw = vec![0; n as usize];
+        f.mem.read(GuestAddr(at), &mut raw).unwrap();
+        let word = |at: usize| u32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
+        let mut next = 0;
+        while next < raw.len() {
+            let len = word(next) as usize;
+            let of: &mut (usize, bool, i32) = out.entry(word(next + 8)).or_default();
+            match word(next + 4) as u16 {
+                2 => of.2 = word(next + 16).cast_signed(),
+                3 => {
+                    assert!(!of.1, "ended twice");
+                    of.1 = true;
+                }
+                _ => {
+                    assert!(!of.1, "more after its end");
+                    of.0 += len;
+                }
+            }
+            next += len.next_multiple_of(4);
+        }
+    }
+}
+
+#[test]
+fn a_dump_is_whole_or_tells_of_its_loss_however_much_memory_is_left() {
+    let (mut f, meter) = limited(&[], 60_000);
+    let fd = f.ret(41, [16, 3 | NONBLOCK, 0, 0, 0, 0]);
+    addressed(&mut f, fd);
+    let buffer = long_buffer(&mut f);
+    let mut seq = 1;
+    // RTM_GETADDR of IPv4's.
+    let mut ask = |f: &mut Fixture| {
+        seq += 1;
+        let len = netlink_request(f, DATA + 0x1000, 22, 0x301, seq, &[2, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(send(f, fd, len), len);
+        seq
+    };
+    let one = ask(&mut f);
+    let whole = dumps(&mut f, fd, (buffer, 0x1000)).0[&one].0;
+    assert!(whole > 12_000);
+    let (from, to) = connected(&mut f, Kind::Unix(1));
+    let (mut ended, mut told, mut refused) = (0, 0, 0);
+    for most in [0x1000, 0x2000, 0x8000] {
+        for left in (0..=24_000).step_by(800) {
+            for (peek, second) in [(false, false), (true, false), (false, true), (true, true)] {
+                let case = format!("most={most} left={left} peek={peek} second={second}");
+                while meter.max() - meter.used() >= left + 768 {
+                    let room = meter.max() - meter.used() - left;
+                    let bytes = if room > 5000 { 4000 } else { 1 };
+                    assert_eq!(send(&mut f, from, bytes), bytes, "{case}");
+                }
+                let first = ask(&mut f);
+                // A look takes the error too.
+                let peeked = peek.then(|| f.ret(RECVFROM, [fd, buffer, most, MSG_PEEK, 0, 0]));
+                let peeked = peeked == Some(Errno(105).to_syscall_return());
+                let other = second.then(|| ask(&mut f));
+                let (got, lost) = dumps(&mut f, fd, (buffer, most));
+                for asked in core::iter::once(first).chain(other) {
+                    match got.get(&asked) {
+                        Some(&(bytes, true, _)) => {
+                            assert_eq!(bytes, whole, "{case}");
+                            ended += 1;
+                        }
+                        Some(&(0, false, error)) if error != 0 => {
+                            assert_eq!(error, -16, "{case}");
+                            refused += 1;
+                        }
+                        // Lost, in part or before it began.
+                        _ => {
+                            assert!(lost || peeked, "{case}");
+                            told += 1;
+                        }
+                    }
+                }
+                // Nothing of it is left to stop the next.
+                while receive_bytes(&mut f, to, 0x1000, 0) as i64 > 0 {}
+                let after = ask(&mut f);
+                let (got, lost) = dumps(&mut f, fd, (buffer, most));
+                assert_eq!((got[&after], lost), ((whole, true, 0), false), "{case}");
+                assert_eq!(meter.used(), 0, "{case}");
+            }
+        }
+    }
+    assert!(
+        ended > 0 && told > 0 && refused > 0,
+        "{ended} {told} {refused}"
+    );
+}
+
+#[test]
+fn a_dump_takes_a_page_at_a_time_where_the_memory_limit_has_no_room_for_more() {
+    let start = |max| {
+        let (mut f, meter) = limited(&[], max);
+        let fd = f.ret(41, [16, 3 | NONBLOCK, 0, 0, 0, 0]);
+        addressed(&mut f, fd);
+        // RTM_GETADDR of IPv4's.
+        let len = netlink_request(&f, DATA + 0x1000, 22, 0x301, 1, &[2, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(send(&mut f, fd, len), len);
+        (f, meter, fd)
+    };
+    let long = (DATA + 0x2000, 0x2000);
+    let (mut f, _, fd) = start(PLENTY);
+    let whole = dumps(&mut f, fd, long).0[&1];
+    assert!(whole.0 > 12_000);
+
+    let (mut f, meter, fd) = start(60_000);
+    filled(&mut f, &meter);
+    // A longer read asks for longer parts, of which there is no memory for
+    // one once the first is read.
+    let first = receive_bytes(&mut f, fd, long.1, 0);
+    assert!((first as i64) > 0);
+    let (rest, lost) = dumps(&mut f, fd, long);
+    let (bytes, ended, error) = rest[&1];
+    assert_eq!((first as usize + bytes, ended, error), whole);
+    assert!(!lost);
+}
+
+#[test]
+fn a_dump_the_receive_buffer_has_no_room_for_goes_on_after_a_later_receive() {
+    let (mut f, meter) = limited(&[], 60_000);
+    let fd = f.ret(41, [16, 3 | NONBLOCK, 0, 0, 0, 0]);
+    let file = f.kernel.files.descriptor(fd).unwrap().file;
+    let ask = |f: &mut Fixture, seq| {
+        let len = netlink_request(f, DATA + 0x1000, 18, 0x301, seq, &[0; 16]);
+        assert_eq!(send(f, fd, len), len);
+    };
+    // As `mq_notify`'s cookies fill it, with no memory either.
+    let to = filled(&mut f, &meter);
+    let socket = crate::netlink::of(&file).unwrap();
+    assert!(socket.charge(1 << 24));
+    ask(&mut f, 1);
+    for error in [Errno(105), Errno::EAGAIN] {
+        assert_eq!(
+            receive_bytes(&mut f, fd, 0x1000, 0),
+            error.to_syscall_return()
+        );
+    }
+    socket.uncharge(1 << 24);
+    while receive_bytes(&mut f, to, 0x1000, 0) as i64 > 0 {}
+    // The dump is still going on (EBUSY), and reading that sends it on.
+    ask(&mut f, 2);
+    let replies = netlink_replies(&mut f, fd);
+    let kinds: Vec<u16> = replies.iter().map(|reply| reply.0).collect();
+    assert_eq!(replies[0].4[..4], (-16i32).to_le_bytes());
+    assert_eq!((kinds[0], kinds[1]), (2, 16));
+    assert_eq!(kinds.last(), Some(&3));
 }
 
 #[test]

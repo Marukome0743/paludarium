@@ -900,39 +900,38 @@ impl NetlinkSocket {
         }
         told
     }
-    /// Queues a part of a dump, as `netlink_dump` does without looking at
-    /// congestion: one that finds the receive buffer full is dropped, with
-    /// `ENOBUFS` for the next receive. One the memory limit has no room for
-    /// is left for the receive that takes what is queued, which makes some;
-    /// with nothing queued it ends the dump with that, for the reader to ask
-    /// again: what is left of it would hold memory that is not there.
-    fn deliver_dump(&self, s: &mut State, bytes: Vec<u8>) {
-        let held = self.hub.hold(crate::skb::truesize(bytes.len()));
-        if held.is_none() && !Self::full(s) {
-            if !s.queue.is_empty() {
-                s.rest.push_front(bytes);
-                return;
-            }
+    /// Queues the next part of the dump that is going on, or its end, as
+    /// `netlink_dump` does without looking at congestion. One that finds the
+    /// receive buffer full gives `ENOBUFS` to the next receive, and goes
+    /// after a later one. One the memory limit has no room for is left, as
+    /// it was, for the receive that takes what is queued, which makes some;
+    /// with nothing queued it ends the dump with `ENOBUFS`, for the reader
+    /// to ask again: what is left of it would hold memory that is not there.
+    fn go_on(&self, s: &mut State) {
+        // One of a page's worth goes where there is no memory for more.
+        let fits = |room| {
+            let part = dump_part(s, room);
+            let held = self.hub.hold(crate::skb::truesize(part.len))?;
+            Some((part, held))
+        };
+        let full = Self::full(s);
+        let part = (!full)
+            .then(|| fits(s.longest_read.max(LEAST_DUMP_PART)).or_else(|| fits(LEAST_DUMP_PART)))
+            .flatten();
+        if full {
+            s.error = Some(ENOBUFS);
+        } else if let Some((part, held)) = part {
+            let bytes = part.take(s);
+            Self::push(s, (0, 0), bytes, None, ScmCredentials::default(), held);
+        } else if s.queue.is_empty() {
             s.rest = VecDeque::new();
             s.done = None;
-        }
-        match held {
-            Some(held) if !Self::full(s) => {
-                Self::push(s, (0, 0), bytes, None, ScmCredentials::default(), held);
-            }
-            _ => s.error = Some(ENOBUFS),
+            s.error = Some(ENOBUFS);
+        } else {
+            return;
         }
         s.arrivals += 1;
         self.hub.changed();
-    }
-    /// Queues the next part of the dump that is going on, or its end.
-    fn go_on(&self, s: &mut State) {
-        let part = if s.rest.is_empty() {
-            s.done.take().unwrap_or_default()
-        } else {
-            dump_part(s)
-        };
-        self.deliver_dump(s, part);
     }
     fn offer(&self, s: &mut State, (from, group, bytes): (u32, u32, Vec<u8>), nsid: Option<i32>) {
         let held = self.hub.hold(crate::skb::truesize(bytes.len()));
@@ -1951,7 +1950,7 @@ impl NetlinkSocket {
             self.hub.changed();
         }
         s.longest_read = s.longest_read.max(asked).min(MOST_DUMP_PART);
-        if s.queued <= usize::try_from(s.receive_buffer / 2).unwrap_or(0)
+        if s.queued + s.charged <= usize::try_from(s.receive_buffer / 2).unwrap_or(0)
             && (!s.rest.is_empty() || s.done.is_some())
         {
             self.go_on(s);
@@ -2082,31 +2081,57 @@ impl FileHandle for NetlinkSocket {
     }
 }
 
-/// The least and the most one part of a dump takes: a page's worth
+/// The least and the most one part of a dump takes, between which it is as
+/// long as the longest receive: a page's worth
 /// (`NLMSG_GOODSIZE`) and 32 KiB, each less the `skb_shared_info` x86-64
 /// Linux takes of it (`SKB_WITH_OVERHEAD`).
 const LEAST_DUMP_PART: usize = 4096 - 320;
 const MOST_DUMP_PART: usize = 32768 - 320;
+/// The next part of a dump.
+struct DumpPart {
+    /// How many of the messages left it takes.
+    messages: usize,
+    /// Whether the dump's `NLMSG_DONE` goes in it, which ends the dump.
+    ends: bool,
+    /// Its bytes.
+    len: usize,
+}
+impl DumpPart {
+    /// Takes it out of what is left of the dump.
+    fn take(self, s: &mut State) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.len);
+        for message in s.rest.drain(..self.messages) {
+            bytes.extend(message);
+        }
+        if self.ends {
+            bytes.extend(s.done.take().unwrap_or_default());
+        }
+        bytes
+    }
+}
 /// The next part of a dump, as `netlink_dump` fills one: as many of the
-/// messages left as its size takes, the longest receive's but no less than
-/// a page's, and at least one; then, for a dump whose `NLMSG_DONE` is
-/// joined to it, that, when it was the last and there is room left.
-fn dump_part(s: &mut State) -> Vec<u8> {
-    let room = s.longest_read.max(LEAST_DUMP_PART);
-    let mut part = Vec::new();
-    while let Some(next) = s.rest.front() {
-        if !part.is_empty() && part.len() + next.len() > room {
+/// messages left as `room` bytes take, and at least one; then, for a dump
+/// whose `NLMSG_DONE` is joined to it, that, when it was the last and there
+/// is room left. With no message left it is the `NLMSG_DONE`.
+fn dump_part(s: &State, room: usize) -> DumpPart {
+    let (mut messages, mut len) = (0, 0);
+    for next in &s.rest {
+        if messages > 0 && len + next.len() > room {
             break;
         }
-        part.extend(s.rest.pop_front().unwrap_or_default());
+        messages += 1;
+        len += next.len();
     }
-    if s.joined
-        && s.rest.is_empty()
-        && let Some(done) = s.done.take_if(|done| part.len() + done.len() <= room)
-    {
-        part.extend(done);
+    let done = s.done.as_ref().map_or(0, Vec::len);
+    let ends = messages == s.rest.len() && (messages == 0 || s.joined && len + done <= room);
+    if ends {
+        len += done;
     }
-    part
+    DumpPart {
+        messages,
+        ends,
+        len,
+    }
 }
 /// A message's `nlmsghdr`.
 struct Header {
@@ -8734,22 +8759,27 @@ mod tests {
         assert_eq!(six(&[(RTA_SRC, &other[..4])]), Err(Errno::EINVAL));
     }
 
+    /// Takes the next part of `room` bytes: how long it is.
+    fn next_part(s: &mut State, room: usize) -> usize {
+        let part = dump_part(s, room);
+        let len = part.len;
+        assert_eq!(part.take(s).len(), len);
+        len
+    }
     #[test]
-    fn dumps_go_in_parts_as_large_as_the_longest_receive() {
+    fn dumps_go_in_parts_as_large_as_their_room() {
         let mut s = State {
             rest: (0..12).map(|_| vec![0; 1000]).collect(),
             ..State::default()
         };
-        // A page's worth first, then what the longest receive takes.
-        assert_eq!(dump_part(&mut s).len(), 3000);
-        s.longest_read = 8000;
-        assert_eq!(dump_part(&mut s).len(), 8000);
-        assert_eq!(dump_part(&mut s).len(), 1000);
+        // As many as there is room for.
+        assert_eq!(next_part(&mut s, LEAST_DUMP_PART), 3000);
+        assert_eq!(next_part(&mut s, 8000), 8000);
+        assert_eq!(next_part(&mut s, LEAST_DUMP_PART), 1000);
         // One too long for a part still goes, alone.
         s.rest = vec![vec![0; 5000], vec![0; 10]].into();
-        s.longest_read = 0;
-        assert_eq!(dump_part(&mut s).len(), 5000);
-        assert_eq!(dump_part(&mut s).len(), 10);
+        assert_eq!(next_part(&mut s, LEAST_DUMP_PART), 5000);
+        assert_eq!(next_part(&mut s, LEAST_DUMP_PART), 10);
         assert!(s.rest.is_empty());
     }
     #[test]
@@ -8761,18 +8791,18 @@ mod tests {
             joined: true,
             ..State::default()
         };
-        assert_eq!(dump_part(&mut s).len(), 3000);
-        assert_eq!(dump_part(&mut s).len(), 1000 + done.len());
+        assert_eq!(next_part(&mut s, LEAST_DUMP_PART), 3000);
+        assert_eq!(next_part(&mut s, LEAST_DUMP_PART), 1000 + done.len());
         assert!(s.done.is_none());
         // With no room left after the last, it waits for a part of its own.
         s.rest = (0..3).map(|_| vec![0; 1255]).collect();
         s.done = Some(done.clone());
-        assert_eq!(dump_part(&mut s).len(), 3 * 1255);
+        assert_eq!(next_part(&mut s, LEAST_DUMP_PART), 3 * 1255);
         assert_eq!(s.done, Some(done.clone()));
         // Not joined, it never goes with the messages.
         s.rest = vec![vec![0; 10]].into();
         s.joined = false;
-        assert_eq!(dump_part(&mut s).len(), 10);
+        assert_eq!(next_part(&mut s, LEAST_DUMP_PART), 10);
         assert_eq!(s.done, Some(done));
     }
     const RT_TABLE_LOCAL: u8 = 255;
