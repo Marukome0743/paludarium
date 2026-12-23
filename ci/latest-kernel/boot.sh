@@ -26,3 +26,4 @@ if [ ! -s "$results/finished" ]; then
   echo "The virtual machine did not get through every suite (its limit is $limit s)."
   exit 1
 fi
+sed "s/^/PROBE /" "$results/logs/probe.txt"
