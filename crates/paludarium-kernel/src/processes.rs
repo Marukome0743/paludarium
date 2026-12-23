@@ -482,6 +482,8 @@ pub struct Processes {
     pub(crate) mqueue_charges: Arc<crate::mqueue::Charges>,
     /// The queues `/dev/mqueue` shows: the first IPC namespace's.
     pub(crate) mqueue_mount: crate::mqueue::Queues,
+    /// The other IPC namespaces' `mqueue` file systems that were mounted.
+    pub(crate) mqueue_mounts: crate::mqueue::Mounted,
     /// The cookies `kcmp` hides objects behind, drawn once.
     kcmp_cookies: std::sync::OnceLock<[[u64; 2]; crate::kcmp::TYPES]>,
     /// The events the machine's aio contexts take, and their limit.
@@ -556,6 +558,7 @@ impl Processes {
             shmem_charges: paludarium_mmu::ShmemCharges::default(),
             wake_clock: None,
             keys: crate::keys::Keys::default(),
+            mqueue_mounts: Default::default(),
             mqueue_mount: group.namespaces(1).ipc.mq.clone(),
             kcmp_cookies: std::sync::OnceLock::new(),
             aio: Arc::default(),

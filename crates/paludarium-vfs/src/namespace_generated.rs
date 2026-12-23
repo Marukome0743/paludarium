@@ -512,6 +512,12 @@ impl NamespacedFs {
         })?;
         Ok((point, pin, id))
     }
+    /// The device of a new superblock without one of its own
+    /// (`get_anon_bdev`), which stays taken.
+    pub fn new_device(&self) -> u64 {
+        let minor = Numbers::take(&self.table.numbers.minors, 1);
+        minor & 0xff | (minor & !0xff) << 12
+    }
     /// `do_add_mount` of a new file system the kernel generates the files
     /// of (`mount -t proc`), `source` its root, on the directory at the
     /// resolved `path`, on top of what is there, the kernel's own `/proc`
@@ -530,8 +536,7 @@ impl NamespacedFs {
         locks: u32,
         read_only: bool,
     ) -> Result<u64, Errno> {
-        let minor = Numbers::take(&self.table.numbers.minors, 1);
-        source.device = minor & 0xff | (minor & !0xff) << 12;
+        source.device = self.new_device();
         source.instance = source.device;
         self.mount_generated_again(path, source, from, locks, read_only)
     }
@@ -586,8 +591,7 @@ impl NamespacedFs {
         locks: u32,
         read_only: bool,
     ) -> Result<(Vec<u8>, MountPin, u64, u64), Errno> {
-        let minor = Numbers::take(&self.table.numbers.minors, 1);
-        source.device = minor & 0xff | (minor & !0xff) << 12;
+        source.device = self.new_device();
         source.instance = source.device;
         self.mount_detached_generated_again(source, from, locks, read_only)
     }

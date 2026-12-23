@@ -11,6 +11,7 @@ use paludarium_types::{Errno, GuestAddr};
 use paludarium_vfs::{NewTmpfs, Target, mount_flags as mnt};
 
 use super::bpffs::{self, Bpffs};
+use super::mqueuefs::{self, Mqueue};
 use super::procfs::{self, Procfs};
 use super::{
     AT_FDCWD, CAP_SYS_ADMIN, MS_RDONLY, MS_RMT_MASK, O_CLOEXEC, O_NOFOLLOW, O_PATH, Refused, Tmpfs,
@@ -104,6 +105,7 @@ enum Options {
     Proc(Box<Procfs>),
     /// The kernel's own devtmpfs again, which takes tmpfs's options.
     Dev(Box<Tmpfs>),
+    Mqueue(Mqueue),
 }
 
 /// The superblock `FSCONFIG_CMD_CREATE` made: a tmpfs's or a BPF file
@@ -115,6 +117,8 @@ enum Made {
     /// The kernel's own devtmpfs, reconfigured with these options, which
     /// `fsmount` mounts again.
     Dev(Box<Tmpfs>),
+    /// The IPC namespace's queues' one, which `fsmount` mounts again.
+    Mqueue(Box<mqueuefs::Found>),
 }
 
 struct State {
@@ -251,6 +255,7 @@ fn fsopen(c: &mut Context<'_>, name: u64, flags: u64) -> Result<u64, Errno> {
         b"bpf" => Options::Bpf(Box::new(Bpffs::fresh(c, None))),
         b"proc" => Options::Proc(Box::new(Procfs::fresh(None))),
         super::DEVTMPFS_NAME => Options::Dev(Box::new(Tmpfs::fresh(c, None))),
+        b"mqueue" => Options::Mqueue(Mqueue::default()),
         _ => return Err(super::ENODEV),
     };
     let purpose = Purpose::Mount {
@@ -408,6 +413,10 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                     options: Options::Dev(_),
                     ..
                 } => super::DEVTMPFS,
+                Purpose::Mount {
+                    options: Options::Mqueue(_),
+                    ..
+                } => mqueuefs::KIND,
                 Purpose::Reconfigure { mount, .. } => c
                     .files
                     .namespaced()
@@ -431,6 +440,10 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                     options: Options::Dev(options),
                     ..
                 } => options.parse(c, &key, value),
+                Purpose::Mount {
+                    options: Options::Mqueue(options),
+                    ..
+                } => options.parse(&key, value),
                 Purpose::Reconfigure { asked, .. } if kind == "tmpfs" => {
                     asked.parse(c, &key, value)
                 }
@@ -496,8 +509,17 @@ fn create(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
             ..
         }
     );
+    let mqueue = matches!(
+        state.purpose,
+        Purpose::Mount {
+            options: Options::Mqueue(_),
+            ..
+        }
+    );
     let capable = if proc {
         Procfs::capable(c)
+    } else if mqueue {
+        Mqueue::capable(c)
     } else if dev {
         c.process.credentials.capable(super::CAP_SYS_ADMIN)
     } else {
@@ -519,6 +541,9 @@ fn create(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
             .map(Made::Memory)
             .map_err(Refused::from),
         Options::Proc(options) => Ok(Made::Proc(options.clone())),
+        Options::Mqueue(options) => (options.found(c))
+            .map(|found| Made::Mqueue(Box::new(found)))
+            .map_err(Refused::from),
         // Its options reconfigure the one superblock, whose message a
         // refusal logs.
         Options::Dev(options) => {
@@ -679,7 +704,7 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
     // `EBUSY` there too. Making the mount itself does not fail, but for a
     // proc file system `mount_too_revealing` comes first (`EPERM`), which
     // leaves the superblock to mount.
-    let proc = matches!(new, Made::Proc(_) | Made::Dev(_));
+    let proc = matches!(new, Made::Proc(_) | Made::Dev(_) | Made::Mqueue(_));
     let (point, pin, id) = match new {
         Made::Memory(mut new) => {
             new.flags = mount_flags;
@@ -689,6 +714,13 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
             Ok(made) => made,
             Err(errno) => {
                 *made = Some(Made::Proc(options));
+                return Err(errno);
+            }
+        },
+        Made::Mqueue(found) => match found.fsmount(c, mount_flags) {
+            Ok(mounted) => mounted,
+            Err(errno) => {
+                *made = Some(Made::Mqueue(found));
                 return Err(errno);
             }
         },

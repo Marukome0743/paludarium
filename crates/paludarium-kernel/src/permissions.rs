@@ -757,6 +757,10 @@ fn open_writable(
     if flags & O_TMPFILE != 0 {
         return want_write(files, &path, true);
     }
+    // A queue's file system answers for itself, whether the queue is there.
+    if crate::mqueue::mounted_name(&path).is_some() {
+        return Ok(());
+    }
     let Ok(stat) = files.fs().metadata(&path, follow) else {
         return if flags & O_CREAT != 0 {
             want_write_new(files, dir, raw, false)

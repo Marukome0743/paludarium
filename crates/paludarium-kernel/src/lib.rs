@@ -100,6 +100,8 @@ mod mountpoint_tests;
 mod mounts;
 mod mqueue;
 #[cfg(test)]
+mod mqueue_mounts_tests;
+#[cfg(test)]
 mod mqueue_tests;
 mod msg;
 mod multicast;

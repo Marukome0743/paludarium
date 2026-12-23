@@ -270,7 +270,7 @@ pub(crate) struct Namespace {
     /// Its System V message queues, which go with it (`msg_exit_ns`).
     pub msg: crate::msg::Queues,
     /// Its POSIX message queues, the names of its `mqueue` filesystem.
-    pub mq: crate::mqueue::Queues,
+    pub mq: crate::mqueue::Own,
     /// The numbers of a PID namespace.
     pids: Pids,
     /// A nested network namespace's sockets.
@@ -416,7 +416,7 @@ impl Namespace {
             shm: crate::shm::Segments::default(),
             sem: crate::sem::Sets::default(),
             msg: crate::msg::Queues::default(),
-            mq: crate::mqueue::Queues::default(),
+            mq: crate::mqueue::Own::of(owner.as_ref()),
             pids,
             sockets: Sockets::default(),
             mounts: OnceLock::new(),
@@ -451,7 +451,7 @@ impl Namespace {
             shm: crate::shm::Segments::default(),
             sem: crate::sem::Sets::default(),
             msg: crate::msg::Queues::default(),
-            mq: crate::mqueue::Queues::default(),
+            mq: crate::mqueue::Own::default(),
             pids: Pids::default(),
             sockets: Sockets::default(),
             mounts: OnceLock::new(),

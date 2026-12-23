@@ -49,7 +49,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 const O_ACCMODE: u32 = 3;
 const O_CREAT: u32 = 0o100;
@@ -192,6 +192,17 @@ impl std::fmt::Debug for Queues {
 
 struct Table {
     names: Mutex<BTreeMap<Vec<u8>, Arc<Queue>>>,
+    /// The queues unlinked while something held them, by inode: a mount of
+    /// the queue's file alone shows it still ([`Held::path`]).
+    unlinked: Mutex<BTreeMap<u64, Weak<Queue>>>,
+    /// The device of its file system, once something asks for it
+    /// ([`device`]).
+    device: OnceLock<u64>,
+    /// The user namespace that owns the namespace, none for the first one.
+    owner: OnceLock<Arc<Namespace>>,
+    /// Whether the namespace ended: its file system, which a mount or an
+    /// open file keeps, then makes no queue.
+    ended: AtomicBool,
     count: Arc<AtomicUsize>,
     limits: Limits,
     /// The filesystem user and group IDs of whoever made the namespace,
@@ -212,6 +223,10 @@ impl Default for Table {
     fn default() -> Self {
         Self {
             names: Mutex::default(),
+            unlinked: Mutex::default(),
+            device: OnceLock::new(),
+            owner: OnceLock::new(),
+            ended: AtomicBool::new(false),
             count: Arc::default(),
             limits: Limits::default(),
             root: Default::default(),
@@ -245,6 +260,45 @@ impl Default for Limits {
     }
 }
 
+/// The queues an IPC namespace has as its own: its file system may outlive
+/// the namespace, but makes no more queues then.
+#[derive(Debug, Default)]
+pub(crate) struct Own(Queues);
+impl Own {
+    /// An IPC namespace's that the user namespace `owner` owns, the first
+    /// one without.
+    pub(crate) fn of(owner: Option<&Arc<Namespace>>) -> Self {
+        let own = Self::default();
+        if let Some(owner) = owner {
+            let _ = own.0.0.owner.set(Arc::clone(owner));
+        }
+        own
+    }
+}
+impl std::ops::Deref for Own {
+    type Target = Queues;
+    fn deref(&self) -> &Queues {
+        &self.0
+    }
+}
+impl Drop for Own {
+    fn drop(&mut self) {
+        self.0.0.ended.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The file systems of the IPC namespaces but the first one that were
+/// mounted, by device: the kernel's own path of a file there names it by
+/// that ([`Name`]). A mount or an open file keeps each.
+#[derive(Debug, Default)]
+pub(crate) struct Mounted(Mutex<BTreeMap<u64, Weak<Table>>>);
+
+impl std::fmt::Debug for Table {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Table")
+    }
+}
+
 impl Queues {
     /// Records the filesystem IDs of the thread that made the namespace,
     /// whose `mqueue` root becomes theirs, and the time of day in
@@ -273,6 +327,16 @@ impl Queues {
 impl Table {
     fn names(&self) -> MutexGuard<'_, BTreeMap<Vec<u8>, Arc<Queue>>> {
         self.names.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// The queue `name` names, or the unlinked one its inode does
+    /// ([`Held::path`]).
+    fn queue(&self, name: &[u8]) -> Option<Arc<Queue>> {
+        let Some(inode) = name.strip_prefix(b"\0") else {
+            return self.names().get(name).cloned();
+        };
+        let inode = std::str::from_utf8(inode).ok()?.parse().ok()?;
+        let unlinked = self.unlinked.lock().unwrap_or_else(PoisonError::into_inner);
+        unlinked.get(&inode)?.upgrade()
     }
     /// Stamps the root with the time `at`.
     fn stamp(&self, at: i64) {
@@ -505,7 +569,8 @@ impl Queue {
             mode: S_IFREG | self.mode.load(Ordering::SeqCst),
             uid: self.uid.load(Ordering::SeqCst),
             gid: self.gid.load(Ordering::SeqCst),
-            links: 1,
+            // No queue has a second name.
+            links: self.linked.load(Ordering::SeqCst).into(),
             mtime_ns: i128::from(self.mtime.load(Ordering::SeqCst)),
             ..FileStat::default()
         }
@@ -576,10 +641,14 @@ pub(crate) struct QueueFile {
     /// The PID namespace of whoever opened it, which `read` numbers the
     /// registered process in.
     space: Arc<Namespace>,
-    /// The directory its link in `/proc/self/fd` names it in: none for
-    /// `mq_open`'s, whose filesystem is mounted nowhere, `/dev/mqueue` for
-    /// one opened there.
+    /// The directory its link in `/proc/self/fd` names it in, unless a mount
+    /// elsewhere showed it: none for `mq_open`'s, whose mount is in no
+    /// namespace, `/dev/mqueue` for one opened there.
     mounted: &'static [u8],
+    /// Its file system, which the file keeps.
+    queues: Queues,
+    /// Its file system's device, 0 for the first IPC namespace's.
+    device: u64,
     /// Whether it was opened with `O_LARGEFILE`, as `open` gives every file
     /// on x86-64 and `mq_open` does not.
     largefile: bool,
@@ -589,12 +658,20 @@ impl QueueFile {
     /// What its link in `/proc/self/fd` reads: the queue's path in its
     /// filesystem, or under `/dev/mqueue` if opened there, marked
     /// ` (deleted)` once unlinked.
-    pub(crate) fn link_target(&self) -> Vec<u8> {
-        let mut path = [self.mounted, b"/", self.queue.name.as_slice()].concat();
+    /// `shown` is its place on a mount elsewhere it was opened through.
+    pub(crate) fn link_target(&self, shown: Option<&[u8]>) -> Vec<u8> {
+        let mut path = match shown {
+            Some(shown) => shown.to_vec(),
+            None => [self.mounted, b"/", self.queue.name.as_slice()].concat(),
+        };
         if !self.queue.linked.load(Ordering::SeqCst) {
             path.extend_from_slice(b" (deleted)");
         }
         path
+    }
+    /// Its file system's device, none for the one `/dev/mqueue` has.
+    pub(crate) fn device(&self) -> Option<u64> {
+        (self.device != 0).then_some(self.device)
     }
     fn readable(&self) -> bool {
         matches!(self.flags() & O_ACCMODE, 0 | 2)
@@ -695,6 +772,8 @@ impl FileHandle for QueueFile {
             position: AtomicU64::new(0),
             space: Arc::clone(&self.space),
             mounted: self.mounted,
+            queues: self.queues.clone(),
+            device: self.device,
             largefile: true,
         }))
     }
@@ -816,7 +895,8 @@ fn mq_open(c: &mut Context<'_>, at: u64, flags: u32, mode: u32, attr: u64) -> Re
     let name = name(c, at)?;
     // `get_unused_fd_flags`: a descriptor, before anything else.
     let fd = c.files.reserve(c.group.nofile())?;
-    let opened = open_queue(c, &name, flags, mode, attr);
+    let queues = queues(c);
+    let opened = open_queue(c, &queues, &name, flags, mode, attr);
     let queue = match opened {
         Ok(queue) => queue,
         Err(error) => {
@@ -831,6 +911,8 @@ fn mq_open(c: &mut Context<'_>, at: u64, flags: u32, mode: u32, attr: u64) -> Re
         position: AtomicU64::new(0),
         space: c.pid_space(),
         mounted: b"",
+        device: device(c, &queues),
+        queues,
         largefile: false,
     });
     c.files.fill_opened(fd, file, Vec::new(), true);
@@ -840,13 +922,14 @@ fn mq_open(c: &mut Context<'_>, at: u64, flags: u32, mode: u32, attr: u64) -> Re
 /// The queue `name` names, made with `O_CREAT` if there is none.
 fn open_queue(
     c: &Context<'_>,
+    queues: &Queues,
     name: &[u8],
     flags: u32,
     mode: u32,
     attr: Option<(i64, i64)>,
 ) -> Result<Arc<Queue>, Errno> {
     look_up(name)?;
-    open_in(c, &queues(c), name, flags, mode, attr)
+    open_in(c, queues, name, flags, mode, attr)
 }
 
 /// [`open_queue`] in `queues`.
@@ -859,8 +942,9 @@ fn open_in(
     attr: Option<(i64, i64)>,
 ) -> Result<Arc<Queue>, Errno> {
     let root = queues.root_stat(c);
+    let unlinked = name.starts_with(b"\0").then(|| queues.0.queue(name));
     let mut names = queues.0.names();
-    if let Some(queue) = names.get(name) {
+    if let Some(queue) = unlinked.as_ref().map_or(names.get(name), Option::as_ref) {
         if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
             return Err(Errno::EEXIST);
         }
@@ -894,6 +978,10 @@ fn create(
     mode: u32,
     attr: Option<(i64, i64)>,
 ) -> Result<Queue, Errno> {
+    // `mqueue_create_attr` finds no namespace to make it in.
+    if queues.0.ended.load(Ordering::SeqCst) {
+        return Err(Errno::EACCES);
+    }
     let credentials = &c.process.credentials;
     let resource = credentials.capable(CAP_SYS_RESOURCE);
     let count = &queues.0.count;
@@ -984,38 +1072,201 @@ fn unlink_in(c: &Context<'_>, queues: &Queues, name: &[u8]) -> Result<u64, Errno
     if let Some(queue) = names.remove(name) {
         queue.linked.store(false, Ordering::SeqCst);
         queues.0.stamp(now(c));
+        let mut unlinked = (queues.0.unlinked.lock()).unwrap_or_else(PoisonError::into_inner);
+        unlinked.retain(|_, queue| queue.strong_count() != 0);
+        unlinked.insert(queue.inode, Arc::downgrade(&queue));
     }
     Ok(0)
 }
 
-/// The name a path under `/dev/mqueue` gives, where the first IPC
-/// namespace's `mqueue` filesystem is mounted, as systemd mounts it when
-/// Linux boots.
-pub(crate) fn mounted_name(path: &[u8]) -> Option<&[u8]> {
-    path.strip_prefix(b"/dev/mqueue/")
-        .filter(|name| !name.is_empty() && !name.contains(&b'/'))
+/// Where the first IPC namespace's `mqueue` file system is mounted, as
+/// systemd mounts it when Linux boots, and by which the kernel finds its
+/// files wherever they are reached.
+const ROOT: &[u8] = b"/dev/mqueue";
+/// Its file system type.
+pub(crate) const KIND: &str = "mqueue";
+
+/// A file of a mounted `mqueue` file system, as the kernel's own path of it
+/// names it: `/dev/mqueue/<name>` in the first IPC namespace's, and
+/// `/dev/mqueue/\0<device>/<name>` in another's, which no path of a program
+/// can spell. A queue unlinked under a mount of it alone goes by
+/// `\0<inode>` in place of its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Name {
+    /// Its file system's device, 0 for the first IPC namespace's.
+    pub(crate) device: u64,
+    /// The queue's name, empty for the root.
+    name: Vec<u8>,
+}
+impl Name {
+    /// The file `path` names, none for a path in no `mqueue` file system.
+    fn of(path: &[u8]) -> Option<Self> {
+        let Some(rest) = path.strip_prefix(ROOT)?.strip_prefix(b"/") else {
+            return (path == ROOT).then(|| Self::root(0));
+        };
+        let (device, name) = match rest.strip_prefix(b"\0") {
+            Some(rest) => {
+                let end = rest.iter().position(|&b| b == b'/').unwrap_or(rest.len());
+                let device = std::str::from_utf8(&rest[..end]).ok()?.parse().ok()?;
+                (device, rest.get(end + 1..).unwrap_or_default())
+            }
+            None => (0, rest),
+        };
+        (!name.contains(&b'/')).then(|| Self {
+            device,
+            name: name.to_vec(),
+        })
+    }
+    fn root(device: u64) -> Self {
+        Self {
+            device,
+            name: Vec::new(),
+        }
+    }
+    /// The kernel's own path of the root of the file system it is in.
+    pub(crate) fn base(&self) -> Vec<u8> {
+        match self.device {
+            0 => ROOT.to_vec(),
+            device => [ROOT, b"/\0", device.to_string().as_bytes()].concat(),
+        }
+    }
+    /// The kernel's own path of it, as [`Self::of`] reads it.
+    pub(crate) fn path(&self) -> Vec<u8> {
+        if self.name.is_empty() {
+            return self.base();
+        }
+        let first: &[u8] = match (self.device, self.name.first()) {
+            // Told apart from a file system's device.
+            (0, Some(0)) => b"/\x000",
+            _ => b"",
+        };
+        [&self.base(), first, b"/", &self.name].concat()
+    }
+    /// Its path in its file system.
+    pub(crate) fn inside(&self) -> Vec<u8> {
+        [b"/", &self.name[..]].concat()
+    }
 }
 
-/// The mounted filesystem's queues: the first IPC namespace's.
-fn mounted(c: &Context<'_>) -> Queues {
-    c.processes.mqueue_mount.clone()
+/// The queue the normalized `path` names in a mounted `mqueue` file system.
+pub(crate) fn mounted_name(path: &[u8]) -> Option<Name> {
+    Name::of(path).filter(|name| !name.name.is_empty())
+}
+/// The `mqueue` file system whose root the normalized `path` names.
+pub(crate) fn mounted_root(path: &[u8]) -> Option<Name> {
+    Name::of(path).filter(|name| name.name.is_empty())
+}
+/// The device of the `mqueue` file system `path` is in, when that is not
+/// the first IPC namespace's.
+pub(crate) fn other_device(path: &[u8]) -> Option<u64> {
+    path.starts_with(b"/dev/mqueue/\0")
+        .then(|| Name::of(path).map(|name| name.device))?
+        .filter(|&device| device != 0)
 }
 
-/// `/dev/mqueue`'s status: the first IPC namespace's root
-/// ([`Queues::root_stat`]), a directory of mode 01777 until `chmod` changes
-/// it, whose mode then rules lookups, opens, making and unlinking there.
-pub(crate) fn mounted_root_stat(c: &Context<'_>) -> FileStat {
-    mounted(c).root_stat(c)
+/// The queues of the file system `name` is in.
+fn mounted(c: &Context<'_>, name: &Name) -> Queues {
+    if name.device == 0 {
+        return c.processes.mqueue_mount.clone();
+    }
+    let mounted = &c.processes.mqueue_mounts.0;
+    let mounted = mounted.lock().unwrap_or_else(PoisonError::into_inner);
+    // Its mount or file, by which the path was found, keeps it; one that
+    // went since has nothing in it.
+    let table = mounted.get(&name.device).and_then(Weak::upgrade);
+    table.map_or_else(Queues::default, Queues)
 }
 
-/// The search of `/dev/mqueue` a lookup of a name in it makes
-/// (`may_lookup`): `EACCES` unless the caller may search the root.
-fn search_root(c: &Context<'_>) -> Result<(), Errno> {
+/// The device of the file system `queues` are the files of, 0 for the
+/// first IPC namespace's, which has `/dev/mqueue`'s.
+fn device(c: &Context<'_>, queues: &Queues) -> u64 {
+    if Arc::ptr_eq(&queues.0, &c.processes.mqueue_mount.0) {
+        return 0;
+    }
+    *queues.0.device.get_or_init(|| {
+        let device = c.files.namespaced().new_device();
+        let mounted = &c.processes.mqueue_mounts.0;
+        let mut mounted = mounted.lock().unwrap_or_else(PoisonError::into_inner);
+        mounted.retain(|_, table| table.strong_count() != 0);
+        mounted.insert(device, Arc::downgrade(&queues.0));
+        device
+    })
+}
+
+/// What a mount of an `mqueue` file system, or of one queue's file, keeps
+/// ([`paludarium_vfs::Kept`]).
+struct Held {
+    /// Its queues, kept as the mount keeps its superblock.
+    queues: Queues,
+    device: u64,
+    /// The queue, for a mount of its file alone, which shows it once it is
+    /// unlinked too.
+    queue: Option<Arc<Queue>>,
+}
+impl Held {
+    /// The kernel's own path of the queue, when it was unlinked.
+    fn path(&self) -> Option<Vec<u8>> {
+        let queue = self.queue.as_ref()?;
+        let name = [b"\0", queue.inode.to_string().as_bytes()].concat();
+        let device = self.device;
+        (!queue.linked.load(Ordering::SeqCst)).then(|| Name { device, name }.path())
+    }
+    fn kept(self) -> paludarium_vfs::Kept {
+        let root = self.queue.clone().map(|queue| {
+            let root = move || {
+                let gone = !queue.linked.load(Ordering::SeqCst);
+                let mark: &[u8] = if gone { b"//deleted" } else { b"" };
+                [b"/", &queue.name[..], mark].concat()
+            };
+            Arc::new(root) as Arc<dyn Fn() -> Vec<u8> + Send + Sync>
+        });
+        paludarium_vfs::Kept(Arc::new(self), None, root)
+    }
+}
+/// The user namespace that owns the `mqueue` file system `kept` is of, if it
+/// is one: its IPC namespace's owner.
+pub(crate) fn owner(kept: &paludarium_vfs::Kept) -> Option<Arc<Namespace>> {
+    let table = &kept.0.downcast_ref::<Held>()?.queues.0;
+    let owner = table.owner.get().unwrap_or(crate::users::first());
+    Some(Arc::clone(owner))
+}
+/// The kernel's own path now of the queue a mount that keeps `kept` is of,
+/// when it was unlinked.
+pub(crate) fn unlinked_under(kept: Option<&paludarium_vfs::Kept>) -> Option<Vec<u8>> {
+    kept?.0.downcast_ref::<Held>()?.path()
+}
+/// What a mount of the file `name` keeps.
+pub(crate) fn kept(c: &Context<'_>, name: &Name) -> paludarium_vfs::Kept {
+    let queues = mounted(c, name);
+    Held {
+        queue: queues.0.queue(&name.name),
+        device: name.device,
+        queues,
+    }
+    .kept()
+}
+/// The root of the calling thread's IPC namespace's file system, which a new
+/// mount of type `mqueue` shows (`mqueue_get_tree`).
+pub(crate) fn own_root(c: &Context<'_>) -> Name {
+    Name::root(device(c, &queues(c)))
+}
+
+/// `/dev/mqueue`'s status, or that of the root of the file system `name` is
+/// in ([`Queues::root_stat`]), a directory of mode 01777 until `chmod`
+/// changes it, whose mode then rules lookups, opens, making and unlinking
+/// there.
+pub(crate) fn mounted_root_stat(c: &Context<'_>, name: &Name) -> FileStat {
+    mounted(c, name).root_stat(c)
+}
+
+/// The search of the root a lookup of `name` in it makes (`may_lookup`):
+/// `EACCES` unless the caller may search the root.
+fn search_root(c: &Context<'_>, name: &Name) -> Result<(), Errno> {
     let credentials = &c.process.credentials;
     if crate::permissions::unchecked(credentials) {
         return Ok(());
     }
-    crate::permissions::permission(credentials, &mounted_root_stat(c), 1)
+    crate::permissions::permission(credentials, &mounted_root_stat(c, name), 1)
 }
 
 /// `/dev/mqueue` opened: a directory whose status is the root's now, and
@@ -1032,8 +1283,8 @@ pub(crate) struct MountedRoot {
 }
 
 impl MountedRoot {
-    pub(crate) fn new(c: &Context<'_>) -> Self {
-        let queues = mounted(c);
+    pub(crate) fn new(c: &Context<'_>, root: &Name) -> Self {
+        let queues = mounted(c, root);
         let _ = queues.0.mtime(c);
         Self {
             position_lock: Mutex::default(),
@@ -1043,13 +1294,17 @@ impl MountedRoot {
         }
     }
     /// The root as an open of it with `flags` gets it.
-    pub(crate) fn open(c: &Context<'_>, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+    pub(crate) fn open(
+        c: &Context<'_>,
+        root: &Name,
+        flags: u32,
+    ) -> Result<Arc<dyn FileHandle>, Errno> {
         if flags & O_ACCMODE != 0 {
             return Err(Errno::EISDIR);
         }
         let root = Self {
             status: crate::files::StatusFlags::opened(flags),
-            ..Self::new(c)
+            ..Self::new(c, root)
         };
         crate::permissions::permission(&c.process.credentials, &root.queues.0.stat(), 4)?;
         Ok(Arc::new(root))
@@ -1157,12 +1412,11 @@ pub(crate) fn reopened(
 const MOUNTED_ROOT_INODE: u64 = 1;
 
 /// The status of the queue `/dev/mqueue/<name>` names (`ENOENT` for none).
-pub(crate) fn mounted_stat(c: &Context<'_>, name: &[u8]) -> Result<FileStat, Errno> {
-    search_root(c)?;
-    mounted(c)
+pub(crate) fn mounted_stat(c: &Context<'_>, name: &Name) -> Result<FileStat, Errno> {
+    search_root(c, name)?;
+    mounted(c, name)
         .0
-        .names()
-        .get(name)
+        .queue(&name.name)
         .map(|queue| queue.stat())
         .ok_or(Errno::ENOENT)
 }
@@ -1171,22 +1425,20 @@ pub(crate) fn mounted_stat(c: &Context<'_>, name: &[u8]) -> Result<FileStat, Err
 /// path (`chmod`, `chown`, `utimensat`, `truncate`) changes as it would
 /// the file a descriptor holds: the lookup's errors, and `ENOENT` for no
 /// queue.
-pub(crate) fn mounted_file(c: &Context<'_>, name: &[u8]) -> Result<Arc<dyn FileHandle>, Errno> {
-    search_root(c)?;
-    look_up(name)?;
-    let queue = mounted(c)
-        .0
-        .names()
-        .get(name)
-        .cloned()
-        .ok_or(Errno::ENOENT)?;
+pub(crate) fn mounted_file(c: &Context<'_>, name: &Name) -> Result<Arc<dyn FileHandle>, Errno> {
+    search_root(c, name)?;
+    look_up(&name.name)?;
+    let queues = mounted(c, name);
+    let queue = queues.0.queue(&name.name).ok_or(Errno::ENOENT)?;
     Ok(Arc::new(QueueFile {
         position_lock: Mutex::default(),
         queue,
         flags: AtomicU32::new(0),
         position: AtomicU64::new(0),
         space: c.pid_space(),
-        mounted: b"/dev/mqueue",
+        mounted: ROOT,
+        queues,
+        device: name.device,
         largefile: true,
     }))
 }
@@ -1211,11 +1463,12 @@ pub(crate) fn is_queue(file: &dyn FileHandle) -> bool {
 /// queues by name.
 pub(crate) fn mounted_entries(
     c: &Context<'_>,
+    root: &Name,
     parent: u64,
 ) -> Vec<paludarium_host::DirectoryEntry> {
     const DT_DIR: u8 = 4;
     const DT_REG: u8 = 8;
-    let queues = mounted(c);
+    let queues = mounted(c, root);
     let names = queues.0.names();
     [
         (b".".to_vec(), MOUNTED_ROOT_INODE, DT_DIR),
@@ -1242,15 +1495,15 @@ pub(crate) fn mounted_entries(
 /// the access mode.
 pub(crate) fn open_mounted(
     c: &Context<'_>,
-    name: &[u8],
+    name: &Name,
     flags: u32,
     mode: u32,
 ) -> Result<Arc<dyn FileHandle>, Errno> {
     const O_DIRECTORY: u32 = 0o200_000;
-    search_root(c)?;
-    look_up(name)?;
-    let queues = mounted(c);
-    let exists = queues.0.names().contains_key(name);
+    search_root(c, name)?;
+    look_up(&name.name)?;
+    let queues = mounted(c, name);
+    let exists = queues.0.queue(&name.name).is_some();
     if exists && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
         return Err(Errno::EEXIST);
     }
@@ -1261,6 +1514,10 @@ pub(crate) fn open_mounted(
             Errno::ENOENT
         });
     }
+    // A new queue, and `O_TRUNC` of one, need the mount writable.
+    if flags & O_CREAT != 0 && !exists || exists && flags & O_TRUNC != 0 {
+        crate::permissions::want_write(c.files, &name.path(), false)?;
+    }
     // `open`'s access mode 3 asks to read and write (`ACC_MODE`), and gives
     // neither.
     let asked = if flags & O_ACCMODE == 3 {
@@ -1268,7 +1525,7 @@ pub(crate) fn open_mounted(
     } else {
         flags
     };
-    let queue = open_in(c, &queues, name, asked, mode & 0o7777, None)?;
+    let queue = open_in(c, &queues, &name.name, asked, mode & 0o7777, None)?;
     let truncates = exists && flags & O_TRUNC != 0;
     if truncates {
         crate::permissions::permission(&c.process.credentials, &queue.stat(), 2)?;
@@ -1279,7 +1536,9 @@ pub(crate) fn open_mounted(
         flags: AtomicU32::new(flags & (O_ACCMODE | NONBLOCK)),
         position: AtomicU64::new(0),
         space: c.pid_space(),
-        mounted: b"/dev/mqueue",
+        mounted: ROOT,
+        queues,
+        device: name.device,
         largefile: true,
     });
     if truncates {
@@ -1292,10 +1551,10 @@ pub(crate) fn open_mounted(
 }
 
 /// Whether `/dev/mqueue/<name>` names a queue, after the lookup's errors.
-pub(crate) fn mounted_there(c: &Context<'_>, name: &[u8]) -> Result<bool, Errno> {
-    search_root(c)?;
-    look_up(name)?;
-    Ok(mounted(c).0.names().contains_key(name))
+pub(crate) fn mounted_there(c: &Context<'_>, name: &Name) -> Result<bool, Errno> {
+    search_root(c, name)?;
+    look_up(&name.name)?;
+    Ok(mounted(c, name).0.queue(&name.name).is_some())
 }
 
 /// A new name `/dev/mqueue/<name>`, as `filename_create` and the `mqueue`
@@ -1307,28 +1566,31 @@ pub(crate) fn mounted_there(c: &Context<'_>, name: &[u8]) -> Result<bool, Errno>
 /// operation to make (`mkdir`, `mknod`, `symlink`).
 pub(crate) fn make_mounted(
     c: &Context<'_>,
-    name: &[u8],
+    name: &Name,
     regular: Option<u32>,
     landlock: impl FnOnce() -> Result<(), Errno>,
 ) -> Result<u64, Errno> {
     if mounted_there(c, name)? {
         return Err(Errno::EEXIST);
     }
+    crate::permissions::want_write(c.files, &name.path(), false)?;
     landlock()?;
     let Some(mode) = regular else {
         // `vfs_mkdir`, `vfs_mknod` and `vfs_symlink` check `may_create`
         // before they find no operation.
-        may_change_root(c)?;
+        may_change_root(c, name)?;
         return Err(Errno::EPERM);
     };
-    open_in(c, &mounted(c), name, O_CREAT | O_EXCL, mode & 0o7777, None)?;
+    let queues = mounted(c, name);
+    let flags = O_CREAT | O_EXCL;
+    open_in(c, &queues, &name.name, flags, mode & 0o7777, None)?;
     Ok(0)
 }
 
 /// `may_create` and `may_delete`'s check of the root: writing and
 /// searching it (`EACCES`).
-pub(crate) fn may_change_root(c: &Context<'_>) -> Result<(), Errno> {
-    crate::permissions::permission(&c.process.credentials, &mounted_root_stat(c), 3)
+pub(crate) fn may_change_root(c: &Context<'_>, name: &Name) -> Result<(), Errno> {
+    crate::permissions::permission(&c.process.credentials, &mounted_root_stat(c, name), 3)
 }
 
 /// `unlink` of `/dev/mqueue/<name>`, as [`mq_unlink`], and `rmdir`, in
@@ -1339,15 +1601,16 @@ pub(crate) fn may_change_root(c: &Context<'_>) -> Result<(), Errno> {
 /// `mq_unlink`'s sticky check.
 pub(crate) fn unlink_mounted(
     c: &Context<'_>,
-    name: &[u8],
+    name: &Name,
     directory: bool,
     slash: bool,
     landlock: impl FnOnce() -> Result<(), Errno>,
 ) -> Result<u64, Errno> {
-    search_root(c)?;
-    look_up(name)?;
-    let queues = mounted(c);
-    if !queues.0.names().contains_key(name) {
+    search_root(c, name)?;
+    crate::permissions::want_write(c.files, &name.path(), false)?;
+    look_up(&name.name)?;
+    let queues = mounted(c, name);
+    if queues.0.queue(&name.name).is_none() {
         return Err(Errno::ENOENT);
     }
     // `unlink` of a name with a trailing slash (`filename_unlinkat`).
@@ -1358,7 +1621,7 @@ pub(crate) fn unlink_mounted(
     if directory {
         return Err(Errno::ENOTDIR);
     }
-    unlink_in(c, &queues, name)
+    unlink_in(c, &queues, &name.name)
 }
 
 /// A `struct timespec` timeout at `at`, none for a null one, as

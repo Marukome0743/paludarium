@@ -1942,15 +1942,10 @@ still follow 7.0 and are moving to master
     not get its process's, as later kernels give it (3209535cd39e).
   - System V IPC's `IPCMNI` is always 32768, as without the
     `ipcmni_extend` boot option.
-  - The POSIX message queues' filesystem cannot be mounted anywhere else:
-    `/dev/mqueue` always shows the first IPC namespace's. Through it,
-    `open`, `stat`, `access`, `getdents`, `unlink`, `rmdir`, `statfs`,
-    `mkdir`, `mknod`, `symlink`, `link`, `rename`, `chmod`, `chown`,
-    `utimensat` and `truncate` work as on Linux, but only on a path that names
-    `/dev/mqueue` itself: one that reaches it through a symbolic link
-    elsewhere is looked up on the host. The first namespace's root has the
-    host's boot time until a queue is made or unlinked there, where Linux's is
-    when the kernel made it as it booted, a little later.
+  - The root of the first IPC namespace's POSIX message queue filesystem
+    (`/dev/mqueue`) has the host's boot time until a queue is made or
+    unlinked there, where Linux's is when the kernel made it as it booted, a
+    little later.
   - A `SIGEV_THREAD` cookie takes 960 bytes of its netlink socket's
     receive buffer, its `truesize` on the CI runner's kernel, while the
     socket's other datagrams take their length, where Linux counts their
@@ -2038,7 +2033,8 @@ still follow 7.0 and are moving to master
   fix mounts on it and loses the mount at the next lookup. A unit test checks
   this; the differential tests do not compare it.
 - **mount and umount2, in part**: `mount` makes only tmpfs, BPF and proc
-  file systems and bind mounts, and mounts the kernel's own devtmpfs again;
+  file systems and bind mounts, and mounts the kernel's own devtmpfs and the
+  POSIX message queues' file system (on `/dev/mqueue` too) again;
   any other type is `ENODEV`, as from a kernel without it, for `fsopen`
   too. A proc file system may be mounted, or moved
   with `move_mount`, on the generated `/proc` itself. Once Linux's checks

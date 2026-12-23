@@ -936,6 +936,7 @@ mod linux {
         mqueue_links => ("mqueue-links", "mqueue", root),
         // Makes IPC and network namespaces of its own, for the namespace's default limits, and
         // becomes an unprivileged user.
+        mqueue_mounts => ("mqueue-mounts", "mqueue-mounts", root),
         mqueue_notify => ("mqueue-notify", "mqueue", root),
         // Makes IPC and network namespaces of its own, for the namespace's default limits, and
         // becomes an unprivileged user.

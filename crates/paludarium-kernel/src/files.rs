@@ -53,7 +53,8 @@ pub(crate) struct Descriptor {
     /// The detached mount its open file description keeps, as Linux's
     /// `dissolve_on_fput` keeps the one `fsmount` gives a descriptor of,
     /// until its last close: a mount of a file system whose files the
-    /// kernel makes, which hold none themselves.
+    /// kernel makes, which hold none themselves. So does the mount a queue
+    /// was opened through.
     pub(crate) keeps: Option<Arc<paludarium_vfs::MountPin>>,
     /// The name in `/dev` a node of the kernel's was opened by, which goes
     /// with it when root renames or removes it; none for any other file.
@@ -1888,7 +1889,7 @@ impl Files {
             crate::proc_mounts::enter(crate::proc_mounts::View::of(at.instance, at.kept.as_ref()));
         };
         let mut at = namespaced.generated_in(&root, p, follow)?;
-        if let Some(file) = crate::devtmpfs::OpenNode::mounted(at.kept.as_ref()) {
+        if let Some(file) = moved_under(at.kept.as_ref()) {
             at.file = file;
         }
         // A name in `/dev` that is no node of the kernel's, on a mount whose
@@ -1921,7 +1922,9 @@ impl Files {
     /// running call reached the kernel's `file` through, and whether it is
     /// read-only; none for one on the mount it has from start-up.
     pub(crate) fn generated_flags(&self, file: &[u8]) -> Option<(u32, bool)> {
-        match crate::proc_mounts::reached(file)? {
+        // A call that makes or removes a queue's name reached the directory.
+        let directory = || crate::proc_mounts::reached(&queue_name(file)?.base());
+        match crate::proc_mounts::reached(file).or_else(directory)? {
             crate::proc_mounts::Through::Mount {
                 flags, read_only, ..
             } => Some((flags, read_only)),
@@ -1956,6 +1959,10 @@ impl Files {
     /// holds the mount of `/dev/shm`, is not what such a link reaches.)
     pub(crate) fn named_parent_linked(&self, dir: u64, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
         let named = self.named(dir, p)?;
+        // A queue's, on what is mounted on `/dev/mqueue` now.
+        if queue_name(&named).is_some() {
+            return Ok(self.parent_through_generated(&named).unwrap_or(named));
+        }
         if Generated::of(&self.dev_names, &named).kernels() {
             return Ok(named);
         }
@@ -2758,6 +2765,11 @@ fn no_generated_link_followed(
     }
     Ok(())
 }
+/// The path now of the file a mount that keeps `kept` is of alone, when its
+/// name was renamed or removed: a node of `/dev` or a queue.
+fn moved_under(kept: Option<&paludarium_vfs::Kept>) -> Option<Vec<u8>> {
+    crate::devtmpfs::OpenNode::mounted(kept).or_else(|| crate::mqueue::unlinked_under(kept))
+}
 /// The mount a walk of `p` finds a file the kernel makes on, and the file:
 /// below the kernel's own `/proc` and `/dev`, which show none of their
 /// names to a walk, the names after the last place it found.
@@ -3322,6 +3334,9 @@ pub(crate) fn generated_source(
             })
     };
     let (kind, base, flags) = generated_mount(&p).ok_or(Errno::ENOENT)?;
+    if let Some(name) = crate::mqueue::mounted_name(&p).or(crate::mqueue::mounted_root(&p)) {
+        return mqueue_source(c, &name, flags);
+    }
     // A file of a proc file system `mount` made is of that file system.
     let view = crate::proc_mounts::current().filter(|_| kind == "proc");
     Ok(paludarium_vfs::GeneratedSource {
@@ -3343,6 +3358,38 @@ pub(crate) fn generated_source(
         // The names in `/dev` that are not the kernel's nodes are there too.
         backing: (p == b"/dev").then(|| dev_backing(c)),
     })
+}
+/// The file `name` of an `mqueue` file system, its root too, as a mount of
+/// it elsewhere shows it, mounted with the flags `flags`
+/// ([`paludarium_vfs::mount_flags`]).
+fn mqueue_source(
+    c: &Context<'_>,
+    name: &crate::mqueue::Name,
+    flags: u32,
+) -> Result<paludarium_vfs::GeneratedSource, Errno> {
+    let (stat, device, _) = generated_stat(c, &name.path(), true)?.ok_or(Errno::ENOENT)?;
+    Ok(paludarium_vfs::GeneratedSource {
+        kind: crate::mqueue::KIND,
+        options: "",
+        device,
+        base: name.base(),
+        path: name.inside(),
+        stat,
+        flags,
+        shallow: false,
+        mount_namespace: None,
+        instance: name.device,
+        kept: Some(crate::mqueue::kept(c, name)),
+        backing: None,
+    })
+}
+/// The root of the calling thread's IPC namespace's `mqueue` file system, as
+/// a new mount of it shows it.
+pub(crate) fn mqueue_root(
+    c: &Context<'_>,
+    flags: u32,
+) -> Result<paludarium_vfs::GeneratedSource, Errno> {
+    mqueue_source(c, &crate::mqueue::own_root(c), flags)
 }
 /// What a mount of devtmpfs away from the kernel's own `/dev` has behind
 /// it.
@@ -3452,6 +3499,17 @@ pub(crate) fn names_dev(c: &Context<'_>, ptr: u64) -> Result<bool, Errno> {
     let p = place_at(c, (-100i32) as u64, raw, true)?;
     Ok(paludarium_vfs::normalize_path(&p)
         .is_ok_and(|p| Generated::at_start(&p) == Generated::DevRoot))
+}
+/// Whether the path at `ptr`, its last link followed with `follow`, names
+/// the kernel's own `/dev/mqueue`, which an `mqueue` file system may be
+/// mounted on and unmounted from.
+pub(crate) fn names_mqueue(c: &Context<'_>, ptr: u64, follow: bool) -> Result<bool, Errno> {
+    let raw = path(c, ptr)?;
+    if raw.is_empty() {
+        return Ok(false);
+    }
+    let p = place_at(c, (-100i32) as u64, raw, follow)?;
+    Ok(paludarium_vfs::normalize_path(&p).is_ok_and(|p| p == b"/dev/mqueue"))
 }
 /// Whether the mount point [`mount_at`] found (`found`) for `raw` from
 /// `dir` is an entry of a process's `fd`, `fdinfo`, `map_files` or `net`,
@@ -3669,11 +3727,16 @@ pub(crate) fn telling(c: &Context<'_>, paths: &[&[u8]]) -> paludarium_vfs::Names
             .generated_in(&root, path, true)
             .filter(|at| !at.kernel_own)?;
         let view = crate::proc_mounts::View::of(at.instance, at.kept.as_ref());
-        let moved = crate::devtmpfs::OpenNode::mounted(at.kept.as_ref());
+        let moved = moved_under(at.kept.as_ref());
         // One that lost its name already is kept by the mount it is on.
         let kept = match &moved {
             Some(_) => None,
-            None => (c.files.dev_names.opened(&at.file, None)).map(crate::devtmpfs::OpenNode::kept),
+            None => match queue_name(&at.file) {
+                Some(name) => Some(crate::mqueue::kept(c, &name)),
+                None => {
+                    (c.files.dev_names.opened(&at.file, None)).map(crate::devtmpfs::OpenNode::kept)
+                }
+            },
         };
         let file = moved.unwrap_or(at.file);
         let stat = crate::proc_mounts::viewing(view, || generated_stat(c, &file, false))
@@ -4006,7 +4069,7 @@ fn descriptor_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host:
     if is_terminal(c, d) {
         return Ok(pseudo_fs(DEVPTS_SUPER_MAGIC));
     }
-    if crate::mqueue::is_queue(&*d.file) || d.path == b"/dev/mqueue" {
+    if crate::mqueue::is_queue(&*d.file) || queue_root(&d.path).is_some() {
         return Ok(pseudo_fs(MQUEUE_MAGIC));
     }
     if c.files.dev_names.entry(&d.path).is_some() {
@@ -4616,10 +4679,21 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
                 Some(_) => {}
                 None => new_name_free(c, new_dir, &new_raw, &new)?,
             }
-            if name.is_none() || queue_name(&d.path).is_none() {
+            let (Some(name), Some(_)) = (name, queue_name(&d.path)) else {
+                return Err(EXDEV);
+            };
+            // The mount it was opened through.
+            let opened = d.shown.as_ref().and_then(|place| {
+                let at = c
+                    .files
+                    .namespaced()
+                    .generated_in(&c.files.root(), place, false);
+                at.map(|at| at.mount)
+            });
+            if opened != mount_shown(c, new_dir, &new_raw) {
                 return Err(EXDEV);
             }
-            crate::mqueue::may_change_root(c)?;
+            crate::mqueue::may_change_root(c, &name)?;
             return Err(Errno::EPERM);
         }
     }
@@ -4833,8 +4907,8 @@ fn directory_entries(
             let root = c.files.fs().metadata(b"/", true)?.inode;
             c.files.dev_names.entries(root)?
         }
-        _ if c.files.dev_names.entry(&d.path) == Some(crate::devices::Entry::Mqueue) => {
-            crate::mqueue::mounted_entries(c, crate::devices::directory_stat().inode)
+        _ if let Some(root) = queue_root(&d.path) => {
+            crate::mqueue::mounted_entries(c, &root, crate::devices::directory_stat().inode)
         }
         _ if c.files.dev_names.entry(&d.path) == Some(crate::devices::Entry::Pts) => c
             .files
@@ -8199,11 +8273,11 @@ fn path_statfs(c: &Context<'_>, p: &[u8]) -> Result<paludarium_host::FsStats, Er
         }
     } else if let Some(name) = paludarium_vfs::normalize_path(p)
         .ok()
-        .filter(|p| p.as_slice() == b"/dev/mqueue" || crate::mqueue::mounted_name(p).is_some())
+        .filter(|p| queue_root(p).is_some() || crate::mqueue::mounted_name(p).is_some())
     {
         // `/dev/mqueue` and its queues are the `mqueue` filesystem.
         if let Some(name) = crate::mqueue::mounted_name(&name) {
-            crate::mqueue::mounted_file(c, name)?;
+            crate::mqueue::mounted_file(c, &name)?;
         }
         pseudo_fs(MQUEUE_MAGIC)
     } else if let Some(entry) = c.files.dev_names.entry(p) {
@@ -8414,6 +8488,13 @@ pub(crate) fn descriptor_device_in(fs: &dyn FileSystem, d: &Descriptor) -> u64 {
     if is_namespace(d) {
         return crate::namespaces::DEVICE;
     }
+    // `mq_open`'s is on its namespace's file system too.
+    if let Some(queue) = any.and_then(|v| v.downcast_ref::<crate::mqueue::QueueFile>()) {
+        return (queue.device()).unwrap_or_else(|| fs.device(b"/dev/mqueue"));
+    }
+    if let Some(device) = crate::mqueue::other_device(&d.path) {
+        return device;
+    }
     if !d.path.is_empty() {
         let device = fs.device(&d.path);
         // One opened through a proc file system `mount` made is on its own.
@@ -8435,6 +8516,9 @@ pub(crate) fn descriptor_device_in(fs: &dyn FileSystem, d: &Descriptor) -> u64 {
 /// The minor number of the mount that holds `path` (the longest matching
 /// mount point), so that each mount is its own device.
 fn device(c: &Context<'_>, path: &[u8]) -> u64 {
+    if let Some(device) = crate::mqueue::other_device(path) {
+        return device;
+    }
     let fs = c.files.fs();
     let device = fs.device(path);
     if in_proc(path) {
@@ -9740,7 +9824,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 (a[0], name_path(c, a[1])?, a[2])
             };
             let p = named_parent_through(c, dir, raw.clone())?;
-            if queue_root(&p) {
+            if queue_root(&p).is_some() {
                 return Err(Errno::EEXIST);
             }
             if let Some(name) = queue_name(&p) {
@@ -9813,7 +9897,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 } else {
                     crate::landlock::REMOVE_FILE
                 };
-                return crate::mqueue::unlink_mounted(c, name, dir, raw.ends_with(b"/"), || {
+                return crate::mqueue::unlink_mounted(c, &name, dir, raw.ends_with(b"/"), || {
                     landlock_name(c, &p, request)
                 });
             }
@@ -9851,7 +9935,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 (a[1], name_path(c, a[2])?)
             };
             let p = named_parent_through(c, dir, raw.clone())?;
-            if queue_root(&p) {
+            if queue_root(&p).is_some() {
                 return Err(Errno::EEXIST);
             }
             if let Some(name) = queue_name(&p) {
@@ -11821,11 +11905,12 @@ pub(crate) fn open_with(
         .and_then(|()| crate::permissions::open(c.files, credentials, dir, &raw, flags))
         .and_then(|created| {
             // `file_get_write_access`, once it may be opened: of a regular
-            // file, which in the kernel's own mounts `/proc` alone has; the
-            // open itself tells of a name that is not there.
+            // file, which in the kernel's own mounts `/proc` and the queues'
+            // file systems have; the open itself tells of a name that is
+            // not there.
             if flags & O_PATH == 0
                 && flags & 3 != 0
-                && in_proc(&p)
+                && (in_proc(&p) || queue_name(&p).is_some())
                 && let Ok(Some((stat, ..))) = generated_stat(c, &p, true)
                 && stat.mode & 0o170000 == 0o100000
             {
@@ -11880,6 +11965,20 @@ pub(crate) fn open_with(
     match opened {
         Ok(((file, path), landlock)) => {
             let cloexec = flags & 0x80000 != 0;
+            // An open file on a queues' file system keeps its mount in use,
+            // and one for writing keeps it from being made read-only.
+            let queue = queue_name(&path).or_else(|| queue_root(&path));
+            let keeps = shown
+                .as_ref()
+                .filter(|_| queue.is_some())
+                .and_then(|place| {
+                    let fs = c.files.fs();
+                    if flags & O_PATH == 0 && flags & 3 != 0 {
+                        fs.mount_writer(place, false)
+                    } else {
+                        fs.mount_pin(place)
+                    }
+                });
             Ok((
                 fd,
                 Descriptor {
@@ -11889,7 +11988,7 @@ pub(crate) fn open_with(
                     // it take again.
                     proc_view: crate::proc_mounts::current()
                         .filter(|_| Generated::of(&c.files.dev_names, &path).kernels()),
-                    keeps: None,
+                    keeps: keeps.map(Arc::new),
                     opener: None,
                     mount_namespace: None,
                     file,
@@ -11992,7 +12091,7 @@ fn create_in_sticky(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errno> 
     };
     if let Some(name) = queue_name(&p) {
         return match crate::mqueue::mounted_stat(c, &name) {
-            Ok(file) => check(&crate::mqueue::mounted_root_stat(c), &file),
+            Ok(file) => check(&crate::mqueue::mounted_root_stat(c, &name), &file),
             Err(_) => Ok(()),
         };
     }
@@ -12546,10 +12645,13 @@ fn open_path(
                 crate::proc::OwnDirectory::opened(flags, crate::pty::directory_stat()).of_devices(),
             ),
             crate::devices::Entry::Slave(None) => return Err(Errno::ENOENT),
-            crate::devices::Entry::Mqueue => crate::mqueue::MountedRoot::open(c, flags)?,
+            crate::devices::Entry::Mqueue => {
+                let root = queue_root(p).ok_or(Errno::ENOENT)?;
+                crate::mqueue::MountedRoot::open(c, &root, flags)?
+            }
             crate::devices::Entry::Queue => {
                 let name = crate::mqueue::mounted_name(p).ok_or(Errno::ENOENT)?;
-                crate::mqueue::open_mounted(c, name, flags, mode)?
+                crate::mqueue::open_mounted(c, &name, flags, mode)?
             }
             crate::devices::Entry::Ptmx { .. } | crate::devices::Entry::Slave(_)
                 if flags & O_DIRECTORY != 0 =>
@@ -14160,15 +14262,21 @@ pub(crate) fn shown_number(id: u32) -> Option<u32> {
 }
 /// The queue's name a path in `/dev/mqueue` gives, where the `mqueue`
 /// filesystem is mounted ([`crate::mqueue::mounted_name`]).
-fn queue_name(p: &[u8]) -> Option<Vec<u8>> {
-    paludarium_vfs::normalize_path(p)
-        .ok()
-        .and_then(|p| crate::mqueue::mounted_name(&p).map(<[u8]>::to_vec))
+fn queue_name(p: &[u8]) -> Option<crate::mqueue::Name> {
+    crate::mqueue::mounted_name(&paludarium_vfs::normalize_path(p).ok()?)
 }
-/// Whether `p` names `/dev/mqueue` itself, the `mqueue` root, which a new
-/// name there finds in use (`EEXIST`).
-fn queue_root(p: &[u8]) -> bool {
-    paludarium_vfs::normalize_path(p).is_ok_and(|p| p == b"/dev/mqueue")
+/// The `mqueue` file system whose root `p` names (`/dev/mqueue` itself or
+/// where another one is mounted), which a new name there finds in use
+/// (`EEXIST`).
+fn queue_root(p: &[u8]) -> Option<crate::mqueue::Name> {
+    crate::mqueue::mounted_root(&paludarium_vfs::normalize_path(p).ok()?)
+}
+/// The mount away from the kernel's own that shows the name `raw` from
+/// `dir`, none for the kernel's own.
+fn mount_shown(c: &Context<'_>, dir: u64, raw: &[u8]) -> Option<u64> {
+    let named = c.files.named(dir, raw.to_vec()).ok()?;
+    let at = (c.files.namespaced()).generated_in(&c.files.root(), &named, false)?;
+    (!at.kernel_own).then_some(at.mount)
 }
 /// The check `filename_parentat` makes of the directory a path's last name
 /// is in: it is there (`ENOENT`) and a directory (`ENOTDIR`).
@@ -14188,7 +14296,7 @@ fn link_queue(
     c: &Context<'_>,
     (old_dir, old_raw, follow): (u64, Vec<u8>, bool),
     (new_dir, new_raw): (u64, &[u8]),
-    (old_name, new_name): (Option<Vec<u8>>, Option<Vec<u8>>),
+    (old_name, new_name): (Option<crate::mqueue::Name>, Option<crate::mqueue::Name>),
 ) -> Result<u64, Errno> {
     match &old_name {
         Some(name) => {
@@ -14215,6 +14323,9 @@ fn link_queue(
     let (Some(old_name), Some(new_name)) = (old_name, new_name) else {
         return Err(EXDEV);
     };
+    if mount_shown(c, old_dir, &old_raw) != mount_shown(c, new_dir, new_raw) {
+        return Err(EXDEV);
+    }
     let old_stat = crate::mqueue::mounted_stat(c, &old_name)?;
     // `may_linkat`.
     if c.processes.sysctls.protected_hardlinks() {
@@ -14224,16 +14335,12 @@ fn link_queue(
     crate::landlock::moved(
         c,
         crate::landlock::Move::Link,
-        (&queue_path(&old_name), &old_stat),
-        (&queue_path(&new_name), None),
+        (&old_name.path(), &old_stat),
+        (&new_name.path(), None),
     )?;
     // `vfs_link`'s `may_create` before the root's missing `link`.
-    crate::mqueue::may_change_root(c)?;
+    crate::mqueue::may_change_root(c, &new_name)?;
     Err(Errno::EPERM)
-}
-/// The path of the queue `name` in `/dev/mqueue`.
-fn queue_path(name: &[u8]) -> Vec<u8> {
-    [b"/dev/mqueue/".as_slice(), name].concat()
 }
 /// A path as a call's walk takes it: the directory it starts from
 /// (`AT_FDCWD` or a descriptor) and the path as given.
@@ -14249,7 +14356,7 @@ fn rename_queue(
     c: &Context<'_>,
     (old, new): (&[u8], &[u8]),
     (old_walk, new_walk): (Walk<'_>, Walk<'_>),
-    (old_name, new_name): (Option<Vec<u8>>, Option<Vec<u8>>),
+    (old_name, new_name): (Option<crate::mqueue::Name>, Option<crate::mqueue::Name>),
     flags: u32,
 ) -> Result<u64, Errno> {
     // `filename_parentat` of each path in turn: the walk's search
@@ -14264,6 +14371,10 @@ fn rename_queue(
     let (Some(old_name), Some(new_name)) = (old_name, new_name) else {
         return Err(EXDEV);
     };
+    if mount_shown(c, old_walk.0, old_walk.1) != mount_shown(c, new_walk.0, new_walk.1) {
+        return Err(EXDEV);
+    }
+    crate::permissions::want_write(c.files, &old_name.path(), false)?;
     if !crate::mqueue::mounted_there(c, &old_name)? {
         return Err(Errno::ENOENT);
     }
@@ -14284,8 +14395,8 @@ fn rename_queue(
     crate::landlock::moved(
         c,
         crate::landlock::Move::renaming(flags),
-        (&queue_path(&old_name), &old_stat),
-        (&queue_path(&new_name), new_stat.as_ref()),
+        (&old_name.path(), &old_stat),
+        (&new_name.path(), new_stat.as_ref()),
     )?;
     if old_name == new_name {
         return Ok(0);
@@ -14293,7 +14404,7 @@ fn rename_queue(
     // `vfs_rename`'s `may_delete` and `may_create` (or `may_delete` of a
     // name there), whose sticky check also refuses with `EPERM`, before the
     // root's missing `rename`.
-    crate::mqueue::may_change_root(c)?;
+    crate::mqueue::may_change_root(c, &new_name)?;
     Err(Errno::EPERM)
 }
 /// The file a socket's address names, for `connect` and the calls that send
@@ -14358,7 +14469,7 @@ pub(crate) fn new_socket_name(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>,
         |raw| through_to_name(c, raw),
         |raw| named_parent_through(c, AT_FDCWD, raw.to_vec()),
     )?;
-    if queue_root(&p) {
+    if queue_root(&p).is_some() {
         return Err(Errno::EEXIST);
     }
     let access = crate::landlock::MAKE_SOCK;
@@ -14378,7 +14489,7 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
     if let Some(target) = followed(c, p, follow)? {
         return Ok(Some(target));
     }
-    if queue_root(p) {
+    if let Some(root) = queue_root(p) {
         return Ok(Some(Followed::File(Descriptor {
             shown: None,
             proc_view: None,
@@ -14386,8 +14497,8 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
             node: None,
             opener: None,
             mount_namespace: None,
-            file: Arc::new(crate::mqueue::MountedRoot::new(c)),
-            path: b"/dev/mqueue".to_vec(),
+            file: Arc::new(crate::mqueue::MountedRoot::new(c, &root)),
+            path: root.path(),
             cloexec: false,
             opened: Some(0),
             listed: Arc::default(),
@@ -14436,7 +14547,7 @@ fn named_target(h: &Holder, d: &Descriptor) -> Result<Vec<u8>, Errno> {
         return Ok(memfd.link_target());
     }
     if let Some(queue) = any.and_then(|v| v.downcast_ref::<crate::mqueue::QueueFile>()) {
-        return Ok(queue.link_target());
+        return Ok(queue.link_target(d.shown.as_deref()));
     }
     // A namespace file names its namespace, as its link in `ns` reads.
     // One opened on a mount of it has the mount's place.
@@ -15230,13 +15341,13 @@ fn known_stat(
             Ok(Some((stat, device(c, path), SMALL_BLOCK_SIZE)))
         }
         Some(crate::devices::Entry::Mqueue) => Ok(Some((
-            crate::mqueue::mounted_root_stat(c),
+            crate::mqueue::mounted_root_stat(c, &queue_root(path).ok_or(Errno::ENOENT)?),
             device(c, path),
             BLOCK_SIZE,
         ))),
         Some(crate::devices::Entry::Queue) => {
             let name = crate::mqueue::mounted_name(path).ok_or(Errno::ENOENT)?;
-            let stat = crate::mqueue::mounted_stat(c, name)?;
+            let stat = crate::mqueue::mounted_stat(c, &name)?;
             Ok(Some((stat, device(c, path), BLOCK_SIZE)))
         }
         Some(
@@ -15710,7 +15821,7 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
         0 | 0o100000 | 0o010000 | 0o140000 | 0o020000 | 0o060000
     ) {
         let p = named_parent_through(c, dir, raw.to_vec())?;
-        if queue_root(&p) {
+        if queue_root(&p).is_some() {
             return Err(Errno::EEXIST);
         }
         if let Some(name) = queue_name(&p) {

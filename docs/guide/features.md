@@ -2185,6 +2185,18 @@ kernel.
   `EPERM` within it, but for a `rename` of a name onto itself, which does
   nothing.
 
+- `mount` of type `mqueue`, and `fsopen("mqueue")`, mount the caller's IPC
+  namespace's queues anywhere, on `/dev/mqueue` too, for a caller with
+  `CAP_SYS_ADMIN` over that namespace (`EPERM`). Every mount of a
+  namespace's queues shows the same filesystem, with one device number, and
+  has every call `/dev/mqueue` has; a `link` or `rename` between two of them
+  is `EXDEV`, and a change through a read-only one `EROFS`. The filesystem
+  takes no option but the common flags (`EINVAL`). A descriptor's link in
+  `/proc/self/fd` names the mount it was opened through. A bind mount of
+  one queue keeps it once it is unlinked, its root in mountinfo then marked
+  `//deleted`. A mount outlives the namespace: its queues can still be
+  opened and unlinked, and a new one is `EACCES`.
+
 - The key retention service (`add_key`, `request_key`, `keyctl`), as
   Linux's `security/keys`: `keyring`, `user` and `logon` keys, each with
   its serial number, owner, group, permissions (possessor, user, group and

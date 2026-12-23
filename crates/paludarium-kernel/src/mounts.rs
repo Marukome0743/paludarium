@@ -36,6 +36,7 @@ use crate::syscalls::{Context, Outcome};
 
 mod bpffs;
 mod context;
+mod mqueuefs;
 mod procfs;
 pub(crate) use context::{FsContext, sys_fsconfig, sys_fsmount, sys_fsopen, sys_fspick};
 mod listing;
@@ -784,6 +785,7 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let changes =
         MS_REMOUNT | MS_BIND | MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE | MS_MOVE;
     let new_proc = flags & changes == 0 && kind.as_deref() == Some(procfs::KIND.as_bytes());
+    let new_mqueue = flags & changes == 0 && kind.as_deref() == Some(mqueuefs::KIND.as_bytes());
     let new_dev = flags & changes == 0 && kind.as_deref() == Some(DEVTMPFS.as_bytes());
     let place = (AT_FDCWD, crate::files::path(c, a[1])?);
     let refused = crate::files::takes_no_mount(c, target.as_deref(), place, true)?;
@@ -801,6 +803,8 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         None if (new_dev || flags & MS_REMOUNT != 0) && crate::files::names_dev(c, a[1])? => {
             b"/dev".to_vec()
         }
+        // The queues' file system on the kernel's own mount of it.
+        None if new_mqueue && crate::files::names_mqueue(c, a[1], true)? => b"/dev/mqueue".to_vec(),
         // An entry that takes no mount is none's root, for a change of one.
         None if refused
             && (flags & MS_REMOUNT != 0
@@ -866,6 +870,15 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             options.parse(c, key, Value::of(value), false)?;
         }
         return options.mount(c, &target, refused, sb_flags, mount_flags);
+    }
+    if new_mqueue {
+        let mut options = mqueuefs::Mqueue::fresh(source);
+        for option in data.as_deref().map(split_options).unwrap_or_default() {
+            if let Some((key, value)) = option_pair(option) {
+                options.parse(key, Value::of(value))?;
+            }
+        }
+        return options.mount(c, (&target, refused), mount_flags);
     }
     if new_dev {
         return new_devtmpfs(
@@ -1316,6 +1329,9 @@ fn over_superblock(c: &Context<'_>, found: &Target) -> bool {
     let creds = &c.process.credentials;
     if let Some(proc) = found.kept.as_ref().and_then(crate::proc_mounts::Super::of) {
         return creds.capable_in(CAP_SYS_ADMIN, proc.owner());
+    }
+    if let Some(owner) = found.kept.as_ref().and_then(crate::mqueue::owner) {
+        return creds.capable_in(CAP_SYS_ADMIN, &owner);
     }
     match found
         .owner
@@ -2028,16 +2044,23 @@ fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
     if !may_mount(c, &namespaces.mnt) {
         return Err(Errno::EPERM);
     }
-    // A proc file system mounted on the kernel's own `/proc` may go again;
-    // nothing else there may.
-    let on_proc =
-        target.is_none() && crate::files::names_proc(c, ptr, flags & UMOUNT_NOFOLLOW == 0)?;
-    let Some(target) = target.or_else(|| on_proc.then(|| b"/proc".to_vec())) else {
+    // A proc file system mounted on the kernel's own `/proc` may go again,
+    // and so may an mqueue one on `/dev/mqueue`; nothing else there may.
+    let follow = flags & UMOUNT_NOFOLLOW == 0;
+    let own = if target.is_some() {
+        None
+    } else if crate::files::names_proc(c, ptr, follow)? {
+        Some(b"/proc".to_vec())
+    } else {
+        crate::files::names_mqueue(c, ptr, follow)?.then(|| b"/dev/mqueue".to_vec())
+    };
+    let on_own = own.is_some();
+    let Some(target) = target.or(own) else {
         return Err(Errno::EINVAL);
     };
     let namespaced = c.files.namespaced();
     let found = namespaced.umount_target(&target)?;
-    if on_proc && found.kernel_own {
+    if on_own && found.kernel_own {
         return Err(Errno::EINVAL);
     }
     if !found.root || found.detached || !check_mnt(c, &namespaces.mnt) || found.locked {

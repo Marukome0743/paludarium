@@ -111,11 +111,9 @@ pub(crate) fn entry(path: &[u8]) -> Option<Entry> {
     if name == b"pts/" {
         return Some(Entry::Pts);
     }
-    if name == b"mqueue/" {
-        return Some(Entry::Mqueue);
-    }
     if name.starts_with(b"mqueue/") {
-        return crate::mqueue::mounted_name(path).map(|_| Entry::Queue);
+        let root = crate::mqueue::mounted_root(path).map(|_| Entry::Mqueue);
+        return root.or_else(|| crate::mqueue::mounted_name(path).map(|_| Entry::Queue));
     }
     if let Some(name) = name.strip_prefix(b"pts/") {
         if name == b"ptmx" {
