@@ -1652,7 +1652,9 @@ impl Kernel {
     /// before the first program runs.
     pub fn count_sockets(&self, meter: Arc<paludarium_mmu::MemoryMeter>) {
         let memory = Arc::new(socket_memory::SocketMemory::new(meter));
-        let _ = self.files.readiness.memory.set(memory);
+        let readiness = &self.files.readiness;
+        let _ = readiness.deadlines.memory.set(Arc::clone(&memory));
+        let _ = readiness.memory.set(memory);
     }
     /// The machine's `vm.max_map_count`, which the first program's address
     /// space looks at as every later one does

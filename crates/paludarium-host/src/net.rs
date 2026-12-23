@@ -48,7 +48,8 @@ pub trait Memory: Send + Sync {
     /// `bytes` lent are given back.
     fn repay(&self, bytes: usize);
     /// `stream` could not take what came for it: its driver is to be
-    /// kicked ([`Stream::relieve`]) once there may be room.
+    /// kicked ([`Stream::relieve`]) once memory is given back or repaid.
+    /// What was before this call is the caller's to find: it tries again.
     fn starved(&self, stream: Weak<Stream>);
 }
 
@@ -381,6 +382,8 @@ impl Stream {
     /// There may be memory again for what its driver could not give it
     /// ([`Memory::starved`]).
     pub fn relieve(&self) {
+        // A receiver that found no memory holds this until it waits.
+        drop(self.lock());
         self.kick();
     }
     /// A read or a poll found nothing here: a driver that waits for memory
@@ -728,20 +731,29 @@ impl Stream {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let mut s = self.lock();
-        let n = if all {
-            bytes.len()
-        } else {
-            let n = s.keep(bytes.len());
-            if s.starved
-                && let Some(memory) = &s.memory
-            {
-                memory.starved(Weak::clone(&self.this));
+        let mut n = 0;
+        if all {
+            n = bytes.len();
+            s.received.extend(bytes);
+            s.kept = 0;
+            s.recount();
+        }
+        // Piece by piece, as long as there is memory: the driver waits to be
+        // kicked with what is left.
+        let mut told = false;
+        while n < bytes.len() {
+            let kept = s.keep(bytes.len() - n);
+            if kept > 0 {
+                s.received.extend(&bytes[n..n + kept]);
+                n += kept;
+                s.kept = 0;
+                s.recount();
+            } else if told || !self.starves(&s) {
+                break;
+            } else {
+                told = true;
             }
-            n
-        };
-        s.received.extend(&bytes[..n]);
-        s.kept = 0;
-        s.recount();
+        }
         s.looked &= n == 0;
         s.came += n as u64;
         if n > 0 {
@@ -754,6 +766,15 @@ impl Stream {
                 .or(s.stamp);
         }
         n
+    }
+    /// Tells its memory that it is `starved`, if it is, for what is given
+    /// back from then on to kick its driver; whether it did.
+    fn starves(&self, s: &State) -> bool {
+        let memory = s.memory.as_ref().filter(|_| s.starved);
+        if let Some(memory) = memory {
+            memory.starved(Weak::clone(&self.this));
+        }
+        memory.is_some()
     }
     /// The peer ended its side. It wakes every waiter, both ways, as
     /// Linux's `tcp_fin` wakes them with no key (`sk_state_change`): an
@@ -855,6 +876,7 @@ impl Stream {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn wait_for_memory(&self, want: usize) -> Option<usize> {
         let mut s = self.lock();
+        let mut told = false;
         loop {
             if s.closed || matches!(s.phase, Phase::Failed(_)) {
                 return None;
@@ -863,9 +885,13 @@ impl Stream {
             if n > 0 {
                 return Some(n);
             }
-            if let Some(memory) = &s.memory {
-                memory.starved(Weak::clone(&self.this));
+            // It looks once more after it has told: what was given back
+            // before that kicks nobody.
+            if !told && self.starves(&s) {
+                told = true;
+                continue;
             }
+            told = false;
             s = self.signal.wait(s).unwrap_or_else(PoisonError::into_inner);
         }
     }
@@ -1055,6 +1081,67 @@ mod tests {
         assert_eq!(limit.counts(), (5 * PAGE, 0));
         drop(stream);
         assert_eq!(limit.counts(), (0, 0));
+    }
+
+    #[test]
+    fn a_stream_takes_all_that_there_is_memory_for() {
+        let limit = Limit::new(1000 * PAGE, 0);
+        let stream = open_under(&limit);
+        assert_eq!(stream.receive(&[7; 2 * PIECE + 1]), 2 * PIECE + 1);
+        assert_eq!(limit.starved.load(Ordering::SeqCst), 0);
+        // Told of what it could not take, its driver is kicked for it.
+        let limit = Limit::new(6 * PAGE, 0);
+        let stream = open_under(&limit);
+        assert_eq!(stream.receive(&[7; 2 * PIECE]), 6 * PAGE);
+        assert_eq!(limit.starved.load(Ordering::SeqCst), 1);
+    }
+
+    /// Memory another gives back just before it hears who waits for some.
+    struct Late(std::sync::atomic::AtomicBool);
+    impl Memory for Late {
+        fn take(&self, bytes: usize) -> bool {
+            bytes == 0 || self.0.load(Ordering::SeqCst)
+        }
+        fn take_past(&self, _: usize) {}
+        fn give(&self, _: usize) {}
+        fn lend(&self, _: usize) -> bool {
+            false
+        }
+        fn repay(&self, _: usize) {}
+        fn starved(&self, _: Weak<Stream>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    #[test]
+    fn memory_given_back_as_a_stream_starts_to_wait_is_found() {
+        let open = || {
+            let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+            stream.set_memory(Arc::new(Late(false.into())));
+            stream.connected(None);
+            stream
+        };
+        assert_eq!(open().receive(b"late"), 4);
+        let (tell, told) = std::sync::mpsc::channel();
+        let stream = open();
+        std::thread::spawn(move || tell.send(stream.wait_for_memory(4)));
+        let kept = told.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(kept, Ok(Some(4)));
+    }
+    #[test]
+    fn a_relief_waits_for_a_receiver_about_to_wait() {
+        let kicks = Arc::new(Kicks(AtomicUsize::new(0)));
+        let stream = open_under(&Limit::new(0, 0));
+        stream.set_driver(Arc::clone(&kicks) as Arc<dyn Driver>);
+        let looking = stream.lock();
+        let relieved = {
+            let stream = Arc::clone(&stream);
+            std::thread::spawn(move || stream.relieve())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(kicks.0.load(Ordering::SeqCst), 0);
+        drop(looking);
+        relieved.join().unwrap();
+        assert_eq!(kicks.0.load(Ordering::SeqCst), 1);
     }
 
     #[test]

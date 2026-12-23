@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use paludarium_host::net::{Memory, Stream};
 use paludarium_mmu::MemoryMeter;
-use paludarium_types::{Errno, PAGE_SIZE};
+use paludarium_types::Errno;
 
 /// What connections to the host may hold past the limit, together, so that a
 /// reader who waits for one goes on at the limit too.
@@ -28,6 +28,8 @@ pub(crate) struct SocketMemory {
     /// The connections whose bytes wait at the host for memory.
     starved: Mutex<Vec<Weak<Stream>>>,
     any_starved: AtomicBool,
+    /// Memory was given back, or repaid, since they last tried.
+    freed: AtomicBool,
 }
 impl SocketMemory {
     pub(crate) fn new(meter: Arc<MemoryMeter>) -> Self {
@@ -36,6 +38,7 @@ impl SocketMemory {
             lent: AtomicUsize::new(0),
             starved: Mutex::default(),
             any_starved: AtomicBool::new(false),
+            freed: AtomicBool::new(false),
         }
     }
     /// Counts `bytes` until the guard goes; `None` where they do not fit.
@@ -45,12 +48,12 @@ impl SocketMemory {
             bytes,
         })
     }
-    /// Has the connections whose bytes wait for memory try again, if there
-    /// may be some. Called with no lock held.
+    /// Has the connections whose bytes wait for memory try again, if some
+    /// was given back since they last did. Every checkpoint and wait of the
+    /// session's threads does this, a wait within 10 ms, whichever thread,
+    /// the host's too, gave it back. Called with no lock held.
     pub(crate) fn relieve(&self) {
-        // A stream takes a page at least.
-        let room = || self.meter.max().saturating_sub(self.meter.used());
-        if !self.any_starved.load(Ordering::SeqCst) || room() < PAGE_SIZE {
+        if !self.freed.load(Ordering::SeqCst) || !self.freed.swap(false, Ordering::SeqCst) {
             return;
         }
         let starved = {
@@ -60,6 +63,13 @@ impl SocketMemory {
         };
         for stream in starved.iter().filter_map(Weak::upgrade) {
             stream.relieve();
+        }
+    }
+    /// Memory was given back or repaid, which may do for one that waits.
+    /// Its giver may hold any lock, so [`Self::relieve`] is left to others.
+    fn freed(&self) {
+        if self.any_starved.load(Ordering::SeqCst) {
+            self.freed.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -72,6 +82,7 @@ impl Memory for SocketMemory {
     }
     fn give(&self, bytes: usize) {
         self.meter.give(bytes as u64);
+        self.freed();
     }
     fn lend(&self, bytes: usize) -> bool {
         self.lent
@@ -82,9 +93,11 @@ impl Memory for SocketMemory {
     }
     fn repay(&self, bytes: usize) {
         self.lent.fetch_sub(bytes, Ordering::SeqCst);
+        self.freed();
     }
     fn starved(&self, stream: Weak<Stream>) {
         let mut starved = self.starved.lock().unwrap_or_else(PoisonError::into_inner);
+        starved.retain(|known| known.strong_count() > 0);
         if !starved.iter().any(|known| known.ptr_eq(&stream)) {
             starved.push(stream);
         }
@@ -135,6 +148,11 @@ pub(crate) fn over() -> Errno {
 pub(crate) fn take_over() -> bool {
     OVER.replace(false)
 }
+/// Whether it did, which stays to be taken ([`take_over`]): the call waits
+/// for nothing more.
+pub(crate) fn is_over() -> bool {
+    OVER.get()
+}
 /// Runs `f`, which sends for no running process: what a timer sends, or a
 /// neighbour that answers lets go.
 pub(crate) fn for_nobody<R>(f: impl FnOnce() -> R) -> R {
@@ -146,4 +164,53 @@ pub(crate) fn for_nobody<R>(f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(NOBODYS.replace(true));
     f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    struct Kicks(AtomicU64);
+    impl paludarium_host::net::Driver for Kicks {
+        fn kick(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    /// A stream with something to come that found no memory for it.
+    fn starved(memory: &Arc<SocketMemory>) -> (Arc<Stream>, Arc<Kicks>) {
+        let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+        stream.set_memory(Arc::clone(memory) as Arc<dyn Memory>);
+        stream.connected(None);
+        let kicks = Arc::new(Kicks(AtomicU64::new(0)));
+        stream.set_driver(Arc::clone(&kicks) as Arc<dyn paludarium_host::net::Driver>);
+        assert_eq!(stream.receive(b"x"), 0);
+        (stream, kicks)
+    }
+
+    #[test]
+    fn what_was_lent_and_is_repaid_relieves_one_that_waits() {
+        let memory = Arc::new(SocketMemory::new(Arc::new(MemoryMeter::new(0))));
+        assert!(memory.lend(ALLOWANCE));
+        let (_stream, kicks) = starved(&memory);
+        let kicked = || kicks.0.swap(0, Ordering::SeqCst);
+        memory.relieve();
+        assert_eq!(kicked(), 0);
+        // The limit itself has no room yet.
+        memory.repay(ALLOWANCE);
+        assert_eq!(kicked(), 0);
+        memory.relieve();
+        assert_eq!(kicked(), 1);
+        memory.relieve();
+        assert_eq!(kicked(), 0);
+    }
+    #[test]
+    fn a_stream_that_went_is_not_kept_to_be_relieved() {
+        let memory = Arc::new(SocketMemory::new(Arc::new(MemoryMeter::new(0))));
+        for _ in 0..3 {
+            drop(starved(&memory));
+        }
+        let (_stream, _kicks) = starved(&memory);
+        assert_eq!(memory.starved.lock().unwrap().len(), 1);
+    }
 }

@@ -81,10 +81,17 @@ fn receive(stream: &Stream, mut socket: TcpStream) {
         let mut room = room.min(64 * 1024);
         // Under a memory limit, memory is kept for the bytes only once some
         // have come, so that a connection that waits holds none.
-        if stream.limited() && socket.peek(&mut [0]).is_ok_and(|n| n > 0) {
-            match stream.wait_for_memory(room) {
-                Some(kept) => room = kept,
-                None => return,
+        // The look ahead takes a pending error, which Linux gives once: the
+        // read after it would find a clean end.
+        if stream.limited() {
+            match socket.peek(&mut [0]) {
+                Ok(0) => return stream.end(),
+                Ok(_) => match stream.wait_for_memory(room) {
+                    Some(kept) => room = kept,
+                    None => return,
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return broke(stream, &e),
             }
         }
         let buf = &mut buf[..room];
@@ -116,19 +123,19 @@ fn receive(stream: &Stream, mut socket: TcpStream) {
             }
             Ok((n, _)) => hand_over(stream, &buf[..n], |bytes| stream.receive(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => {
-                if stream.finished().1 {
-                    return;
-                }
-                return stream.fail(errno_from_net(&e));
-            }
+            Err(e) => return broke(stream, &e),
         }
+    }
+}
+/// Fails `stream` with a receive's error, unless the guest has closed it.
+fn broke(stream: &Stream, error: &std::io::Error) {
+    if !stream.finished().1 {
+        stream.fail(errno_from_net(error));
     }
 }
 
 /// Gives `bytes` to `stream` with `give`, which says how many it took. It
-/// takes all that memory was kept for; the rest, as of a read whose look
-/// ahead was interrupted, wait until it has some.
+/// takes all that memory was kept for; any rest waits until it has some.
 fn hand_over(stream: &Stream, mut bytes: &[u8], give: impl Fn(&[u8]) -> usize) {
     loop {
         bytes = &bytes[give(bytes)..];
@@ -360,6 +367,29 @@ mod tests {
         assert!(got == sent);
         assert_eq!(memory.lent.load(SeqCst), 0);
         assert!(memory.most.load(SeqCst) <= 64 * 1024);
+    }
+
+    #[test]
+    fn a_reset_under_a_memory_limit_is_no_clean_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let memory = Arc::new(Full::default()) as Arc<dyn crate::net::Memory>;
+        // A stream at a full limit takes nothing to send, so the byte the
+        // peer leaves unread goes by the socket itself.
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        (&socket).write_all(b"x").unwrap();
+        assert_eq!(peer.peek(&mut [0]).unwrap(), 1);
+        let stream = Stream::new(socket.peer_addr().unwrap());
+        stream.set_memory(memory);
+        stream.connected(None);
+        let receiver = {
+            let stream = Arc::clone(&stream);
+            std::thread::spawn(move || receive(&stream, socket))
+        };
+        // Closed with a byte unread, it resets the connection.
+        drop(peer);
+        receiver.join().unwrap();
+        assert_eq!(stream.phase(), Phase::Failed(Errno(104)));
     }
 
     #[test]

@@ -153,6 +153,142 @@ fn a_netlink_socket_at_the_memory_limit_is_as_one_with_a_full_buffer() {
 }
 
 #[test]
+fn a_netlink_message_counts_with_its_buffer() {
+    let (mut f, meter) = limited(&[], PLENTY);
+    let fd = f.ret(41, [16, 3 | NONBLOCK, 0, 0, 0, 0]);
+    let len = netlink_request(&f, DATA + 0x1000, 18, 0x301, 1, &[0; 16]);
+    assert_eq!(send(&mut f, fd, len), len);
+    let held = meter.used();
+    let first = receive_bytes(&mut f, fd, 0x1000, 0);
+    assert_eq!(held, crate::skb::truesize(first as usize) as u64);
+}
+
+#[test]
+fn a_dump_the_memory_limit_stopped_goes_on_once_there_is_room() {
+    let ask = |f: &mut Fixture| {
+        let fd = f.ret(41, [16, 3 | NONBLOCK, 0, 0, 0, 0]);
+        let len = netlink_request(f, DATA + 0x1000, 18, 0x301, 1, &[0; 16]);
+        assert_eq!(send(f, fd, len), len);
+        fd
+    };
+    let (mut f, _) = limited(&[], PLENTY);
+    let fd = ask(&mut f);
+    let whole = netlink_replies(&mut f, fd);
+    // NLMSG_DONE.
+    assert_eq!(whole.last().unwrap().0, 3);
+
+    let (mut f, meter) = limited(&[], 60_000);
+    let (from, to) = connected(&mut f, Kind::Unix(1));
+    while meter.max() - meter.used() >= 768 {
+        let one = if meter.max() - meter.used() > 5000 {
+            4000
+        } else {
+            1
+        };
+        assert_eq!(send(&mut f, from, one), one);
+    }
+    let fd = ask(&mut f);
+    for _ in 0..2 {
+        assert_eq!(
+            receive_bytes(&mut f, fd, 0x1000, 0),
+            Errno(105).to_syscall_return()
+        );
+    }
+    while receive_bytes(&mut f, to, 0x1000, 0) as i64 > 0 {}
+    // It reads as ready though nothing is queued.
+    let mut asked = (fd as u32).to_le_bytes().to_vec();
+    asked.extend([1, 0, 0, 0]);
+    f.mem.write(GuestAddr(DATA + 0x80), &asked).unwrap();
+    assert_eq!(f.ret(7, [DATA + 0x80, 1, 0, 0, 0, 0]), 1);
+    assert_eq!(netlink_replies(&mut f, fd), whole);
+    assert_eq!(meter.used(), 0);
+}
+
+#[test]
+fn a_query_to_the_dns_stub_counts_until_it_is_answered() {
+    let ask = |f: &mut Fixture| {
+        let udp = f.ret(41, [2, 2 | NONBLOCK, 0, 0, 0, 0]);
+        inet_address(f, DATA + 0x100, [10, 0, 0, 1], 53);
+        assert_eq!(f.ret(42, [udp, DATA + 0x100, 16, 0, 0, 0]), 0);
+        (udp, dns_query(f, DATA + 0x1000, "example.com", 1))
+    };
+    let (mut f, meter) = limited(&["example.com:443"], PLENTY);
+    let (udp, len) = ask(&mut f);
+    assert_eq!(send(&mut f, udp, len), len);
+    let one = meter.used();
+    assert!(one > len, "{one}");
+    for sent in 2..4 {
+        assert_eq!(send(&mut f, udp, len), len);
+        assert_eq!(meter.used(), sent * one);
+    }
+    for (_, lookup) in f.host.lookups.lock().unwrap().iter() {
+        lookup.finish(Ok(vec!["192.0.2.5".parse().unwrap()]));
+    }
+    for _ in 0..3 {
+        assert!(receive_bytes(&mut f, udp, 512, 0) as i64 > 0);
+    }
+    assert_eq!(meter.used(), 0);
+
+    let (mut f, _) = limited(&["example.com:443"], one - 1);
+    let (udp, len) = ask(&mut f);
+    assert!(send_ends(&mut f, udp, len));
+}
+
+#[test]
+fn a_tcp_transmit_stamp_counts_until_it_is_read() {
+    let (mut f, meter) = limited(&[], PLENTY);
+    let (from, to) = connected(&mut f, Kind::Tcp);
+    // SO_TIMESTAMPING: SOF_TIMESTAMPING_TX_SOFTWARE and _SOFTWARE.
+    f.mem
+        .write(GuestAddr(DATA + 0x80), &0x12u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(54, [from, 1, 37, DATA + 0x80, 4, 0]), 0);
+    for _ in 0..3 {
+        assert_eq!(send(&mut f, from, 1000), 1000);
+        assert_eq!(receive_bytes(&mut f, to, 1000, 0), 1000);
+    }
+    assert!(meter.used() >= 3000, "{}", meter.used());
+    // MSG_ERRQUEUE.
+    let mut stamps = 0;
+    while receive_bytes(&mut f, from, 0x1000, 0x2000) as i64 >= 0 {
+        stamps += 1;
+    }
+    assert_eq!((stamps, meter.used()), (3, 0));
+}
+
+#[test]
+fn a_wait_has_a_connection_try_again_once_memory_is_free() {
+    let (mut f, _meter) = limited(&["127.0.0.1"], 4096);
+    let (from, to) = connected(&mut f, Kind::Unix(1));
+    let fd = f.ret(41, [2, 1 | NONBLOCK, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 80);
+    assert_eq!(
+        f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]),
+        Errno(115).to_syscall_return()
+    );
+    struct Kicks(AtomicU64);
+    impl paludarium_host::net::Driver for Kicks {
+        fn kick(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let kicks = Arc::new(Kicks(AtomicU64::new(0)));
+    let stream = f.host.streams.lock().unwrap()[0].clone();
+    stream.set_driver(Arc::clone(&kicks) as Arc<dyn paludarium_host::net::Driver>);
+    stream.connected(None);
+    assert_eq!(send(&mut f, from, 1), 1);
+    assert_eq!(stream.receive(&[7; 4096]), 0);
+    // Another thread reads; this one is in a wait, which only looks at what
+    // is due.
+    let held = f.kernel.files.descriptor(to).unwrap().file;
+    assert_eq!(held.read(&mut [0]), Ok(1));
+    let before = kicks.0.load(Ordering::SeqCst);
+    f.kernel.files.readiness.deadlines.run(|| None);
+    assert_eq!(kicks.0.load(Ordering::SeqCst), before + 1);
+    assert_eq!(stream.receive(&[7; 4096]), 4096);
+}
+
+#[test]
 fn what_the_host_has_waits_for_room_under_the_memory_limit() {
     let (mut f, meter) = limited(&["127.0.0.1"], 8192);
     let fd = f.ret(41, [2, 1 | NONBLOCK, 0, 0, 0, 0]);

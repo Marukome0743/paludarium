@@ -878,12 +878,12 @@ impl NetlinkSocket {
     /// next receive and holds the socket congested until it is emptied,
     /// unless the socket has `NETLINK_NO_ENOBUFS`.
     fn deliver(&self, s: &mut State, from: u32, group: u32, bytes: Vec<u8>) {
-        self.offer(s, (from, group, bytes), true, None);
+        self.offer(s, (from, group, bytes), None);
     }
     /// [`Self::deliver`] of a notification of the namespace this one's
     /// numbers `nsid`.
     fn deliver_from_peer(&self, s: &mut State, group: u32, bytes: Vec<u8>, nsid: i32) {
-        self.offer(s, (0, group, bytes), true, Some(nsid));
+        self.offer(s, (0, group, bytes), Some(nsid));
     }
     /// Gives this socket, a member of their groups, the notifications
     /// filling an answer told, before the answer, as Linux's
@@ -902,36 +902,64 @@ impl NetlinkSocket {
     }
     /// Queues a part of a dump, as `netlink_dump` does without looking at
     /// congestion: one that finds the receive buffer full is dropped, with
-    /// `ENOBUFS` for the next receive.
-    fn deliver_dump(&self, s: &mut State, bytes: Vec<u8>) {
-        self.offer(s, (0, 0, bytes), false, None);
-    }
-    fn offer(
-        &self,
-        s: &mut State,
-        (from, group, bytes): (u32, u32, Vec<u8>),
-        overrun: bool,
-        nsid: Option<i32>,
-    ) {
-        let held = self.hub.hold(bytes.len());
-        let full = Self::full(s) || held.is_none();
-        if overrun && (full || s.congested) {
-            if !s.congested && !s.no_enobufs {
-                s.congested = true;
-                s.error = Some(ENOBUFS);
+    /// `ENOBUFS` for the next receive. One the memory limit has no room for
+    /// gives that too, but comes back, for a later receive to try again.
+    fn deliver_dump(&self, s: &mut State, bytes: Vec<u8>) -> Option<Vec<u8>> {
+        let held = self.hub.hold(crate::skb::truesize(bytes.len()));
+        let refused = held.is_none() && !Self::full(s);
+        match held {
+            Some(held) if !Self::full(s) => {
+                Self::push(s, (0, 0), bytes, None, ScmCredentials::default(), held);
+                s.arrivals += 1;
+                self.hub.changed();
+                None
             }
-        } else if full {
-            s.error = Some(ENOBUFS);
+            _ => {
+                s.error = Some(ENOBUFS);
+                s.arrivals += 1;
+                self.hub.changed();
+                refused.then_some(bytes)
+            }
+        }
+    }
+    /// Queues the next part of the dump that is going on, or its end.
+    fn go_on(&self, s: &mut State) {
+        let end = s.done.clone();
+        let part = if s.rest.is_empty() {
+            s.done.take().unwrap_or_default()
         } else {
-            let held = held.unwrap_or_default();
-            Self::push(
+            dump_part(s)
+        };
+        let Some(mut part) = self.deliver_dump(s, part) else {
+            return;
+        };
+        // Back as it was.
+        if let Some(end) = end
+            && s.done.is_none()
+        {
+            part.truncate(part.len() - end.len());
+            s.done = Some(end);
+        }
+        if !part.is_empty() {
+            s.rest.push_front(part);
+        }
+    }
+    fn offer(&self, s: &mut State, (from, group, bytes): (u32, u32, Vec<u8>), nsid: Option<i32>) {
+        let held = self.hub.hold(crate::skb::truesize(bytes.len()));
+        match held {
+            Some(held) if !Self::full(s) && !s.congested => Self::push(
                 s,
                 (from, group),
                 bytes,
                 nsid,
                 ScmCredentials::default(),
                 held,
-            );
+            ),
+            _ if !s.congested && !s.no_enobufs => {
+                s.congested = true;
+                s.error = Some(ENOBUFS);
+            }
+            _ => {}
         }
         s.arrivals += 1;
         self.hub.changed();
@@ -950,7 +978,7 @@ impl NetlinkSocket {
         if Self::full(s) || s.congested {
             return false;
         }
-        let Some(held) = self.hub.hold(bytes.len()) else {
+        let Some(held) = self.hub.hold(crate::skb::truesize(bytes.len())) else {
             return false;
         };
         Self::push(s, (from, group), bytes.to_vec(), None, credentials, held);
@@ -1906,6 +1934,13 @@ impl NetlinkSocket {
         if let Some(error) = s.error.take() {
             return Err(error);
         }
+        // The memory limit had no room for the dump's next part.
+        if s.queue.is_empty() && s.done.is_some() {
+            self.go_on(s);
+            if let Some(error) = s.error.take() {
+                return Err(error);
+            }
+        }
         let Some(first) = s.queue.front() else {
             return Err(Errno::EAGAIN);
         };
@@ -1931,13 +1966,10 @@ impl NetlinkSocket {
             self.hub.changed();
         }
         s.longest_read = s.longest_read.max(asked).min(MOST_DUMP_PART);
-        if s.queued <= usize::try_from(s.receive_buffer / 2).unwrap_or(0) {
-            if !s.rest.is_empty() {
-                let part = dump_part(s);
-                self.deliver_dump(s, part);
-            } else if let Some(done) = s.done.take() {
-                self.deliver_dump(s, done);
-            }
+        if s.queued <= usize::try_from(s.receive_buffer / 2).unwrap_or(0)
+            && (!s.rest.is_empty() || s.done.is_some())
+        {
+            self.go_on(s);
         }
         Ok(got)
     }
@@ -1950,15 +1982,10 @@ impl NetlinkSocket {
     /// [`Self::start_dump`], with `done` after the last message when
     /// `joined` and its part has room for it.
     fn start_dump_as(&self, s: &mut State, messages: Vec<Vec<u8>>, done: Vec<u8>, joined: bool) {
-        if messages.is_empty() {
-            self.deliver_dump(s, done);
-            return;
-        }
         s.rest = messages.into();
         s.done = Some(done);
         s.joined = joined;
-        let part = dump_part(s);
-        self.deliver_dump(s, part);
+        self.go_on(s);
     }
 }
 
@@ -1988,7 +2015,8 @@ impl FileHandle for NetlinkSocket {
         expire(&self.network, self.clock());
         let s = self.lock();
         let error = u32::from(s.error.is_some()) * 8;
-        let ready = u32::from(!s.queue.is_empty()) * IN;
+        // A receive goes on with a dump the memory limit stopped.
+        let ready = u32::from(!s.queue.is_empty() || s.done.is_some()) * IN;
         Ok((OUT | ready | error, s.arrivals, 0))
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {

@@ -2743,6 +2743,9 @@ struct Query {
     name: String,
     kind: u16,
     answer: Answer,
+    /// What it takes of the memory limit until it is answered, as the
+    /// datagram it came in.
+    held: HeldBytes,
 }
 enum Answer {
     Now(u8),
@@ -4304,7 +4307,9 @@ impl InetSocket {
             return;
         };
         let timestamps = options.timestamps;
-        for made in made {
+        for (made, held) in made {
+            // The error queue counts it from here.
+            drop(held);
             let (bytes, device) = if timestamps.stamps_only() {
                 (Vec::new(), 0)
             } else {
@@ -4350,7 +4355,10 @@ impl InetSocket {
             return;
         };
         let peer = stream.peer();
-        let queue = Arc::clone(s.transmitted.get_or_insert_with(Arc::default));
+        let queue = Arc::clone(
+            s.transmitted
+                .get_or_insert_with(|| Arc::new(Transmitted::new(&self.hub))),
+        );
         let (peer, own) = (
             SocketAddr::new(plain(peer.ip()), peer.port()),
             SocketAddr::new(plain(bound.ip()), bound.port()),
@@ -6446,6 +6454,7 @@ impl InetSocket {
             let Some(mut query) = parse_query(piece, to) else {
                 continue;
             };
+            query.held = self.hub.hold_sent(truesize(piece.len(), !v6))?;
             query.seq = s.received;
             s.received += 1;
             start_lookup(&self.network, self.host.as_ref(), &mut query);
@@ -10970,17 +10979,30 @@ fn receive(
 
 /// The transmit stamps a TCP socket's connection has made, as its packets
 /// went and were acknowledged, which wait for the socket's error queue.
-#[derive(Default)]
-pub(super) struct Transmitted(Mutex<VecDeque<Made>>);
+pub(super) struct Transmitted {
+    made: Mutex<VecDeque<(Made, HeldBytes)>>,
+    hub: Arc<ReadinessHub>,
+}
 impl Transmitted {
+    fn new(hub: &Arc<ReadinessHub>) -> Self {
+        Self {
+            made: Mutex::default(),
+            hub: Arc::clone(hub),
+        }
+    }
+    /// Keeps `made`, or drops it where the memory limit has no room for it,
+    /// as the error queue drops one its buffer has no room for.
     pub(super) fn push(&self, made: Made) {
-        self.0
+        let Some(held) = self.hub.hold(crate::skb::truesize(made.bytes.len())) else {
+            return;
+        };
+        self.made
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push_back(made);
+            .push_back((made, held));
     }
-    fn take(&self) -> VecDeque<Made> {
-        core::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    fn take(&self) -> VecDeque<(Made, HeldBytes)> {
+        core::mem::take(&mut *self.made.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 /// A transmit stamp made: its kind (`ee_info`), the byte it keys, the
@@ -12420,6 +12442,7 @@ fn parse_query(bytes: &[u8], from: SocketAddr) -> Option<Query> {
         name: String::new(),
         kind: 0,
         answer: Answer::Now(1),
+        held: HeldBytes::default(),
     };
     if (flags >> 11) & 0xf != 0 {
         query.answer = Answer::Now(4);
@@ -12485,6 +12508,11 @@ struct DnsOverTcp {
     host: Arc<dyn paludarium_host::Host>,
     state: Mutex<DnsState>,
 }
+/// The most bytes of queries the TCP stub takes at a time, and of answers it
+/// holds as it takes more.
+const TCP_STUB_BYTES: usize = 64 * 1024;
+/// The most queries the TCP stub works on as it takes more.
+const TCP_STUB_QUERIES: usize = 256;
 #[derive(Default)]
 struct DnsState {
     /// What the guest sent that is not yet a whole query.
@@ -12513,19 +12541,39 @@ impl DnsOverTcp {
         stream
     }
     /// Reads the guest's queries, starts their lookups, and gives the
-    /// answers that are ready.
+    /// answers that are ready. While the guest leaves its answers unread, or
+    /// lookups go on, no more than so much is taken in: the rest waits in
+    /// the stream, which counts it.
     fn pump(&self) {
         let Some(stream) = self.stream.upgrade() else {
             return;
         };
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let room =
+            |s: &DnsState| s.outgoing.len() < TCP_STUB_BYTES && s.queries.len() < TCP_STUB_QUERIES;
         loop {
-            let bytes = stream.take(64 * 1024);
-            if bytes.is_empty() {
+            let had_room = room(&s);
+            let bytes = if had_room {
+                stream.take(TCP_STUB_BYTES)
+            } else {
+                Vec::new()
+            };
+            s.incoming.extend_from_slice(&bytes);
+            self.answer_all(&stream, &mut s);
+            // Answers that went may have made room, which nobody kicks for.
+            if bytes.is_empty() && (had_room || !room(&s)) {
                 break;
             }
-            s.incoming.extend_from_slice(&bytes);
         }
+        if s.queries.is_empty() && s.outgoing.is_empty() && stream.finished().0 && !s.ended {
+            s.ended = true;
+            drop(s);
+            stream.end();
+        }
+    }
+    /// Takes the whole queries of `s`'s incoming bytes, and gives `stream`
+    /// the answers that are ready, in their order.
+    fn answer_all(&self, stream: &Stream, s: &mut DnsState) {
         while s.incoming.len() >= 2 {
             let len = usize::from(u16::from_be_bytes([s.incoming[0], s.incoming[1]]));
             if s.incoming.len() < 2 + len {
@@ -12564,11 +12612,6 @@ impl DnsOverTcp {
             if given < chunk.len() {
                 break;
             }
-        }
-        if s.queries.is_empty() && s.outgoing.is_empty() && stream.finished().0 && !s.ended {
-            s.ended = true;
-            drop(s);
-            stream.end();
         }
     }
 }
