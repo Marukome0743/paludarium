@@ -163,45 +163,138 @@ fn a_netlink_message_counts_with_its_buffer() {
     assert_eq!(held, crate::skb::truesize(first as usize) as u64);
 }
 
-#[test]
-fn a_dump_the_memory_limit_stopped_goes_on_once_there_is_room() {
-    let ask = |f: &mut Fixture| {
-        let fd = f.ret(41, [16, 3 | NONBLOCK, 0, 0, 0, 0]);
-        let len = netlink_request(f, DATA + 0x1000, 18, 0x301, 1, &[0; 16]);
-        assert_eq!(send(f, fd, len), len);
-        fd
-    };
-    let (mut f, _) = limited(&[], PLENTY);
-    let fd = ask(&mut f);
-    let whole = netlink_replies(&mut f, fd);
-    // NLMSG_DONE.
-    assert_eq!(whole.last().unwrap().0, 3);
-
-    let (mut f, meter) = limited(&[], 60_000);
-    let (from, to) = connected(&mut f, Kind::Unix(1));
+/// Leaves no room for a netlink message; the socket to read for some.
+fn filled(f: &mut Fixture, meter: &MemoryMeter) -> u64 {
+    let (from, to) = connected(f, Kind::Unix(1));
     while meter.max() - meter.used() >= 768 {
-        let one = if meter.max() - meter.used() > 5000 {
-            4000
-        } else {
-            1
-        };
-        assert_eq!(send(&mut f, from, one), one);
+        let room = meter.max() - meter.used();
+        let one = if room > 5000 { 4000 } else { 1 };
+        assert_eq!(send(f, from, one), one);
     }
-    let fd = ask(&mut f);
-    for _ in 0..2 {
+    to
+}
+
+#[test]
+fn a_dump_the_memory_limit_has_no_room_for_ends_and_can_be_asked_again() {
+    // RTM_GETLINK's, and nlctrl's of its own policies (CTRL_CMD_GETPOLICY,
+    // CTRL_ATTR_FAMILY_ID).
+    let links = (0, 18, vec![0; 16]);
+    let policies = (16, 16, vec![10, 2, 0, 0, 6, 0, 1, 0, 16, 0, 0, 0]);
+    for (protocol, kind, payload) in [links, policies] {
+        let open = |f: &mut Fixture| f.ret(41, [16, 3 | NONBLOCK, protocol, 0, 0, 0]);
+        let ask = |f: &mut Fixture, fd| {
+            let len = netlink_request(f, DATA + 0x1000, kind, 0x301, 1, &payload);
+            assert_eq!(send(f, fd, len), len);
+        };
+        let (mut f, _) = limited(&[], PLENTY);
+        let fd = open(&mut f);
+        ask(&mut f, fd);
+        let whole = netlink_replies(&mut f, fd);
+        // NLMSG_DONE, after more than that.
+        assert!(whole.len() > 1);
+        assert_eq!(whole.last().unwrap().0, 3);
+
+        let (mut f, meter) = limited(&[], 60_000);
+        let to = filled(&mut f, &meter);
+        let fd = open(&mut f);
+        ask(&mut f, fd);
         assert_eq!(
             receive_bytes(&mut f, fd, 0x1000, 0),
             Errno(105).to_syscall_return()
         );
+        // It is told once, and there is nothing more to come.
+        for _ in 0..2 {
+            assert_eq!(
+                receive_bytes(&mut f, fd, 0x1000, 0),
+                Errno::EAGAIN.to_syscall_return()
+            );
+        }
+        let mut asked = (fd as u32).to_le_bytes().to_vec();
+        asked.extend([1, 0, 0, 0]);
+        f.mem.write(GuestAddr(DATA + 0x80), &asked).unwrap();
+        assert_eq!(f.ret(7, [DATA + 0x80, 1, 0, 0, 0, 0]), 0);
+        while receive_bytes(&mut f, to, 0x1000, 0) as i64 > 0 {}
+        ask(&mut f, fd);
+        assert_eq!(netlink_replies(&mut f, fd), whole);
+        assert_eq!(meter.used(), 0);
     }
+}
+
+#[test]
+fn a_netlink_socket_told_of_a_loss_by_so_error_hears_the_next_message() {
+    let (mut f, meter) = limited(&[], 60_000);
+    let to = filled(&mut f, &meter);
+    let fd = f.ret(41, [16, 3 | NONBLOCK, 0, 0, 0, 0]);
+    // NLMSG_NOOP with NLM_F_ACK: answered with an NLMSG_ERROR of 0.
+    let ask = |f: &mut Fixture| {
+        let len = netlink_request(f, DATA + 0x1000, 1, 5, 1, &[]);
+        assert_eq!(send(f, fd, len), len);
+    };
+    ask(&mut f);
+    f.mem
+        .write(GuestAddr(DATA + 0x84), &4u32.to_le_bytes())
+        .unwrap();
+    // SO_ERROR takes it.
+    assert_eq!(f.ret(55, [fd, 1, 4, DATA + 0x80, DATA + 0x84, 0]), 0);
+    let mut error = [0; 4];
+    f.mem.read(GuestAddr(DATA + 0x80), &mut error).unwrap();
+    assert_eq!(u32::from_le_bytes(error), 105);
     while receive_bytes(&mut f, to, 0x1000, 0) as i64 > 0 {}
-    // It reads as ready though nothing is queued.
-    let mut asked = (fd as u32).to_le_bytes().to_vec();
-    asked.extend([1, 0, 0, 0]);
-    f.mem.write(GuestAddr(DATA + 0x80), &asked).unwrap();
-    assert_eq!(f.ret(7, [DATA + 0x80, 1, 0, 0, 0, 0]), 1);
-    assert_eq!(netlink_replies(&mut f, fd), whole);
-    assert_eq!(meter.used(), 0);
+    ask(&mut f);
+    assert_eq!(netlink_replies(&mut f, fd).len(), 1);
+}
+
+#[test]
+fn a_segment_the_memory_limit_refuses_leaves_the_ones_before_it_heard_of() {
+    let ask = |f: &mut Fixture| {
+        let udp = f.ret(41, [2, 2 | NONBLOCK, 0, 0, 0, 0]);
+        inet_address(f, DATA + 0x100, [10, 0, 0, 1], 53);
+        assert_eq!(f.ret(42, [udp, DATA + 0x100, 16, 0, 0, 0]), 0);
+        // Answered at once: NXDOMAIN.
+        let len = dns_query(f, DATA + 0x1000, "other.org", 1);
+        assert_eq!(dns_query(f, DATA + 0x1000 + len, "other.org", 1), len);
+        // UDP_SEGMENT.
+        f.mem
+            .write(GuestAddr(DATA + 0x80), &(len as u32).to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [udp, 17, 103, DATA + 0x80, 4, 0]), 0);
+        (udp, len)
+    };
+    let (mut f, meter) = limited(&["example.com"], PLENTY);
+    let (udp, len) = ask(&mut f);
+    assert_eq!(send(&mut f, udp, 2 * len), 2 * len);
+    let two = meter.used();
+
+    let (mut f, _) = limited(&["example.com"], two - 1);
+    let (udp, len) = ask(&mut f);
+    let token = f.kernel.files.readiness.token.value();
+    assert!(send_ends(&mut f, udp, 2 * len));
+    assert_ne!(f.kernel.files.readiness.token.value(), token);
+    let first = f.kernel.files.descriptor(udp).unwrap().file;
+    assert_eq!(first.readiness().unwrap().0 & 1, 1);
+}
+
+#[test]
+fn a_transmit_stamp_the_memory_limit_drops_signals_nobody() {
+    for (max, signalled) in [(PLENTY, true), (5000, false)] {
+        let (mut f, _) = limited(&[], max);
+        let (from, _to) = connected(&mut f, Kind::Tcp);
+        f.mem
+            .write(GuestAddr(DATA + 0x80), &0x12u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [from, 1, 37, DATA + 0x80, 4, 0]), 0);
+        // SIGIO, blocked, is seen pending.
+        const SIGIO: u64 = 1 << 28;
+        f.mem.write_u64(GuestAddr(DATA + 0x88), SIGIO).unwrap();
+        assert_eq!(f.ret(14, [0, DATA + 0x88, 0, 8, 0, 0]), 0);
+        let me = f.ret(39, [0; 6]);
+        assert_eq!(f.ret(72, [from, 8, me, 0, 0, 0]), 0);
+        assert_eq!(f.ret(72, [from, 4, 0x2000 | NONBLOCK, 0, 0, 0]), 0);
+        assert_eq!(send(&mut f, from, 1000), 1000);
+        assert_eq!(f.ret(127, [DATA + 0x90, 8, 0, 0, 0, 0]), 0);
+        let pending = f.mem.read_u64(GuestAddr(DATA + 0x90)).unwrap();
+        assert_eq!(pending & SIGIO != 0, signalled, "{max}");
+    }
 }
 
 #[test]

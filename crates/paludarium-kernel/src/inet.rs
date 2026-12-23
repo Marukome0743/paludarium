@@ -27,7 +27,7 @@ use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak};
 
 mod arrival;
 mod crossing;
@@ -4307,9 +4307,7 @@ impl InetSocket {
             return;
         };
         let timestamps = options.timestamps;
-        for (made, held) in made {
-            // The error queue counts it from here.
-            drop(held);
+        for (made, mut held) in made {
             let (bytes, device) = if timestamps.stamps_only() {
                 (Vec::new(), 0)
             } else {
@@ -4320,6 +4318,8 @@ impl InetSocket {
             } else {
                 0
             };
+            let size = crate::skb::truesize(bytes.len());
+            held.shrink(size);
             let error = QueuedError {
                 origin: ErrorOrigin::Timestamping,
                 errno: ENOMSG,
@@ -4332,12 +4332,12 @@ impl InetSocket {
                 offender: Some(made.from),
                 packet: None,
                 device,
-                size: crate::skb::truesize(bytes.len()),
+                size,
                 bytes,
                 _page: made.page.filter(|_| !timestamps.stamps_only()),
-                _held: HeldBytes::default(),
+                _held: held,
             };
-            queue_error(&self.hub, s, options, error);
+            queue_held_error(s, options, error);
         }
     }
     /// What tells this socket of a transmit stamp its connection made.
@@ -6450,11 +6450,20 @@ impl InetSocket {
         };
         let mut ready = 0;
         let mut queried = false;
+        // The segments before one the memory limit has no room for have
+        // gone, and wake who waits for their answers.
+        let mut refused = None;
         for piece in pieces {
             let Some(mut query) = parse_query(piece, to) else {
                 continue;
             };
-            query.held = self.hub.hold_sent(truesize(piece.len(), !v6))?;
+            match self.hub.hold_sent(truesize(piece.len(), !v6)) {
+                Ok(held) => query.held = held,
+                Err(error) => {
+                    refused = Some(error);
+                    break;
+                }
+            }
             query.seq = s.received;
             s.received += 1;
             start_lookup(&self.network, self.host.as_ref(), &mut query);
@@ -6484,7 +6493,7 @@ impl InetSocket {
         if queried {
             self.hub.changed();
         }
-        Ok(bytes.len())
+        refused.map_or(Ok(bytes.len()), Err)
     }
     /// Whether it takes a datagram from `from` to `to` that came in on the
     /// device `dif`: any but one to a group ([`crate::multicast::allows`],
@@ -10149,14 +10158,18 @@ fn queue_error(
     options: &Options,
     mut error: QueuedError,
 ) -> bool {
-    let limit = usize::try_from(options.receive_buffer).unwrap_or(0);
-    if s.rmem + error.size >= limit {
-        return false;
-    }
     let Some(held) = hub.hold(error.size) else {
         return false;
     };
     error._held = held;
+    queue_held_error(s, options, error)
+}
+/// [`queue_error`] of one that counts against the memory limit already.
+fn queue_held_error(s: &mut State, options: &Options, error: QueuedError) -> bool {
+    let limit = usize::try_from(options.receive_buffer).unwrap_or(0);
+    if s.rmem + error.size >= limit {
+        return false;
+    }
     s.rmem += error.size;
     s.errors.push_back(error);
     true
@@ -10991,15 +11004,17 @@ impl Transmitted {
         }
     }
     /// Keeps `made`, or drops it where the memory limit has no room for it,
-    /// as the error queue drops one its buffer has no room for.
-    pub(super) fn push(&self, made: Made) {
+    /// as the error queue drops one its buffer has no room for. Whether it
+    /// kept it.
+    pub(super) fn push(&self, made: Made) -> bool {
         let Some(held) = self.hub.hold(crate::skb::truesize(made.bytes.len())) else {
-            return;
+            return false;
         };
         self.made
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push_back((made, held));
+        true
     }
     fn take(&self) -> VecDeque<(Made, HeldBytes)> {
         core::mem::take(&mut *self.made.lock().unwrap_or_else(PoisonError::into_inner))
@@ -12507,6 +12522,9 @@ struct DnsOverTcp {
     network: Arc<Network>,
     host: Arc<dyn paludarium_host::Host>,
     state: Mutex<DnsState>,
+    /// It was kicked since it last looked: whoever has `state` looks again.
+    /// Its own changes to the stream may kick it, in the same thread.
+    kicked: AtomicBool,
 }
 /// The most bytes of queries the TCP stub takes at a time, and of answers it
 /// holds as it takes more.
@@ -12536,6 +12554,7 @@ impl DnsOverTcp {
             network: Arc::clone(network),
             host: Arc::clone(host),
             state: Mutex::default(),
+            kicked: AtomicBool::new(false),
         });
         stream.set_driver(driver);
         stream
@@ -12548,7 +12567,19 @@ impl DnsOverTcp {
         let Some(stream) = self.stream.upgrade() else {
             return;
         };
-        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.kicked.store(true, Ordering::SeqCst);
+        while self.kicked.load(Ordering::SeqCst) {
+            let state = match self.state.try_lock() {
+                Ok(state) => state,
+                Err(TryLockError::Poisoned(state)) => state.into_inner(),
+                // It looks at `kicked` once it has let go.
+                Err(TryLockError::WouldBlock) => return,
+            };
+            self.kicked.store(false, Ordering::SeqCst);
+            self.pump_once(&stream, state);
+        }
+    }
+    fn pump_once(&self, stream: &Stream, mut s: MutexGuard<'_, DnsState>) {
         let room =
             |s: &DnsState| s.outgoing.len() < TCP_STUB_BYTES && s.queries.len() < TCP_STUB_QUERIES;
         loop {
@@ -12559,7 +12590,7 @@ impl DnsOverTcp {
                 Vec::new()
             };
             s.incoming.extend_from_slice(&bytes);
-            self.answer_all(&stream, &mut s);
+            self.answer_all(stream, &mut s);
             // Answers that went may have made room, which nobody kicks for.
             if bytes.is_empty() && (had_room || !room(&s)) {
                 break;
@@ -12714,6 +12745,56 @@ mod tests {
     fn some_file() -> Arc<dyn FileHandle> {
         let lines = crate::seq::Lines(Vec::new);
         Arc::new(crate::seq::SeqFile::open(Box::new(lines), 0))
+    }
+    /// Memory for the first that asks, then for nobody until it is freed.
+    #[derive(Default)]
+    struct Scarce {
+        asked: AtomicBool,
+        freed: AtomicBool,
+    }
+    impl paludarium_host::net::Memory for Scarce {
+        fn take(&self, bytes: usize) -> bool {
+            bytes == 0
+                || self.freed.load(Ordering::SeqCst)
+                || !self.asked.swap(true, Ordering::SeqCst)
+        }
+        fn take_past(&self, _: usize) {}
+        fn give(&self, _: usize) {}
+        fn lend(&self, _: usize) -> bool {
+            false
+        }
+        fn repay(&self, _: usize) {}
+        fn starved(&self, _: Weak<Stream>) {}
+    }
+    #[test]
+    fn the_tcp_dns_stub_takes_a_kick_of_its_own() {
+        let network = Arc::new(Network::new(NetworkPolicy::default()));
+        let host: Arc<dyn paludarium_host::Host> =
+            Arc::new(paludarium_host::testing::RecordingHost::new());
+        let stream = DnsOverTcp::open("10.0.0.1:53".parse().unwrap(), &network, &host);
+        let memory = Arc::new(Scarce::default());
+        stream.set_memory(Arc::clone(&memory) as Arc<dyn paludarium_host::net::Memory>);
+        stream.connected(None);
+        // A socket's waker looks at its stream as its bytes go.
+        let own = Arc::downgrade(&stream);
+        stream.set_waker(Arc::new(move |_| {
+            if let Some(stream) = own.upgrade() {
+                let _ = stream.readiness();
+            }
+        }));
+        // "a", type A, class IN: NXDOMAIN at once, with no memory for it.
+        let query = b"\0\x13\xab\xcd\x01\0\0\x01\0\0\0\0\0\0\x01a\0\0\x01\0\x01";
+        assert_eq!(stream.write(query), Ok(query.len()));
+        assert_eq!(stream.queued(), (0, 0));
+        // Another thread frees some. The look at the next byte's going finds
+        // that nobody has looked, and kicks the stub, which is at work.
+        memory.freed.store(true, Ordering::SeqCst);
+        let (tell, told) = std::sync::mpsc::channel();
+        let writer = Arc::clone(&stream);
+        std::thread::spawn(move || tell.send(writer.write(&[0])));
+        let wrote = told.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(wrote, Ok(Ok(1)));
+        assert!(stream.readiness().readable);
     }
     #[test]
     fn a_namespace_counts_its_open_sockets_and_lets_the_closed_go() {

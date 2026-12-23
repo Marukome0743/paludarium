@@ -1121,11 +1121,14 @@ mod tests {
             stream
         };
         assert_eq!(open().receive(b"late"), 4);
-        let (tell, told) = std::sync::mpsc::channel();
-        let stream = open();
-        std::thread::spawn(move || tell.send(stream.wait_for_memory(4)));
-        let kept = told.recv_timeout(std::time::Duration::from_secs(10));
-        assert_eq!(kept, Ok(Some(4)));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tell, told) = std::sync::mpsc::channel();
+            let stream = open();
+            std::thread::spawn(move || tell.send(stream.wait_for_memory(4)));
+            let kept = told.recv_timeout(std::time::Duration::from_secs(10));
+            assert_eq!(kept, Ok(Some(4)));
+        }
     }
     #[test]
     fn a_relief_waits_for_a_receiver_about_to_wait() {

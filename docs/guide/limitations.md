@@ -2956,7 +2956,10 @@ still follow 7.0 and are moving to master
   Linux 7.4 let a cgroup limited to 16 MiB grow to 67 MB with data from
   outside it: this is stricter on purpose, since the limit protects the host.
   So that a waiting reader always goes on, such connections may together hold
-  1 MiB past the limit.
+  1 MiB past the limit. Three things sockets hold are not counted yet: the
+  messages of a netlink dump still to come, what a UDP socket gathers with
+  `UDP_CORK` or `MSG_MORE`, and the messages `mq_notify` queues on a netlink
+  socket. This is being implemented.
 - **The native JIT**: only Linux on x86-64 hosts has it, where it is on
   unless `--no-jit` turns it off; the other native builds use the
   interpreter. It compiles only the instructions with a simple form at the

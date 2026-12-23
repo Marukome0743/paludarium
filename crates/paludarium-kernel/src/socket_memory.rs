@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use paludarium_host::net::{Memory, Stream};
 use paludarium_mmu::MemoryMeter;
-use paludarium_types::Errno;
+use paludarium_types::{Errno, PAGE_SIZE};
 
 /// What connections to the host may hold past the limit, together, so that a
 /// reader who waits for one goes on at the limit too.
@@ -49,11 +49,16 @@ impl SocketMemory {
         })
     }
     /// Has the connections whose bytes wait for memory try again, if some
-    /// was given back since they last did. Every checkpoint and wait of the
+    /// was given back since they last did, or the limit has room for a page,
+    /// the least one takes, as after the guest unmaps some. Every checkpoint and wait of the
     /// session's threads does this, a wait within 10 ms, whichever thread,
     /// the host's too, gave it back. Called with no lock held.
     pub(crate) fn relieve(&self) {
-        if !self.freed.load(Ordering::SeqCst) || !self.freed.swap(false, Ordering::SeqCst) {
+        if !self.any_starved.load(Ordering::SeqCst) {
+            return;
+        }
+        let room = self.meter.max().saturating_sub(self.meter.used());
+        if !self.freed.swap(false, Ordering::SeqCst) && room < PAGE_SIZE {
             return;
         }
         let starved = {
@@ -111,6 +116,17 @@ impl Memory for SocketMemory {
 pub(crate) struct HeldBytes {
     memory: Option<Arc<SocketMemory>>,
     bytes: usize,
+}
+impl HeldBytes {
+    /// Counts `bytes` from now on, of the more it did.
+    pub(crate) fn shrink(&mut self, bytes: usize) {
+        if let Some(memory) = &self.memory
+            && bytes < self.bytes
+        {
+            memory.give(self.bytes - bytes);
+            self.bytes = bytes;
+        }
+    }
 }
 impl Clone for HeldBytes {
     fn clone(&self) -> Self {
@@ -203,6 +219,21 @@ mod tests {
         assert_eq!(kicked(), 1);
         memory.relieve();
         assert_eq!(kicked(), 0);
+    }
+    #[test]
+    fn pages_the_guest_gives_back_relieve_one_that_waits() {
+        let meter = Arc::new(MemoryMeter::new(8192));
+        let memory = Arc::new(SocketMemory::new(Arc::clone(&meter)));
+        assert!(meter.take(8192));
+        let (_stream, kicks) = starved(&memory);
+        memory.relieve();
+        assert_eq!(kicks.0.load(Ordering::SeqCst), 0);
+        // As `munmap` does.
+        meter.give(4096);
+        memory.relieve();
+        assert_eq!(kicks.0.load(Ordering::SeqCst), 1);
+        memory.relieve();
+        assert_eq!(kicks.0.load(Ordering::SeqCst), 1);
     }
     #[test]
     fn a_stream_that_went_is_not_kept_to_be_relieved() {
