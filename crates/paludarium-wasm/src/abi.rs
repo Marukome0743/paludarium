@@ -959,14 +959,21 @@ pub extern "C" fn session_stdin_close(id: u32) -> i32 {
     r.host.close_stdin();
     0
 }
+/// A buffer of what the session wrote to `stream` since the last call, or 0
+/// for nothing new. `session_output`, which gave all of it each time, is no
+/// longer there, so that JavaScript and Wasm of different versions fail
+/// rather than repeat or lose output.
 #[unsafe(no_mangle)]
-pub extern "C" fn session_output(id: u32, stream: u32) -> u32 {
+pub extern "C" fn session_take_output(id: u32, stream: u32) -> u32 {
     let Some(r) = run(id) else { return 0 };
     let data = match stream {
-        1 => r.host.stdout(),
-        2 => r.host.stderr(),
+        1 => r.host.take_stdout(),
+        2 => r.host.take_stderr(),
         _ => return 0,
     };
+    if data.is_empty() {
+        return 0;
+    }
     insert(&BUFFERS, data)
 }
 #[unsafe(no_mangle)]
