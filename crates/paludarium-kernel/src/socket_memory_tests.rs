@@ -245,6 +245,47 @@ fn a_netlink_socket_told_of_a_loss_by_so_error_hears_the_next_message() {
 }
 
 #[test]
+fn a_dump_peeked_at_the_memory_limit_goes_on_as_it_is_read() {
+    let (mut f, meter) = limited(&[], 60_000);
+    let fd = f.ret(41, [16, 3 | NONBLOCK, 0, 0, 0, 0]);
+    let len = netlink_request(&f, DATA + 0x1000, 18, 0x301, 1, &[0; 16]);
+    assert_eq!(send(&mut f, fd, len), len);
+    // Its first part is queued, and there is no room for the next.
+    filled(&mut f, &meter);
+    let first = receive_bytes(&mut f, fd, 0x1000, MSG_PEEK);
+    assert!((first as i64) > 0);
+    assert_eq!(receive_bytes(&mut f, fd, 0x1000, MSG_PEEK), first);
+    assert_eq!(receive_bytes(&mut f, fd, 0x1000, 0), first);
+    let rest = netlink_replies(&mut f, fd);
+    assert_eq!(rest.last().unwrap().0, 3);
+}
+
+#[test]
+fn a_netlink_socket_full_of_charges_alone_is_congested() {
+    let mut f = network_fixture(&[]);
+    let fd = f.ret(41, [16, 3 | NONBLOCK, 0, 0, 0, 0]);
+    let file = f.kernel.files.descriptor(fd).unwrap().file;
+    let socket = crate::netlink::of(&file).unwrap();
+    let ask = |f: &mut Fixture| {
+        let len = netlink_request(f, DATA + 0x1000, 1, 5, 1, &[]);
+        assert_eq!(send(f, fd, len), len);
+    };
+    // As `mq_notify`'s cookies fill it.
+    assert!(socket.charge(1 << 24));
+    ask(&mut f);
+    assert_eq!(int_option(&mut f, fd, 1, 4), (0, 105));
+    socket.uncharge(1 << 24);
+    // Until a receive finds the queue empty, it hears nothing.
+    ask(&mut f);
+    assert_eq!(
+        receive_bytes(&mut f, fd, 0x1000, 0),
+        Errno::EAGAIN.to_syscall_return()
+    );
+    ask(&mut f);
+    assert_eq!(netlink_replies(&mut f, fd).len(), 1);
+}
+
+#[test]
 fn a_segment_the_memory_limit_refuses_leaves_the_ones_before_it_heard_of() {
     let ask = |f: &mut Fixture| {
         let udp = f.ret(41, [2, 2 | NONBLOCK, 0, 0, 0, 0]);

@@ -903,11 +903,16 @@ impl NetlinkSocket {
     /// Queues a part of a dump, as `netlink_dump` does without looking at
     /// congestion: one that finds the receive buffer full is dropped, with
     /// `ENOBUFS` for the next receive. One the memory limit has no room for
-    /// ends the dump with that, for the reader to ask again: what is left of
-    /// it would hold memory that is not there.
+    /// is left for the receive that takes what is queued, which makes some;
+    /// with nothing queued it ends the dump with that, for the reader to ask
+    /// again: what is left of it would hold memory that is not there.
     fn deliver_dump(&self, s: &mut State, bytes: Vec<u8>) {
         let held = self.hub.hold(crate::skb::truesize(bytes.len()));
-        if held.is_none() {
+        if held.is_none() && !Self::full(s) {
+            if !s.queue.is_empty() {
+                s.rest.push_front(bytes);
+                return;
+            }
             s.rest = VecDeque::new();
             s.done = None;
         }
@@ -943,7 +948,7 @@ impl NetlinkSocket {
             // One the memory limit alone refused, with nothing queued, holds
             // up none after it: no receive would empty the queue again.
             _ if !s.congested && !s.no_enobufs => {
-                s.congested = !s.queue.is_empty();
+                s.congested = !s.queue.is_empty() || Self::full(s);
                 s.error = Some(ENOBUFS);
             }
             _ => {}
