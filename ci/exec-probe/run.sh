@@ -1,7 +1,9 @@
 #!/bin/bash
 # Probe only, as root in the virtual machine.
-P="$(cat /vm/workspace)/unlinked-handle"
+W="$(cat /vm/workspace)"
 uname -r
-timeout 25 "$P" > /vm/first 2>&1; echo "status $?"; cat /vm/first
-timeout 25 "$P" > /vm/second 2>&1; echo "second status $?"
-cmp /vm/first /vm/second && echo "both runs the same"
+for name in unlinked-handle link-permission removed-links; do
+  for run in 1 2; do timeout 40 "$W/$name" > "/vm/$name.$run" 2>&1; echo "== $name run $run status $?"; done
+  cat "/vm/$name.1"
+  cmp "/vm/$name.1" "/vm/$name.2" && echo "== $name both runs the same"
+done

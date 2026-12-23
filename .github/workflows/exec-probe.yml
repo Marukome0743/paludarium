@@ -1,9 +1,9 @@
-# Fork-only probe (never merged): opening unlinked files by handle on
-# the pinned latest kernel.
-name: Handle probe
+# Fork-only probe (never merged): handles in user namespaces and links of
+# removed folders on the pinned latest kernel.
+name: Handles and links probe
 on:
   push:
-    branches: ['probe/unlinked-handle*']
+    branches: ['probe/handles-links*']
 permissions:
   contents: read
 defaults:
@@ -24,13 +24,15 @@ jobs:
       - name: Build the probe
         run: |
           mkdir -p "$RUNNER_TEMP/stage"
-          musl-gcc -static -pthread -O1 -Wall -Wextra -fno-stack-protector -fcf-protection=none -fno-pie -no-pie \
-            -o "$RUNNER_TEMP/stage/unlinked-handle" tests/guests/processes/unlinked-handle.c
+          for name in unlinked-handle link-permission removed-links; do
+            musl-gcc -static -pthread -O1 -Wall -Wextra -fno-stack-protector -fcf-protection=none -fno-pie -no-pie -idirafter /usr/include -idirafter /usr/include/x86_64-linux-gnu \
+              -o "$RUNNER_TEMP/stage/$name" "tests/guests/processes/$name.c"
+          done
           cp ci/exec-probe/run.sh "$RUNNER_TEMP/stage/"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: guest
-          path: ${{ runner.temp }}/stage/unlinked-handle
+          path: ${{ runner.temp }}/stage
           retention-days: 3
       - run: bash ci/latest-kernel/kernel.sh "$RUNNER_TEMP/kernel"
       - run: bash ci/latest-kernel/image.sh "$RUNNER_TEMP/kernel" "$RUNNER_TEMP/disk" 6G "$RUNNER_TEMP/stage" "$GITHUB_WORKSPACE"
