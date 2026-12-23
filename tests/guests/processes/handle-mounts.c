@@ -616,6 +616,51 @@ static void special_ways(int root) {
         printf("\n");
     }
 }
+/* What keeps a mount in use: an open FIFO on it, by each kind of open, until
+ * its close. */
+static int unmount(int flags) { return umount2("busy", flags) ? errno : 0; }
+static int open_fifo(int way) {
+    int fd = -1, other;
+    switch (way) {
+    case 0: return open("busy/f", O_RDONLY | O_NONBLOCK);
+    case 1:
+        other = open("busy/f", O_RDONLY | O_NONBLOCK);
+        fd = open("busy/f", O_WRONLY);
+        break;
+    case 2: return open("busy/f", O_RDWR);
+    case 3: return open("busy/f", O_PATH);
+    case 4:
+        other = open("busy/f", O_RDWR);
+        fd = through(other, O_RDWR);
+        break;
+    default:
+        fd = open("busy/f", O_RDWR);
+        unlink("busy/f");
+        return fd;
+    }
+    close(other);
+    return fd;
+}
+static void busy(void) {
+    static const char *const opens[] = {"read end", "write end", "both ends", "path only", "by its link", "removed"};
+    mkdir("busy", 0755);
+    for (int way = 0; way < 6; way++) {
+        tmpfs("busy");
+        mkfifo("busy/f", 0644);
+        int fd = open_fifo(way), held = unmount(0), forced = unmount(MNT_FORCE);
+        close(fd);
+        int closed = unmount(0);
+        tmpfs("busy");
+        mkfifo("busy/f", 0644);
+        fd = open_fifo(way);
+        int detached = unmount(MNT_DETACH), again = unmount(0);
+        struct stat still;
+        int there = fstat(fd, &still) ? errno : 0;
+        close(fd);
+        printf("fifo, %s: umount %d, forced %d, closed %d, detached %d, again %d, still there %d\n", opens[way], held,
+            forced, closed, detached, again, there);
+    }
+}
 static void child(void (*run)(int), int root) {
     fflush(stdout);
     pid_t pid = fork();
@@ -648,6 +693,7 @@ int main(void) {
     refused(root);
     mapped(root);
     fifo(root);
+    busy();
     child(slots, root);
     child(leader, root);
     child(landlock, root);
