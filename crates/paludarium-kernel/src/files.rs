@@ -4413,14 +4413,14 @@ fn set_times_at(
             c.files.descriptor(a[0])?.file
         };
         let d = c.files.descriptor(a[0])?;
-        crate::permissions::want_write(c.files, &d.path, false)?;
+        crate::permissions::want_write_held(c.files, &d.file, &d.path)?;
         let stat = file.stat()?;
         crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
         return set_descriptor_times(c, &d, &file, &stat, atime, mtime).map(|()| 0);
     }
     let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
     let (p, found) = looked_up_linked(c, a[0], a[1], follow)?;
-    match reached(c, &p, follow)? {
+    match reached_to_change(c, &p, follow)? {
         Some(Followed::Path { path, follow }) => {
             let change = Change::Times { touch, set, mtime };
             if let Some(changed) = change_generated(c, &path, follow, change) {
@@ -4434,7 +4434,7 @@ fn set_times_at(
             return Ok(0);
         }
         Some(Followed::File(d)) => {
-            crate::permissions::want_write(c.files, &d.path, false)?;
+            crate::permissions::want_write_held(c.files, &d.file, &d.path)?;
             let stat = d.file.stat()?;
             crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
             return set_descriptor_times(c, &d, &d.file, &stat, atime, mtime).map(|()| 0);
@@ -4616,7 +4616,7 @@ fn chown_file(
     uid: u64,
     gid: u64,
 ) -> Result<u64, Errno> {
-    crate::permissions::want_write(c.files, path, false)?;
+    crate::permissions::want_write_held(c.files, file, path)?;
     let stat = file.stat()?;
     let (uid, gid) = owner_ids(c, uid, gid)?;
     let keeps_sgid = crate::permissions::chown(&c.process.credentials, &stat, uid, gid)?;
@@ -4644,7 +4644,7 @@ fn chown_path(
     uid: u64,
     gid: u64,
 ) -> Result<u64, Errno> {
-    match reached(c, path, follow)? {
+    match reached_to_change(c, path, follow)? {
         Some(Followed::Path { path, follow }) => return chown_path(c, &path, follow, uid, gid),
         Some(Followed::File(d)) => return chown_file(c, &d.file, &d.path, uid, gid),
         None => {}
@@ -4680,7 +4680,7 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let (p, stat) = if raw.is_empty() && a[3] & AT_EMPTY_PATH != 0 {
         if a[0] as i32 != -100 {
             let d = c.files.descriptor(a[0])?;
-            crate::permissions::want_write(c.files, &d.path, false)?;
+            crate::permissions::want_write_held(c.files, &d.file, &d.path)?;
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &d.file.stat()?, a[2] as u32)?;
             d.file.set_mode(mode)?;
@@ -4693,7 +4693,7 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     } else {
         let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
         let (p, _) = lookup_linked(c, a[0], raw, follow)?;
-        if let Some(target) = reached(c, &p, follow)? {
+        if let Some(target) = reached_to_change(c, &p, follow)? {
             return chmod_followed(c, target, a[2] as u32);
         }
         if let Some(changed) = change_generated(c, &p, follow, Change::Mode(a[2] as u32)) {
@@ -5179,7 +5179,7 @@ fn chmod_followed(c: &Context<'_>, target: Followed, mode: u32) -> Result<u64, E
             Ok(0)
         }
         Followed::File(d) => {
-            crate::permissions::want_write(c.files, &d.path, false)?;
+            crate::permissions::want_write_held(c.files, &d.file, &d.path)?;
             let mode = crate::permissions::chmod(creds, &d.file.stat()?, mode)?;
             d.file.set_mode(mode)?;
             fifo_node_takes_attributes(c, &d.file, &d.path);
@@ -9900,7 +9900,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         crate::permissions::truncate(
                             &c.process.credentials,
                             &d.file.stat()?,
-                            || crate::permissions::want_write(c.files, &d.path, false),
+                            || crate::permissions::want_write_held(c.files, &d.file, &d.path),
                         )?;
                         crate::leases::breaking(c, 1, |_| {
                             crate::inotify::unnoticed(|| d.file.reopen(1))
@@ -10517,7 +10517,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 (looked_up_linked(c, a[0], a[1], true)?, a[2])
             };
             let (p, found) = p;
-            if let Some(target) = reached(c, &p, true)? {
+            if let Some(target) = reached_to_change(c, &p, true)? {
                 return chmod_followed(c, target, mode as u32);
             }
             if let Some(changed) = change_generated(c, &p, true, Change::Mode(mode as u32)) {
@@ -10537,7 +10537,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         91 => {
             let file = io_descriptor(c, a[0])?;
             let path = c.files.descriptor(a[0])?.path;
-            crate::permissions::want_write(c.files, &path, false)?;
+            crate::permissions::want_write_held(c.files, &file, &path)?;
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &file.stat()?, a[1] as u32)?;
             file.set_mode(mode)?;
@@ -15170,6 +15170,27 @@ pub(crate) fn new_socket_name(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>,
         Some(error) => Err(error),
         None => Ok((raw, p)),
     }
+}
+/// [`reached`] for a call that changes the file's status (`chmod`, `chown`,
+/// `utimensat`). A link in `/proc/self/fd` leads to a descriptor whose name
+/// another mount may show: `EROFS` when its own mount is read-only, and its
+/// file through the descriptor when only the other one is.
+fn reached_to_change(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, Errno> {
+    if follow && let Some(d) = linked_descriptor(c, p)? {
+        let own = crate::permissions::held_read_only(&d.file);
+        if own == Some(true) {
+            return Err(Errno(30));
+        }
+        let target = reached(c, p, follow)?;
+        if own == Some(false)
+            && let Some(Followed::Path { path, follow }) = &target
+            && crate::permissions::want_write(c.files, path, *follow).is_err()
+        {
+            return Ok(Some(Followed::File(d)));
+        }
+        return Ok(target);
+    }
+    reached(c, p, follow)
 }
 /// What a call that changes the file path `p` names reaches ([`followed`]),
 /// or the file of the queue a path in `/dev/mqueue` names, which no

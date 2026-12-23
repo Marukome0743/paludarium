@@ -1082,6 +1082,42 @@ static void read_only_first(int root, int superblock, int chrooted) {
     for (int i = 0; i < 4; i++) printf(" %d", bad(by(at, &h, flags[i])));
     printf("\n");
 }
+/* The status of a file or a FIFO that a handle opened, on a read-only bind
+ * mount, there or detached since, or on a writable one that a read-only one
+ * covers since. */
+static void changed_on_its_mount(int root, int way, int fifo) {
+    (void)root;
+    static const char *const ways[] = {"on a read-only bind", "on a detached read-only bind", "below a read-only bind"};
+    if (fifo) {
+        if (mkfifo("in/d/f", 0644)) printf("no fifo: %d\n", errno);
+    } else {
+        close(make("in/d/f", "secret"));
+    }
+    struct handle h = handle_of(AT_FDCWD, "in/d/f");
+    const char *over = way == 2 ? "in/d" : "other/b";
+    int at = way == 2 ? open("in/d", O_RDONLY | O_DIRECTORY) : -1;
+    bind_to("in/d", over);
+    int why = remount_read_only(over);
+    if (why) printf("not read-only: %d\n", why);
+    if (way != 2) at = open(over, O_RDONLY | O_DIRECTORY);
+    if (way == 1 && umount2(over, MNT_DETACH)) printf("no detach: %d\n", errno);
+    int path = by(at, &h, O_PATH), fd = by(at, &h, O_RDONLY | O_NONBLOCK);
+    char link[40];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", path);
+    const struct timespec times[2] = {{7, 0}, {8, 0}};
+    int mode = syscall(452, path, "", 0600, AT_EMPTY_PATH) ? errno : 0;
+    int owner = fchownat(path, "", 1, 2, AT_EMPTY_PATH) ? errno : 0;
+    int time = syscall(SYS_utimensat, path, "", times, AT_EMPTY_PATH) ? errno : 0;
+    printf("%s %s: by its path %d %d %d", fifo ? "a fifo" : "a file", ways[way], mode, owner, time);
+    mode = fchmod(fd, 0640) ? errno : 0;
+    owner = fchown(fd, 3, 4) ? errno : 0;
+    time = futimens(fd, times) ? errno : 0;
+    printf(", open %d %d %d", mode, owner, time);
+    mode = chmod(link, 0604) ? errno : 0;
+    owner = chown(link, 5, 6) ? errno : 0;
+    time = utimensat(AT_FDCWD, link, times, 0) ? errno : 0;
+    printf(", by its link %d %d %d\n", mode, owner, time);
+}
 static int closing;
 static pthread_barrier_t both;
 static void *closes(void *unused) {
@@ -1148,6 +1184,9 @@ static void on_mounts(int root) {
     }
     for (int way = 0; way < 4; way++) {
         for (int kind = 0; kind < 3; kind++) apart(left_behind, root, way, kind);
+    }
+    for (int way = 0; way < 3; way++) {
+        for (int fifo = 0; fifo < 2; fifo++) apart(changed_on_its_mount, root, way, fifo);
     }
     apart(waiting, root, 0, 0);
     apart(interrupted, root, 0, 0);

@@ -19548,6 +19548,68 @@ mod inotify {
             }
         }
     }
+    /// The status of a file or a FIFO that a handle opened changes only as the
+    /// mount the handle was decoded on allows, detached or covered since, not
+    /// as the one its name leads to now does.
+    #[test]
+    fn a_descriptors_status_changes_as_its_own_mount_allows() {
+        const O_PATH: u64 = 0o10000000;
+        const EMPTY: u64 = 0x1000;
+        const MS_BIND: u64 = 4096;
+        const READ_ONLY: u64 = 1 | 32 | MS_BIND;
+        for (own, denied) in [("read-only", errno(Errno(30))), ("writable", 0)] {
+            for mode in [0o010644, 0o100644] {
+                let mut f = fixture();
+                for (i, path) in [&b"/tmp/i"[..], b"/tmp/o"].into_iter().enumerate() {
+                    let at = put(&f, DATA + 0x40 * i as u64, path);
+                    assert_eq!(f.ret(83, &[at, 0o755]), 0);
+                }
+                let (dir, other) = (DATA, DATA + 0x40);
+                mount_tmpfs(&mut f, b"/tmp/i");
+                let name = put(&f, DATA + 0x80, b"/tmp/i/f");
+                assert_eq!(f.ret(133, &[name, mode, 0]), 0);
+                encode_handle(&mut f, b"/tmp/i/f", DATA + 0x200);
+                // Its handle is found on a detached mount while it is held.
+                assert!(f.ret(2, &[name, O_PATH]) < 1 << 20);
+                let at = if own == "read-only" {
+                    assert_eq!(f.ret(165, &[dir, other, 0, MS_BIND, 0]), 0);
+                    assert_eq!(f.ret(165, &[0, other, 0, READ_ONLY, 0]), 0);
+                    let at = f.ret(2, &[other, 0o200000]);
+                    // MNT_DETACH.
+                    assert_eq!(f.ret(166, &[other, 2]), 0);
+                    at
+                } else {
+                    let at = f.ret(2, &[dir, 0o200000]);
+                    assert_eq!(f.ret(165, &[dir, dir, 0, MS_BIND, 0]), 0);
+                    assert_eq!(f.ret(165, &[0, dir, 0, READ_ONLY, 0]), 0);
+                    at
+                };
+                let none = put(&f, DATA + 0xc0, b"");
+                let times = [7u64, 0, 8, 0].map(u64::to_le_bytes).concat();
+                let times = put(&f, DATA + 0x300, &times);
+                let path = f.ret(304, &[at, DATA + 0x200, O_PATH]);
+                // O_NONBLOCK.
+                let open = f.ret(304, &[at, DATA + 0x200, 0o4000]);
+                assert!(path < 1 << 20 && open < 1 << 20, "{path:x} {open:x}");
+                let link = format!("/proc/self/fd/{path}");
+                let link = put(&f, DATA + 0x100, link.as_bytes());
+                for (n, a) in [
+                    (452, vec![path, none, 0o600, EMPTY]),
+                    (260, vec![path, none, 1, 2, EMPTY]),
+                    (280, vec![path, none, times, EMPTY]),
+                    (91, vec![open, 0o600]),
+                    (93, vec![open, 1, 2]),
+                    (280, vec![open, 0, times, 0]),
+                ] {
+                    assert_eq!(f.ret(n, &a), denied, "{own} {mode:o} {n}");
+                }
+                assert_eq!(f.ret(90, &[link, 0o600]), denied, "{own} {mode:o}");
+                assert_eq!(f.ret(92, &[link, 1, 2]), denied, "{own} {mode:o}");
+                let a = [(-100i64) as u64, link, times, 0];
+                assert_eq!(f.ret(280, &a), denied, "{own} {mode:o}");
+            }
+        }
+    }
     /// A file open for writing on the old root, detached since, keeps its
     /// superblock from being made read-only through another mount of it.
     #[test]
