@@ -8,6 +8,13 @@ disk="$2"
 memory="$3"
 limit="$4"
 results="$5"
+g=target/guests/processes/netlink-dump-full
+uname -r | sed 's/^/HOST /'
+probe() { sudo -n env "$@" 2>&1 | sed "s/^/HOST /"; }
+probe "$PWD/$g" netlink-dump-full
+probe SMALL=1 "$PWD/$g" netlink-dump-full
+probe "$PWD/$g" netlink-dump-full-latest
+for s in 1 1200 1500 1800 2000 2500 3000 4000 8000 16000; do echo "HOST SIZE $s"; probe SIZE=$s "$PWD/$g" x | tail -1; done
 started=$SECONDS
 timeout --foreground "$limit" qemu-system-x86_64 -accel kvm -cpu host -smp "$(nproc)" -m "$memory" \
   -nodefaults -no-user-config -display none -no-reboot -nic none -device virtio-rng-pci -serial stdio \

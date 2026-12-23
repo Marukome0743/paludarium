@@ -10,6 +10,7 @@
 #include <sched.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -29,14 +30,24 @@ static void ask(const char *label) {
     long sent = result(send(fd, &message, sizeof message, 0));
     if (sent != sizeof message || !quiet) printf("%s: %ld\n", label, sent);
 }
+/* SO_MEMINFO: the bytes used and the buffer's size. */
+static void memory(void) {
+    unsigned m[16] = {0};
+    socklen_t n = sizeof m;
+    getsockopt(fd, SOL_SOCKET, 55, m, &n);
+    printf(" <%u/%u>", m[0], m[1]);
+}
 /* What the socket gives until it has nothing: each message's type, a run of
    one type once, with an error's or an end's number. */
 static void given(const char *label) {
     static _Alignas(8) unsigned char buffer[65536];
     int last = -1;
     printf("%s:", label);
+    memory();
     for (int tries = 0; tries < 200; tries++) {
         long n = result(recv(fd, buffer, sizeof buffer, MSG_DONTWAIT));
+        printf(" [%ld]", n);
+        memory();
         if (n < 0) {
             printf(" recv=%ld", n);
             if (n == -EAGAIN) break;
@@ -100,8 +111,7 @@ static void rows(void) {
     given("full");
     for (int i = 0; i < COUNT; i++) {
         char label[32];
-        /* One reservation alone in the least buffer is `one_left`'s. */
-        if (i == COUNT - 2) receive_buffer(65536);
+        if (i == COUNT - 2 && !getenv("SMALL")) receive_buffer(65536);
         close(queues[i]);
         if (i == COUNT - 3) ask("second");
         snprintf(label, sizeof label, "closed %d", i + 1);
@@ -129,7 +139,13 @@ int main(int argc, char **argv) {
     quiet = argc > 1 && !strcmp(argv[1], "netlink-dump-full-latest");
     done("unshare", result(unshare(CLONE_NEWNET | CLONE_NEWIPC)));
     fd = socket(AF_NETLINK, SOCK_RAW, 0);
-    if (quiet) one_left();
+    if (getenv("SIZE")) {
+        fill();
+        ask("size");
+        for (int i = 0; i < COUNT - 1; i++) close(queues[i]);
+        receive_buffer(atoi(getenv("SIZE")));
+        given("size");
+    } else if (quiet) one_left();
     else rows();
     return 0;
 }
