@@ -139,6 +139,7 @@ mod shmem_account;
 mod snmp;
 #[cfg(test)]
 mod sock_diag_tests;
+mod socket_memory;
 mod sockets;
 #[cfg(test)]
 mod superblock_flags_tests;
@@ -1093,6 +1094,17 @@ impl Drop for KernelFaults {
     }
 }
 
+/// Whether the thread's calls needed memory the session's limit had no room
+/// for, a page of `mem` or what a socket holds of a send, or those of another
+/// that runs in `mem` did. `mem` stays marked, so that every task in it ends
+/// as it looks next, one made meanwhile too, and none that left it.
+fn ran_out_of_memory(mem: &AddressSpace) -> bool {
+    if socket_memory::take_over() {
+        mem.set_out_of_memory();
+    }
+    mem.is_out_of_memory()
+}
+
 /// Lists the thread's [`Usage`] in its thread group, once.
 fn register_usage(group: &ThreadGroup, tid: u32, account: &mut CpuAccount) {
     if !account.registered {
@@ -1663,6 +1675,13 @@ impl Kernel {
     pub fn mmap_min_addr(&self) -> paludarium_mmu::MinAddr {
         Arc::clone(&self.processes.sysctls.mmap_min_addr)
     }
+    /// Counts what the sockets' buffers hold against `meter`, as the guest's
+    /// pages count ([`paludarium_mmu::AddressSpace::with_memory_meter`]). Set
+    /// before the first program runs.
+    pub fn count_sockets(&self, meter: Arc<paludarium_mmu::MemoryMeter>) {
+        let memory = Arc::new(socket_memory::SocketMemory::new(meter));
+        let _ = self.files.readiness.memory.set(memory);
+    }
     /// The machine's `vm.max_map_count`, which the first program's address
     /// space looks at as every later one does
     /// ([`paludarium_mmu::AddressSpace::with_max_map_count`]).
@@ -1743,6 +1762,19 @@ impl Kernel {
                 ..ThreadState::default()
             },
         }
+    }
+
+    /// Ends the process, which found no memory under the session's limit,
+    /// and every other that runs in `mem` (`CLONE_VM`), whichever of them
+    /// needed it, as Linux 7.4 was measured to. One the signal does not
+    /// reach, as it was being made, finds `mem` marked
+    /// ([`ran_out_of_memory`]).
+    fn end_for_memory(&mut self, thread: &mut Thread, mem: &AddressSpace) -> Next {
+        // The others, which end here too, have nobody left to tell.
+        if mem.ends_out_of_memory() {
+            self.processes.kill_sharers(self.process.pid, mem);
+        }
+        self.terminate(thread, signal::SIGKILL)
     }
 
     fn terminate(&mut self, thread: &mut Thread, signal: i32) -> Next {
@@ -2302,9 +2334,10 @@ impl Kernel {
         self.publish(thread.tid, &thread.state, mem);
         // A write found no memory under the session's limit: the process
         // ends by SIGKILL, as the cgroup OOM killer ends one, before it can
-        // see the failed write as a fault or EFAULT.
-        if mem.take_out_of_memory() {
-            return self.terminate(thread, signal::SIGKILL);
+        // see the failed write as a fault or EFAULT. So does a send whose
+        // bytes a socket had no memory for.
+        if ran_out_of_memory(mem) {
+            return self.end_for_memory(thread, mem);
         }
         self.sync_actions(thread);
         self.group.drain_process(&mut thread.state);
@@ -2422,6 +2455,10 @@ impl Kernel {
             };
             let _walks = page_cache::WalkScope::new();
             io_uring::run_task_work(&mut ctx);
+            // What it wrote or sent may not have fitted either.
+            if ran_out_of_memory(mem) {
+                return self.end_for_memory(thread, mem);
+            }
         }
         let mut delivered = false;
         // Whether a signal was taken and dropped here with no handler run.

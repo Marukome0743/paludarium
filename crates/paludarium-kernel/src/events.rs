@@ -1,4 +1,5 @@
 //! Kernel-owned event counters and readiness tickets. No host epoll is used.
+use crate::socket_memory::{self, HeldBytes, SocketMemory};
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::{FileHandle, FileStat, WaitToken};
 use paludarium_types::Errno;
@@ -35,10 +36,17 @@ pub(crate) fn signalled(c: &Context<'_>) -> bool {
     task_sigpending(c) || c.inbox.notified()
 }
 
+/// Whether the process ends before it runs again, as a page or what the call
+/// sent did not fit the memory limit: its `SIGKILL` is as good as pending.
+pub(crate) fn out_of_memory(c: &Context<'_>) -> bool {
+    socket_memory::is_over() || c.mem.is_out_of_memory()
+}
+
 /// [`signalled`] without the task work (`task_sigpending`), which io_uring's
 /// own wait runs instead of ending (`io_cqring_wait_schedule`).
 pub(crate) fn task_sigpending(c: &Context<'_>) -> bool {
     c.group.status().is_some()
+        || out_of_memory(c)
         || crate::signals::next_pending(c.process, true).is_some()
         || (!c.inbox.owns_wake(c.cancellation) && c.cancellation.load(Ordering::SeqCst))
 }
@@ -167,8 +175,23 @@ pub(crate) struct ReadinessHub {
     pub graph: Mutex<()>,
     /// What is due with no system call.
     pub deadlines: Arc<crate::deadlines::Deadlines>,
+    /// The memory limit the sockets' bytes count against, if there is one.
+    pub memory: std::sync::OnceLock<Arc<SocketMemory>>,
 }
 impl ReadinessHub {
+    /// Counts `bytes` a socket queues against the memory limit, until the
+    /// guard goes; `None` where they do not fit.
+    pub fn hold(&self, bytes: usize) -> Option<HeldBytes> {
+        match self.memory.get() {
+            Some(memory) => memory.hold(bytes),
+            None => Some(HeldBytes::default()),
+        }
+    }
+    /// [`Self::hold`] for what the running process sends: it ends where that
+    /// does not fit ([`socket_memory::over`]).
+    pub fn hold_sent(&self, bytes: usize) -> Result<HeldBytes, Errno> {
+        self.hold(bytes).ok_or_else(socket_memory::over)
+    }
     pub fn changed(&self) {
         self.token.notify();
     }
