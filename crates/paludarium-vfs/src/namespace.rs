@@ -1442,9 +1442,8 @@ pub struct NamespacedFs {
     /// its own, where a link into them would lead a call that went straight
     /// through.
     lower_devices: bool,
-    /// What the kernel told of the types of its own files
-    /// ([`Self::telling`]).
-    types: Vec<(Vec<u8>, bool)>,
+    /// What the kernel told of its own files ([`Self::telling`]).
+    told: Vec<Told>,
 }
 /// Where the kernel's own files are, the only places mounts from start-up
 /// other than the lower filesystem's are, and the names of them.
@@ -1466,7 +1465,7 @@ impl NamespacedFs {
             table,
             root: b"/".to_vec(),
             failfs: false,
-            types: Vec::new(),
+            told: Vec::new(),
         }
     }
     #[must_use]
@@ -2314,6 +2313,17 @@ impl NamespacedFs {
             unbindable: false,
             ..top
         }];
+        // A mount of one file the kernel makes keeps that file, which can
+        // lose its name, and not what the mount it was found on keeps.
+        if let Some(kept) = self.told_of(&from.path).and_then(|told| told.kept.clone())
+            && let Backing::Generated(fs) = &new[0].backing
+        {
+            let source = GeneratedSource {
+                kept: Some(kept),
+                ..fs.0.clone()
+            };
+            new[0].backing = Backing::Generated(Arc::new(generated::GeneratedFs(source)));
+        }
         if recurse {
             // Each mount below, its parent's copy before it (`next_mnt`),
             // but for an unbindable one and the mounts on it.
@@ -3904,7 +3914,7 @@ impl FileSystem for NamespacedFs {
             root: root.to_vec(),
             failfs: false,
             lower_devices: self.lower_devices,
-            types: Vec::new(),
+            told: Vec::new(),
         }))
     }
     fn failfs_rooted(&self) -> Option<Arc<dyn FileSystem>> {
@@ -3915,7 +3925,7 @@ impl FileSystem for NamespacedFs {
             root: b"/".to_vec(),
             failfs: true,
             lower_devices: self.lower_devices,
-            types: Vec::new(),
+            told: Vec::new(),
         }))
     }
     fn mounts(&self) -> Vec<MountPoint> {
@@ -4468,7 +4478,7 @@ impl HostFs for NamespacedFs {
 
 #[path = "namespace_generated.rs"]
 mod generated;
-pub use generated::{GeneratedAt, GeneratedBacking, GeneratedSource, Kept, ONLY_A_NAME};
+pub use generated::{GeneratedAt, GeneratedBacking, GeneratedSource, Kept, ONLY_A_NAME, Told};
 
 #[cfg(test)]
 #[path = "namespace_tests.rs"]

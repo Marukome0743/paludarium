@@ -459,9 +459,12 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
     let (point, pin) = match found {
         Some(found) => {
             let admit = || Ok(count_detached(c)? as Arc<dyn std::any::Any + Send + Sync>);
-            c.files
-                .namespaced()
-                .clone_tree(&found, follow, (recurse, drops), admit)?
+            crate::files::telling(c, &[&found]).clone_tree(
+                &found,
+                follow,
+                (recurse, drops),
+                admit,
+            )?
         }
         None => {
             let generated = crate::files::generated_source(c, dfd, raw, follow)?;
@@ -628,7 +631,7 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
     crate::files::seen_where_mounted(c, Some(&from), &to)?;
-    let namespaced = crate::files::telling_types(c, &[&from, &to]);
+    let namespaced = crate::files::telling(c, &[&from, &to]);
     let beneath = flags & MOVE_MOUNT_BENEATH != 0;
     c.files
         .relocate(crate::files::Relocation::Move, |paths, _| {
@@ -885,7 +888,7 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         return Err(Errno::ENOTDIR);
     }
     crate::files::seen_where_mounted(c, None, &target)?;
-    crate::files::telling_types(c, &[&target]).mount(&target, fs)?;
+    crate::files::telling(c, &[&target]).mount(&target, fs)?;
     Ok(0)
 }
 
@@ -930,14 +933,14 @@ fn bind(
         if !check_mnt(c, ns) {
             return Err(Errno::EINVAL);
         }
-        crate::files::telling_types(c, &[target]).bind_generated(generated, target, recurse)?;
+        crate::files::telling(c, &[target]).bind_generated(generated, target, recurse)?;
         return Ok(0);
     };
     lock_mount(refused)?;
     if !check_mnt(c, ns) {
         return Err(Errno::EINVAL);
     }
-    let telling = crate::files::telling_types(c, &[&found, target]);
+    let telling = crate::files::telling(c, &[&found, target]);
     if telling.directory(&found)? != telling.directory(target)? {
         return Err(Errno::ENOTDIR);
     }
@@ -966,7 +969,7 @@ fn move_mount(
         return Err(Errno::EINVAL);
     }
     crate::files::seen_where_mounted(c, Some(&source), target)?;
-    let namespaced = crate::files::telling_types(c, &[&source, target]);
+    let namespaced = crate::files::telling(c, &[&source, target]);
     c.files
         .relocate(crate::files::Relocation::Move, |paths, _| {
             namespaced.move_mount(&source, target, paths)

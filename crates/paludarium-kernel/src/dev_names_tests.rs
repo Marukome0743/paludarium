@@ -24,6 +24,10 @@ const CHROOT: u64 = 161;
 const MOUNT: u64 = 165;
 const FSTATFS: u64 = 138;
 const RENAMEAT2: u64 = 316;
+const NEWFSTATAT: u64 = 262;
+const OPEN_TREE: u64 = 428;
+const OPEN_TREE_CLONE: u64 = 1;
+const AT_EMPTY_PATH: u64 = 0x1000;
 const MS_BIND: u64 = 4096;
 const WRONLY_CREAT_EXCL: u64 = 0o301;
 const EXCHANGE: u64 = 2;
@@ -248,6 +252,36 @@ fn mounts_of_nodes() {
     assert_eq!(root(&mut e), "/x//deleted");
     assert_eq!(node(&mut e, "/tmp/file"), Ok((FULL, 0)));
     assert_eq!(written(&mut e, "/tmp/file"), ENOSPC);
+}
+
+/// A mount of a node found on another mount of devtmpfs keeps the node when
+/// it loses its name, as one of the kernel's own `/dev` does.
+#[test]
+fn a_mount_of_a_node_elsewhere_keeps_it() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/d", [0o755, 0]), 0);
+    e.make("/tmp/file");
+    e.make("/tmp/again");
+    let (none, at, kind) = (e.put(0, "none"), e.put(1, "/tmp/d"), e.put(2, "devtmpfs"));
+    assert_eq!(e.call(MOUNT, [none, at, kind, 0, 0]), 0);
+    for (from, at) in [("/tmp/d/full", "/tmp/file"), ("/tmp/file", "/tmp/again")] {
+        let (from, at) = (e.put(0, from), e.put(1, at));
+        assert_eq!(e.call(MOUNT, [from, at, 0, MS_BIND, 0]), 0);
+    }
+    let from = e.put(0, "/tmp/d/full");
+    let tree = e.call(OPEN_TREE, [FDCWD, from, OPEN_TREE_CLONE, 0, 0]);
+    assert!(tree >= 0);
+    assert_eq!(e.two(RENAME, "/dev/full", "/dev/x"), 0);
+    assert_eq!(node(&mut e, "/tmp/file"), Ok((FULL, 1)));
+    assert_eq!(e.on(UNLINK, "/dev/x", [0, 0]), 0);
+    for path in ["/tmp/file", "/tmp/again"] {
+        assert_eq!(node(&mut e, path), Ok((FULL, 0)), "{path}");
+        assert_eq!(written(&mut e, path), ENOSPC);
+    }
+    let empty = e.put(0, "");
+    let stat = [tree as u64, empty, OUT, AT_EMPTY_PATH, 0];
+    assert_eq!(e.call(NEWFSTATAT, stat), 0);
+    assert_eq!(shown(&e), (FULL, 0));
 }
 
 /// Under a root of its own, a process changes the names of the devtmpfs

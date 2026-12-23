@@ -3659,29 +3659,39 @@ fn in_a_mount(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Vec<u8>>
     generated_stat(c, &file, follow)?.ok_or(Errno::ENOENT)?;
     Ok(Some(place))
 }
-/// The mount table, told the types of those of the resolved `paths` that
-/// are files the kernel generates ([`paludarium_vfs::NamespacedFs::telling`]).
-pub(crate) fn telling_types(c: &Context<'_>, paths: &[&[u8]]) -> paludarium_vfs::NamespacedFs {
+/// The mount table, told of those of the resolved `paths` that are files
+/// the kernel generates: their types, and what a mount of each alone keeps ([`paludarium_vfs::NamespacedFs::telling`]).
+pub(crate) fn telling(c: &Context<'_>, paths: &[&[u8]]) -> paludarium_vfs::NamespacedFs {
     let namespaced = c.files.namespaced();
     let root = c.files.root();
-    let types = paths.iter().filter_map(|path| {
+    let told = paths.iter().filter_map(|path| {
         let at = namespaced
             .generated_in(&root, path, true)
             .filter(|at| !at.kernel_own)?;
         let view = crate::proc_mounts::View::of(at.instance, at.kept.as_ref());
-        let file = crate::devtmpfs::OpenNode::mounted(at.kept.as_ref()).unwrap_or(at.file);
+        let moved = crate::devtmpfs::OpenNode::mounted(at.kept.as_ref());
+        // One that lost its name already is kept by the mount it is on.
+        let kept = match &moved {
+            Some(_) => None,
+            None => (c.files.dev_names.opened(&at.file, None)).map(crate::devtmpfs::OpenNode::kept),
+        };
+        let file = moved.unwrap_or(at.file);
         let stat = crate::proc_mounts::viewing(view, || generated_stat(c, &file, false))
             .ok()
             .flatten()?
             .0;
-        Some((path.to_vec(), stat.mode & 0o170000 == 0o040000))
+        Some(paludarium_vfs::Told {
+            path: path.to_vec(),
+            directory: stat.mode & 0o170000 == 0o040000,
+            kept,
+        })
     });
-    namespaced.telling(types.collect())
+    namespaced.telling(told.collect())
 }
 /// Whether the resolved `path` of a mount's source or target is a directory,
 /// of a file the kernel generates too.
 pub(crate) fn mounts_directory(c: &Context<'_>, path: &[u8]) -> Result<bool, Errno> {
-    telling_types(c, &[path]).directory(path)
+    telling(c, &[path]).directory(path)
 }
 /// `EOPNOTSUPP` for a mount of `source` (none for a new tmpfs) on the
 /// resolved `target` where the kernel finds each file by its path, in

@@ -76,6 +76,16 @@ impl std::fmt::Debug for Kept {
         f.write_str("Kept")
     }
 }
+/// What the kernel tells of a file it generates, at a resolved path of a
+/// mount's source or target ([`NamespacedFs::telling`]).
+pub struct Told {
+    pub path: Vec<u8>,
+    /// Whether it is a directory.
+    pub directory: bool,
+    /// What a mount of it alone keeps ([`GeneratedSource::kept`]), for one
+    /// that can lose its name; none leaves what the mount it is on keeps.
+    pub kept: Option<Kept>,
+}
 /// Where the kernel finds a file a walk reached in a mount of one it
 /// generates ([`NamespacedFs::generated_in`]).
 pub struct GeneratedAt {
@@ -794,14 +804,13 @@ impl NamespacedFs {
             root: root.to_vec(),
             failfs: false,
             lower_devices: self.lower_devices,
-            types: Vec::new(),
+            told: Vec::new(),
         }
     }
-    /// The same file system, told which of the resolved paths `types`
-    /// names directories (true) and which other files: those of the files
-    /// the kernel generates, whose names alone a mount of them shows here.
+    /// The same file system, `told` of files the kernel generates, whose
+    /// names alone a mount of them shows here.
     #[must_use]
-    pub fn telling(&self, types: Vec<(Vec<u8>, bool)>) -> Self {
+    pub fn telling(&self, told: Vec<Told>) -> Self {
         Self {
             lower: Arc::clone(&self.lower),
             view: Arc::clone(&self.view),
@@ -809,7 +818,7 @@ impl NamespacedFs {
             root: self.root.clone(),
             failfs: self.failfs,
             lower_devices: self.lower_devices,
-            types,
+            told,
         }
     }
     /// Whether the resolved `path` is a directory, its last link and the
@@ -819,11 +828,15 @@ impl NamespacedFs {
         let loc = self.walk(&entries, path, true, false, true)?;
         self.is_directory(&entries, &loc)
     }
+    /// What the kernel told of the file at the resolved `path`.
+    pub(super) fn told_of(&self, path: &[u8]) -> Option<&Told> {
+        self.told.iter().find(|told| told.path == path)
+    }
     /// Whether what is at `loc` is a directory, as the kernel told of it
     /// ([`Self::telling`]) or as its file system says.
     pub(super) fn is_directory(&self, entries: &[Entry], loc: &Loc) -> Result<bool, Errno> {
-        match self.types.iter().find(|(path, _)| *path == loc.path) {
-            Some((_, directory)) => Ok(*directory),
+        match self.told_of(&loc.path) {
+            Some(told) => Ok(told.directory),
             None => Ok(self.lstat(entries, loc)?.mode & S_IFMT == S_IFDIR),
         }
     }

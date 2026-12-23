@@ -67,12 +67,13 @@ static void result(const char *label, long r) { printf("%s=%d\n", label, failed(
 static long swap(const char *a, const char *b, unsigned flags) {
     return syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, flags);
 }
-/* A mount of a node alone, whose name is renamed and removed. */
-static void bound(void) {
+/* A mount of a node alone, found at `from`, whose name in /dev is renamed and
+   removed. */
+static void bound(const char *from) {
     char file[] = "/tmp/names-file-XXXXXX";
     close(mkstemp(file));
     result("link", link("/dev/full", A));
-    result("bind", mount(A, file, NULL, MS_BIND, NULL));
+    result("bind", mount(from, file, NULL, MS_BIND, NULL));
     mounted(file);
     result("rename", rename(A, B));
     mounted(file);
@@ -176,11 +177,12 @@ int main(void) {
     removed(B);
     show(B);
 
-    bound();
+    bound(A);
 
     result("mount", mount("none", base, "devtmpfs", 0, NULL));
     snprintf(there_a, sizeof there_a, "%s/names-a", base);
     snprintf(there_b, sizeof there_b, "%s/names-b", base);
+    bound(there_a);
     result("across mounts", rename(DIR2 "/in", there_a));
     result("link across mounts", link("/dev/full", there_a));
     char there_full[64];
