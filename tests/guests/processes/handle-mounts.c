@@ -321,7 +321,8 @@ static void parents(int root) {
     }
 }
 /* The folders a rule may be on are those above the file up to the root of the
- * mount the handle is opened on, and then those that mount is in now. */
+ * mount the handle is opened on, and then those that mount is in now. For a
+ * file outside a bind mount they are all those above it, and the mount's. */
 static const struct {
     const char *what;
     char kind;       /* 'f' a file, 'p' a FIFO that is open */
@@ -354,6 +355,8 @@ static const struct {
     {"outside the bind, removed, its own folder", 'f', 0, 'b', "beside", "other/b", NULL, NULL, "in"},
     {"outside the bind, linked, the bind's folder", 'f', 1, 'b', "beside", "other/b", NULL, NULL, "other"},
     {"outside the bind, linked, its own folder", 'f', 1, 'b', "beside", "other/b", NULL, NULL, "in"},
+    {"outside the bind, removed, another folder", 'f', 0, 'b', "beside", "other/b", NULL, NULL, "cover"},
+    {"outside the bind, linked, another folder", 'f', 1, 'b', "beside", "other/b", NULL, NULL, "cover"},
     {"moved, removed, the new folder", 'f', 0, 'm', NULL, NULL, NULL, "other/b", "other"},
     {"moved, removed, the old folder", 'f', 0, 'm', NULL, NULL, NULL, "other/b", "in"},
     {"moved, removed, the mount's root", 'f', 0, 'm', NULL, NULL, NULL, "other/b", "other/b"},
