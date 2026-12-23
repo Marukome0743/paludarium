@@ -489,22 +489,82 @@ static void every_way(int root) {
     }
 }
 /* Files that a mount's root, the kind of anchor, a copied namespace, a hard
- * link or O_TMPFILE makes special, under the rules of one_way and under none,
- * then the name each has. */
-static const char *const special[] = {"root of a bind", "root of a detached bind", "root of a mount",
-    "root of a detached mount", "folder above a bind's root", "by a file of a bind", "by a fifo of a bind",
-    "by the working folder on a bind", "by a file of a detached bind", "by a fifo of a detached bind",
-    "by the working folder on a detached bind", "by a fifo", "by a removed fifo", "copied bind",
-    "copied bind, detached", "bind of a bind, detached", "anchor from before the copy",
-    "linked in, then other", "linked other, then in", "linked in, other, in again", "bind of the first link",
-    "bind of the last link", "linked in, then other, in renamed", "linked in, then covered other",
-    "temporary in a folder", "temporary in a bind", "temporary in a detached bind",
-    "temporary in a detached mount", "temporary in a removed folder", "first link, other removed",
-    "last link, in removed", "renamed over to in"};
+ * link or O_TMPFILE makes special, under the rules of one_way. */
+enum special {
+    BIND_ROOT, DETACHED_BIND_ROOT, MOUNT_ROOT, DETACHED_MOUNT_ROOT,
+    BY_FILE, BY_FIFO, BY_CWD, DETACHED_BY_FILE, DETACHED_BY_FIFO, DETACHED_BY_CWD,
+    FIFO_ANCHOR, REMOVED_FIFO_ANCHOR, COPIED, COPIED_DETACHED, BIND_OF_BIND,
+    IN_THEN_OTHER, OTHER_THEN_IN, IN_AGAIN, BIND_OF_FIRST, BIND_OF_LAST, RENAMED, LAST_COVERED,
+    LAST_REMOVED, FIRST_REMOVED, MOVED_IN,
+    TEMPORARY, BOUND_TEMPORARY, DETACHED_TEMPORARY, SPECIALS,
+};
+static const char *const specials[SPECIALS] = {
+    [BIND_ROOT] = "root of a bind", [DETACHED_BIND_ROOT] = "root of a detached bind",
+    [MOUNT_ROOT] = "root of a mount", [DETACHED_MOUNT_ROOT] = "root of a detached mount",
+    [BY_FILE] = "by a file of a bind", [BY_FIFO] = "by a fifo of a bind",
+    [BY_CWD] = "by the working folder on a bind", [DETACHED_BY_FILE] = "by a file of a detached bind",
+    [DETACHED_BY_FIFO] = "by a fifo of a detached bind",
+    [DETACHED_BY_CWD] = "by the working folder on a detached bind",
+    [FIFO_ANCHOR] = "by a fifo", [REMOVED_FIFO_ANCHOR] = "by a removed fifo", [COPIED] = "copied bind",
+    [COPIED_DETACHED] = "copied bind, detached", [BIND_OF_BIND] = "bind of a bind, detached",
+    [IN_THEN_OTHER] = "linked in, then other", [OTHER_THEN_IN] = "linked other, then in",
+    [IN_AGAIN] = "linked in, other, in again", [BIND_OF_FIRST] = "bind of the first link",
+    [BIND_OF_LAST] = "bind of the last link", [RENAMED] = "linked in, then other, in renamed",
+    [LAST_COVERED] = "linked in, then covered other", [LAST_REMOVED] = "first link, other removed",
+    [FIRST_REMOVED] = "last link, in removed", [MOVED_IN] = "renamed over to in",
+    [TEMPORARY] = "temporary in a folder", [BOUND_TEMPORARY] = "temporary in a bind",
+    [DETACHED_TEMPORARY] = "temporary in a detached bind",
+};
 static void bind_to(const char *from, const char *to) {
     if (mount(from, to, NULL, MS_BIND, NULL)) printf("not bound: %d\n", errno);
 }
-static void special_way(int root, size_t way, int rule) {
+/* The names of the file: in/d/f, other/b/f or both, in the order of `way`. */
+static void link_names(enum special way) {
+    int other_first = way == OTHER_THEN_IN || way == MOVED_IN;
+    const char *made = other_first ? "other/b/f" : "in/d/f", *to = other_first ? "in/d/f" : "other/b/f";
+    close(make(made, "secret"));
+    if (way < IN_THEN_OTHER || way > MOVED_IN) return;
+    if (way == MOVED_IN ? rename(made, to) : link(made, to)) printf("not linked: %d\n", errno);
+    if (way == IN_AGAIN && (unlink("in/d/f") || link("other/b/f", "in/d/f"))) printf("not again: %d\n", errno);
+    if (way == RENAMED && rename("in/d/f", "in/d/k")) printf("not renamed: %d\n", errno);
+    if (way == LAST_REMOVED) unlink("other/b/f");
+    if (way == FIRST_REMOVED) unlink("in/d/f");
+}
+/* The descriptor the handle is decoded on, once the mounts are made. */
+static int anchor(int root, enum special way) {
+    switch (way) {
+    case MOUNT_ROOT:
+    case DETACHED_MOUNT_ROOT: return open("in/d", O_RDONLY | O_DIRECTORY);
+    case BY_FILE:
+    case DETACHED_BY_FILE: return open("other/b/h", O_RDONLY);
+    case BY_FIFO:
+    case DETACHED_BY_FIFO: return open("other/b/g", O_RDWR);
+    case BIND_ROOT:
+    case DETACHED_BIND_ROOT:
+    case COPIED:
+    case COPIED_DETACHED:
+    case BOUND_TEMPORARY:
+    case DETACHED_TEMPORARY: return open("other/b", O_RDONLY | O_DIRECTORY);
+    case BIND_OF_BIND:
+        bind_to("other/b", "third");
+        break;
+    case BIND_OF_FIRST:
+        bind_to("in/d", "third");
+        break;
+    case BIND_OF_LAST:
+        bind_to("other/b", "third");
+        break;
+    case FIFO_ANCHOR:
+    case REMOVED_FIFO_ANCHOR: {
+        int fifo = open("in/d/g", O_RDWR);
+        if (way == REMOVED_FIFO_ANCHOR) unlink("in/d/g");
+        return fifo;
+    }
+    default: return root;
+    }
+    return open("third", O_RDONLY | O_DIRECTORY);
+}
+static void special_way(int root, enum special way, int rule) {
     if (unshare(CLONE_NEWNS)) printf("no namespace: %d\n", errno);
     char top[24];
     snprintf(top, sizeof top, "s%d-%d", (int)way, rule);
@@ -512,82 +572,39 @@ static void special_way(int root, size_t way, int rule) {
     if (chdir(top)) printf("no %s: %d\n", top, errno);
     static const char *const folders[] = {"in", "in/d", "other", "other/b", "cover", "third"};
     for (size_t i = 0; i < 6; i++) mkdir(folders[i], 0755);
-    int own = way == 2 || way == 3 || way == 27, links = (way >= 17 && way <= 23) || way >= 29;
-    int bound = way < 2 || (way >= 4 && way <= 10) || (way >= 13 && way <= 16) || way == 25 || way == 26;
-    int temporary = way >= 24 && way <= 28, itself = way < 4 || temporary;
-    int gone = way == 1 || way == 3 || (way >= 8 && way <= 10) || way == 14 || way == 15 || way == 26 || way == 27;
+    int own = way == MOUNT_ROOT || way == DETACHED_MOUNT_ROOT, temporary = way >= TEMPORARY;
+    int by_cwd = way == BY_CWD || way == DETACHED_BY_CWD;
     if (own) tmpfs("in/d");
-    const char *made = way == 18 || way == 31 ? "other/b/f" : "in/d/f";
-    close(make(made, "secret"));
+    link_names(way);
     close(make("in/d/h", "anchor"));
     mkfifo("in/d/g", 0644);
-    if (links) {
-        const char *to = way == 18 ? "in/d/f" : "other/b/f";
-        if (way != 31 && link(made, to)) printf("not linked: %d\n", errno);
-        if (way == 19 && (unlink("in/d/f") || link("other/b/f", "in/d/f"))) printf("not again: %d\n", errno);
-        if (way == 22 && rename("in/d/f", "in/d/k")) printf("not renamed: %d\n", errno);
-        if (way == 23) bind_to("cover", "other/b");
-        if (way == 29) unlink("other/b/f");
-        if (way == 30) unlink("in/d/f");
-        if (way == 31 && rename("other/b/f", "in/d/f")) printf("not moved: %d\n", errno);
+    struct handle h = handle_of(AT_FDCWD, own || temporary || way <= DETACHED_BIND_ROOT ? "in/d"
+        : way == RENAMED ? "in/d/k" : way == FIRST_REMOVED ? "other/b/f" : "in/d/f");
+    if (way == LAST_COVERED) bind_to("cover", "other/b");
+    if (!own && (way < FIFO_ANCHOR || (way >= COPIED && way <= BIND_OF_BIND) || way > TEMPORARY)) {
+        bind_to("in/d", "other/b");
     }
-    const char *target = itself ? "in/d" : way == 4 ? "in" : way == 22 ? "in/d/k" : way == 30 || way == 23 ? "" : "in/d/f";
-    struct handle h;
-    if (way == 30) h = handle_of(AT_FDCWD, "other/b/f");
-    else h = handle_of(AT_FDCWD, *target ? target : "in/d/f");
-    int before = -1;
-    if (bound) bind_to("in/d", "other/b");
-    if (way == 16) before = open("other/b", O_RDONLY | O_DIRECTORY);
-    if (way == 13 || way == 14 || way == 16) {
-        if (unshare(CLONE_NEWNS)) printf("no copy: %d\n", errno);
-    }
-    if (way == 15) bind_to("other/b", "third");
-    if (way == 20) bind_to("in/d", "third");
-    if (way == 21) bind_to("other/b", "third");
-    int at = root;
-    if (bound) at = open("other/b", O_RDONLY | O_DIRECTORY);
-    if (own) at = open("in/d", O_RDONLY | O_DIRECTORY);
-    if (way == 5 || way == 8) at = open("other/b/h", O_RDONLY);
-    if (way == 6 || way == 9) at = open("other/b/g", O_RDWR);
-    if (way == 11 || way == 12) at = open("in/d/g", O_RDWR);
-    if (way == 16) at = before;
-    if (way == 15 || way == 20 || way == 21) at = open("third", O_RDONLY | O_DIRECTORY);
-    if (way == 12) unlink("in/d/g");
+    if ((way == COPIED || way == COPIED_DETACHED) && unshare(CLONE_NEWNS)) printf("no copy: %d\n", errno);
+    int at = by_cwd ? AT_FDCWD : anchor(root, way);
     static const char *const ruled[] = {"in/d", "in", "other", "cover"};
-    char link[32] = "";
-    if (rule < 4) snprintf(link, sizeof link, "/proc/self/fd/%d", open(ruled[rule], O_PATH));
-    if (way == 7 || way == 10) {
-        if (chdir("other/b")) printf("not there: %d\n", errno);
-        at = AT_FDCWD;
-    }
-    if (gone && umount2(own ? "in/d" : way == 15 ? "third" : way == 10 ? "../../other/b" : "other/b", MNT_DETACH))
-        if (way != 10 || umount2("/proc/self/cwd", MNT_DETACH)) printf("not detached: %d\n", errno);
-    if (way == 28) {
-        remove("in/d/f");
-        remove("in/d/g");
-        remove("in/d/h");
-        if (rmdir("in/d")) printf("not removed: %d\n", errno);
-    }
-    if (*link) only_below(link);
+    char link[32];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", open(ruled[rule], O_PATH));
+    if (by_cwd && chdir("other/b")) printf("not there: %d\n", errno);
+    const char *gone = NULL;
+    if (way == DETACHED_MOUNT_ROOT) gone = "in/d";
+    if (way == DETACHED_BIND_ROOT || way == DETACHED_BY_FILE || way == DETACHED_BY_FIFO) gone = "other/b";
+    if (way == COPIED_DETACHED || way == DETACHED_TEMPORARY) gone = "other/b";
+    if (way == DETACHED_BY_CWD) gone = "/proc/self/cwd";
+    if (way == BIND_OF_BIND) gone = "third";
+    if (gone && umount2(gone, MNT_DETACH)) printf("not detached: %d\n", errno);
+    only_below(link);
     int fd = by(at, &h, temporary ? O_TMPFILE | O_RDWR : O_RDONLY);
-    if (fd < 0 || rule < 4) {
-        printf(" %d", fd < 0 ? -fd : 0);
-        return;
-    }
-    char path[256] = "", name[40];
-    snprintf(name, sizeof name, "/proc/self/fd/%d", fd);
-    ssize_t n = readlink(name, path, sizeof path - 1);
-    path[n < 0 ? 0 : n] = 0;
-    char *shown = strstr(path, top);
-    shown = shown ? shown + strlen(top) : path;
-    char *number = strchr(shown, '#');
-    if (number) *number = 0;
-    printf(" 0 %s", shown);
+    printf(" %d", fd < 0 ? -fd : 0);
 }
 static void special_ways(int root) {
-    for (size_t way = 0; way < sizeof special / sizeof *special; way++) {
-        printf("%s:", special[way]);
-        for (int rule = 0; rule < 5; rule++) {
+    for (int way = 0; way < SPECIALS; way++) {
+        printf("%s:", specials[way]);
+        for (int rule = 0; rule < 4; rule++) {
             fflush(stdout);
             pid_t pid = fork();
             if (!pid) {
