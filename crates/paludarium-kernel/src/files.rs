@@ -4016,9 +4016,13 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
     };
     let raw = path(c, ptr)?;
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    // The descriptor asked about, by its number or through its link.
+    let mut held = None;
     let (stat, at, follow) = if raw.is_empty() && flags & AT_EMPTY_PATH != 0 {
         let d = c.files.descriptor(dir)?;
-        (d.file.stat()?, d.path, false)
+        let found = (d.file.stat()?, d.path.clone(), false);
+        held = Some(d);
+        found
     } else {
         no_generated_link_followed(c, dir, &raw, follow)?;
         let p = relative_through_magic_links(c, &raw, c.files.path(dir, raw.clone())?)?;
@@ -4039,10 +4043,15 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
         };
         (stat, p, follow)
     };
+    // Looked up once, as another thread may put another file there.
+    if follow {
+        held = linked_descriptor(c, &at)?;
+    }
     // Executing a regular file on a `noexec` mount (`path_noexec`): the
     // mount of the file a link in `/proc/self/fd` leads to, not `/proc`'s.
     if mode & 1 != 0 && stat.mode & 0o170000 == 0o100000 {
-        let mounted_at = match followed(c, &at, follow)? {
+        let link = held.clone().filter(|_| follow);
+        let mounted_at = match link.map(|d| descriptor_followed(c.files, d)).transpose()? {
             Some(Followed::Path { path, .. }) => path,
             Some(Followed::File(d)) => d.path,
             None => at.clone(),
@@ -4054,9 +4063,15 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
     // A process's own directory asks its permission whatever the mode, an
     // existence check too.
     task_directory_entered(c, &at)?;
-    match crate::sysctl::entry(c, &at) {
-        Some(crate::sysctl::Entry::User(_)) => crate::sysctl::user_access(&creds, mode)?,
-        _ => crate::permissions::permission(&creds, &stat, mode as u32)?,
+    // An open file of /proc/sys is of the namespaces it was opened in.
+    let opened = held
+        .as_ref()
+        .and_then(|d| crate::sysctl::opened_permission(&d.file, &creds, mode));
+    let named = held.as_ref().map_or(&at, |d| &d.path);
+    match (opened, crate::sysctl::entry(c, named)) {
+        (Some(allowed), _) => allowed?,
+        (None, Some(entry)) => crate::sysctl::permission(c, entry, &creds, mode)?,
+        (None, None) => crate::permissions::permission(&creds, &stat, mode as u32)?,
     }
     // "SuS v2 requires we report a read only fs too": writing a file that
     // is not special.
@@ -5150,6 +5165,29 @@ fn unsigned_offsets(file: &Arc<dyn FileHandle>) -> bool {
     file.as_any()
         .is_some_and(|file| file.is::<crate::proc::MemFile>())
 }
+/// Whether the file is one of `/proc` or `/sys` that takes writes: it stats as
+/// a regular file, but its write is the kernel's own, which makes no
+/// `generic_write_checks`.
+fn made_by_kernel(file: &Arc<dyn FileHandle>) -> bool {
+    file.as_any().is_some_and(|any| {
+        any.is::<crate::proc::GeneratedFile>()
+            || any.is::<crate::proc::ClearRefsFile>()
+            || any.is::<crate::proc::MemFile>()
+            || any.is::<crate::sysfs::Opened>()
+            || crate::sysctl::is_file(any)
+            || crate::seq::is_file(any)
+    })
+}
+/// The greatest size a file [`made_by_kernel`] may be asked for: /proc sets
+/// no `s_maxbytes` of its own, and /sys the greatest.
+fn most_bytes(file: &Arc<dyn FileHandle>) -> u64 {
+    let of_sys = |any: &dyn std::any::Any| any.is::<crate::sysfs::Opened>();
+    if file.as_any().is_some_and(of_sys) {
+        i64::MAX as u64
+    } else {
+        i32::MAX as u64
+    }
+}
 /// Where reads of a regular file stop: at its size, but for /proc's files,
 /// which say 0 as Linux's do and end where their `read` does.
 fn read_limit(file: &Arc<dyn FileHandle>, metadata: &FileStat) -> u64 {
@@ -5299,10 +5337,8 @@ fn size_limited_by(
         return Ok(len);
     }
     let metadata = file.stat()?;
-    // Only a regular file's size is limited; `/proc/<pid>/mem` stats as one,
-    // but its positions are addresses, and Linux's `mem_write` makes no
-    // `generic_write_checks`.
-    if metadata.mode & 0o170000 != 0o100000 || unsigned_offsets(file) {
+    // Only a regular file's size is limited, and not one the kernel makes.
+    if metadata.mode & 0o170000 != 0o100000 || made_by_kernel(file) {
         return Ok(len);
     }
     let room = size_room(c, start(&metadata)?)?;
@@ -5477,8 +5513,12 @@ pub(crate) fn fallocate_open(
         .file
         .as_any()
         .and_then(|v| v.downcast_ref::<crate::memfd::Memfd>());
-    // A secret file has no `fallocate`.
-    if memfd.is_some_and(crate::memfd::Memfd::is_secret) {
+    let by_kernel = made_by_kernel(&d.file);
+    if by_kernel && end > most_bytes(&d.file) {
+        return Err(Errno(27)); // EFBIG
+    }
+    // A secret file has no `fallocate`, nor has one of /proc or /sys.
+    if by_kernel || memfd.is_some_and(crate::memfd::Memfd::is_secret) {
         return Err(Errno::EOPNOTSUPP);
     }
     match mode & MODE_MASK {
@@ -10142,13 +10182,22 @@ fn truncate_to(
     len: u64,
     by_descriptor: bool,
 ) -> Result<u64, Errno> {
-    if len > i64::MAX as u64 {
+    let by_kernel = made_by_kernel(file);
+    if len > i64::MAX as u64 || by_kernel && file.flags() & 3 == 0 {
         return Err(Errno::EINVAL);
     }
     // Growing a file past RLIMIT_FSIZE raises SIGXFSZ (inode_newsize_ok).
     if len > c.group.fsize() && file.stat()?.size < len {
         crate::signals::queue(c.process, crate::signals::PendingSignal::user(25, 0));
         return Err(Errno(27));
+    }
+    // One the kernel makes takes any size, which changes nothing.
+    if by_kernel {
+        return if len > most_bytes(file) {
+            Err(Errno(27))
+        } else {
+            Ok(0)
+        };
     }
     locked(file, || file.truncate(len))?;
     if by_descriptor {

@@ -1969,15 +1969,45 @@ fn owner(c: &Context<'_>) -> (u32, u32) {
     )
 }
 
-/// Whether `credentials` may use a file of their `/proc/sys/user` in each way
-/// of `mode`, as `access` asks, its mode and owner aside: anyone to read,
-/// [`Writers::UserAdmin`] to write, and nobody to run (`EACCES`).
-pub(crate) fn user_access(
+/// Whether `credentials`, those `access` checks with, may use `entry` in each
+/// way of `mode` (`proc_sys_permission`): what [`open`] would let them do,
+/// whatever the filesystem IDs and the capabilities over files. No one runs a
+/// setting or writes a directory (`EACCES`).
+pub(crate) fn permission(
+    c: &Context<'_>,
+    entry: Entry,
     credentials: &crate::credentials::Credentials,
     mode: u64,
 ) -> Result<(), Errno> {
-    let writers = Writers::UserAdmin(Arc::clone(&credentials.user.0));
-    if mode & 1 != 0 || mode & 2 != 0 && !writers.allow(credentials) {
+    match setting(c, entry) {
+        None if mode & 2 != 0 => Err(Errno::EACCES),
+        None => Ok(()),
+        Some((value, writers)) => allows(&value, &writers, credentials, mode),
+    }
+}
+
+/// [`permission`] for the open `file`, by the namespaces it was opened in;
+/// `None` if it is not a setting.
+pub(crate) fn opened_permission(
+    file: &Arc<dyn FileHandle>,
+    credentials: &crate::credentials::Credentials,
+    mode: u64,
+) -> Option<Result<(), Errno>> {
+    let file = file.as_any()?.downcast_ref::<SettingFile>()?;
+    Some(allows(&file.value, &file.writers, credentials, mode))
+}
+
+fn allows(
+    value: &Value,
+    writers: &Writers,
+    credentials: &crate::credentials::Credentials,
+    mode: u64,
+) -> Result<(), Errno> {
+    let (run, write, read) = (mode & 1 != 0, mode & 2 != 0, mode & 4 != 0);
+    if run
+        || read && matches!(value, Value::DropCaches(..))
+        || write && !writers.may_open(credentials)
+    {
         return Err(Errno::EACCES);
     }
     Ok(())
@@ -2529,14 +2559,48 @@ pub(crate) fn open(
     entry: Entry,
     flags: u32,
 ) -> Result<Arc<dyn FileHandle>, Errno> {
-    let (value, writers) = match entry {
-        Entry::Directory(_) if flags & 3 != 0 => return Err(Errno::EISDIR),
-        Entry::Directory(_) => {
-            return Ok(Arc::new(crate::proc::OwnDirectory::opened(
-                flags,
-                crate::proc::directory_stat(),
-            )));
+    let Some((value, writers)) = setting(c, entry) else {
+        if flags & 3 != 0 {
+            return Err(Errno::EISDIR);
         }
+        return Ok(Arc::new(crate::proc::OwnDirectory::opened(
+            flags,
+            crate::proc::directory_stat(),
+        )));
+    };
+    // Mode 0200: `test_perm` gives root the owner's bits, which do not let
+    // it read, and everyone else none.
+    if matches!(entry, Entry::DropCaches) && flags & 3 != 1 {
+        return Err(Errno::EACCES);
+    }
+    let credentials = &c.process.credentials;
+    let may_write = writers.allow(credentials);
+    if flags & 3 != 0 && !writers.may_open(credentials) {
+        return Err(Errno::EACCES);
+    }
+    let net_admin = writers.net_admin(credentials);
+    Ok(Arc::new(SettingFile {
+        position_lock: Mutex::default(),
+        status: crate::files::StatusFlags::opened(flags),
+        value,
+        admin: credentials.capable(crate::credentials::CAP_SYS_ADMIN),
+        ptrace: credentials.capable(crate::credentials::CAP_SYS_PTRACE),
+        rawio: credentials.may_map_low(),
+        net_admin,
+        may_write,
+        writers,
+        stat: stat(c, entry),
+        position: Mutex::new(0),
+        flags,
+    }))
+}
+
+/// What the setting `entry` holds for the caller and who may write it;
+/// `None` for a directory. The lookup gives no file of `/proc/sys/net` to a
+/// caller without a network, so none comes here.
+fn setting(c: &Context<'_>, entry: Entry) -> Option<(Value, Writers)> {
+    Some(match entry {
+        Entry::Directory(_) => return None,
         Entry::Setting(setting) => (
             Value::Mqueue(queues(c), setting),
             Writers::Owner(owner(c).0),
@@ -2577,9 +2641,6 @@ pub(crate) fn open(
                 Writers::None
             },
         ),
-        // Mode 0200: `test_perm` gives root the owner's bits, which do not
-        // let it read, and everyone else none.
-        Entry::DropCaches if flags & 3 != 1 => return Err(Errno::EACCES),
         Entry::DropCaches => (
             Value::DropCaches(
                 Arc::clone(&c.processes.sysctls),
@@ -2614,7 +2675,7 @@ pub(crate) fn open(
         Entry::Net(file) => (
             Value::Net(NetFile {
                 file,
-                network: c.network().ok_or(Errno::ENOENT)?,
+                network: c.network()?,
                 host: Arc::clone(c.shared_host),
             }),
             Writers::NetAdmin(Arc::clone(&c.group.namespaces(c.tid).net)),
@@ -2637,27 +2698,7 @@ pub(crate) fn open(
                 Writers::Root
             },
         ),
-    };
-    let credentials = &c.process.credentials;
-    let may_write = writers.allow(credentials);
-    if flags & 3 != 0 && !may_write && !matches!(writers, Writers::PidRestorer(_)) {
-        return Err(Errno::EACCES);
-    }
-    let net_admin = writers.net_admin(credentials);
-    Ok(Arc::new(SettingFile {
-        position_lock: Mutex::default(),
-        status: crate::files::StatusFlags::opened(flags),
-        value,
-        admin: credentials.capable(crate::credentials::CAP_SYS_ADMIN),
-        ptrace: credentials.capable(crate::credentials::CAP_SYS_PTRACE),
-        rawio: credentials.may_map_low(),
-        net_admin,
-        may_write,
-        writers,
-        stat: stat(c, entry),
-        position: Mutex::new(0),
-        flags,
-    }))
+    })
 }
 
 /// Who may write an open sysctl file, which Linux's `sysctl_perm` asks at
@@ -2720,6 +2761,10 @@ impl Writers {
                         .is_some_and(|root| credentials.euid == root)
             }
         }
+    }
+    /// Whether `credentials` may open the file to write.
+    fn may_open(&self, credentials: &crate::credentials::Credentials) -> bool {
+        matches!(self, Self::PidRestorer(_)) || self.allow(credentials)
     }
     /// Whether `credentials` have `CAP_NET_ADMIN` over the network
     /// namespace, which IPv4's `forwarding` asks of its writer

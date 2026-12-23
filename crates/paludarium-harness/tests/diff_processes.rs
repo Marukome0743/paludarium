@@ -541,6 +541,28 @@ mod linux {
             }
         });
     }
+    /// The rows that set `kernel.threads-max`, below which no one on the
+    /// machine makes a task: only the latest-kernel virtual machine runs
+    /// them (ci/latest-kernel/run-suites.sh), last and alone,
+    /// with PALUDARIUM_TASK_LIMITS=1.
+    mod task_limits {
+        #[test]
+        #[ignore = "sets the host's kernel.threads-max: run only by ci/latest-kernel/run-suites.sh"]
+        fn nproc_machine() {
+            assert_eq!(
+                std::env::var("PALUDARIUM_TASK_LIMITS").as_deref(),
+                Ok("1"),
+                "sets the host's kernel.threads-max: only ci/latest-kernel/run-suites.sh runs it"
+            );
+            super::case(
+                "linux::task_limits::nproc_machine",
+                "nproc-machine",
+                "nproc",
+                &["root"],
+            );
+        }
+    }
+
     /// One test a case: its name, the guest's mode and the guest. `root` runs
     /// Linux's side as root, through sudo when the tests do not run as root, as
     /// the emulator's guest starts as root; the line above an entry says why
@@ -1842,6 +1864,9 @@ mod linux {
         signalfd_shared_locks => ("signalfd-shared-locks", "signalfd"),
         signalfd_threads => ("signalfd-threads", "signalfd"),
         stale_code => ("stale-code", "stale-code"),
+        // Who may use a file of /proc/sys, and writes past RLIMIT_FSIZE; makes a
+        // network namespace (CAP_SYS_ADMIN) for the files of /proc/sys/net.
+        sysctl_access => ("sysctl-access", "sysctl-access", root),
         // Opens the CPUs' files to write, as root and as nobody.
         sysfs_cpus => ("sysfs-cpus", "sysfs-cpus", root),
         // Linux master lists the preferred and the housekeeping CPUs, and
