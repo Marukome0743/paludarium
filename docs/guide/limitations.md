@@ -1782,8 +1782,8 @@ still follow 7.0 and are moving to master
     is loaded: a later write to that file is not seen in a segment page
     nothing wrote yet, and a page past the end at `execve` stays `SIGBUS`
     when the file grows, where Linux maps both from the page cache.
-  - The first program's script takes no interpreter through the links of
-    `/proc`, where Linux follows them as for any exec.
+  - The first program runs no interpreter that only its standard streams
+    hold (`#!/proc/self/fd/0`, `ENOENT`), where Linux runs the file.
   - A call that reads one path through a descriptor's link
     (`/proc/self/fd/3/name`) and another that names the same file by the
     same text (`link("/proc/self/fd/3/name", "/top/d/name")`, with 3 on
@@ -2017,6 +2017,8 @@ still follow 7.0 and are moving to master
 - **Rename flags**: on a Windows host, `renameat2` in a mounted directory
   takes neither `RENAME_NOREPLACE` nor `RENAME_EXCHANGE` (`EINVAL`), as a
   Linux filesystem without them.
+- **The size of `/dev`**: `/dev` itself has a size of 0, where Linux gives it
+  40 and 20 more for each name in it. This is being implemented.
 - **File owners**: in a mounted host directory, the owner and group that
   `chown` gives a file, and those of a file a guest makes there, are kept
   only while the emulator runs, not on the host file. The next run sees
