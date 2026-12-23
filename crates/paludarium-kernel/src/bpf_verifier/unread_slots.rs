@@ -1,0 +1,699 @@
+//! Where master forgets what a stack slot held: where paths may meet, if
+//! no way on from there reads its low half, as with the registers
+//! ([`super::unread`]).
+//!
+//! Found from master's explanations (the slot trials of 2026-12-22 and
+//! 2026-12-23, run on 7.4), not from its code: what an instruction reads
+//! or writes of a slot follows from the places its pointer may be at; a
+//! function called is asked about for the arguments it is called with; and
+//! a slot of a caller is read on after the return too. It is only asked
+//! once a program is refused, about the slots its explanation comes by.
+use super::unread::{self, Landings, atomic_target};
+use super::{FP, Insn, REGS, alu, atomic, class, constant, func, jmp, mode, size};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// The most places a pointer is followed to, as in master.
+const PLACES: usize = 4;
+
+/// The most instructions looked at for one explanation, which a program
+/// made for it could else make grow with the slots, the calls and the path
+/// together. Past it nothing more is taken as forgotten.
+const EFFORT: usize = 32_000_000;
+
+/// What a register holds, as far as the stacks are concerned.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum At {
+    /// Nothing that points into a stack.
+    Elsewhere,
+    /// The map of the BPF_LD_IMM64 at this instruction.
+    Map(u32),
+    /// In a frame's stack, at one of these offsets in order, the last
+    /// repeated.
+    Frame(u8, [i32; PLACES]),
+    /// The same, or nothing that points into a stack: it may read those
+    /// places, but writes none for certain.
+    Perhaps(u8, [i32; PLACES]),
+    /// Somewhere in a frame's stack.
+    Somewhere(u8),
+    /// Anywhere, a stack perhaps.
+    Anywhere,
+}
+
+impl At {
+    fn in_a_stack(self) -> bool {
+        !matches!(self, At::Elsewhere | At::Map(_))
+    }
+    fn frame(self) -> Option<u8> {
+        match self {
+            At::Frame(frame, _) | At::Perhaps(frame, _) | At::Somewhere(frame) => Some(frame),
+            _ => None,
+        }
+    }
+    /// Its places, and whether it is at one of them for certain.
+    fn places(self) -> Option<([i32; PLACES], bool)> {
+        match self {
+            At::Frame(_, places) => Some((places, true)),
+            At::Perhaps(_, places) => Some((places, false)),
+            _ => None,
+        }
+    }
+    /// What holds for either.
+    fn or(self, other: At) -> At {
+        let of = |certain: bool| if certain { At::Frame } else { At::Perhaps };
+        match (self, other) {
+            _ if self == other => self,
+            (at, not) | (not, at) if at.in_a_stack() && !not.in_a_stack() => {
+                match (at.frame(), at.places()) {
+                    (Some(frame), Some((places, _))) => At::Perhaps(frame, places),
+                    _ => at,
+                }
+            }
+            (a, b) if a.in_a_stack() => match (a.frame(), b.frame()) {
+                (Some(f), Some(g)) if f == g => {
+                    let (Some((a, first)), Some((b, second))) = (a.places(), b.places()) else {
+                        return At::Somewhere(f);
+                    };
+                    let mut all: Vec<i32> = a.into_iter().chain(b).collect();
+                    all.sort_unstable();
+                    all.dedup();
+                    match (all.len() <= PLACES, all.last()) {
+                        (true, Some(&last)) => of(first && second)(
+                            f,
+                            std::array::from_fn(|i| *all.get(i).unwrap_or(&last)),
+                        ),
+                        _ => At::Somewhere(f),
+                    }
+                }
+                _ => At::Anywhere,
+            },
+            _ => At::Elsewhere,
+        }
+    }
+    fn moved(self, by: i64) -> At {
+        // Farther than any access may go.
+        let near = |at: i32| (-(1 << 30)..1 << 30).contains(&(i64::from(at) + by));
+        match self {
+            At::Frame(f, places) if places.iter().all(|&at| near(at)) => {
+                At::Frame(f, places.map(|at| (i64::from(at) + by) as i32))
+            }
+            At::Perhaps(f, places) if places.iter().all(|&at| near(at)) => {
+                At::Perhaps(f, places.map(|at| (i64::from(at) + by) as i32))
+            }
+            _ => self.lost(),
+        }
+    }
+    /// The same pointer moved by a number not known here.
+    fn lost(self) -> At {
+        match self {
+            At::Frame(f, _) | At::Perhaps(f, _) | At::Somewhere(f) => At::Somewhere(f),
+            At::Anywhere => At::Anywhere,
+            _ => At::Elsewhere,
+        }
+    }
+}
+
+/// Where a frame's slot is: the frame, and the offset in it.
+type Place = (u8, i32);
+
+/// The offset that stands for every slot of a frame that has none of its
+/// own in `Held::kept`: below any that is in one.
+const OTHERS: i32 = i32::MIN;
+
+/// What the registers hold, and the pointers into a stack kept in the
+/// function's own frame and those of its callers, by where, in order: a
+/// slot that differs from its frame's [`OTHERS`], which keep nothing where
+/// they are not named.
+#[derive(Clone, PartialEq)]
+struct Held {
+    regs: [At; REGS],
+    kept: Vec<(Place, At)>,
+}
+
+impl Held {
+    /// What is kept at `at`.
+    fn at(&self, at: Place) -> At {
+        let find = |at: Place| {
+            let i = self.kept.binary_search_by_key(&at, |k| k.0).ok()?;
+            Some(self.kept[i].1)
+        };
+        find(at)
+            .or_else(|| find((at.0, OTHERS)))
+            .unwrap_or(At::Elsewhere)
+    }
+
+    /// Names the slot at `at`, for it to differ from the others.
+    fn name(&mut self, at: Place) {
+        if let Err(i) = self.kept.binary_search_by_key(&at, |k| k.0) {
+            self.kept.insert(i, (at, self.at(at)));
+        }
+    }
+
+    /// Takes out the names of those that are as the others.
+    fn tidy(&mut self) {
+        let mut others = (0, At::Elsewhere);
+        self.kept.retain(|&((frame, at), held)| {
+            if at == OTHERS {
+                others = (frame, held);
+                return held != At::Elsewhere;
+            }
+            let others = if others.0 == frame {
+                others.1
+            } else {
+                At::Elsewhere
+            };
+            held != others
+        });
+    }
+
+    /// What holds for either: a pointer only one keeps is there perhaps.
+    fn or(&self, other: &Held) -> Held {
+        let mut kept = Vec::with_capacity(self.kept.len().max(other.kept.len()));
+        let (mut a, mut b) = (self.kept.iter().peekable(), other.kept.iter().peekable());
+        while let Some(at) = a.peek().into_iter().chain(b.peek()).map(|k| k.0).min() {
+            let one = a
+                .next_if(|k| k.0 == at)
+                .map_or_else(|| self.at(at), |k| k.1);
+            let two = b
+                .next_if(|k| k.0 == at)
+                .map_or_else(|| other.at(at), |k| k.1);
+            kept.push((at, one.or(two)));
+        }
+        let mut held = Held {
+            regs: std::array::from_fn(|reg| self.regs[reg].or(other.regs[reg])),
+            kept,
+        };
+        held.tidy();
+        held
+    }
+
+    /// `bytes` of `value` were written at `to` by the function in `frame`.
+    /// Where it is not certain that they were, what was kept is there
+    /// perhaps; where the place is not known, each slot of the frame has
+    /// `value` perhaps.
+    fn put(&mut self, frame: u8, to: At, bytes: i64, value: At) {
+        let whole = value.in_a_stack() && bytes == 8;
+        let value = if whole { value } else { At::Elsewhere };
+        let Some((places, _)) = to.places() else {
+            for f in (0..=frame).filter(|&f| to == At::Anywhere || to == At::Somewhere(f)) {
+                self.name((f, OTHERS));
+                for (_, kept) in self.kept.iter_mut().filter(|k| k.0.0 == f) {
+                    *kept = kept.or(value);
+                    if to == At::Anywhere {
+                        *kept = kept.or(At::Elsewhere);
+                    }
+                }
+            }
+            return self.tidy();
+        };
+        let certain = Held::place(frame, to).is_some();
+        let to = to.frame().unwrap_or(frame);
+        for (i, &at) in places.iter().enumerate() {
+            if places[..i].contains(&at) {
+                continue;
+            }
+            // The slots it is in.
+            let end = i64::from(at) + bytes;
+            let mut slot = at.div_euclid(8) * 8;
+            while i64::from(slot) < end {
+                self.name((to, slot));
+                slot += 8;
+            }
+            if whole {
+                self.name((to, at));
+            }
+            for ((f, kept), held) in &mut self.kept {
+                if *f == to
+                    && *kept != OTHERS
+                    && i64::from(*kept) + 8 > i64::from(at)
+                    && end > i64::from(*kept)
+                {
+                    let new = if *kept == at { value } else { At::Elsewhere };
+                    *held = if certain { new } else { held.or(new) };
+                }
+            }
+        }
+        self.tidy();
+    }
+
+    /// The offset in `frame` that `at` is, if one is known.
+    fn place(frame: u8, at: At) -> Option<i32> {
+        match at {
+            At::Frame(f, places) if f == frame && places == [places[0]; PLACES] => Some(places[0]),
+            _ => None,
+        }
+    }
+
+    /// What 8 bytes loaded at `from` are, by the function in `frame`; none
+    /// if its places are not known.
+    fn loaded(&self, frame: u8, from: At) -> Option<At> {
+        let (f, (places, _)) = (from.frame()?, from.places()?);
+        let kept = places.iter().map(|&at| self.at((f, at)));
+        let all = kept.reduce(At::or)?;
+        Some(match Held::place(frame, from) {
+            Some(_) => all,
+            None => all.or(At::Elsewhere),
+        })
+    }
+}
+
+fn loads_acquired(insn: Insn) -> bool {
+    insn.class() == class::STX && insn.mode() == mode::ATOMIC && insn.imm == atomic::LOAD_ACQ
+}
+
+/// The bytes `insn` loads or stores.
+fn width(insn: Insn) -> i64 {
+    match insn.size() {
+        size::B => 1,
+        size::H => 2,
+        size::W => 4,
+        _ => 8,
+    }
+}
+
+/// A function as one call runs it: which, in which frame, with what, and
+/// what its callers keep.
+type Call = (usize, u8, [At; 5], Vec<(Place, At)>);
+
+/// What a call of a function does with the slot asked about.
+#[derive(Default)]
+struct Ran {
+    start: usize,
+    /// Whether the slot is read from each instruction on, before it is
+    /// written and before the function returns.
+    read: Vec<bool>,
+    /// The calls it makes, by where.
+    calls: HashMap<usize, Call>,
+}
+
+impl Ran {
+    fn reads(&self, at: usize) -> bool {
+        at.checked_sub(self.start)
+            .and_then(|i| self.read.get(i))
+            .is_none_or(|&read| read)
+    }
+}
+
+/// A program, for the questions about a refused path of it.
+pub(super) struct Program<'a> {
+    pub(super) insns: &'a [Insn],
+    starts: &'a [usize],
+    /// The size of a value of the map a BPF_LD_IMM64 names.
+    value_size: &'a dyn Fn(usize) -> Option<u32>,
+    /// The numbers known beforehand, which are the lengths a helper is given.
+    numbers: constant::Numbers,
+    /// Where paths may meet.
+    meets: Vec<bool>,
+    effort: usize,
+}
+
+/// One slot of one frame asked about: `frame`, and its low end.
+struct Question<'p, 'a> {
+    program: &'p mut Program<'a>,
+    frame: u8,
+    at: i64,
+    /// Whether a load from a stack may give a pointer into one, as the
+    /// program stores one somewhere.
+    kept: bool,
+    keeps: bool,
+    ran: HashMap<Call, Rc<Ran>>,
+}
+
+/// What the path did next that matters here: the caller goes along it.
+pub(super) enum Turn {
+    /// On to the instruction after, or to where the jump lands.
+    To(usize),
+    /// Into the function called.
+    Into(usize),
+    Back,
+}
+
+/// Whether the slot asked about is forgotten, along a path.
+pub(super) struct Along {
+    ran: HashMap<Call, Rc<Ran>>,
+    /// Each frame's call, and where its caller goes on.
+    frames: Vec<(Rc<Ran>, usize)>,
+    frame: usize,
+    pub(super) at: usize,
+    pub(super) forgotten: bool,
+}
+
+impl<'a> Program<'a> {
+    pub(super) fn new(
+        insns: &'a [Insn],
+        starts: &'a [usize],
+        value_size: &'a dyn Fn(usize) -> Option<u32>,
+    ) -> Program<'a> {
+        let landings = Landings::new(insns);
+        Program {
+            insns,
+            starts,
+            value_size,
+            numbers: constant::Numbers::new(insns, starts),
+            meets: (0..insns.len())
+                .map(|i| unread::meet(insns, starts, &landings, i))
+                .collect(),
+            effort: EFFORT,
+        }
+    }
+
+    /// Counts `more` instructions looked at; whether they still may be.
+    fn spend(&mut self, more: usize) -> bool {
+        self.effort = self.effort.saturating_sub(more);
+        self.effort > 0
+    }
+
+    /// The path's start, for the slot of `frame` whose low end is at `at`;
+    /// none if that takes too long.
+    pub(super) fn along(&mut self, frame: u8, at: i64) -> Option<Along> {
+        let main = (0, 0, [At::Elsewhere; 5], Vec::new());
+        let mut question = Question {
+            program: self,
+            frame,
+            at,
+            kept: false,
+            keeps: false,
+            ran: HashMap::new(),
+        };
+        let mut first = question.run(main.clone())?;
+        if question.keeps {
+            question.kept = true;
+            question.ran.clear();
+            first = question.run(main)?;
+        }
+        Some(Along {
+            ran: question.ran,
+            frames: vec![(first, 0)],
+            frame: usize::from(frame),
+            at: 0,
+            forgotten: false,
+        })
+    }
+
+    /// Comes to the instruction `along` is at; false if that took too long.
+    pub(super) fn arrive(&mut self, along: &mut Along) -> bool {
+        let at = along.at;
+        if self.meets.get(at) == Some(&true) && along.frames.len() > along.frame {
+            // In the frame itself, or in one it called: until each returns,
+            // and after that.
+            let mut read = false;
+            let mut from = at;
+            for (ran, back) in along.frames[along.frame..].iter().rev() {
+                read |= ran.reads(from);
+                from = *back;
+            }
+            along.forgotten |= !read;
+        }
+        self.spend(1)
+    }
+}
+
+impl Along {
+    /// Goes on; false if it is not known where to.
+    pub(super) fn go(&mut self, turn: &Turn) -> bool {
+        match *turn {
+            Turn::To(at) => self.at = at,
+            Turn::Into(start) => {
+                let call = self
+                    .frames
+                    .last()
+                    .and_then(|(ran, _)| ran.calls.get(&self.at));
+                let Some(ran) = call.and_then(|call| self.ran.get(call)) else {
+                    return false;
+                };
+                if self.frames.len() == self.frame {
+                    self.forgotten = false;
+                }
+                self.frames.push((ran.clone(), self.at + 1));
+                self.at = start;
+            }
+            Turn::Back => {
+                let Some((_, back)) = self.frames.pop() else {
+                    return false;
+                };
+                self.at = back;
+            }
+        }
+        true
+    }
+}
+
+impl Question<'_, '_> {
+    /// Whether `bytes` at `at` of a frame have some of the slot's low half,
+    /// and whether all of it.
+    fn covers(&self, frame: u8, at: i64, bytes: i64) -> (bool, bool) {
+        let its = frame == self.frame;
+        (
+            its && at < self.at + 4 && at + bytes > self.at,
+            its && at <= self.at && at + bytes >= self.at + 4,
+        )
+    }
+
+    fn reads(&self, from: At, off: i64, bytes: i64) -> bool {
+        match from {
+            At::Frame(frame, places) | At::Perhaps(frame, places) => places
+                .iter()
+                .any(|&at| self.covers(frame, i64::from(at) + off, bytes).0),
+            At::Somewhere(frame) => frame == self.frame,
+            At::Anywhere => true,
+            _ => false,
+        }
+    }
+
+    fn writes(&self, to: At, off: i64, bytes: i64) -> bool {
+        match to {
+            At::Frame(frame, places) => places
+                .iter()
+                .all(|&at| self.covers(frame, i64::from(at) + off, bytes).1),
+            _ => false,
+        }
+    }
+
+    fn loaded(&self, from: At) -> At {
+        if self.kept && from.in_a_stack() {
+            At::Anywhere
+        } else {
+            At::Elsewhere
+        }
+    }
+
+    /// What the instruction at `i` leaves in the registers and
+    /// the slots.
+    fn after(&self, i: usize, frame: u8, held: &mut Held) {
+        let insn = self.program.insns[i];
+        let bytes = width(insn);
+        let off = i64::from(insn.off);
+        let (dst, src) = (usize::from(insn.dst), held.regs[usize::from(insn.src)]);
+        let to = held.regs[dst].moved(off);
+        let loaded = held.loaded(frame, src.moved(off));
+        let s = &mut held.regs;
+        match insn.class() {
+            class::ALU | class::ALU64 => {
+                let wide = insn.class() == class::ALU64;
+                s[dst] = match insn.op() {
+                    alu::MOV if wide && insn.x() && insn.off == 0 => src,
+                    alu::MOV => At::Elsewhere,
+                    alu::ADD | alu::SUB if wide && !insn.x() => {
+                        let by = i64::from(insn.imm);
+                        s[dst].moved(if insn.op() == alu::ADD { by } else { -by })
+                    }
+                    alu::ADD if wide && src.in_a_stack() && s[dst].in_a_stack() => At::Anywhere,
+                    alu::ADD if wide && src.in_a_stack() => src.lost(),
+                    alu::ADD if wide => s[dst].lost(),
+                    alu::SUB if wide && !src.in_a_stack() => s[dst].lost(),
+                    _ => At::Elsewhere,
+                };
+            }
+            class::LD if insn.ldimm64() => s[dst] = At::Map(i as u32),
+            class::LD if insn.code == 0 => {}
+            class::LD => s[..=5].fill(At::Elsewhere),
+            _ if insn.class() == class::LDX || loads_acquired(insn) => {
+                s[dst] = match loaded {
+                    _ if bytes != 8 => At::Elsewhere,
+                    Some(known) => known,
+                    None => self.loaded(src),
+                };
+            }
+            class::STX if insn.mode() == mode::ATOMIC && insn.imm != atomic::STORE_REL => {
+                // What it fetches is a number: no pointer is taken so.
+                if let Some(reg) = atomic_target(insn) {
+                    s[usize::from(reg)] = At::Elsewhere;
+                }
+                held.put(frame, to, bytes, At::Elsewhere);
+            }
+            class::ST | class::STX => {
+                let stores = insn.class() == class::STX;
+                let value = if stores { src } else { At::Elsewhere };
+                held.put(frame, to, bytes, value);
+            }
+            class::JMP if insn.op() == jmp::CALL => {
+                // Given a pointer into this frame, used or not, a function
+                // leaves all that is kept there perhaps; a helper changes
+                // none of it, even where it writes over it.
+                let own = |at: &At| *at == At::Anywhere || at.frame() == Some(frame);
+                let given = insn.src != 0 && s[1..=5].iter().any(own);
+                s[..=5].fill(At::Elsewhere);
+                if given {
+                    held.put(frame, At::Somewhere(frame), 0, At::Elsewhere);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the instruction at `i` reads the slot's low half, and
+    /// whether it writes all of it. A function called writes nothing its
+    /// caller could tell.
+    fn uses(&mut self, i: usize, s: &[At; REGS], call: Option<Call>) -> Option<(bool, bool)> {
+        let insn = self.program.insns[i];
+        let bytes = width(insn);
+        let (dst, src) = (s[usize::from(insn.dst)], s[usize::from(insn.src)]);
+        let off = i64::from(insn.off);
+        Some(match insn.class() {
+            class::LDX => (self.reads(src, off, bytes), false),
+            class::STX if insn.mode() == mode::ATOMIC => match insn.imm {
+                atomic::LOAD_ACQ => (self.reads(src, off, bytes), false),
+                atomic::STORE_REL => (false, self.writes(dst, off, bytes)),
+                _ => (self.reads(dst, off, bytes), false),
+            },
+            class::ST | class::STX => (false, self.writes(dst, off, bytes)),
+            class::JMP if insn.op() == jmp::CALL => match call {
+                Some(call) => {
+                    let ran = self.run(call)?;
+                    (ran.reads(ran.start), false)
+                }
+                // What a helper reads is a key or a value the program
+                // wrote for it, which is forgotten after the call if not
+                // before.
+                None => {
+                    let (to, bytes) = match insn.imm {
+                        func::SKB_LOAD_BYTES | func::SKB_LOAD_BYTES_RELATIVE => {
+                            match self.program.numbers.at(i, 4) {
+                                Some(bytes) => (s[3], i64::from(bytes)),
+                                None => (At::Elsewhere, 0),
+                            }
+                        }
+                        func::MAP_POP_ELEM | func::MAP_PEEK_ELEM => match s[1] {
+                            At::Map(at) => {
+                                let bytes = (self.program.value_size)(at as usize);
+                                (s[2], i64::from(bytes.unwrap_or(0)))
+                            }
+                            _ => (At::Elsewhere, 0),
+                        },
+                        _ => (At::Elsewhere, 0),
+                    };
+                    (false, self.writes(to, 0, bytes))
+                }
+            },
+            _ => (false, false),
+        })
+    }
+
+    /// The call of a function at `i`, if it is one.
+    fn call(&self, i: usize, frame: u8, held: &Held) -> Option<Call> {
+        let insn = self.program.insns[i];
+        if insn.class() != class::JMP || insn.op() != jmp::CALL || insn.src == 0 {
+            return None;
+        }
+        let start = (i as i64 + i64::from(insn.imm) + 1) as usize;
+        let callee = self.program.starts.binary_search(&start).ok()?;
+        let arguments = std::array::from_fn(|n| match held.regs[n + 1] {
+            // Alike to the slot.
+            at if at.in_a_stack() => at,
+            _ => At::Elsewhere,
+        });
+        // Its writes there are not followed: what is kept is there perhaps.
+        let kept = held.kept.iter().map(|&(at, a)| (at, a.or(At::Elsewhere)));
+        Some((callee, frame + 1, arguments, kept.collect()))
+    }
+
+    /// What `call` does with the slot; none if that takes too long. The
+    /// calls form no circle, which the checks of the structure refuse, and
+    /// go no deeper than the frames.
+    fn run(&mut self, call: Call) -> Option<Rc<Ran>> {
+        if let Some(ran) = self.ran.get(&call) {
+            return Some(ran.clone());
+        }
+        let (f, frame, arguments, kept) = call.clone();
+        if usize::from(frame) >= super::MAX_CALL_FRAMES {
+            return None;
+        }
+        let insns = self.program.insns;
+        let start = self.program.starts[f];
+        let end = self
+            .program
+            .starts
+            .get(f + 1)
+            .copied()
+            .unwrap_or(insns.len());
+        let own = &insns[start..end];
+        let landings = Landings::new(own);
+        if !self.program.spend(8 * own.len()) {
+            return None;
+        }
+        let mut first = [At::Elsewhere; REGS];
+        first[1..=5].copy_from_slice(&arguments);
+        first[FP] = At::Frame(frame, [0; PLACES]);
+        let first = Held { regs: first, kept };
+        // What is held where a jump lands, until no way there tells more.
+        let mut lands: HashMap<usize, Held> = HashMap::new();
+        let mut work = vec![(0, first)];
+        while let Some((mut i, mut s)) = work.pop() {
+            while i < own.len() {
+                if i == 0 || !landings.at(i).is_empty() {
+                    let known = lands.get(&i);
+                    let joined = known.map_or_else(|| s.clone(), |known| known.or(&s));
+                    if known == Some(&joined) {
+                        break;
+                    }
+                    lands.insert(i, joined.clone());
+                    s = joined;
+                }
+                if !self.program.spend(1 + s.kept.len()) {
+                    return None;
+                }
+                self.after(start + i, frame, &mut s);
+                let (on, target) = unread::next(own, i);
+                match target {
+                    Some(to) if on => work.push((to, s.clone())),
+                    Some(to) => {
+                        i = to;
+                        continue;
+                    }
+                    None if on => {}
+                    None => break,
+                }
+                i += 1;
+            }
+        }
+        let mut calls = HashMap::new();
+        let mut uses = vec![(false, false); own.len()];
+        let mut s = None;
+        for i in 0..own.len() {
+            if let Some(known) = lands.get(&i) {
+                s = Some(known.clone());
+            }
+            // No path comes here otherwise.
+            let Some(now) = &mut s else { continue };
+            let to = self.call(start + i, frame, now);
+            uses[i] = self.uses(start + i, &now.regs, to.clone())?;
+            if let Some(to) = to {
+                calls.insert(start + i, to);
+            }
+            let insn = own[i];
+            self.keeps |=
+                insn.class() == class::STX && now.regs[usize::from(insn.src)].in_a_stack();
+            self.after(start + i, frame, now);
+            if !unread::next(own, i).0 {
+                s = None;
+            }
+        }
+        let (read, _) = unread::solve(own, &landings, false, |read: &[bool], i| {
+            let (reads, writes) = uses[i];
+            reads || !writes && unread::after(own, read, i)
+        });
+        let ran = Rc::new(Ran { start, read, calls });
+        self.ran.insert(call, ran.clone());
+        Some(ran)
+    }
+}

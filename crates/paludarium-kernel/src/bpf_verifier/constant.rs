@@ -8,7 +8,7 @@
 //! What master follows was found from its explanations (the reach trials
 //! of 2026-12-20, run on 7.4.0-rc7), not from its code:
 //! - a register is known after a 64-bit or 32-bit move of a number, a
-//!   copy of a known register, a 64-bit `BPF_LD_IMM64` of a number, and
+//!   copy of a known register, with its sign extended or not, a 64-bit `BPF_LD_IMM64` of a number, and
 //!   an add, subtract or and of a number, in 64 or 32 bits;
 //! - an and of two known registers is known, and an and with 0 is 0 even
 //!   where the other side is not known;
@@ -46,6 +46,22 @@ impl Value {
             Known(v) if v >> 32 == 0 => Some(v),
             _ => None,
         }
+    }
+}
+
+/// The numbers known at each instruction.
+pub(super) struct Numbers(Vec<Option<Regs>>);
+
+impl Numbers {
+    pub(super) fn new(insns: &[Insn], starts: &[usize]) -> Numbers {
+        Numbers(known(insns, starts))
+    }
+
+    /// What `reg` is at the instruction `i`, if that is known and has no
+    /// bit above the low 32.
+    pub(super) fn at(&self, i: usize, reg: usize) -> Option<u32> {
+        let v = self.0.get(i)?.as_ref()?[reg].narrow()?;
+        u32::try_from(v).ok()
     }
 }
 
@@ -176,6 +192,13 @@ fn alu_value(insn: Insn, dst: Value, src: Value) -> Value {
     let value = match (insn.op(), insn.off) {
         (alu::MOV, 0) => match operand {
             Known(v) => Known(fit(v)),
+            Unknown => Unknown,
+        },
+        (alu::MOV, 8 | 16 | 32) if insn.x() => match operand {
+            Known(v) => {
+                let above = 64 - u32::from(insn.off.unsigned_abs());
+                Known(fit(((v << above) as i64 >> above) as u64))
+            }
             Unknown => Unknown,
         },
         (alu::AND, _) if operand == Known(0) || dst == Known(0) => Known(0),
@@ -407,6 +430,32 @@ mod tests {
                 "movsx",
                 [r1, &[mov(3, 255), i(0xbf, 2, 3, 8, 0)], &tail(2, -1)].concat(),
                 vec![None],
+            ),
+            // Trial 13 of 2026-12-23.
+            (
+                "movsx of 5",
+                [r1, &[mov(3, 5), i(0xbf, 2, 3, 8, 0)], &tail(2, 5)].concat(),
+                vec![s],
+            ),
+            (
+                "movsx of 5, 32 bits",
+                [r1, &[mov(3, 5), i(0xbf, 2, 3, 32, 0)], &tail(2, 5)].concat(),
+                vec![s],
+            ),
+            (
+                "movsx cuts to 8 bits",
+                [r1, &[mov(3, 261), i(0xbf, 2, 3, 8, 0)], &tail(2, 5)].concat(),
+                vec![s],
+            ),
+            (
+                "movsx32 of 5",
+                [r1, &[mov(3, 5), i(0xbc, 2, 3, 16, 0)], &tail(2, 5)].concat(),
+                vec![s],
+            ),
+            (
+                "movsx32 of a negative",
+                [r1, &[mov(3, 255), i(0xbc, 2, 3, 8, 0)], &tail(2, 0)].concat(),
+                vec![z],
             ),
             (
                 "mov32 -1",
