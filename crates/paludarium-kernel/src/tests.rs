@@ -22500,7 +22500,12 @@ fn open_tree_copies_what_the_kernel_generates() {
             assert_eq!(whole_of(&mut f, at), expected, "{name}");
             assert_eq!(f.ret(3, &[tree]), 0);
             assert_eq!(whole_of(&mut f, at), expected, "{name}");
-            assert_eq!(f.ret(166, &[to, 0]), 0, "{name}");
+            // The mounts on `/dev` came along, so it is in use.
+            let busy = if name == "/dev" { errno(Errno(16)) } else { 0 };
+            assert_eq!(f.ret(166, &[to, 0]), busy, "{name}");
+            if busy != 0 {
+                assert_eq!(f.ret(166, &[to, 2]), 0, "{name}");
+            }
         }
     }
     // A directory moves onto no file, and a file onto no directory.
@@ -23322,7 +23327,7 @@ fn dev_shm_is_a_tmpfs_from_start_up() {
     );
     // `/dev/shm`'s parent is `/dev`.
     assert_eq!(shm.split(' ').nth(1), dev.split(' ').next());
-    // Once unmounted, it is neither there nor listed.
+    // Once unmounted, it is devtmpfs's own directory, listed as before.
     let listed = |f: &mut Fixture| {
         let dev = put(f, 0x140, b"/dev");
         let dir = f.ret(2, &[dev, 0o200000]);
@@ -23337,8 +23342,9 @@ fn dev_shm_is_a_tmpfs_from_start_up() {
     assert_eq!(f.ret(166, &[shm_path, 0]), -16i64 as u64);
     assert_eq!(f.ret(3, &[fd]), 0);
     assert_eq!(f.ret(166, &[shm_path, 0]), 0);
-    assert_eq!(f.ret(4, &[shm_path, out]), ENOENT);
-    assert!(!listed(&mut f));
+    assert_eq!(f.ret(4, &[shm_path, out]), 0);
+    assert_eq!(f.mem.read_u64(GuestAddr(out + 24)).unwrap() as u32, 0o40755);
+    assert!(listed(&mut f));
 }
 
 /// A read-only mount refuses what writes, in Linux's order; remounts and
@@ -26346,7 +26352,9 @@ fn a_bind_mount_of_a_generated_directory_shows_its_files() {
     assert_eq!(f.ret(166, &[p, 0]), errno(Errno(16)));
     assert_eq!(f.ret(80, &[root]), 0);
     assert_eq!(f.ret(166, &[p, 0]), 0);
-    assert_eq!(f.ret(166, &[d, 0]), 0);
+    // So is the bind of `/dev` with its mounts on it.
+    assert_eq!(f.ret(166, &[d, 0]), errno(Errno(16)));
+    assert_eq!(f.ret(166, &[d, 2]), 0);
     assert_eq!(f.ret(2, &[null, 2, 0]), errno(Errno::ENOENT));
 }
 

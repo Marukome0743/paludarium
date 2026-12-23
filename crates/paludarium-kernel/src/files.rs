@@ -255,9 +255,14 @@ impl Opener {
             .unwrap_or_default()
     }
 }
-/// The file system that holds the names root adds to `/dev`, empty, its
-/// root devtmpfs's (`0755`, root's), its files' times from `host`'s
-/// realtime clock.
+/// The directories in devtmpfs that other file systems are mounted on in
+/// the kernel's own `/dev`, which systemd makes there: plain ones, that any
+/// other mount of devtmpfs shows.
+const DEV_MOUNT_POINTS: [&str; 3] = ["pts", "shm", "mqueue"];
+/// The file system that holds the names in `/dev` that are not the
+/// kernel's nodes, those root adds and, from the start,
+/// [`DEV_MOUNT_POINTS`]: its root is devtmpfs's (`0755`, root's), and its
+/// files' times are from `host`'s realtime clock.
 fn device_names(host: Option<&Arc<dyn paludarium_host::Host>>) -> paludarium_vfs::GeneratedBacking {
     let fs = match host {
         Some(host) => {
@@ -271,6 +276,9 @@ fn device_names(host: Option<&Arc<dyn paludarium_host::Host>>) -> paludarium_vfs
     let _ = fs.set_mode(b"/", 0o755);
     // Past the inodes of the kernel's own names ([`crate::devices`]).
     fs.number_from(1024);
+    for name in DEV_MOUNT_POINTS {
+        let _ = fs.mkdir(format!("/{name}").as_bytes(), 0o755);
+    }
     paludarium_vfs::GeneratedBacking(Arc::new(fs))
 }
 /// The first mount namespace's table on `lower`: its mounts, then the
@@ -1586,10 +1594,21 @@ impl Files {
         path: Vec<u8>,
         cloexec: bool,
     ) {
+        self.fill_shown(n, file, (path, None), cloexec);
+    }
+    /// [`Self::fill_opened`] of a file the kernel generates at `path`, opened
+    /// through another mount at the place `shown`, if any.
+    pub(crate) fn fill_shown(
+        &self,
+        n: u32,
+        file: Arc<dyn FileHandle>,
+        (path, shown): (Vec<u8>, Option<Vec<u8>>),
+        cloexec: bool,
+    ) {
         self.fill(
             n,
             Descriptor {
-                shown: None,
+                shown,
                 proc_view: None,
                 keeps: None,
                 opener: None,
@@ -1830,9 +1849,9 @@ impl Files {
             crate::proc_mounts::enter(crate::proc_mounts::View::of(at.instance, at.kept.as_ref()));
         };
         let mut at = namespaced.generated_in(&root, p, follow)?;
-        // A name root added in `/dev`, on a mount whose file system holds
-        // them: the walk finds it there, as in any other file system.
-        if at.backed && dev_added(&at.file) {
+        // A name in `/dev` that is no node of the kernel's, on a mount whose
+        // file system holds them: the walk finds it there, as in any other.
+        if at.backed && dev_held(&at.file) {
             return None;
         }
         // A walk through a proc file system `mount` made shows its view.
@@ -1851,6 +1870,7 @@ impl Files {
             crate::proc_mounts::Through::Mount {
                 flags: at.flags,
                 read_only: at.read_only,
+                place: at.place.clone(),
             },
         );
         Some((at.file, at.place))
@@ -1860,7 +1880,9 @@ impl Files {
     /// read-only; none for one on the mount it has from start-up.
     pub(crate) fn generated_flags(&self, file: &[u8]) -> Option<(u32, bool)> {
         match crate::proc_mounts::reached(file)? {
-            crate::proc_mounts::Through::Mount { flags, read_only } => Some((flags, read_only)),
+            crate::proc_mounts::Through::Mount {
+                flags, read_only, ..
+            } => Some((flags, read_only)),
             crate::proc_mounts::Through::Place(place) => self
                 .namespaced()
                 .generated_in(&self.root(), &place, false)
@@ -1908,6 +1930,13 @@ impl Files {
     /// name elsewhere, and for the mount's place itself, whose directory
     /// is not in it.
     fn parent_through_generated(&self, named: &[u8]) -> Option<Vec<u8>> {
+        let (file, held) = self.name_in_generated(named)?;
+        (!held).then_some(file)
+    }
+    /// `named` as [`Self::parent_through_generated`] gives it, and whether
+    /// it is a name in `/dev` that is no node of the kernel's, on a mount
+    /// whose file system holds them, where it is made, removed or renamed.
+    fn name_in_generated(&self, named: &[u8]) -> Option<(Vec<u8>, bool)> {
         let end = named.iter().rposition(|&b| b != b'/')? + 1;
         let slash = named[..end].iter().rposition(|&b| b == b'/')?;
         let parent = if slash == 0 {
@@ -1921,13 +1950,20 @@ impl Files {
             .is_some_and(|at| at.backed);
         let (file, _) = self.through_generated(parent, true)?;
         let file = [&file[..], &named[slash..]].concat();
-        // A name root added in `/dev`, on a mount whose file system holds
-        // them, is made, removed or renamed there.
-        if backed && dev_added(&file[..file.iter().rposition(|&b| b != b'/').map_or(0, |i| i + 1)])
+        let end = file.iter().rposition(|&b| b != b'/').map_or(0, |i| i + 1);
+        let held = backed && dev_held(&file[..end]);
+        Some((file, held))
+    }
+    /// `named`, the other name of a rename or a link than `other`: beside a
+    /// node of the kernel's in `/dev`, its path in `/dev` too when it is in
+    /// another mount of it, so that the two are seen in one directory.
+    fn beside_a_node(&self, named: &[u8], other: &[u8]) -> Vec<u8> {
+        if crate::devices::entry(other).is_some()
+            && let Some((file, true)) = self.name_in_generated(named)
         {
-            return None;
+            return file;
         }
-        Some(file)
+        named.to_vec()
     }
     /// The path `joined`, whose `..` would leave `root` as written, with
     /// everything up to its last `..` walked as Linux walks it: a `..`
@@ -3256,10 +3292,8 @@ pub(crate) fn generated_source(
             Some(view) => Some(view.kept_again()),
             None => (kind == "proc").then(|| crate::proc_mounts::Super::kept(&c.files.proc_super)),
         },
-        // A bind of `/dev` holds none of the names root added there: a
-        // call on one goes on at its path in `/dev`, which the caller's walk
-        // reaches through the kernel's own `/dev`.
-        backing: None,
+        // The names in `/dev` that are not the kernel's nodes are there too.
+        backing: (p == b"/dev").then(|| dev_backing(c)),
     })
 }
 /// Whether `file`, a path from the machine's root, is a name in `/dev`
@@ -3276,9 +3310,29 @@ fn dev_added(file: &[u8]) -> bool {
     crate::devices::entry(file).is_none()
         && (dir == b"/dev" || crate::devices::entry(dir).is_none())
 }
-/// The names of the kernel's own devtmpfs as a new mount of it holds them
-/// ([`Files::dev_names`]), the names root added, with the kernel's own
-/// names there as the stand-ins a walk goes through, which the kernel then
+/// Whether `file`, a path from the machine's root, is one of
+/// [`DEV_MOUNT_POINTS`] in `/dev` or below it, which devtmpfs has as plain
+/// directories where nothing is mounted on them.
+fn dev_mount_point(file: &[u8]) -> bool {
+    file.strip_prefix(b"/dev/").is_some_and(|name| {
+        let first = name.split(|&b| b == b'/').next().unwrap_or_default();
+        DEV_MOUNT_POINTS.iter().any(|dir| dir.as_bytes() == first)
+    })
+}
+/// Whether `file`, a path from the machine's root of a file on a mount of
+/// devtmpfs that is not the kernel's own `/dev`, is no node of the
+/// kernel's: devtmpfs's file system holds it ([`Files::dev_names`]).
+fn dev_held(file: &[u8]) -> bool {
+    dev_added(file) || dev_mount_point(file)
+}
+/// What a mount of devtmpfs away from the kernel's own `/dev` has behind
+/// it.
+fn dev_backing(c: &Context<'_>) -> paludarium_vfs::GeneratedBacking {
+    paludarium_vfs::GeneratedBacking(Arc::new(DevNames(c.files.dev_names.clone())))
+}
+/// The names of the kernel's own devtmpfs as another mount of it holds
+/// them ([`Files::dev_names`]): those that are not the kernel's nodes, with
+/// the nodes as the stand-ins a walk goes through, which the kernel then
 /// finds by their paths.
 struct DevNames(paludarium_vfs::GeneratedBacking);
 impl DevNames {
@@ -3292,7 +3346,7 @@ impl HostFs for DevNames {
         self.fs().open(path, flags, mode)
     }
     fn metadata(&self, path: &[u8], follow: bool) -> Result<FileStat, Errno> {
-        if !dev_added(&[b"/dev", path].concat()) {
+        if !dev_held(&[b"/dev", path].concat()) {
             return Ok(FileStat {
                 mode: 0o040_555,
                 links: 2,
@@ -3384,8 +3438,8 @@ impl HostFs for DevNames {
 impl FileSystem for DevNames {}
 /// The root of the kernel's own devtmpfs as a new mount of it shows it
 /// (`devtmpfs_get_tree`, which mounts the one superblock again), mounted
-/// with the flags `flags` ([`paludarium_vfs::mount_flags`]): as a bind of
-/// `/dev`, the kernel's own names only.
+/// with the flags `flags` ([`paludarium_vfs::mount_flags`]): its names, as a
+/// bind of `/dev` shows them, and none of the mounts on them.
 pub(crate) fn devtmpfs_root(
     c: &Context<'_>,
     flags: u32,
@@ -3404,9 +3458,7 @@ pub(crate) fn devtmpfs_root(
         instance: 0,
         kept: None,
         // The one superblock, so the names root added are there too.
-        backing: Some(paludarium_vfs::GeneratedBacking(Arc::new(DevNames(
-            c.files.dev_names.clone(),
-        )))),
+        backing: Some(dev_backing(c)),
     })
 }
 /// The root of a new proc file system (`proc_fill_super`): the files of
@@ -4713,7 +4765,8 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
             return Err(EXDEV);
         }
     };
-    if let Some(error) = generated_names::link_to(c, &old, &new_raw, &new) {
+    let new_seen = c.files.beside_a_node(&new, &old);
+    if let Some(error) = generated_names::link_to(c, &old, &new_raw, &new_seen) {
         return Err(error);
     }
     // A file of `/proc` or `/dev` (a link in `/proc/self/fd` not followed)
@@ -4827,17 +4880,17 @@ fn directory_entries(
         Some(crate::proc::OwnEntry::DescriptorInfos) => descriptor_entries(c, true),
         Some(crate::proc::OwnEntry::Directory) => own_entries(),
         _ if crate::devices::entry(&d.path) == Some(crate::devices::Entry::Directory) => {
-            // `shm` while the mount table has it (none once unmounted).
-            let shm = c.files.namespaced().metadata(b"/dev/shm", true).is_ok();
-            let mut entries =
-                crate::devices::entries(c.files.fs().metadata(b"/", true)?.inode, shm);
-            // Then the names root added, which devtmpfs keeps beside its own.
-            let added = c.files.dev_names.0.read_dir(b"/")?;
-            entries.extend(
-                added
-                    .into_iter()
-                    .filter(|entry| !matches!(&entry.name[..], b"." | b"..")),
-            );
+            let mut entries = crate::devices::entries(c.files.fs().metadata(b"/", true)?.inode);
+            // With them the directories others are mounted on, then the names
+            // root added.
+            let held = c.files.dev_names.0.read_dir(b"/")?;
+            let (points, added): (Vec<_>, Vec<_>) = held
+                .into_iter()
+                .filter(|entry| !matches!(&entry.name[..], b"." | b".."))
+                .partition(|entry| dev_mount_point(&[b"/dev/", &entry.name[..]].concat()));
+            entries.extend(points);
+            entries[2..].sort_by(|a, b| a.name.cmp(&b.name));
+            entries.extend(added);
             entries
         }
         _ if crate::devices::entry(&d.path) == Some(crate::devices::Entry::Mqueue) => {
@@ -9662,8 +9715,12 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 let walks = ((old_dir, &old_raw[..]), (new_dir, &new_raw[..]));
                 return rename_queue(c, (&old, &new), walks, names, flags);
             }
+            let (old_seen, new_seen) = (
+                c.files.beside_a_node(&old, &new),
+                c.files.beside_a_node(&new, &old),
+            );
             if let Some(renamed) =
-                generated_names::rename(c, (&old_raw, &old), (&new_raw, &new), flags)
+                generated_names::rename(c, (&old_raw, &old_seen), (&new_raw, &new_seen), flags)
             {
                 return renamed;
             }
@@ -12613,7 +12670,9 @@ fn open_path(
                     &c.files.dev_nodes.stat(entry),
                     open_mask(flags),
                 )?;
-                crate::pty::open_master(c, flags, devpts)?
+                let place =
+                    crate::proc_mounts::reached(p).map(crate::proc_mounts::Through::into_place);
+                crate::pty::open_master(c, flags, devpts, place)?
             }
             crate::devices::Entry::Slave(Some(n)) => crate::pty::open_named(c, n, flags)?,
             // No controlling terminal here, in the session outside the

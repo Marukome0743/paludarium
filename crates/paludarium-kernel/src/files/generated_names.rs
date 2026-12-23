@@ -230,7 +230,7 @@ fn looked_up(c: &Context<'_>, name: &Name) -> Result<Option<FileStat>, Errno> {
     match generated_stat(c, &name.path, false)? {
         Some((stat, ..)) => Ok(Some(stat)),
         // `/dev/shm`, a mount of the file system's own.
-        None if mount_point(name) => Ok(c.files.fs().metadata(&name.path, false).ok()),
+        None if mount_point(c, name) => Ok(c.files.fs().metadata(&name.path, false).ok()),
         None if name.holder == Holder::Proc => Err(Errno::ENOENT),
         // A name root added to `/dev`, or none there (a negative dentry).
         None if name.holder == Holder::Dev => Ok(c.files.fs().metadata(&name.path, false).ok()),
@@ -253,22 +253,31 @@ fn deletable(c: &Context<'_>, name: &Name, dir: &FileStat, victim: &FileStat) ->
 /// the kernel does not make: one root added, or none yet, which devtmpfs
 /// keeps as any file system keeps its names ([`crate::files::Files::dev_names`]),
 /// so the call goes on as on any other.
-fn added(name: &Name) -> bool {
+fn added(c: &Context<'_>, name: &Name) -> bool {
     name.holder == Holder::Dev
         && name.last == Last::Name
         && crate::devices::entry(&name.path).is_none()
         && (name.dir == b"/dev" || crate::devices::entry(&name.dir).is_none())
-        && !mount_point(name)
+        && !mount_point(c, name)
 }
 
 fn is_directory(stat: &FileStat) -> bool {
     stat.mode & TYPE == DIRECTORY
 }
 
-/// Whether the name is a mount point on Linux, which no call removes or
-/// renames (`EBUSY`): `/dev/pts`, `/dev/shm` and `/dev/mqueue`.
-fn mount_point(name: &Name) -> bool {
-    matches!(&name.path[..], b"/dev/pts" | b"/dev/shm" | b"/dev/mqueue")
+/// Whether the name is a mount point, which no call removes or renames
+/// (`EBUSY`): `/dev/pts` and `/dev/mqueue`, and `/dev/shm` while its tmpfs
+/// is mounted, then an empty directory of devtmpfs's as one root made.
+fn mount_point(c: &Context<'_>, name: &Name) -> bool {
+    match &name.path[..] {
+        b"/dev/pts" | b"/dev/mqueue" => true,
+        path @ b"/dev/shm" => c
+            .files
+            .namespaced()
+            .target(path)
+            .is_ok_and(|target| target.root),
+        _ => false,
+    }
 }
 
 /// `unlink` (`directory_call` false) and `rmdir` of the name `raw` resolves to
@@ -289,7 +298,7 @@ pub(crate) fn remove(c: &Context<'_>, raw: &[u8], p: &[u8], directory_call: bool
         });
     }
     let name = name(raw, p)?;
-    if added(&name) {
+    if added(c, &name) {
         return None;
     }
     Some(
@@ -330,7 +339,7 @@ fn removed(c: &Context<'_>, name: &Name, directory_call: bool) -> Result<(), Err
         (false, true) => return Err(Errno::EISDIR),
         _ => {}
     }
-    if name.holder == Holder::Dev && mount_point(name) {
+    if name.holder == Holder::Dev && mount_point(c, name) {
         return Err(EBUSY);
     }
     Err(Errno::EPERM)
@@ -353,7 +362,7 @@ pub(crate) fn make(
         return Some(Errno::EEXIST);
     }
     let name = name(raw, p)?;
-    if added(&name) {
+    if added(c, &name) {
         return None;
     }
     Some(
@@ -401,7 +410,7 @@ pub(crate) fn link_to(c: &Context<'_>, old: &[u8], raw: &[u8], p: &[u8]) -> Opti
     // one of the kernel's: `filename_create` finds it there (`EEXIST`)
     // before the mounts are compared, else the link goes on (`EXDEV`
     // across mounts).
-    if added(&name) && crate::devices::entry(old).is_none() {
+    if added(c, &name) && crate::devices::entry(old).is_none() {
         return match looked_up(c, &name) {
             Ok(Some(_)) => Some(Errno::EEXIST),
             // A file on another mount (`EXDEV`), before the permission.
@@ -448,7 +457,7 @@ pub(crate) fn link_from(
     holder_of(old)?;
     let old = paludarium_vfs::normalize_path(old).ok()?;
     // A name root added to `/dev`, which is found as any other.
-    if name(raw, &old).is_some_and(|name| added(&name)) {
+    if name(raw, &old).is_some_and(|name| added(c, &name)) {
         return None;
     }
     Some(
@@ -480,9 +489,11 @@ pub(crate) fn rename(
     // as on any file system (`EXDEV` across mounts); one of the kernel's
     // own names on either side stays its own.
     let plain = |name: &Option<Name>, raw: &[u8], p: &[u8]| {
-        name.as_ref().map_or(top(raw, p).is_none(), added)
+        name.as_ref()
+            .map_or(top(raw, p).is_none(), |name| added(c, name))
     };
-    if (old_name.as_ref().is_some_and(added) || new_name.as_ref().is_some_and(added))
+    if (old_name.as_ref().is_some_and(|name| added(c, name))
+        || new_name.as_ref().is_some_and(|name| added(c, name)))
         && plain(&old_name, old_raw, old)
         && plain(&new_name, new_raw, new)
     {
@@ -679,7 +690,7 @@ fn renamed(
             }
         }
     }
-    if old.holder == Holder::Dev && (mount_point(old) || mount_point(new)) {
+    if old.holder == Holder::Dev && (mount_point(c, old) || mount_point(c, new)) {
         return Err(EBUSY);
     }
     Err(Errno::EPERM)
@@ -723,7 +734,7 @@ pub(crate) fn open_create(c: &Context<'_>, raw: &[u8], p: &[u8], flags: u32) -> 
         };
     }
     let name = name(raw, p)?;
-    if added(&name) {
+    if added(c, &name) {
         return None;
     }
     let opened = || -> Result<Option<Errno>, Errno> {

@@ -313,10 +313,11 @@ impl NamespacedFs {
     /// `do_loopback` of a file the kernel generates onto the resolved
     /// `target`: the new mount shows `source`, a file on a file and a
     /// directory on a directory (`graft_tree`, `ENOTDIR`), and on a shared
-    /// mount it is shared too, in a new peer group. A mount below the
-    /// directory (`/dev/shm` of `/dev`) does not come along, even with
-    /// `recurse` (`MS_REC`); without it, a locked one is refused
-    /// (`has_locked_children`).
+    /// mount it is shared too and spreads to its peers. It is a copy of the
+    /// kernel's own mount with the file, as [`Self::bind`] makes one of any
+    /// other: with `recurse` (`MS_REC`) the mounts below the directory come
+    /// along (`/dev/pts`, `/dev/shm` and `/dev/mqueue` of `/dev`); without
+    /// it, a locked one is refused (`has_locked_children`).
     pub fn bind_generated(
         &self,
         source: GeneratedSource,
@@ -326,23 +327,113 @@ impl NamespacedFs {
         self.swept();
         let entries = self.table.snapshot();
         let to = self.walk(&entries, target, true, false, true)?;
-        let parent = self.entry(&entries, &to);
+        let parent = self.entry(&entries, &to).id();
         let directory = source.stat.mode & S_IFMT == S_IFDIR;
-        let locks = Self::copied_locks(&entries, &source, recurse)?;
+        let of = Copied {
+            recurse,
+            ..Copied::default()
+        };
+        let new = self.generated_copies(&entries, source, parent, &to.path, of)?;
         // Only a copy that can be made is held against its place.
         if directory != self.is_directory(&entries, &to)? {
             return Err(Errno::ENOTDIR);
         }
-        let group = if parent.group == 0 {
-            0
-        } else {
-            self.table.new_group()
+        self.grafted(&entries, &to, new)
+    }
+    /// [`Self::copies`] of `source`, a file the kernel generates, to go at
+    /// `at` on mount `parent`. The kernel finds the files of the copies by
+    /// the paths of its own mounts, so each shows them away from there
+    /// ([`GeneratedSource::shallow`]). Where the table has no such mount of
+    /// the kernel's, the one copy is a mount of `source` alone.
+    fn generated_copies(
+        &self,
+        entries: &[Entry],
+        source: GeneratedSource,
+        parent: u64,
+        at: &[u8],
+        of: Copied,
+    ) -> Result<Vec<Entry>, Errno> {
+        let own = entries.iter().position(|e| match &e.backing {
+            Backing::Generated(fs) => {
+                fs.0.shallow
+                    && fs.0.base == source.base
+                    && fs.0.instance == source.instance
+                    && e.point == source.base
+            }
+            _ => false,
+        });
+        let Some(own) = own else {
+            let locks = Self::copied_locks(entries, &source, of.recurse)?;
+            return Ok(vec![self.generated_entry(
+                source,
+                parent,
+                at.to_vec(),
+                locks,
+                0,
+            )]);
         };
-        let entry = self.generated_entry(source, parent.id(), to.path, locks, group);
-        self.table.update(|entries| {
-            entries.push(entry);
-            Ok(())
-        })
+        let from = Loc {
+            at: Some(own),
+            path: source.machine_path(b"/"),
+        };
+        let mut new = self.copies(entries, &from, parent, at, of)?;
+        for e in &mut new[1..] {
+            let away = match &e.backing {
+                Backing::Generated(fs) if fs.0.shallow && fs.0.backing.is_none() => {
+                    GeneratedSource {
+                        shallow: false,
+                        ..fs.0.clone()
+                    }
+                }
+                _ => continue,
+            };
+            e.backing = Backing::Generated(Arc::new(GeneratedFs(away)));
+        }
+        // The options are the superblock's, which the kernel's own mount has.
+        let options = match &entries[own].backing {
+            Backing::Generated(fs) => fs.0.options,
+            _ => source.options,
+        };
+        let source = GeneratedSource { options, ..source };
+        new[0].backing = Backing::Generated(Arc::new(GeneratedFs(source)));
+        Ok(new)
+    }
+    /// The devpts that the `ptmx` at the resolved `path`, one of a devtmpfs,
+    /// opens a terminal of: the one mounted on `pts` beside it, by the path
+    /// of its root. `ENOENT` with no `pts` there, which a mount of `ptmx`
+    /// alone has not (`path_pts`), and `ENODEV` with no devpts's root on it.
+    /// With `up`, as the peer of an open master is found
+    /// (`devpts_mntget`), a mount of `ptmx` alone is left for the directory
+    /// it is on, and a devpts that `path` itself is on is the one.
+    pub fn devpts_of(&self, path: &[u8], up: bool) -> Result<Vec<u8>, Errno> {
+        const ENODEV: Errno = Errno(19);
+        let entries = self.table.snapshot();
+        let devpts = |loc: &Loc| {
+            let e = &entries[loc.at?];
+            match &e.backing {
+                Backing::Generated(fs) if fs.0.kind == "devpts" => Some(e),
+                _ => None,
+            }
+        };
+        let mut loc = self.walk(&entries, path, false, false, true)?;
+        while let Some(i) = loc.at
+            && entries[i].point == loc.path
+        {
+            if !up || entries[i].parent == entries[i].id() {
+                return Err(Errno::ENOENT);
+            }
+            loc.at = Self::runtime_index(&entries, entries[i].parent);
+        }
+        if up && let Some(e) = devpts(&loc) {
+            return Ok(e.point.clone());
+        }
+        loc.path = child_path(&parent_path(&loc.path), b"pts");
+        self.lstat(&entries, &loc)?;
+        let loc = self.cross(&entries, loc);
+        match devpts(&loc) {
+            Some(e) if e.root == b"/" && e.point == loc.path => Ok(e.point.clone()),
+            _ => Err(ENODEV),
+        }
     }
     /// The flags' locks a copy of the kernel's own mount with `source` on it
     /// has: those of a namespace whose owner has fewer privileges, where
@@ -372,18 +463,22 @@ impl NamespacedFs {
     /// `open_tree`'s copy (`OPEN_TREE_CLONE`) of the file or directory
     /// `source` the kernel generates, where its own mounts hold it: a mount
     /// in a detached tree of its own, as [`Self::clone_tree`] makes one of
-    /// any other, with `recurse` as for [`Self::bind_generated`]. Its path
-    /// and the pin that keeps it.
+    /// any other, with `recurse` as for [`Self::bind_generated`] and
+    /// `drops` as for [`Self::clone_tree`]. Its path and the pin that keeps
+    /// it.
     pub fn clone_generated(
         &self,
         source: GeneratedSource,
-        recurse: bool,
+        (recurse, drops): (bool, bool),
     ) -> Result<(Vec<u8>, MountPin), Errno> {
         self.swept();
-        let locks = Self::copied_locks(&self.table.snapshot(), &source, recurse)?;
-        let entry = self.generated_entry(source, 0, Vec::new(), locks, 0);
-        let (point, pin, _) = self.detached_alone(entry)?;
-        Ok((point, pin))
+        let of = Copied {
+            recurse,
+            drops,
+            ..Copied::default()
+        };
+        let new = self.generated_copies(&self.table.snapshot(), source, 0, b"/", of)?;
+        self.detached_tree(new)
     }
     /// Puts `entry` in the table as a detached tree of its own: its path,
     /// the pin that keeps it and its ID.

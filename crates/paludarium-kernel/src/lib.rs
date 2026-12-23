@@ -49,6 +49,8 @@ mod bpf_tests;
 mod bpf_trie;
 mod bpf_verifier;
 mod deadlines;
+#[cfg(test)]
+mod dev_mounts_tests;
 mod devices;
 mod dnotify;
 mod epoll;

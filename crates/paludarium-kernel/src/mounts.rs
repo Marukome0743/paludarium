@@ -466,7 +466,10 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
         None => {
             let generated = crate::files::generated_source(c, dfd, raw, follow)?;
             let counted = count_detached(c)?;
-            let (point, pin) = c.files.namespaced().clone_generated(generated, recurse)?;
+            let (point, pin) = c
+                .files
+                .namespaced()
+                .clone_generated(generated, (recurse, drops))?;
             pin.keep_while_detached(counted);
             (point, pin)
         }

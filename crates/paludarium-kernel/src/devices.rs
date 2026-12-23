@@ -289,24 +289,21 @@ pub(crate) fn stat(entry: Entry) -> FileStat {
     }
 }
 /// `/dev`'s entries: `.`, `..` (the root, with inode `root`), then the
-/// devices and links by name, with `shm` while a mount is there (`shm`).
-pub(crate) fn entries(root: u64, shm: bool) -> Vec<DirectoryEntry> {
+/// devices and links by name. The directories other file systems are
+/// mounted on (`pts`, `shm`, `mqueue`) are not nodes of the kernel's
+/// ([`crate::files::Files::dev_names`] has them).
+pub(crate) fn entries(root: u64) -> Vec<DirectoryEntry> {
     const DT_CHR: u8 = 2;
     const DT_DIR: u8 = 4;
     const DT_LNK: u8 = 10;
-    let named = NAMES.iter().map(|&(name, entry)| {
+    let named = NAMES.iter().filter_map(|&(name, entry)| {
         let kind = match entry {
+            Entry::Pts | Entry::Mqueue => return None,
             Entry::Link(_) => DT_LNK,
-            Entry::Pts | Entry::Mqueue => DT_DIR,
             _ => DT_CHR,
         };
-        (name, inode(entry), kind)
+        Some((name, inode(entry), kind))
     });
-    // `shm`, which the tmpfs on `/dev/shm` is mounted on: a directory of
-    // the kernel's own, past its devices' inodes.
-    let shm = shm.then_some((&b"shm"[..], NAMES.len() as u64 + 2, DT_DIR));
-    let mut named: Vec<_> = named.chain(shm).collect();
-    named.sort_by_key(|&(name, ..)| name);
     [(&b"."[..], DIRECTORY_INODE, DT_DIR), (b"..", root, DT_DIR)]
         .into_iter()
         .chain(named)
@@ -499,8 +496,7 @@ mod device_tests {
         );
         assert_eq!(through_link(b"/dev/fd"), None);
         assert_eq!(through_link(b"/dev/fdx/3"), None);
-        assert!(!entries(7, false).iter().any(|e| e.name == b"shm"));
-        let listed = entries(7, true);
+        let listed = entries(7);
         let names: Vec<_> = listed.iter().map(|e| e.name.clone()).collect();
         assert_eq!(
             names[..4],
@@ -514,15 +510,13 @@ mod device_tests {
         // Each entry's inode is the one its stat reports.
         assert_eq!(listed[1].inode, 7);
         assert_eq!(listed[0].inode, directory_stat().inode);
-        // But `pts`, `mqueue` and `shm`, which devpts, the mqueue
-        // filesystem and a tmpfs are mounted on, as on Linux, whose `stat`
-        // gives the mounted root.
-        assert!(listed.iter().any(|e| e.name == b"shm" && e.kind == 4));
+        // `pts`, `mqueue` and `shm`, which others are mounted on, are none
+        // of them.
+        for name in [&b"pts"[..], b"mqueue", b"shm"] {
+            assert!(!listed.iter().any(|e| e.name == name));
+        }
         assert_eq!(entry(b"/dev/shm"), None);
-        for e in listed[2..]
-            .iter()
-            .filter(|e| e.name != b"pts" && e.name != b"mqueue" && e.name != b"shm")
-        {
+        for e in &listed[2..] {
             let path = [&b"/dev/"[..], &e.name].concat();
             assert_eq!(stat(entry(&path).unwrap()).inode, e.inode);
         }
