@@ -527,6 +527,12 @@ still follow 7.0 and are moving to master
   mode or owner of `/proc` or `/proc`'s system-wide files, which only root
   may give these files of root's, is `EPERM`, where Linux keeps it, and
   times set on them are not kept: their `stat` shows the times they had.
+- **Access and change times**: `stat` and `statx` give 0 for both, whatever
+  the file and its file system, a mounted host directory's too: neither
+  `utimensat`, a read nor a change of the file's bytes, mode or owner shows
+  in them. On Linux the access time is the one given or that of a read, as
+  the mount's `relatime` and the like allow, and the change time that of the
+  last change. Only the modification time is kept.
 - **A pipe's times**: a pipe's and a FIFO's access and change times are 0,
   as every file's here, where Linux's pipe takes the time it is made for
   all three, a FIFO's read stamps its access time, and a FIFO's write and
@@ -2260,10 +2266,6 @@ still follow 7.0 and are moving to master
   `/dev/shm` that `fs.protected_symlinks` does. These and
   `fs.protected_hardlinks` are 0 at first, the kernel's default, which many
   distributions raise.
-  `execveat`'s `AT_EXECVE_CHECK` (Linux 6.14), with which user space checks
-  a file before it runs it under `SECBIT_EXEC_RESTRICT_FILE`, is `EINVAL`:
-  the securebits for those checks are kept and shown, but nothing here acts
-  on them.
 - **Socket messages**: `sendmsg` and `recvmsg` pass descriptors with
   `SCM_RIGHTS` and credentials with `SCM_CREDENTIALS` as Linux does, with
   these differences:
