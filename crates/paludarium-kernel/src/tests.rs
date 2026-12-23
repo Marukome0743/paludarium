@@ -19212,6 +19212,140 @@ mod inotify {
             }
         }
     }
+    /// A file with no name that a handle opens is on the mount the handle was
+    /// decoded on, not on that of what holds the file or removed it.
+    #[test]
+    fn a_handle_opens_a_removed_file_on_the_mount_it_is_decoded_on() {
+        const MS_BIND: u64 = 4096;
+        const READ_ONLY: u64 = 1 | 32 | MS_BIND;
+        const O_RDWR_NONBLOCK: u64 = 0o4002;
+        const O_PATH: u64 = 0o10000000;
+        for (what, mode, holding, asked) in [
+            ("file", 0o100644, 2, 2),
+            ("file, path only", 0o100644, 2, O_PATH),
+            ("open fifo", 0o010644, 2, O_RDWR_NONBLOCK),
+            ("open fifo, path only", 0o010644, 2, O_PATH),
+            ("held fifo", 0o010644, O_PATH, O_RDWR_NONBLOCK),
+            ("held fifo, path only", 0o010644, O_PATH, O_PATH),
+        ] {
+            let mut f = fixture();
+            let dir = put(&f, DATA, b"/tmp/i");
+            let other = put(&f, DATA + 0x40, b"/tmp/o");
+            let name = put(&f, DATA + 0x80, b"/tmp/i/g");
+            for at in [dir, other] {
+                assert_eq!(f.ret(83, &[at, 0o755]), 0);
+            }
+            assert_eq!(f.ret(133, &[name, mode, 0]), 0);
+            let holder = f.ret(2, &[name, holding]);
+            assert!(holder < 1 << 20, "{what} {holder:x}");
+            let handle = DATA + 0x200;
+            encode_handle(&mut f, b"/tmp/i/g", handle);
+            assert_eq!(f.ret(165, &[dir, other, 0, MS_BIND, 0]), 0);
+            let at = f.ret(2, &[other, 0o200000]);
+            assert_eq!(f.ret(87, &[name]), 0);
+            let fd = f.ret(304, &[at, handle, asked]);
+            assert!(fd < 1 << 20, "{what} {fd:x}");
+            if what == "file" {
+                // Open for writing, and refused once the mount is read-only.
+                let busy = errno(Errno(16));
+                assert_eq!(f.ret(165, &[0, other, 0, READ_ONLY, 0]), busy);
+                assert_eq!(f.ret(3, &[fd]), 0);
+                assert_eq!(f.ret(165, &[0, other, 0, READ_ONLY, 0]), 0);
+                assert_eq!(f.ret(304, &[at, handle, 2]), errno(Errno(30)));
+                let fd = f.ret(304, &[at, handle, 0]);
+                assert_eq!(f.ret(3, &[at]), 0);
+                assert_eq!(f.ret(166, &[other, 0]), busy);
+                assert_eq!(f.ret(3, &[fd]), 0);
+            } else {
+                assert_eq!(f.ret(3, &[at]), 0);
+                assert_eq!(f.ret(166, &[other, 0]), errno(Errno(16)), "{what}");
+                assert_eq!(f.ret(3, &[fd]), 0);
+            }
+            assert_eq!(f.ret(166, &[other, 0]), 0, "{what}");
+        }
+    }
+    /// `pivot_root` moves the mounts from start-up: a rule above where one is
+    /// now is above its files too, by a descriptor from before.
+    #[test]
+    fn landlock_goes_up_from_a_start_up_mount_that_pivot_root_moved() {
+        for (rule, allowed) in [(&b"/"[..], true), (b"/old", true), (b"/side", false)] {
+            let mut f = fixture();
+            let tmp = put(&f, DATA, b"/tmp");
+            let root = f.ret(2, &[tmp, 0o200000]);
+            written(&mut f, b"/tmp/f", b"secret");
+            encode_handle(&mut f, b"/tmp/f", DATA + 0x200);
+            let new = put(&f, DATA + 0x40, b"/tmp/n");
+            assert_eq!(f.ret(83, &[new, 0o755]), 0);
+            mount_tmpfs(&mut f, b"/tmp/n");
+            let old = put(&f, DATA + 0x80, b"/tmp/n/old");
+            let side = put(&f, DATA + 0xc0, b"/tmp/n/side");
+            for at in [old, side] {
+                assert_eq!(f.ret(83, &[at, 0o755]), 0);
+            }
+            assert_eq!(f.ret(155, &[new, old]), 0);
+            read_only_below(&mut f, rule);
+            let found = f.ret(304, &[root, DATA + 0x200, 0]);
+            if allowed {
+                assert!(found < 1 << 20, "{rule:?} {found:x}");
+            } else {
+                assert_eq!(found, errno(Errno::EACCES), "{rule:?}");
+            }
+        }
+    }
+    /// `O_TMPFILE` asks Landlock about the new file, not its directory, and
+    /// `O_TRUNC`, which cuts nothing, asks no right. By a directory's handle
+    /// a read-only mount comes first.
+    #[test]
+    fn landlock_lets_a_temporary_file_be_opened_with_o_trunc() {
+        const O_TMPFILE_RDWR: u64 = 0o20200002;
+        const O_TRUNC: u64 = 0o1000;
+        const TRUNCATE: u64 = 1 << 14;
+        const MS_BIND: u64 = 4096;
+        const READ_ONLY: u64 = 1 | 32 | MS_BIND;
+        let mut f = fixture();
+        let dir = put(&f, DATA, b"/tmp/i");
+        let other = put(&f, DATA + 0x40, b"/tmp/o");
+        for at in [dir, other] {
+            assert_eq!(f.ret(83, &[at, 0o755]), 0);
+        }
+        encode_handle(&mut f, b"/tmp/i", DATA + 0x200);
+        let root = f.ret(2, &[dir, 0o200000]);
+        assert_eq!(f.ret(165, &[dir, other, 0, MS_BIND, 0]), 0);
+        assert_eq!(f.ret(165, &[0, other, 0, READ_ONLY, 0]), 0);
+        let fixed = f.ret(2, &[other, 0o200000]);
+        let handled = DATA + 0x680;
+        f.mem
+            .write(GuestAddr(handled), &TRUNCATE.to_le_bytes())
+            .unwrap();
+        let rules = f.ret(444, &[handled, 8, 0]);
+        assert!(rules < 1 << 20, "{rules:x}");
+        assert_eq!(f.ret(446, &[rules, 0]), 0);
+        let fd = f.ret(304, &[root, DATA + 0x200, O_TMPFILE_RDWR | O_TRUNC]);
+        assert!(fd < 1 << 20, "{fd:x}");
+        assert_eq!(f.ret(77, &[fd, 1]), errno(Errno::EACCES));
+        let fd = f.ret(2, &[dir, O_TMPFILE_RDWR | O_TRUNC, 0o600]);
+        assert!(fd < 1 << 20, "{fd:x}");
+        assert_eq!(f.ret(77, &[fd, 1]), errno(Errno::EACCES));
+        // Reading files, not directories.
+        let access = 4u64.to_le_bytes();
+        let rule = DATA + 0x6c0;
+        f.mem
+            .write(GuestAddr(handled), &12u64.to_le_bytes())
+            .unwrap();
+        f.mem.write(GuestAddr(rule), &access).unwrap();
+        let parent = u32::try_from(root).unwrap().to_le_bytes();
+        f.mem.write(GuestAddr(rule + 8), &parent).unwrap();
+        let rules = f.ret(444, &[handled, 8, 0]);
+        assert_eq!(f.ret(445, &[rules, 1, rule, 0]), 0);
+        assert_eq!(f.ret(446, &[rules, 0]), 0);
+        let fd = f.ret(2, &[dir, O_TMPFILE_RDWR, 0o600]);
+        assert!(fd < 1 << 20, "{fd:x}");
+        read_only_below(&mut f, b"/proc");
+        for (at, error) in [(root, Errno::EACCES), (fixed, Errno(30))] {
+            let found = f.ret(304, &[at, DATA + 0x200, O_TMPFILE_RDWR]);
+            assert_eq!(found, errno(error));
+        }
+    }
     /// On the file system from start-up: a rule on the folder a file is in,
     /// or last got a name in, on those above it up to the root of the mount
     /// of the handle's anchor, whatever kind of file that is, and on no other.

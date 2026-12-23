@@ -8427,7 +8427,7 @@ fn open_nameless(
     let (file, path) = match crate::fifo::description(c, key) {
         Some(found) => found,
         None => {
-            let file = c.files.caches.nameless(key).ok_or(ESTALE)??;
+            let file = c.files.caches.nameless(key, on.as_ref()).ok_or(ESTALE)??;
             let place = file.dentry_path().unwrap_or_default().0;
             (file, place)
         }
@@ -8496,6 +8496,7 @@ fn open_temporary(
     asked: u32,
 ) -> Result<u64, Errno> {
     const O_TMPFILE: u32 = 0o20200000;
+    const O_TRUNC: u32 = 0o1000;
     // As [`open_with`] takes them (`build_open_flags`).
     if asked & (O_TMPFILE | 0o100) != O_TMPFILE || matches!(asked & 3, 0 | 3) {
         return Err(Errno::EINVAL);
@@ -8511,8 +8512,14 @@ fn open_temporary(
         mode: 0o100000,
         ..directory
     };
-    let opened = landlock_held(c, (device, directory.inode), on.as_deref(), &file, flags).and_then(
-        |landlock| {
+    // A mount that may not be written comes before any check of rights, and
+    // `O_TRUNC` cuts nothing.
+    let opened = crate::permissions::want_write(c.files, p, false)
+        .and_then(|()| {
+            let itself = (device, directory.inode);
+            landlock_held(c, itself, on.as_deref(), &file, flags & !O_TRUNC)
+        })
+        .and_then(|landlock| {
             let (opened, pending) = crate::fanotify::asked_by(c, |c| open_tmpfile(c, p, flags, 0));
             let (file, path) = opened?;
             if flags & O_DIRECT != 0 && !direct_io(&*file, &path, true) {
@@ -8526,8 +8533,7 @@ fn open_temporary(
                 landlock,
                 ..Descriptor::unnamed(file, false)
             })
-        },
-    );
+        });
     opened_as(c, fd, opened, asked)
 }
 /// Gives `fd` to what an open with the flags `asked` opened, or back.
@@ -8581,7 +8587,7 @@ fn open_held(
     // once every other check has passed.
     let (opened, pending) = crate::fanotify::asked_by(c, |c| {
         let holder = Holder::of(c);
-        let (file, path) = reopen_descriptor(c, &holder, d, flags, 0)?;
+        let (file, path) = reopen_descriptor(c, &holder, d, on.as_ref(), flags, 0)?;
         if flags & O_DIRECTORY != 0 && file.stat()?.mode & 0o170000 != 0o040000 {
             return Err(Errno::ENOTDIR);
         }
@@ -11086,6 +11092,8 @@ impl FileHandle for MappedInode {
 /// `fstat` and the descriptor's link show of it.
 pub(crate) struct PathOnly {
     file: Shown,
+    /// The mount it was opened on, where that is not the file's.
+    on: Option<Arc<crate::page_cache::OnMount>>,
     /// The open's, of which [`path_flags`] keeps four.
     flags: u32,
 }
@@ -11101,7 +11109,8 @@ impl PathOnly {
             return file;
         }
         let file = Shown::File(file);
-        Arc::new(Self { file, flags })
+        let on = None;
+        Arc::new(Self { file, on, flags })
     }
 }
 impl FileHandle for PathOnly {
@@ -11124,6 +11133,9 @@ impl FileHandle for PathOnly {
         }
     }
     fn opened_mount(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        if let Some(on) = &self.on {
+            return Some(Arc::clone(on) as _);
+        }
         match &self.file {
             Shown::File(file) => file.opened_mount(),
             Shown::Stat(_) => None,
@@ -13135,7 +13147,8 @@ fn open_path(
     {
         let (stat, ..) = generated_stat(c, p, true)?.ok_or(Errno::ENOENT)?;
         let file = Shown::Stat(stat);
-        return Ok((Arc::new(PathOnly { file, flags }), p.to_vec()));
+        let on = None;
+        return Ok((Arc::new(PathOnly { file, on, flags }), p.to_vec()));
     }
     let file: Arc<dyn FileHandle> = if let Some(entry) = crate::devices::entry(p) {
         const O_DIRECTORY: u32 = 0o200000;
@@ -13431,7 +13444,7 @@ fn open_path(
                 return Err(Errno(40)); // ELOOP
             }
             let holder = tasks::holder(&task).ok_or(Errno::ENOENT)?;
-            return reopen_descriptor(c, &holder, d, flags, mode);
+            return reopen_descriptor(c, &holder, d, None, flags, mode);
         }
         // A link of `map_files` opens the mapping's file again, for a
         // caller that may follow it (`EPERM`), as Linux's
@@ -13450,7 +13463,7 @@ fn open_path(
             let d = tasks::mapped_open_file(&task, &vma).ok_or(Errno::ENOENT)?;
             tasks::ends_as_its_file(c, &d);
             let holder = tasks::holder(&task).ok_or(Errno::ENOENT)?;
-            return reopen_descriptor(c, &holder, d, flags, mode);
+            return reopen_descriptor(c, &holder, d, None, flags, mode);
         }
         if let crate::proc::TaskEntry::DescriptorInfo(n) = path.entry {
             let d = tasks::descriptor(&task, n).ok_or(Errno::ENOENT)?;
@@ -13738,7 +13751,7 @@ fn reopen(
         .descriptor(u64::from(n))
         .map_err(|_| Errno::ENOENT)?;
     let holder = Holder::of(c);
-    reopen_descriptor(c, &holder, d, flags, mode)
+    reopen_descriptor(c, &holder, d, None, flags, mode)
 }
 /// `may_open` of the file with status `stat` that a link of `/proc` leads
 /// to, as `permissions::open` has it for a file a path names: the caller
@@ -13778,11 +13791,13 @@ fn may_open_target(c: &Context<'_>, target: &[u8], flags: u32) -> Result<(), Err
         Err(_) => Ok(()),
     }
 }
-/// [`reopen`] of descriptor `d`, this process's or another's.
+/// [`reopen`] of descriptor `d`, this process's or another's, or of what a
+/// file handle decoded to on the mount `on`, which the open is on then.
 fn reopen_descriptor(
     c: &mut Context<'_>,
     h: &Holder,
     d: Descriptor,
+    on: Option<&Arc<crate::page_cache::OnMount>>,
     flags: u32,
     mode: u32,
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
@@ -13841,7 +13856,7 @@ fn reopen_descriptor(
     // for `O_PATH`, which joins no pipe.
     if stat.mode & 0o170000 == 0o010000
         && flags & O_PATH == 0
-        && let Some(result) = crate::fifo::reopen(c, &d.file, &stat, flags)
+        && let Some(result) = crate::fifo::reopen(c, &d.file, on, &stat, flags)
     {
         return Ok((result?, d.path.clone()));
     }
@@ -13887,12 +13902,20 @@ fn reopen_descriptor(
             // node alone.
             None if stat.mode & 0o170000 == 0o010000 => {
                 let key = (d.file.opened_device().unwrap_or(0), stat.inode);
+                let on = on
+                    .cloned()
+                    .or_else(|| d.file.opened_mount()?.downcast().ok());
                 let file = if flags & O_PATH == 0 {
-                    crate::fifo::open_nameless(c, key, &stat, flags)?
+                    crate::fifo::open_nameless(c, key, on, &stat, flags)?
                 } else {
-                    match c.files.caches.nameless(key) {
+                    match c.files.caches.nameless(key, on.as_ref()) {
                         Some(file) => file?,
-                        None => PathOnly::of(Arc::clone(&d.file), flags),
+                        None if d.file.flags() & O_PATH != 0 => Arc::clone(&d.file),
+                        None => Arc::new(PathOnly {
+                            file: Shown::File(Arc::clone(&d.file)),
+                            on,
+                            flags,
+                        }),
                     }
                 };
                 Ok((file, d.path.clone()))
@@ -13942,8 +13965,9 @@ fn landlock_stat(c: &Context<'_>, path: &[u8]) -> Option<FileStat> {
     }
 }
 /// Landlock's checks of an open of `p` with `flags` before it happens: of
-/// opening the file there (and truncating it with `O_TRUNC`), which gives
-/// the rights its description keeps, or of making a regular file in its
+/// opening the file there (and truncating it with `O_TRUNC`), or the new
+/// file of `O_TMPFILE` in the directory there, which gives the rights its
+/// description keeps, or of making a regular file in its
 /// directory, in which case the open's own check waits for the file
 /// (`None`, [`landlock_after_open`]). `O_PATH` checks nothing.
 fn landlock_before_open(c: &Context<'_>, p: &[u8], flags: u32) -> Result<Option<u64>, Errno> {
@@ -13956,10 +13980,15 @@ fn landlock_before_open(c: &Context<'_>, p: &[u8], flags: u32) -> Result<Option<
     match landlock_stat(c, &target) {
         // O_CREAT | O_EXCL on a file that is there is EEXIST first.
         Some(_) if flags & 192 == 192 => Ok(None),
-        Some(stat) => {
+        Some(mut stat) => {
             let mode = flags & 3;
+            // The new regular file in the directory is what opens.
+            if flags & 0o20000000 != 0 && stat.mode & 0o170000 == 0o040000 {
+                stat.mode = 0o100000;
+            }
             let rights = crate::landlock::open(c, &target, &stat, mode != 1, mode != 0, false)?;
-            if flags & 512 != 0
+            if flags & 0o20000000 == 0
+                && flags & 512 != 0
                 && stat.mode & 0o170000 == 0o100000
                 && rights & crate::landlock::TRUNCATE == 0
             {

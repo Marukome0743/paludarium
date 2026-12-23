@@ -776,10 +776,12 @@ impl PageCaches {
         space.climb(on.pin.as_ref(), key, &inside)
     }
     /// What tells the watches of an open with `flags` of the FIFO `key`,
-    /// which lost its name, at its last place, and later of its close.
+    /// which lost its name, at its last place, and later of its close. The
+    /// open is on the mount `on`, or without one on that of what holds it.
     pub(crate) fn nameless_fifo(
         self: &Arc<Self>,
         key: Key,
+        on: Option<Arc<OnMount>>,
         node: &FileStat,
         flags: u32,
     ) -> Option<crate::inotify::Closing> {
@@ -789,18 +791,21 @@ impl PageCaches {
             let Device::Mount(fs, _, place, ..) = device else {
                 return None;
             };
-            (Arc::clone(fs), Arc::clone(place), self.on_mount(device))
+            let on = on.or_else(|| self.on_mount(device));
+            (Arc::clone(fs), Arc::clone(place), on)
         };
-        crate::inotify::Closing::opened_at(self, (&fs, on), place, key.0, node, flags)
+        crate::inotify::Closing::opened(self, (&fs, on), place, key.0, node, flags)
     }
     /// An `O_PATH` description of the file `key`, which something of the
     /// machine still holds though no name may link it, at the place of what
     /// holds it, as a file handle finds the inode's dentry: none for a file
     /// nothing holds (a FIFO's descriptions are its own,
-    /// [`crate::fifo::description`]).
+    /// [`crate::fifo::description`]). It is on the mount `on`, or without one
+    /// on that of what holds it.
     pub(crate) fn nameless(
         self: &Arc<Self>,
         key: Key,
+        on: Option<&Arc<OnMount>>,
     ) -> Option<Result<Arc<dyn FileHandle>, Errno>> {
         let opened = {
             let opens = self.opens.lock().unwrap_or_else(PoisonError::into_inner);
@@ -822,6 +827,7 @@ impl PageCaches {
         Some(file.reopen(O_PATH).map(|inner| {
             let mut again = CoherentFile::with_device(inner, Arc::clone(self), key.0);
             again.device = device;
+            again.decoded = on.cloned();
             again.list();
             Arc::new(again) as Arc<dyn FileHandle>
         }))
@@ -1795,6 +1801,9 @@ pub(crate) struct CoherentFile {
     inner: Arc<dyn FileHandle>,
     caches: Arc<PageCaches>,
     device: Device,
+    /// For a file with no name that a file handle opened: the mount the
+    /// handle was decoded on, which it is on, wherever what held the file is.
+    decoded: Option<Arc<OnMount>>,
     /// The file's key, found on first use, or none for a file that is not
     /// regular and so cannot be mapped shared.
     key: OnceLock<Option<Key>>,
@@ -1924,6 +1933,7 @@ impl CoherentFile {
             inner,
             caches,
             device: Device::Fixed(device),
+            decoded: None,
             key: key.map_or_else(OnceLock::new, |key| OnceLock::from(Some(key))),
             write: None,
             writer: None,
@@ -1986,17 +1996,16 @@ impl CoherentFile {
             self.write = Some(self.caches.write_access(key)?);
             // `file_get_write_access`: then the mount's (`EROFS` on a
             // read-only one).
-            if let Device::Mount(fs, _, place, ..) = &self.device {
-                let path = place
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .path
-                    .clone();
-                if fs.read_only(&path, true).mount {
-                    return Err(EROFS);
-                }
-                self.writer = fs.mount_writer(&path, true);
+            if self.on_read_only_mount() {
+                return Err(EROFS);
             }
+            self.writer = match (&self.device, self.decoded_pin()) {
+                (_, Some(pin)) => Some(pin.writer()),
+                (Device::Mount(fs, _, place, ..), None) => {
+                    fs.mount_writer(&Place::at(place).0, true)
+                }
+                (Device::Fixed(_), None) => None,
+            };
         }
         Ok(self)
     }
@@ -2009,6 +2018,23 @@ impl CoherentFile {
             cache.resized(0, 0);
         }
         self
+    }
+    /// What keeps the mount that the handle that opened this file was
+    /// decoded on, if one did.
+    fn decoded_pin(&self) -> Option<&paludarium_vfs::MountPin> {
+        self.decoded.as_ref()?.pin.as_ref()
+    }
+    /// Whether the mount this file is on, or its superblock, is read-only.
+    fn on_read_only_mount(&self) -> bool {
+        if let Some(on) = &self.decoded
+            && let Some(read_only) = on.pin.as_ref().and_then(|pin| on.space.read_only_on(pin))
+        {
+            return read_only.mount;
+        }
+        match &self.device {
+            Device::Mount(fs, _, place, ..) => fs.read_only(&Place::at(place).0, true).mount,
+            Device::Fixed(_) => false,
+        }
     }
     fn cache(&self) -> Option<Arc<FileCache>> {
         if !self.caches.any() {
@@ -2095,6 +2121,7 @@ impl CoherentFile {
                 inner: reopen_unchecked(&inner, flags)?,
                 caches: Arc::clone(&caches),
                 device: device.copy(),
+                decoded: None,
                 key: key.map_or_else(OnceLock::new, OnceLock::from),
                 write: None,
                 writer: None,
@@ -2148,9 +2175,7 @@ impl FileHandle for CoherentFile {
         // (`ETXTBSY`).
         let _truncating = match self.key() {
             Some(key) if flags & O_TRUNC != 0 && flags & O_PATH == 0 => {
-                if let Device::Mount(fs, _, place, ..) = &self.device
-                    && fs.read_only(&Place::at(place).0, true).mount
-                {
+                if self.on_read_only_mount() {
                     return Err(EROFS);
                 }
                 Some(self.caches.write_access(key)?)
@@ -2161,6 +2186,7 @@ impl FileHandle for CoherentFile {
             inner: self.inner.reopen(flags)?,
             caches: Arc::clone(&self.caches),
             device: self.device.copy(),
+            decoded: self.decoded.clone(),
             key: self
                 .key
                 .get()
@@ -2225,6 +2251,9 @@ impl FileHandle for CoherentFile {
         Some(self.device.number())
     }
     fn opened_mount(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        if let Some(on) = &self.decoded {
+            return Some(Arc::clone(on) as _);
+        }
         Some(self.caches.on_mount(&self.device)?)
     }
     fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
@@ -2740,6 +2769,7 @@ impl HostFs for CoherentFs {
                 self.inner.mount_pin(path),
                 Arc::clone(&self.whole),
             ),
+            decoded: None,
             key: OnceLock::new(),
             write: None,
             writer: None,
@@ -2847,6 +2877,7 @@ impl HostFs for CoherentFs {
                 self.inner.mount_pin(dir),
                 Arc::clone(&self.whole),
             ),
+            decoded: None,
             key: OnceLock::new(),
             write: None,
             writer: None,

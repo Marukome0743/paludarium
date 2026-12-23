@@ -234,6 +234,10 @@ struct Token {
     numbers: Arc<Numbers>,
     /// The superblock of a tmpfs mount, which its open files keep.
     superblock: Option<Arc<Superblock>>,
+    /// Whether it is a mount from start-up, or a copy of one in another
+    /// namespace, which a file on it may keep by no [`MountPin`]: it stays
+    /// one when `pivot_root` makes it movable.
+    boot: bool,
     /// The inode of its root, once something holds it
     /// ([`NamespacedFs::note_root`]).
     root: OnceLock<u64>,
@@ -277,21 +281,23 @@ impl Token {
         superblock: Option<Arc<Superblock>>,
         state: Arc<SuperState>,
     ) -> Arc<Self> {
-        Self::numbered(id, numbers.unique(), numbers, superblock, state)
+        let files = (superblock, state);
+        Self::numbered((id, numbers.unique()), numbers, files, false)
     }
-    /// [`Self::new`] with the unique ID `unique`.
+    /// [`Self::new`] with the unique ID `unique`, a mount from start-up with
+    /// `boot`.
     fn numbered(
-        id: u64,
-        unique: u64,
+        (id, unique): (u64, u64),
         numbers: &Arc<Numbers>,
-        superblock: Option<Arc<Superblock>>,
-        state: Arc<SuperState>,
+        (superblock, state): (Option<Arc<Superblock>>, Arc<SuperState>),
+        boot: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             id,
             unique,
             numbers: Arc::clone(numbers),
             superblock,
+            boot,
             root: OnceLock::new(),
             pins: AtomicUsize::new(0),
             writers: AtomicUsize::new(0),
@@ -341,6 +347,13 @@ impl MountPin {
     /// or its last pin goes.
     pub fn keep_while_detached(&self, what: Arc<dyn std::any::Any + Send + Sync>) {
         *lock(&self.0.token().kept) = Some(what);
+    }
+    /// A pin of the same mount that writes to it (`mnt_get_write_access`).
+    #[must_use]
+    pub fn writer(&self) -> Self {
+        let pin = Self(Arc::clone(&self.0), true);
+        pin.take();
+        pin
     }
     fn take(&self) {
         let token = self.0.token();
@@ -885,7 +898,12 @@ impl MountTable {
                 lock(&numbers.minors)
                     .insert(u64::from(paludarium_types::device_numbers(m.device).1));
                 Entry {
-                    token: Token::new(m.id, &numbers, None, numbers.boot_state(m.device)),
+                    token: Token::numbered(
+                        (m.id, numbers.unique()),
+                        &numbers,
+                        (None, numbers.boot_state(m.device)),
+                        true,
+                    ),
                     parent: m.parent,
                     point: m.path.clone(),
                     backing: Backing::Boot {
@@ -998,15 +1016,17 @@ impl MountTable {
             };
             entries.push(Entry {
                 token: Token::numbered(
-                    id,
-                    if e.hidden {
-                        below
-                    } else {
-                        self.numbers.unique()
-                    },
+                    (
+                        id,
+                        if e.hidden {
+                            below
+                        } else {
+                            self.numbers.unique()
+                        },
+                    ),
                     &self.numbers,
-                    e.memory().cloned(),
-                    Arc::clone(&e.token.state),
+                    (e.memory().cloned(), Arc::clone(&e.token.state)),
+                    e.token.boot,
                 ),
                 parent: ids.get(&e.parent).copied().unwrap_or(e.parent),
                 locked: e.locked || locked,
@@ -1930,7 +1950,7 @@ impl NamespacedFs {
         entries.insert(
             0,
             Entry {
-                token: Token::numbered(parent, below, numbers, None, Arc::default()),
+                token: Token::numbered((parent, below), numbers, Default::default(), false),
                 parent,
                 point: b"/".to_vec(),
                 backing: Backing::Boot { kind, device },
@@ -2057,6 +2077,15 @@ impl NamespacedFs {
         let superblock = pin.and_then(|pin| pin.0.token().superblock.as_deref());
         self.files_of(superblock).memory_directories(inode)
     }
+    /// Whether the mount that `pin` keeps is read-only: `None` once this
+    /// namespace has it no more.
+    #[must_use]
+    pub fn read_only_on(&self, pin: &MountPin) -> Option<ReadOnly> {
+        let unique = pin.0.token().unique;
+        let entries = self.table.snapshot();
+        let e = entries.iter().find(|e| e.token.unique == unique)?;
+        Some(e.read_only())
+    }
     /// Keeps with mount `i` of `entries`, which something is about to hold,
     /// the inode of its root, which a walk up still ends at once the mount
     /// is in no table ([`Self::climb`]).
@@ -2073,8 +2102,8 @@ impl NamespacedFs {
         }
     }
     /// What a walk up comes to (`follow_up` at each mount's root) from the
-    /// file numbered `file` on the mount that `pin` keeps, without one on the mount of
-    /// `device` from start-up, as the devices and inodes of directories:
+    /// file numbered `file` on the mount that `pin` keeps, without one on the
+    /// mount of `device` from start-up, as the devices and inodes of directories:
     /// those of `inside`, the ones above the file in its file system from
     /// the nearest on, up to the mount's root, and then, by where the mounts
     /// are now and whatever covers them, those above each mount.
@@ -2094,7 +2123,7 @@ impl NamespacedFs {
         };
         let mut mount = entries.iter().find(|e| match token {
             Some(token) => e.token.unique == token.unique,
-            None => !e.hidden && !e.runtime() && number(e) == device,
+            None => e.token.boot && number(e) == device,
         });
         // On the mount `e`, at `path` in it.
         let inode = |e: &Entry, path: &[u8]| {
@@ -2594,7 +2623,7 @@ impl NamespacedFs {
             })
             .unwrap_or(("rootfs", 0));
         let hidden = Entry {
-            token: Token::numbered(root.parent, below, numbers, None, Arc::default()),
+            token: Token::numbered((root.parent, below), numbers, Default::default(), false),
             parent: root.parent,
             point: b"/".to_vec(),
             backing: Backing::Boot { kind, device },

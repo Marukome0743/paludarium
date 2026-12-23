@@ -1946,7 +1946,8 @@ still follow 7.0 and are moving to master
     file system (ext4's, say). `open_by_handle_at` decodes only pidfs's
     handles, a memfd's and those of the in-memory root's tmpfs; on a host's
     directory it gives `ESTALE`. Being implemented: a directory that a mount
-    covers and a file on a mount that is covered or detached, unless
+    covers and a file on a mount that the descriptor's path no longer leads
+    to (covered, detached, moved or of another mount namespace), unless
     something holds them open, a file outside the root of the bind mount it
     is decoded on, and a removed directory that only a file removed from it
     still holds (`ESTALE`, where Linux opens them); on a covered or detached

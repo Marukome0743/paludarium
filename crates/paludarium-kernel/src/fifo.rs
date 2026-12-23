@@ -97,26 +97,30 @@ pub(crate) fn open(
     // other end, until the kernel keeps its open of it
     // ([`crate::page_cache::PageCaches::looked_up`]).
     let _lookup = c.files.caches.looked_up(key, node);
+    // It is on the mount the lookup came to, however that one or the
+    // names change while the open waits.
+    let (fs, space) = (c.files.fs(), c.files.namespaced());
+    let place = c.files.caches.keep_place(&fs, &space, key, path);
+    let on = Some(Arc::new(crate::page_cache::OnMount {
+        pin: fs.mount_pin(path),
+        space,
+    }));
     let description = join(c, path, key, node, flags)?;
-    if let Some(closing) = crate::inotify::Closing::opened(
-        &c.files.caches,
-        &c.files.fs(),
-        &c.files.namespaced(),
-        path,
-        key.0,
-        node,
-        flags,
-    ) {
+    if let Some(closing) =
+        crate::inotify::Closing::opened(&c.files.caches, (&fs, on), place, key.0, node, flags)
+    {
         description.notify_close(closing);
     }
     Ok(description)
 }
 /// Opens again the FIFO a path opened as `file`, as an open of
 /// `/proc/self/fd` reaches its dentry: [`open`] of the node, whatever names
-/// it now, with its `IN_OPEN` at the same place. `None` for another file.
+/// it now, with its `IN_OPEN` at the same place, or as a file handle decoded
+/// on the mount `on` does. `None` for another file.
 pub(crate) fn reopen(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
+    on: Option<&Arc<crate::page_cache::OnMount>>,
     node: &FileStat,
     flags: u32,
 ) -> Option<Result<Arc<dyn FileHandle>, Errno>> {
@@ -125,22 +129,24 @@ pub(crate) fn reopen(
     let key = (closing.device(), node.inode);
     // The pipe is open here, so it has its stamp already.
     Some(join(c, b"", key, node, flags).map(|description| {
-        if let Some(again) = closing.again(&c.files.caches, flags) {
+        if let Some(again) = closing.again(&c.files.caches, on, flags) {
             description.notify_close(again);
         }
         description as Arc<dyn FileHandle>
     }))
 }
 /// Opens the FIFO `key`, of status `node`, which has no name and no open end
-/// left, only what holds its node: as [`open`], told at its last place.
+/// left, only what holds its node: as [`open`] on the mount `on`, told at its
+/// last place.
 pub(crate) fn open_nameless(
     c: &mut Context<'_>,
     key: (u64, u64),
+    on: Option<Arc<crate::page_cache::OnMount>>,
     node: &FileStat,
     flags: u32,
 ) -> Result<Arc<dyn FileHandle>, Errno> {
     let description = join(c, b"", key, node, flags)?;
-    if let Some(closing) = c.files.caches.nameless_fifo(key, node, flags) {
+    if let Some(closing) = c.files.caches.nameless_fifo(key, on, node, flags) {
         description.notify_close(closing);
     }
     Ok(description)

@@ -171,44 +171,15 @@ pub(crate) struct Closing {
     reads: Mutex<Vec<(usize, bool)>>,
 }
 impl Closing {
-    /// Tells the watches of the guest's open of the FIFO `node` at `path`
-    /// with `flags`, and gives what tells them of its close: none for an
+    /// Another open of this file's dentry, as through `/proc/self/fd`, with
+    /// `flags`, or by a file handle decoded on the mount `on`: none for an
     /// open the kernel makes on its own account.
-    pub(crate) fn opened(
+    pub(crate) fn again(
+        &self,
         caches: &Arc<PageCaches>,
-        fs: &Arc<dyn FileSystem>,
-        whole: &Arc<paludarium_vfs::NamespacedFs>,
-        path: &[u8],
-        device: u64,
-        node: &FileStat,
+        on: Option<&Arc<OnMount>>,
         flags: u32,
     ) -> Option<Self> {
-        if !reported_open() {
-            return None;
-        }
-        let mut closing = Self::open(caches, fs, whole, path, device, node, flags);
-        closing.on = Some(Arc::new(OnMount {
-            space: Arc::clone(whole),
-            pin: fs.mount_pin(path),
-        }));
-        Some(closing)
-    }
-    /// [`opened`](Self::opened), for an open known to be the guest's.
-    pub(crate) fn open(
-        caches: &Arc<PageCaches>,
-        fs: &Arc<dyn FileSystem>,
-        whole: &Arc<paludarium_vfs::NamespacedFs>,
-        path: &[u8],
-        device: u64,
-        node: &FileStat,
-        flags: u32,
-    ) -> Self {
-        let place = caches.keep_place(fs, whole, (device, node.inode), path);
-        Self::open_at(caches, fs, place, device, node, flags)
-    }
-    /// Another open of this file's dentry, as through `/proc/self/fd`, with
-    /// `flags`: none for an open the kernel makes on its own account.
-    pub(crate) fn again(&self, caches: &Arc<PageCaches>, flags: u32) -> Option<Self> {
         if !reported_open() {
             return None;
         }
@@ -220,12 +191,14 @@ impl Closing {
         }
         let place = Arc::clone(&self.place);
         let mut closing = Self::open_at(caches, &self.fs, place, self.device, &node, flags);
-        closing.on.clone_from(&self.on);
+        closing.on = on.or(self.on.as_ref()).cloned();
         Some(closing)
     }
-    /// [`opened`](Self::opened), of a FIFO that `place` says where it is, on
-    /// the mount `on`.
-    pub(crate) fn opened_at(
+    /// Tells the watches of the guest's open with `flags` of the FIFO `node`,
+    /// which `place` says where it is, on the mount `on`, and gives what
+    /// tells them of its close: none for an open the kernel makes on its own
+    /// account.
+    pub(crate) fn opened(
         caches: &Arc<PageCaches>,
         (fs, on): (&Arc<dyn FileSystem>, Option<Arc<OnMount>>),
         place: Arc<Mutex<Place>>,
