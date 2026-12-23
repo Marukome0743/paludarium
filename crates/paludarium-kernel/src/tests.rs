@@ -19318,6 +19318,143 @@ mod inotify {
             }
         }
     }
+    /// What a handle opened keeps the mount it was decoded on in use, and not
+    /// the one that what held the file is on, once that is closed.
+    #[test]
+    fn a_handle_lets_go_of_the_mount_that_held_its_file() {
+        const MS_BIND: u64 = 4096;
+        const O_PATH: u64 = 0o10000000;
+        for flags in [0, 2, O_PATH] {
+            let mut f = fixture();
+            let dir = put(&f, DATA, b"/tmp/i");
+            let first = put(&f, DATA + 0x40, b"/tmp/a");
+            let other = put(&f, DATA + 0x80, b"/tmp/o");
+            for at in [dir, first, other] {
+                assert_eq!(f.ret(83, &[at, 0o755]), 0);
+                if at != dir {
+                    assert_eq!(f.ret(165, &[dir, at, 0, MS_BIND, 0]), 0);
+                }
+            }
+            let holder = written(&mut f, b"/tmp/a/f", b"secret");
+            encode_handle(&mut f, b"/tmp/a/f", DATA + 0x200);
+            let at = f.ret(2, &[other, 0o200000]);
+            let name = put(&f, DATA + 0xc0, b"/tmp/i/f");
+            assert_eq!(f.ret(87, &[name]), 0);
+            let fd = f.ret(304, &[at, DATA + 0x200, flags]);
+            assert!(fd < 1 << 20, "{flags:o} {fd:x}");
+            let busy = errno(Errno(16));
+            assert_eq!(f.ret(166, &[first, 0]), busy, "{flags:o}");
+            for fd in [holder, at] {
+                assert_eq!(f.ret(3, &[fd]), 0);
+            }
+            assert_eq!(f.ret(166, &[first, 0]), 0, "{flags:o}");
+            assert_eq!(f.ret(166, &[other, 0]), busy, "{flags:o}");
+            assert_eq!(f.ret(3, &[fd]), 0);
+            assert_eq!(f.ret(166, &[other, 0]), 0, "{flags:o}");
+        }
+    }
+    /// In a chroot a handle opens its file, not another one at the file's
+    /// path from the machine's root, whether its mount moved or not.
+    #[test]
+    fn a_handle_opens_its_own_file_in_a_chroot() {
+        const MS_BIND: u64 = 4096;
+        const MS_MOVE: u64 = 8192;
+        for moved in [false, true] {
+            let mut f = fixture();
+            for (i, path) in [
+                &b"/tmp/i"[..],
+                b"/tmp/j",
+                b"/tmp/j/m",
+                b"/tmp/j/to",
+                b"/tmp/j/tmp",
+                b"/tmp/j/tmp/j",
+                b"/tmp/j/tmp/j/m",
+                b"/tmp/j/tmp/j/to",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let at = put(&f, DATA + 0x20 * i as u64, path);
+                assert_eq!(f.ret(83, &[at, 0o755]), 0);
+            }
+            let (dir, jail) = (DATA, DATA + 0x20);
+            let (mount, to) = (DATA + 0x40, DATA + 0x60);
+            for (path, text) in [
+                (&b"/tmp/i/f"[..], &b"secret"[..]),
+                (b"/tmp/j/tmp/j/m/f", b"wrong"),
+                (b"/tmp/j/tmp/j/to/f", b"wrong"),
+            ] {
+                let fd = written(&mut f, path, text);
+                assert_eq!(f.ret(3, &[fd]), 0);
+            }
+            encode_handle(&mut f, b"/tmp/i/f", DATA + 0x200);
+            assert_eq!(f.ret(165, &[dir, mount, 0, MS_BIND, 0]), 0);
+            let at = f.ret(2, &[mount, 0o200000]);
+            if moved {
+                assert_eq!(f.ret(165, &[mount, to, 0, MS_MOVE, 0]), 0);
+            }
+            assert_eq!(f.ret(161, &[jail]), 0);
+            let fd = f.ret(304, &[at, DATA + 0x200, 0]);
+            assert_eq!(text_of(&mut f, fd), b"secret", "{moved}");
+        }
+    }
+    /// A descriptor from before `pivot_root` is still on the old root, which
+    /// nothing writes to once it is read-only, detached or not, though a
+    /// writable bind mount holds the file.
+    #[test]
+    fn a_handle_writes_nothing_on_a_read_only_old_root() {
+        const MS_BIND: u64 = 4096;
+        const READ_ONLY: u64 = 1 | 32 | MS_BIND;
+        const MNT_DETACH: u64 = 2;
+        for detached in [false, true] {
+            let mut f = fixture();
+            let tmp = put(&f, DATA, b"/tmp");
+            let root = f.ret(2, &[tmp, 0o200000]);
+            let new = put(&f, DATA + 0x40, b"/tmp/n");
+            assert_eq!(f.ret(83, &[new, 0o755]), 0);
+            mount_tmpfs(&mut f, b"/tmp/n");
+            let old = put(&f, DATA + 0x80, b"/tmp/n/old");
+            let bind = put(&f, DATA + 0xc0, b"/tmp/n/w");
+            for at in [old, bind] {
+                assert_eq!(f.ret(83, &[at, 0o755]), 0);
+            }
+            assert_eq!(f.ret(165, &[tmp, bind, 0, MS_BIND, 0]), 0);
+            let holder = written(&mut f, b"/tmp/n/w/f", b"secret");
+            encode_handle(&mut f, b"/tmp/n/w/f", DATA + 0x200);
+            let name = put(&f, DATA + 0x100, b"/tmp/f");
+            assert_eq!(f.ret(87, &[name]), 0);
+            assert_eq!(f.ret(155, &[new, old]), 0);
+            let old = put(&f, DATA + 0x80, b"/old");
+            assert_eq!(f.ret(165, &[0, old, 0, READ_ONLY, 0]), 0);
+            if detached {
+                assert_eq!(f.ret(166, &[old, MNT_DETACH]), 0);
+            }
+            for flags in [2, 0o1000] {
+                let opened = f.ret(304, &[root, DATA + 0x200, flags]);
+                assert_eq!(opened, errno(Errno(30)), "{detached} {flags:o}");
+            }
+            assert_eq!(text_of(&mut f, holder), b"secret");
+        }
+    }
+    /// An `O_PATH` open of a FIFO by handle, where only an open end leads to
+    /// it, is no end of the pipe.
+    #[test]
+    fn a_path_only_fifo_is_no_end_of_its_pipe() {
+        let mut f = fixture();
+        let dir = put(&f, DATA, b"/tmp/i");
+        let name = put(&f, DATA + 0x40, b"/tmp/i/p");
+        assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+        assert_eq!(f.ret(133, &[name, 0o010644, 0]), 0);
+        encode_handle(&mut f, b"/tmp/i/p", DATA + 0x200);
+        let at = f.ret(2, &[dir, 0o200000]);
+        let end = f.ret(2, &[name, 0o4000]);
+        mount_tmpfs(&mut f, b"/tmp/i");
+        let path = f.ret(304, &[at, DATA + 0x200, 0o10000000]);
+        assert!(path < 1 << 20, "{path:x}");
+        assert_eq!(f.ret(3, &[end]), 0);
+        let writer = f.ret(304, &[at, DATA + 0x200, 0o4001]);
+        assert_eq!(writer, errno(Errno(6)));
+    }
     /// `pivot_root` moves the mounts from start-up: a rule above where one is
     /// now is above its files too, by a descriptor from before.
     #[test]

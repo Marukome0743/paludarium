@@ -619,6 +619,7 @@ impl PageCaches {
                 place.detached = table.detached_point(&place.path);
             }
         }
+        self.places_let_go();
     }
     /// The working directories and roots there are now.
     pub(crate) fn fs_structs(&self) -> Vec<crate::files::FilesView> {
@@ -746,6 +747,26 @@ impl PageCaches {
             drop(gone);
         }
     }
+    /// Lets go of the removed files whose last holder went while a list of
+    /// the kept places ([`Self::all_places`]), now dropped, still held their
+    /// places.
+    fn places_let_go(&self) {
+        let keys: Vec<Key> = {
+            let nameless = self.nameless.lock().unwrap_or_else(PoisonError::into_inner);
+            nameless.keys().copied().collect()
+        };
+        if keys.is_empty() {
+            return;
+        }
+        let opened: std::collections::HashSet<Key> = {
+            let opens = self.opens.lock().unwrap_or_else(PoisonError::into_inner);
+            let keys = opens.values().filter_map(|(_, _, found)| found.get());
+            keys.copied().collect()
+        };
+        for key in keys.into_iter().filter(|key| !opened.contains(key)) {
+            self.let_go(key);
+        }
+    }
     /// The directories, by device and inode, that a walk up from the file
     /// `key` on the mount `on` comes to, whatever is at their paths: those it
     /// is in, or was last in once it has no name
@@ -785,24 +806,32 @@ impl PageCaches {
         space.climb(on.pin.as_ref(), key, &inside)
     }
     /// What tells the watches of an open with `flags` of the FIFO `key`,
-    /// which lost its name, at its last place, and later of its close. The
-    /// open is on the mount `on`, or without one on that of what holds it.
+    /// which its mount shows no name of, at its last place or else at `path`
+    /// in `fs`, and later of its close. The open is on the mount `on`.
     pub(crate) fn nameless_fifo(
         self: &Arc<Self>,
         key: Key,
-        on: Option<Arc<OnMount>>,
+        (fs, path): (&Arc<dyn FileSystem>, &[u8]),
+        on: Arc<OnMount>,
         node: &FileStat,
         flags: u32,
     ) -> Option<crate::inotify::Closing> {
-        let (fs, place, on) = {
+        let listed = {
             let nameless = self.nameless.lock().unwrap_or_else(PoisonError::into_inner);
-            let (_, device) = nameless.get(&key)?;
-            let Device::Mount(fs, _, place, ..) = device else {
-                return None;
-            };
-            let on = on.or_else(|| self.on_mount(device));
-            (Arc::clone(fs), Arc::clone(place), on)
+            match nameless.get(&key) {
+                Some((_, Device::Mount(fs, _, place, ..))) => {
+                    Some((Arc::clone(fs), Arc::clone(place)))
+                }
+                _ => None,
+            }
         };
+        // One that has a name, which its mount does not show: at the place
+        // it was found at.
+        let (fs, place) = listed.unwrap_or_else(|| {
+            let whole = &on.space;
+            (Arc::clone(fs), self.keep_place(fs, whole, key, path))
+        });
+        let on = Some(on);
         crate::inotify::Closing::opened(self, (&fs, on), place, key.0, node, flags)
     }
     /// An `O_PATH` description of the file `key`, which something of the
@@ -833,6 +862,13 @@ impl PageCaches {
             let (file, device) = nameless.get(&key)?;
             Some((Arc::clone(file), device.copy()))
         })?;
+        // The mount of what held it is no matter of a description on `on`.
+        let device = match (device, on) {
+            (Device::Mount(fs, number, place, _, whole), Some(_)) => {
+                Device::Mount(fs, number, place, None, whole)
+            }
+            (device, _) => device,
+        };
         Some(file.reopen(O_PATH).map(|inner| {
             let mut again = CoherentFile::with_device(inner, Arc::clone(self), key.0);
             again.device = device;
@@ -891,6 +927,7 @@ impl PageCaches {
     /// still, where no later walk follows it.
     pub(crate) fn settle_places(&self) {
         drop(self.all_places());
+        self.places_let_go();
     }
     /// Each of the places `all` with the index in `entries` of what a change
     /// of names in `whole` is as the mount namespace it was opened in shows
@@ -1938,6 +1975,20 @@ fn decoded_now() -> Option<Arc<OnMount>> {
     DECODED.with(|decoded| decoded.borrow().clone())
 }
 impl OnMount {
+    /// Whether this mount, one of `device`, is read-only.
+    pub(crate) fn read_only(&self, device: u64) -> Option<bool> {
+        let read_only = self.space.read_only_on(self.pin.as_ref(), device)?;
+        Some(read_only.mount)
+    }
+    /// What a file open for writing on this mount, one of `device`, holds.
+    fn writer(&self, device: u64) -> Option<paludarium_vfs::MountPin> {
+        self.space.writer_on(self.pin.as_ref(), device)
+    }
+    /// Whether this is a tmpfs mount, in a namespace or not.
+    pub(crate) fn is_tmpfs(&self) -> bool {
+        let pin = self.pin.as_ref();
+        pin.is_some_and(paludarium_vfs::NamespacedFs::is_tmpfs)
+    }
     /// Whether `path` leads to a file on this mount, one of `device`.
     pub(crate) fn shows(&self, path: &[u8], device: u64) -> bool {
         self.space.is_on(path, self.pin.as_ref(), device)
@@ -2031,8 +2082,8 @@ impl CoherentFile {
             if self.on_read_only_mount() {
                 return Err(EROFS);
             }
-            self.writer = match (&self.device, self.decoded_pin()) {
-                (_, Some(pin)) => Some(pin.writer()),
+            self.writer = match (&self.device, &self.decoded) {
+                (device, Some(on)) => on.writer(device.number()),
                 (Device::Mount(fs, _, place, ..), None) => {
                     fs.mount_writer(&Place::at(place).0, true)
                 }
@@ -2051,17 +2102,12 @@ impl CoherentFile {
         }
         self
     }
-    /// What keeps the mount that the handle that opened this file was
-    /// decoded on, if one did.
-    fn decoded_pin(&self) -> Option<&paludarium_vfs::MountPin> {
-        self.decoded.as_ref()?.pin.as_ref()
-    }
     /// Whether the mount this file is on, or its superblock, is read-only.
     fn on_read_only_mount(&self) -> bool {
         if let Some(on) = &self.decoded
-            && let Some(pin) = &on.pin
+            && let Some(read_only) = on.read_only(self.device.number())
         {
-            return on.space.read_only_on(pin).mount;
+            return read_only;
         }
         match &self.device {
             Device::Mount(fs, _, place, ..) => fs.read_only(&Place::at(place).0, true).mount,
@@ -2573,14 +2619,15 @@ impl CoherentFs {
             Arc::clone(&self.inner),
             file.0,
             place,
-            self.inner.mount_pin(path),
+            // What holds the file keeps its own mount in use.
+            None,
             Arc::clone(&self.whole),
         );
         Some((file, (handle, device)))
     }
-    /// Keeps what [`Self::losing_name`] gave, now that the name is gone,
-    /// while something still holds the file.
-    fn lost_name(&self, lost: Option<(Key, Nameless)>) {
+    /// Lists the handle of a file whose last name went, which something held
+    /// ([`Self::losing_name`]), until [`PageCaches::let_go`].
+    fn list_nameless(&self, lost: Option<(Key, Nameless)>) {
         if let Some((key, nameless)) = lost {
             let was = self
                 .caches
@@ -2589,9 +2636,26 @@ impl CoherentFs {
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(key, nameless);
             drop(was);
-            // Its last holder may have gone meanwhile, before it was listed.
-            self.caches.let_go(key);
         }
+    }
+    /// What follows a rename that is `done`, or failed: the file that
+    /// `losing` keeps lost its last name, and `places` moved.
+    fn after_rename(
+        &self,
+        done: Result<(), Errno>,
+        losing: Option<(Key, Nameless)>,
+        places: Option<Moving>,
+        exchange: bool,
+    ) -> Result<(), Errno> {
+        if done.is_ok() {
+            self.list_nameless(losing);
+            if let Some(places) = &places {
+                self.caches.renamed(places, exchange);
+            }
+        }
+        drop(places);
+        self.caches.places_let_go();
+        done
     }
     /// The inode `ending` named ends with its last name, or at the last
     /// close of what still holds it: its write hint goes then. Marked
@@ -2863,16 +2927,21 @@ impl HostFs for CoherentFs {
         let places = self.caches.before_unlink(&self.inner, &self.whole, path);
         let ending = self.last_name(path);
         let losing = self.losing_name(path, None);
-        self.inner.unlink(path, directory)?;
-        self.lost_name(losing);
-        self.name_gone(ending);
-        // `d_delete`: an open description's dentry stays, unhashed.
-        for place in &places {
-            place
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .unlinked = true;
+        let done = self.inner.unlink(path, directory);
+        if done.is_ok() {
+            // `d_delete`: an open description's dentry stays, unhashed.
+            for place in &places {
+                place
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .unlinked = true;
+            }
+            self.list_nameless(losing);
         }
+        drop(places);
+        self.caches.places_let_go();
+        done?;
+        self.name_gone(ending);
         if let Some(removed) = removed {
             notify.unlinked(&removed, directory, &|key| self.caches.held(key));
         }
@@ -2961,12 +3030,9 @@ impl HostFs for CoherentFs {
             .before_rename(&self.inner, &self.whole, old, new);
         let ending = self.replaced(old, new);
         let losing = self.losing_name(new, Some(old));
-        self.inner.rename(old, new)?;
-        self.lost_name(losing);
+        let done = self.inner.rename(old, new);
+        self.after_rename(done, losing, places, false)?;
         self.name_gone(ending);
-        if let Some(places) = places {
-            self.caches.renamed(&places, false);
-        }
         if let Some(moved) = moved {
             notify.renamed(&moved, 0, &|key| self.caches.held(key));
         }
@@ -2985,13 +3051,10 @@ impl HostFs for CoherentFs {
         let losing = (flags & crate::inotify::EXCHANGE == 0)
             .then(|| self.losing_name(new, Some(old)))
             .flatten();
-        self.inner.rename_with(old, new, flags)?;
-        self.lost_name(losing);
+        let done = self.inner.rename_with(old, new, flags);
+        let exchange = flags & crate::inotify::EXCHANGE != 0;
+        self.after_rename(done, losing, places, exchange)?;
         self.name_gone(ending);
-        if let Some(places) = places {
-            self.caches
-                .renamed(&places, flags & crate::inotify::EXCHANGE != 0);
-        }
         if let Some(moved) = moved {
             notify.renamed(&moved, flags, &|key| self.caches.held(key));
         }

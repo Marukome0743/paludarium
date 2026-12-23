@@ -8215,7 +8215,8 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             // A removed one, or one on a mount another covers by now, is
             // still on its mount.
             let device = c.files.cwd_device().unwrap_or_else(|| device(c, &cwd));
-            let kind = if tmpfs_device(c, device) {
+            let tmpfs = on.as_ref().is_some_and(|on| on.is_tmpfs());
+            let kind = if tmpfs || tmpfs_device(c, device) {
                 paludarium_vfs::TMPFS_MAGIC
             } else {
                 path_kind(c, &cwd, true)
@@ -8238,13 +8239,17 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                 HandleMount::Nsfs
             } else {
                 own = !opened_elsewhere(c, &d);
-                on = d.file.opened_mount().and_then(|on| on.downcast().ok());
+                on = d
+                    .file
+                    .opened_mount()
+                    .and_then(|on| on.downcast::<crate::page_cache::OnMount>().ok());
                 // The mount it was opened on, whatever its path leads to now.
                 let device = match d.file.opened_device() {
                     Some(device) if !generated(&d.path) => device,
                     _ => descriptor_device(c, &d),
                 };
-                let kind = if tmpfs_device(c, device) {
+                let tmpfs = on.as_ref().is_some_and(|on| on.is_tmpfs());
+                let kind = if tmpfs || tmpfs_device(c, device) {
                     paludarium_vfs::TMPFS_MAGIC
                 } else {
                     descriptor_kind(c, &d).unwrap_or(0)
@@ -8410,8 +8415,10 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                 }
             }
             // Landlock goes up from the file along the anchor's mount, which
-            // may be another than the one the name is on.
-            if elsewhere || c.process.credentials.landlock.handles_fs() {
+            // may be another than the one the name is on. The name is one
+            // from the machine's root, which an open in a chroot is not.
+            let rooted = c.files.root() != b"/";
+            if elsewhere || rooted || c.process.credentials.landlock.handles_fs() {
                 if flags & O_TMPFILE != 0 {
                     return open_temporary(c, &p, (device, on), asked);
                 }
@@ -8463,7 +8470,13 @@ fn open_nameless(
     let (file, path) = match crate::fifo::description(c, key) {
         Some(found) => found,
         None => {
-            let file = c.files.caches.nameless(key, on.as_ref()).ok_or(ESTALE)??;
+            let file = match c.files.caches.nameless(key, on.as_ref()) {
+                Some(file) => file?,
+                None => {
+                    let node = crate::fifo::held_node(c, key, on.clone()).ok_or(ESTALE)?;
+                    PathOnly::node(node, O_PATH)
+                }
+            };
             let place = file.dentry_path().unwrap_or_default().0;
             (file, place)
         }
@@ -8550,9 +8563,9 @@ fn open_temporary(
     };
     // A mount that may not be written comes before any check of rights, and
     // `O_TRUNC` cuts nothing.
-    let writable = match on.as_ref().and_then(|on| Some((on, on.pin.as_ref()?))) {
-        Some((on, pin)) if on.space.read_only_on(pin).mount => Err(Errno(30)),
-        Some(_) => Ok(()),
+    let writable = match on.as_ref().and_then(|on| on.read_only(device)) {
+        Some(true) => Err(Errno(30)),
+        Some(false) => Ok(()),
         None => crate::permissions::want_write(c.files, p, false),
     };
     let opened = writable
@@ -11145,6 +11158,8 @@ enum Shown {
     File(Arc<dyn FileHandle>),
     /// Of a file that is not opened, as an open of it has an effect.
     Stat(FileStat),
+    /// Of a FIFO that only its open ends lead to.
+    Node(Arc<crate::fifo::Node>),
 }
 impl PathOnly {
     fn of(file: Arc<dyn FileHandle>, flags: u32) -> Arc<dyn FileHandle> {
@@ -11155,23 +11170,30 @@ impl PathOnly {
         let on = None;
         Arc::new(Self { file, on, flags })
     }
+    /// Of a FIFO's node alone.
+    fn node(node: Arc<crate::fifo::Node>, flags: u32) -> Arc<dyn FileHandle> {
+        let file = Shown::Node(node);
+        let on = None;
+        Arc::new(Self { file, on, flags })
+    }
 }
 impl FileHandle for PathOnly {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         match &self.file {
             Shown::File(file) => file.as_any(),
-            Shown::Stat(_) => None,
+            Shown::Stat(_) | Shown::Node(_) => None,
         }
     }
     fn guest_path_hint(&self) -> Option<Vec<u8>> {
         match &self.file {
             Shown::File(file) => file.guest_path_hint(),
-            Shown::Stat(_) => None,
+            Shown::Stat(_) | Shown::Node(_) => None,
         }
     }
     fn opened_device(&self) -> Option<u64> {
         match &self.file {
             Shown::File(file) => file.opened_device(),
+            Shown::Node(node) => Some(node.device()),
             Shown::Stat(_) => None,
         }
     }
@@ -11181,37 +11203,39 @@ impl FileHandle for PathOnly {
         }
         match &self.file {
             Shown::File(file) => file.opened_mount(),
+            Shown::Node(node) => Some(node.on()? as _),
             Shown::Stat(_) => None,
         }
     }
     fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
         match &self.file {
             Shown::File(file) => file.dentry_path(),
+            Shown::Node(node) => Some(node.name()),
             Shown::Stat(_) => None,
         }
     }
     fn out_of_mount(&self) -> bool {
         match &self.file {
             Shown::File(file) => file.out_of_mount(),
-            Shown::Stat(_) => false,
+            Shown::Stat(_) | Shown::Node(_) => false,
         }
     }
     fn left_mount(&self) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
         match &self.file {
             Shown::File(file) => file.left_mount(),
-            Shown::Stat(_) => None,
+            Shown::Stat(_) | Shown::Node(_) => None,
         }
     }
     fn detached_name(&self) -> Option<(Vec<u8>, bool)> {
         match &self.file {
             Shown::File(file) => file.detached_name(),
-            Shown::Stat(_) => None,
+            Shown::Stat(_) | Shown::Node(_) => None,
         }
     }
     fn file_system(&self) -> Option<u64> {
         match &self.file {
             Shown::File(file) => file.file_system(),
-            Shown::Stat(_) => None,
+            Shown::Stat(_) | Shown::Node(_) => None,
         }
     }
     fn read(&self, _: &mut [u8]) -> Result<usize, Errno> {
@@ -11227,6 +11251,7 @@ impl FileHandle for PathOnly {
         match &self.file {
             Shown::File(file) => file.stat(),
             Shown::Stat(stat) => Ok(*stat),
+            Shown::Node(node) => Ok(node.stat()),
         }
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {
@@ -13951,16 +13976,17 @@ fn reopen_descriptor(
                     .cloned()
                     .or_else(|| d.file.opened_mount()?.downcast().ok());
                 let file = if flags & O_PATH == 0 {
-                    crate::fifo::open_nameless(c, key, on, &stat, flags)?
+                    let on = on.unwrap_or_else(|| c.files.cwd_mount(&d.path));
+                    crate::fifo::open_nameless(c, (key, &d.path), on, &stat, flags)?
                 } else {
                     match c.files.caches.nameless(key, on.as_ref()) {
                         Some(file) => file?,
                         None if d.file.flags() & O_PATH != 0 => Arc::clone(&d.file),
-                        None => Arc::new(PathOnly {
-                            file: Shown::File(Arc::clone(&d.file)),
-                            on,
-                            flags,
-                        }),
+                        None => {
+                            let node = crate::fifo::node_of(c, &d.file, on);
+                            let node = node.ok_or(Errno::ENOENT)?;
+                            PathOnly::node(node, flags)
+                        }
                     }
                 };
                 Ok((file, d.path.clone()))

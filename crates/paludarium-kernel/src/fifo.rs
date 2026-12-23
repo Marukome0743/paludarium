@@ -15,7 +15,11 @@ const ENXIO: Errno = Errno(6);
 
 /// The FIFOs of the machine, by the device and inode of their node.
 #[derive(Default)]
-pub(crate) struct Fifos(Mutex<HashMap<(u64, u64), Fifo>>);
+pub(crate) struct Fifos {
+    open: Mutex<HashMap<(u64, u64), Fifo>>,
+    /// The nodes that `O_PATH` descriptors hold ([`node_of`]).
+    nodes: Mutex<Vec<Weak<Node>>>,
+}
 
 #[derive(Default)]
 struct Fifo {
@@ -44,7 +48,23 @@ impl Fifo {
 
 impl Fifos {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(u64, u64), Fifo>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Lists `node` for a file handle to find.
+    fn list(&self, node: Node) -> Arc<Node> {
+        let node = Arc::new(node);
+        let mut nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+        nodes.retain(|n| n.strong_count() != 0);
+        nodes.push(Arc::downgrade(&node));
+        node
+    }
+    /// A node of the FIFO `key` that a descriptor holds.
+    fn held(&self, key: (u64, u64)) -> Option<Arc<Node>> {
+        let nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+        let held: Vec<_> = nodes.iter().filter_map(Weak::upgrade).collect();
+        // The last use of one ends outside the lock.
+        drop(nodes);
+        held.into_iter().find(|node| node.key == key)
     }
 }
 
@@ -142,18 +162,83 @@ pub(crate) fn reopen(
         description as Arc<dyn FileHandle>
     }))
 }
-/// Opens the FIFO `key`, of status `node`, which has no name and no open end
-/// left, only what holds its node: as [`open`] on the mount `on`, told at its
-/// last place.
-pub(crate) fn open_nameless(
-    c: &mut Context<'_>,
+/// The node alone of the FIFO that `file` is an open end of, for an `O_PATH`
+/// open on the mount `on`: it keeps the node, and no end of the pipe.
+pub(crate) fn node_of(
+    c: &Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    on: Option<Arc<crate::page_cache::OnMount>>,
+) -> Option<Arc<Node>> {
+    let end = file.as_any()?.downcast_ref::<PipeEnd>()?;
+    let closing = end.closing()?;
+    let stat = file.stat().ok()?;
+    Some(c.processes.fifos().list(Node {
+        caches: Arc::clone(&c.files.caches),
+        key: (closing.device(), stat.inode),
+        place: closing.place(),
+        on: on.or_else(|| closing.on()),
+        stat,
+    }))
+}
+/// The node of the FIFO `key` that only such a descriptor holds, as a file
+/// handle decoded on the mount `on` finds it.
+pub(crate) fn held_node(
+    c: &Context<'_>,
     key: (u64, u64),
     on: Option<Arc<crate::page_cache::OnMount>>,
+) -> Option<Arc<Node>> {
+    let fifos = c.processes.fifos();
+    let held = fifos.held(key)?;
+    Some(fifos.list(Node {
+        caches: Arc::clone(&held.caches),
+        key,
+        place: Arc::clone(&held.place),
+        on: on.or_else(|| held.on()),
+        stat: held.stat,
+    }))
+}
+/// A FIFO's node, which an `O_PATH` descriptor holds ([`node_of`]).
+pub(crate) struct Node {
+    caches: Arc<crate::page_cache::PageCaches>,
+    key: (u64, u64),
+    place: Arc<Mutex<crate::page_cache::Place>>,
+    on: Option<Arc<crate::page_cache::OnMount>>,
+    stat: FileStat,
+}
+impl Node {
+    pub(crate) fn device(&self) -> u64 {
+        self.key.0
+    }
+    pub(crate) fn on(&self) -> Option<Arc<crate::page_cache::OnMount>> {
+        self.on.clone()
+    }
+    pub(crate) fn name(&self) -> (Vec<u8>, bool) {
+        crate::page_cache::Place::name(&self.place)
+    }
+    pub(crate) fn stat(&self) -> FileStat {
+        self.stat
+    }
+}
+impl Drop for Node {
+    fn drop(&mut self) {
+        let place = std::mem::take(&mut self.place);
+        self.caches.let_go_of(self.key, place);
+    }
+}
+/// Opens the FIFO `key`, of status `node`, which its mount shows no name of
+/// and which has no open end: as [`open`] on the mount `on`, told at its last
+/// place, or else at `path`.
+pub(crate) fn open_nameless(
+    c: &mut Context<'_>,
+    (key, path): ((u64, u64), &[u8]),
+    on: Arc<crate::page_cache::OnMount>,
     node: &FileStat,
     flags: u32,
 ) -> Result<Arc<dyn FileHandle>, Errno> {
     let description = join(c, b"", key, node, flags)?;
-    if let Some(closing) = c.files.caches.nameless_fifo(key, on, node, flags) {
+    let fs = c.files.fs();
+    let caches = &c.files.caches;
+    if let Some(closing) = caches.nameless_fifo(key, (&fs, path), on, node, flags) {
         description.notify_close(closing);
     }
     Ok(description)

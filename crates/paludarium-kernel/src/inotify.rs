@@ -253,6 +253,10 @@ impl Closing {
     pub(crate) fn name(&self) -> Vec<u8> {
         Place::name(&self.place).0
     }
+    /// Where its file is, which holds the file while it lasts.
+    pub(crate) fn place(&self) -> Arc<Mutex<Place>> {
+        Arc::clone(&self.place)
+    }
     /// The mount the FIFO was opened on.
     pub(crate) fn on(&self) -> Option<Arc<OnMount>> {
         self.on.clone()

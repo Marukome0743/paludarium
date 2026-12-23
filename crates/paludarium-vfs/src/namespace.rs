@@ -887,6 +887,10 @@ pub struct MountTable {
     /// (`mnt_ns->user_ns`); none for the first.
     owner: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
     numbers: Arc<Numbers>,
+    /// The mounts from start-up that left the namespace, as their devices,
+    /// superblocks and whether each was read-only (`MNT_READONLY`): what is
+    /// open on one may have no [`MountPin`] of it.
+    left: Mutex<Vec<(u64, Arc<SuperState>, bool)>>,
 }
 impl std::fmt::Debug for MountTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -943,6 +947,7 @@ impl MountTable {
             mount_hook: Mutex::default(),
             end_hook: Mutex::default(),
             changes: Default::default(),
+            left: Mutex::default(),
             ended: AtomicBool::new(false),
             below,
             namespace,
@@ -1059,6 +1064,7 @@ impl MountTable {
             mount_hook: Mutex::default(),
             end_hook: Mutex::default(),
             changes: Default::default(),
+            left: Mutex::default(),
             ended: AtomicBool::new(false),
             below,
             namespace,
@@ -1108,6 +1114,7 @@ impl MountTable {
             mount_hook: Mutex::default(),
             end_hook: Mutex::default(),
             changes: Default::default(),
+            left: Mutex::default(),
             ended: AtomicBool::new(false),
             below: numbers.unique(),
             namespace: next_namespace_id(),
@@ -1307,6 +1314,10 @@ impl MountTable {
             let left = &e.token.left_read_only;
             if left.load(Ordering::Relaxed) != read_only {
                 left.store(read_only, Ordering::SeqCst);
+            }
+            if e.token.boot && !entries.iter().any(|new| new.token.unique == e.token.unique) {
+                let state = Arc::clone(&e.token.state);
+                lock(&self.left).push((e.device(), state, read_only));
             }
         }
         *guard = Arc::new(entries);
@@ -2096,19 +2107,48 @@ impl NamespacedFs {
         self.files_of(superblock).memory_directories(inode)
     }
     /// Whether the mount that `pin` keeps is read-only, or was as it left this
-    /// namespace.
+    /// namespace; without a pin the one of `device` from start-up, `None` if
+    /// there is none.
     #[must_use]
-    pub fn read_only_on(&self, pin: &MountPin) -> ReadOnly {
-        let token = pin.0.token();
+    pub fn read_only_on(&self, pin: Option<&MountPin>, device: u64) -> Option<ReadOnly> {
         let entries = self.table.snapshot();
-        if let Some(e) = entries.iter().find(|e| e.token.unique == token.unique) {
-            return e.read_only();
+        if let Some(i) = Self::index_of(&entries, pin, device) {
+            return Some(entries[i].read_only());
         }
-        let superblock = token.state.read_only.load(Ordering::SeqCst);
-        ReadOnly {
-            mount: superblock || token.left_read_only.load(Ordering::SeqCst),
-            superblock,
+        let left = |state: &SuperState, read_only: bool| {
+            let superblock = state.read_only.load(Ordering::SeqCst);
+            ReadOnly {
+                mount: superblock || read_only,
+                superblock,
+            }
+        };
+        if let Some(pin) = pin {
+            let token = pin.0.token();
+            let read_only = token.left_read_only.load(Ordering::SeqCst);
+            return Some(left(&token.state, read_only));
         }
+        let gone = lock(&self.table.left);
+        let (_, state, read_only) = gone.iter().rev().find(|(of, ..)| *of == device)?;
+        Some(left(state, *read_only))
+    }
+    /// What keeps the mount that `pin` keeps, or the one of `device` from
+    /// start-up, for a file open for writing on it: none for one from
+    /// start-up that left.
+    #[must_use]
+    pub fn writer_on(&self, pin: Option<&MountPin>, device: u64) -> Option<MountPin> {
+        if let Some(pin) = pin {
+            return Some(pin.writer());
+        }
+        let entries = self.table.snapshot();
+        let i = Self::index_of(&entries, None, device)?;
+        Some(MountPin::new(&entries[i].token, true))
+    }
+    /// Whether the mount that `pin` keeps is a tmpfs's, one that is in no
+    /// namespace any more too.
+    #[must_use]
+    pub fn is_tmpfs(pin: &MountPin) -> bool {
+        let superblock = pin.0.token().superblock.as_ref();
+        superblock.is_some_and(|sb| sb.kind == "tmpfs")
     }
     /// The index in `entries` of the mount that `pin` keeps, without one of
     /// the mount of `device` from start-up: none once it left them.
@@ -2722,6 +2762,7 @@ impl NamespacedFs {
             mount_hook: Mutex::default(),
             end_hook: Mutex::default(),
             changes: Default::default(),
+            left: Mutex::default(),
             ended: AtomicBool::new(false),
             below,
             namespace,
