@@ -35,7 +35,7 @@ use crate::namespaces::Namespace;
 /// Its type's name, as `mount` takes it and mountinfo shows it.
 pub(crate) const KIND: &str = "sysfs";
 /// sysfs's magic number (`SYSFS_MAGIC`), as `statfs` gives it.
-const SYSFS_MAGIC: u64 = 0x6265_6572;
+pub(crate) const SYSFS_MAGIC: u64 = 0x6265_6572;
 /// The size a sysfs attribute's `stat` gives: a page.
 const ATTRIBUTE_SIZE: u64 = 4096;
 const DT_DIR: u8 = 4;
@@ -516,6 +516,10 @@ impl Opened {
     fn position(&self) -> std::sync::MutexGuard<'_, u64> {
         self.position.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    /// Whether it is an attribute, which is a regular file, not a directory.
+    pub(crate) fn is_attribute(&self) -> bool {
+        self.stat.mode & 0o170000 == 0o100000
+    }
     /// What a read gives from the file's start.
     fn content(&self) -> Vec<u8> {
         match self.node {
@@ -552,9 +556,6 @@ fn boolean(buf: &[u8]) -> Result<bool, Errno> {
 /// nothing. `None` for another file.
 pub(crate) fn write(file: &dyn FileHandle, buf: &[u8], may: bool) -> Option<Result<usize, Errno>> {
     let opened = file.as_any()?.downcast_ref::<Opened>()?;
-    if opened.node.directory() {
-        return Some(Err(Errno::EISDIR));
-    }
     if opened.flags & O_ACCMODE == 0 {
         return Some(Err(Errno::EBADF));
     }

@@ -3032,6 +3032,65 @@ fn dev_followed(p: &[u8], follow: bool) -> Vec<u8> {
     }
     target
 }
+/// `truncate`'s checks ([`crate::permissions::truncate`]) of the generated
+/// file at `p`, of `stat`; a file of `/proc/sys` asks its own permission
+/// instead of its mode's, which refuses root one without a write bit.
+fn truncate_permission(
+    c: &Context<'_>,
+    p: &[u8],
+    follow: bool,
+    stat: &FileStat,
+) -> Result<(), Errno> {
+    let creds = &c.process.credentials;
+    let writable = || crate::permissions::want_write(c.files, p, follow);
+    match crate::sysctl::entry(c, p) {
+        Some(entry) if stat.mode & 0o170000 == 0o100000 => {
+            writable()?;
+            crate::sysctl::permission(c, entry, creds, 2)
+        }
+        _ => crate::permissions::truncate(creds, stat, writable),
+    }
+}
+/// What `truncate` of the generated file at `p` to `len` gives, once
+/// `changed` says it may: any size its file system could hold is taken and
+/// changes nothing.
+fn truncate_generated(
+    c: &mut Context<'_>,
+    p: &[u8],
+    len: u64,
+    changed: Result<u64, Errno>,
+) -> Result<u64, Errno> {
+    changed?;
+    let size = path_stat(c, p, true)?.size;
+    size_within_limit(c, size, len)?;
+    if len > size && len > PROC_MOST_BYTES {
+        return Err(Errno(27)); // EFBIG
+    }
+    Ok(0)
+}
+/// `inode_newsize_ok`'s limit: a file of `size` bytes does not grow to
+/// `len` past `RLIMIT_FSIZE`, which raises `SIGXFSZ` (`EFBIG`).
+fn size_within_limit(c: &mut Context<'_>, size: u64, len: u64) -> Result<(), Errno> {
+    if len > c.group.fsize() && size < len {
+        crate::signals::queue(c.process, crate::signals::PendingSignal::user(25, 0));
+        return Err(Errno(27));
+    }
+    Ok(())
+}
+/// Opens the file at `p` for `truncate`, its permission asked. sysfs has
+/// files no open takes to write, but whose size `truncate` may ask to
+/// change; its directories are `EISDIR`.
+fn open_to_truncate(c: &Context<'_>, p: &[u8]) -> Result<Arc<dyn FileHandle>, Errno> {
+    let fs = c.files.fs();
+    let of_sysfs = fs
+        .statfs(p)
+        .is_ok_and(|stats| stats.kind == crate::sysfs::SYSFS_MAGIC);
+    let file = fs.open(p, u32::from(!of_sysfs), 0)?;
+    if file.stat()?.mode & 0o170000 == DIRECTORY {
+        return Err(Errno::EISDIR);
+    }
+    Ok(file)
+}
 /// What a path call changes of a file it does not open.
 #[derive(Clone, Copy)]
 enum Change {
@@ -3138,7 +3197,7 @@ fn change_generated_file(
                 c.files.dev_nodes.change(entry, None, None, None, mtime);
             }
         }
-        Change::Size => crate::permissions::truncate(creds, &stat, want_write)?,
+        Change::Size => truncate_permission(c, p, follow, &stat)?,
     }
     Ok(0)
 }
@@ -5209,10 +5268,40 @@ fn positioned(
     }) {
         return Err(Errno::ESPIPE);
     }
+    if write && opened_without_pwrite(&file) {
+        return Err(Errno::ESPIPE);
+    }
     if file.flags() & 3 == if write { 0 } else { 1 } {
         return Err(Errno::EBADF);
     }
     Ok(file)
+}
+/// Whether the open took `FMODE_PWRITE` away from the file, as `seq_open`
+/// does. One of `/sys` opened to write has it back.
+fn opened_without_pwrite(file: &Arc<dyn FileHandle>) -> bool {
+    file.as_any().is_some_and(|any| {
+        crate::seq::seq_opened(any)
+            || any
+                .downcast_ref::<crate::proc::GeneratedFile>()
+                .is_some_and(crate::proc::GeneratedFile::seq_opened)
+            || any
+                .downcast_ref::<crate::sysfs::Opened>()
+                .is_some_and(crate::sysfs::Opened::is_attribute)
+                && file.flags() & 3 == 0
+    })
+}
+/// Whether the file has a `write_iter` (and `splice_write`), which an aio
+/// write, and `splice`, `sendfile` and `copy_file_range` into it need
+/// (`EINVAL` without): of `/proc`'s files only those of `/proc/sys` have
+/// one, the others at most a plain `write`.
+pub(crate) fn has_write_iter(file: &dyn FileHandle) -> bool {
+    !file.as_any().is_some_and(|any| {
+        any.is::<crate::proc::GeneratedFile>()
+            || any.is::<crate::proc::ClearRefsFile>()
+            || any.is::<crate::proc::MemFile>()
+            || any.is::<crate::proc::PagemapFile>()
+            || crate::seq::is_file(any)
+    })
 }
 /// Whether the file's positions are unsigned (Linux's
 /// `FOP_UNSIGNED_OFFSET`, `unsigned_offsets`): `/proc/<pid>/mem`'s, whose
@@ -5229,11 +5318,15 @@ fn made_by_kernel(file: &Arc<dyn FileHandle>) -> bool {
         any.is::<crate::proc::GeneratedFile>()
             || any.is::<crate::proc::ClearRefsFile>()
             || any.is::<crate::proc::MemFile>()
+            || any.is::<crate::proc::PagemapFile>()
             || any.is::<crate::sysfs::Opened>()
             || crate::sysctl::is_file(any)
             || crate::seq::is_file(any)
     })
 }
+/// The greatest size of a file of `/proc`, which sets no `s_maxbytes` of
+/// its own.
+const PROC_MOST_BYTES: u64 = i32::MAX as u64;
 /// The greatest size a file [`made_by_kernel`] may be asked for: /proc sets
 /// no `s_maxbytes` of its own, and /sys the greatest.
 fn most_bytes(file: &Arc<dyn FileHandle>) -> u64 {
@@ -5241,7 +5334,7 @@ fn most_bytes(file: &Arc<dyn FileHandle>) -> u64 {
     if file.as_any().is_some_and(of_sys) {
         i64::MAX as u64
     } else {
-        i32::MAX as u64
+        PROC_MOST_BYTES
     }
 }
 /// Where reads of a regular file stop: at its size, but for /proc's files,
@@ -5820,6 +5913,10 @@ fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if count == 0 {
         return Ok(0);
     }
+    // It goes as a splice, which one of `/proc` takes none of.
+    if !has_write_iter(&*output.file) {
+        return Err(Errno::EINVAL);
+    }
     let copied = copy_bytes(
         &input.file,
         from,
@@ -5904,6 +6001,9 @@ fn send(
     let count = count.min(read_limit(&input, &source).saturating_sub(from));
     if count == 0 {
         return Ok(0);
+    }
+    if !has_write_iter(&*output) {
+        return Err(Errno::EINVAL);
     }
     let sent = if let Some(to) = pipe {
         splice::file_to_pipe(c, &input, from, &output, to, count)?
@@ -9464,14 +9564,14 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                             confined(c)?;
                         }
                         if let Some(changed) = change_generated(c, &path, follow, Change::Size) {
-                            return changed;
+                            return truncate_generated(c, &path, a[1], changed);
                         }
                         let stat = c.files.fs().metadata(&path, follow)?;
                         crate::permissions::truncate(&c.process.credentials, &stat, || {
                             crate::permissions::want_write(c.files, &path, follow)
                         })?;
                         crate::leases::breaking(c, 1, |c| {
-                            crate::inotify::unnoticed(|| c.files.fs().open(&path, 1, 0))
+                            crate::inotify::unnoticed(|| open_to_truncate(c, &path))
                         })?
                     }
                     Some(Followed::File(d)) => {
@@ -9489,7 +9589,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                             confined(c)?;
                         }
                         if let Some(changed) = change_generated(c, &p, true, Change::Size) {
-                            return changed;
+                            return truncate_generated(c, &p, a[1], changed);
                         }
                         let writable = || crate::permissions::want_write(c.files, &p, true);
                         match found.file {
@@ -9509,7 +9609,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                             }
                         }
                         crate::leases::breaking(c, 1, |c| {
-                            crate::inotify::unnoticed(|| c.files.fs().open(&p, 1, 0))
+                            crate::inotify::unnoticed(|| open_to_truncate(c, &p))
                         })?
                     }
                 };
@@ -10248,13 +10348,11 @@ fn truncate_to(
     by_descriptor: bool,
 ) -> Result<u64, Errno> {
     let by_kernel = made_by_kernel(file);
-    if len > i64::MAX as u64 || by_kernel && file.flags() & 3 == 0 {
+    if len > i64::MAX as u64 || by_descriptor && file.flags() & 3 == 0 {
         return Err(Errno::EINVAL);
     }
-    // Growing a file past RLIMIT_FSIZE raises SIGXFSZ (inode_newsize_ok).
-    if len > c.group.fsize() && file.stat()?.size < len {
-        crate::signals::queue(c.process, crate::signals::PendingSignal::user(25, 0));
-        return Err(Errno(27));
+    if len > c.group.fsize() {
+        size_within_limit(c, file.stat()?.size, len)?;
     }
     // One the kernel makes takes any size, which changes nothing.
     if by_kernel {

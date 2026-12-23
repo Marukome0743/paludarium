@@ -200,6 +200,13 @@ impl SeqFile {
             ..self
         }
     }
+    /// The same, whose writes give `error`.
+    pub(crate) fn refusing_writes(self, error: Errno) -> Self {
+        Self {
+            unwritable: error,
+            ..self
+        }
+    }
     /// The same, with `writer` as its write operation, as `comm`,
     /// `uid_map`, `gid_map` and `setgroups` have one.
     pub(crate) fn writing(self, writer: Writer) -> Self {
@@ -295,6 +302,12 @@ impl SeqFile {
 /// bound.
 pub(crate) fn is_file(file: &dyn std::any::Any) -> bool {
     file.is::<SeqFile>()
+}
+/// Whether `file` is one of these opened with `seq_open`, which takes no
+/// `pwrite` whatever its access mode.
+pub(crate) fn seq_opened(file: &dyn std::any::Any) -> bool {
+    file.downcast_ref::<SeqFile>()
+        .is_some_and(|file| file.seq_opened)
 }
 /// Whether a poll of `file` tells of changes ([`SeqFile::telling`]).
 pub(crate) fn tells(file: &dyn FileHandle) -> bool {
@@ -420,21 +433,22 @@ impl FileHandle for SeqFile {
         }
         Ok(count)
     }
-    /// `ESPIPE`, whatever the access mode, as `seq_open` clears the file's
-    /// `FMODE_PWRITE`, which `pwrite64` checks before anything else; one not
-    /// so opened writes through its position (`ENODEV`), or, where no
-    /// `lseek` goes, from there.
+    /// Where `seq_open` leaves nowhere to `pwrite` (`ESPIPE`, given before
+    /// this is asked), a ring's write: `ESPIPE` for a file with a write
+    /// operation, though Linux's ring does write it. One not so opened
+    /// writes through its position (`ENODEV`), or, where no `lseek` goes,
+    /// from there.
     fn write_at(&self, offset: u64, b: &[u8]) -> Result<usize, Errno> {
-        if self.seq_opened {
-            return Err(Errno::ESPIPE);
-        }
-        if offset <= self.largest {
+        if !self.seq_opened && offset <= self.largest {
             return Err(Errno::ENODEV);
         }
         if !self.writable {
             return Err(Errno::EBADF);
         }
         let writer = self.writer.as_ref().ok_or(self.unwritable)?;
+        if self.seq_opened {
+            return Err(Errno::ESPIPE);
+        }
         writer(b, offset).map(|(count, _)| count)
     }
     /// Through its position (`ENODEV`), or nothing from where no `lseek`
