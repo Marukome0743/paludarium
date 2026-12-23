@@ -8501,16 +8501,18 @@ fn landlock_held(
     if flags & O_PATH != 0 || c.process.credentials.landlock == Default::default() {
         return Ok(crate::landlock::FS);
     }
-    let itself = d.file.opened_device().map(|device| (device, stat.inode));
-    // Its place is a path of the whole machine, whatever the caller's root.
-    let machine = c.files.cloned(None, false);
-    machine.enter_root();
+    // A file on no mount, as a memfd is, is under no rule.
+    let (Some(device), Some(_)) = (d.file.opened_device(), d.file.dentry_path()) else {
+        return Ok(crate::landlock::FS);
+    };
+    let itself = (device, stat.inode);
+    // The directories themselves, not what their paths lead to now.
+    let above = c.files.caches.directories_above(itself);
     let identity = |p: &[u8]| {
         if p == d.path {
-            itself
-        } else {
-            file_identity(&machine, p)
+            return Some(itself);
         }
+        above.iter().find(|(at, _)| at == p).map(|(_, key)| *key)
     };
     let mode = flags & 3;
     let asked = (mode != 1, mode != 0, false);
@@ -13933,7 +13935,10 @@ pub(crate) fn rule_object(
     let object = if generated(&d.path) {
         identity(c, &d.path).ok_or(Errno(77))?
     } else {
-        (descriptor_device(c, &d), stat.inode)
+        // On its own mount, whatever is at its path by now.
+        let device = d.file.opened_device();
+        let device = device.unwrap_or_else(|| descriptor_device(c, &d));
+        (device, stat.inode)
     };
     Ok((object, directory))
 }

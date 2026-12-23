@@ -1765,8 +1765,10 @@ mod linux {
         // Linux master keeps the thread that wrote or made a pair: 7.0 has no
         // SO_PASSPIDFD_THREAD, SCM_PIDFD_THREAD or SO_PEERPIDFD_THREAD.
         processes_unix_thread_pidfds => ("unix-thread-pidfds", "process", latest),
-        // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
+        // Opening by handle needs CAP_DAC_READ_SEARCH, and its mounts
+        // CAP_SYS_ADMIN.
         processes_unlinked_handle => ("unlinked-handle", "unlinked-handle", root),
+        // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_unshare => ("unshare", "process", root),
         processes_usage => ("usage", "process"),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.

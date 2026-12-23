@@ -150,6 +150,68 @@ type Open = (Weak<dyn FileHandle>, Device, OnceLock<Key>);
 /// its device and place.
 type Nameless = (Arc<dyn FileHandle>, Device);
 
+/// The directories a file with no name left is in, from its own up to the
+/// root, each with its path and the unique ID of its mount: another
+/// directory may be at that path since, on a mount over it or made there
+/// anew. Renames keep them to where they move the file.
+struct Above {
+    fs: std::sync::Weak<dyn FileSystem>,
+    directories: Vec<(Vec<u8>, Key, Option<u64>)>,
+}
+impl Above {
+    /// Those above `path`, a path from the root of `fs`.
+    fn of(fs: &Arc<dyn FileSystem>, path: &[u8]) -> Self {
+        let up = |at: &[u8]| (at != b"/").then(|| crate::landlock::parent(at).to_vec());
+        Above {
+            fs: Arc::downgrade(fs),
+            directories: std::iter::successors(up(path), |at| up(at))
+                .map_while(|at| {
+                    let inode = fs.metadata(&at, false).ok()?.inode;
+                    let key = (fs.device(&at), inode);
+                    let mount = fs.mount_unique(&at);
+                    Some((at, key, mount))
+                })
+                .collect(),
+        }
+    }
+    /// These once a rename moved one of them, or the file, so that the file
+    /// is at `path`, `rest` below what moved: those that moved along, at
+    /// their new paths, and those above them now.
+    fn moved(mut self, path: &[u8], rest: &[u8]) -> Self {
+        let along = rest.iter().filter(|&&b| b == b'/').count();
+        self.directories.truncate(along);
+        let Some(top) = path.strip_suffix(rest) else {
+            return self;
+        };
+        let mut at = path;
+        for (named, ..) in &mut self.directories {
+            at = crate::landlock::parent(at);
+            *named = at.to_vec();
+        }
+        if let Some(fs) = self.fs.upgrade() {
+            self.directories.extend(Above::of(&fs, top).directories);
+        }
+        self
+    }
+    /// Those that a walk up from the file comes to with `mounts` in its
+    /// namespace: it leaves a mount only where that is mounted.
+    fn reached(&self, mounts: &[MountPoint]) -> Vec<(Vec<u8>, Key)> {
+        let mut last: Option<&(Vec<u8>, Key, Option<u64>)> = None;
+        self.directories
+            .iter()
+            .take_while(|directory| {
+                last.replace(directory)
+                    .filter(|(_, _, mount)| *mount != directory.2)
+                    .is_none_or(|(root, _, left)| {
+                        mounts
+                            .iter()
+                            .any(|mount| Some(mount.unique) == *left && mount.path == *root)
+                    })
+            })
+            .map(|(path, key, _)| (path.clone(), *key))
+            .collect()
+    }
+}
 /// Where an open description's file is, as Linux's dentry keeps it, which
 /// inotify reports its events at: the path it was opened at, its symbolic
 /// links resolved, from the root it was opened from, once a rename or a
@@ -159,6 +221,8 @@ type Nameless = (Arc<dyn FileHandle>, Device);
 #[derive(Default)]
 pub(crate) struct Place {
     path: Vec<u8>,
+    /// The directories it is in, once its last name was taken away.
+    above: Option<Above>,
     /// The file system that resolves the path, until it has.
     unresolved: Option<Arc<dyn FileSystem>>,
     unlinked: bool,
@@ -198,6 +262,7 @@ impl Place {
     fn new(fs: &Arc<dyn FileSystem>, path: &[u8]) -> Self {
         Place {
             path: path.to_vec(),
+            above: None,
             unresolved: Some(Arc::clone(fs)),
             unlinked: false,
             out: None,
@@ -673,6 +738,36 @@ impl PageCaches {
             drop(gone);
         }
     }
+    /// The directories the file `key`, which has no name left, is in
+    /// ([`Above::reached`]).
+    pub(crate) fn directories_above(&self, key: Key) -> Vec<(Vec<u8>, Key)> {
+        let of = |device: &Device| match device {
+            Device::Mount(_, _, place, _, whole) => Some((Arc::clone(place), Arc::clone(whole))),
+            Device::Fixed(_) => None,
+        };
+        let kept = {
+            let nameless = self.nameless.lock().unwrap_or_else(PoisonError::into_inner);
+            nameless.get(&key).and_then(|(_, device)| of(device))
+        };
+        // A file `O_TMPFILE` made is only among the open ones.
+        let found = kept.or_else(|| {
+            let opens = self.opens.lock().unwrap_or_else(PoisonError::into_inner);
+            opens
+                .values()
+                .filter(|(_, _, found)| found.get() == Some(&key))
+                .find_map(|(_, device, _)| of(device))
+        });
+        let Some((place, whole)) = found else {
+            return Vec::new();
+        };
+        // Before the place is locked: a look at the mounts may end some.
+        let mounts = whole.mounts();
+        let place = place.lock().unwrap_or_else(PoisonError::into_inner);
+        place
+            .above
+            .as_ref()
+            .map_or_else(Vec::new, |above| above.reached(&mounts))
+    }
     /// What tells the watches of an open with `flags` of the FIFO `key`,
     /// which lost its name, at its last place, and later of its close.
     pub(crate) fn nameless_fifo(
@@ -1004,8 +1099,10 @@ impl PageCaches {
             let rest = if rest.is_empty() { b"/" } else { rest };
             Some(if forward { to } else { from }.below(rest))
         };
-        for (place, index) in places {
-            let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
+        // The unlinked files that move with a directory above them.
+        let mut along = Vec::new();
+        for (shared, index) in places {
+            let mut place = shared.lock().unwrap_or_else(PoisonError::into_inner);
             let Entries { forward, backward } = &entries[*index];
             // An unlinked dentry is no entry of its own any more, though one
             // of a directory above it may move.
@@ -1027,10 +1124,16 @@ impl PageCaches {
                 && moves_entry(&rest, place.unlinked)
             {
                 place.moved(&to, &rest, goes(true, &rest));
+                if place.above.is_some() {
+                    along.push((shared, rest));
+                }
             } else if let Some((rest, to)) = first(backward, &place.path) {
                 if exchange {
                     if moves_entry(&rest, place.unlinked) {
                         place.moved(&to, &rest, goes(false, &rest));
+                        if place.above.is_some() {
+                            along.push((shared, rest));
+                        }
                     }
                 } else if rest.is_empty() {
                     place.unlinked = true;
@@ -1076,6 +1179,16 @@ impl PageCaches {
                 place.path = at;
                 place.out = None;
             }
+        }
+        // Looked up with no place locked.
+        for (place, rest) in along {
+            let lock = || place.lock().unwrap_or_else(PoisonError::into_inner);
+            let (above, path) = {
+                let mut place = lock();
+                (place.above.take(), place.path.clone())
+            };
+            let above = above.map(|above| above.moved(&path, &rest));
+            lock().above = above;
         }
     }
     /// A hold on the file at `path` in `fs`, by the key inotify knows it
@@ -2371,13 +2484,16 @@ impl CoherentFs {
             Some(whole) => self.caches.keep_place(&self.inner, &whole, file, path),
             None => Arc::new(Mutex::new(Place::new(&self.inner, path))),
         };
+        let entry = entry_path(&*self.inner, path);
+        let above = Above::of(&self.whole, entry.as_deref().unwrap_or(path));
         {
             let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = entry_path(&*self.inner, path) {
+            if let Some(entry) = entry {
                 place.path = entry;
             }
             place.unresolved = None;
             place.unlinked = true;
+            place.above = Some(above);
         }
         let device = Device::Mount(
             Arc::clone(&self.inner),
@@ -2704,6 +2820,7 @@ impl HostFs for CoherentFs {
         let mut place = Place::opened_at(&self.inner, &path);
         place.unresolved = None;
         place.unlinked = true;
+        place.above = Some(Above::of(&self.whole, &path));
         let file = CoherentFile {
             inner,
             caches: Arc::clone(&self.caches),

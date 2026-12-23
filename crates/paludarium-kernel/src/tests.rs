@@ -18973,6 +18973,91 @@ mod inotify {
         assert_eq!(f.ret(3, &[lower]), 0);
         assert_eq!(f.ret(304, &[below, handle, 0]), stale);
     }
+    /// Ends in a Landlock domain that lets files be read only below `path`.
+    fn read_only_below(f: &mut Fixture, path: &[u8]) {
+        const READ_FILE: u64 = 4;
+        const O_PATH: u64 = 0o10000000;
+        let name = put(f, DATA + 0x640, path);
+        let folder = f.ret(2, &[name, O_PATH]);
+        let (handled, rule) = (DATA + 0x680, DATA + 0x6c0);
+        let access = READ_FILE.to_le_bytes();
+        f.mem.write(GuestAddr(handled), &access).unwrap();
+        f.mem.write(GuestAddr(rule), &access).unwrap();
+        let parent = u32::try_from(folder).unwrap().to_le_bytes();
+        f.mem.write(GuestAddr(rule + 8), &parent).unwrap();
+        let rules = f.ret(444, &[handled, 8, 0]);
+        assert!(rules < 1 << 32, "{rules:x}");
+        assert_eq!(f.ret(445, &[rules, 1, rule, 0]), 0);
+        assert_eq!(f.ret(446, &[rules, 0]), 0);
+    }
+    #[test]
+    fn landlock_asks_a_removed_files_own_folders() {
+        const MS_BIND: u64 = 4096;
+        let refused = errno(Errno::EACCES);
+        // Its own folder, one bound over it, a new one at its place, and
+        // one its own moved into.
+        for (way, rule, readable) in [
+            (0, &b"/tmp/d"[..], true),
+            (1, b"/tmp/d", false),
+            (1, b"/tmp", true),
+            (2, b"/tmp/d", false),
+            (3, b"/tmp/o", true),
+        ] {
+            let mut f = fixture();
+            let tmp = put(&f, DATA, b"/tmp");
+            let root = f.ret(2, &[tmp, 0o200000]);
+            let dir = put(&f, DATA + 0x40, b"/tmp/d");
+            let other = put(&f, DATA + 0x80, b"/tmp/o");
+            let name = put(&f, DATA + 0xc0, b"/tmp/d/f");
+            assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+            assert_eq!(f.ret(83, &[other, 0o755]), 0);
+            let held = written(&mut f, b"/tmp/d/f", b"secret");
+            encode_handle(&mut f, b"/tmp/d/f", DATA + 0x200);
+            assert_eq!(f.ret(87, &[name]), 0);
+            if way == 1 {
+                assert_eq!(f.ret(165, &[other, dir, 0, MS_BIND, 0]), 0);
+            } else if way == 2 {
+                assert_eq!(f.ret(84, &[dir]), 0);
+                assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+            } else if way == 3 {
+                let into = put(&f, DATA + 0x100, b"/tmp/o/d");
+                assert_eq!(f.ret(82, &[dir, into]), 0);
+            }
+            read_only_below(&mut f, rule);
+            let found = f.ret(304, &[root, DATA + 0x200, 0]);
+            if readable {
+                assert_eq!(text_of(&mut f, found), b"secret");
+            } else {
+                assert_eq!(found, refused, "{way}");
+            }
+            assert_eq!(f.ret(3, &[held]), 0);
+        }
+    }
+    #[test]
+    fn a_landlock_rule_is_on_the_folder_of_a_detached_mount() {
+        const MNT_DETACH: u64 = 2;
+        for (rule, readable) in [(None, true), (Some(&b"/tmp"[..]), false)] {
+            let mut f = fixture();
+            let dir = put(&f, DATA, b"/tmp/d");
+            assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+            mount_tmpfs(&mut f, b"/tmp/d");
+            let root = f.ret(2, &[dir, 0o200000]);
+            let held = written(&mut f, b"/tmp/d/f", b"secret");
+            encode_handle(&mut f, b"/tmp/d/f", DATA + 0x200);
+            let name = put(&f, DATA + 0x40, b"/tmp/d/f");
+            assert_eq!(f.ret(87, &[name]), 0);
+            assert_eq!(f.ret(166, &[dir, MNT_DETACH]), 0);
+            let itself = format!("/proc/self/fd/{root}");
+            read_only_below(&mut f, rule.unwrap_or(itself.as_bytes()));
+            let found = f.ret(304, &[root, DATA + 0x200, 0]);
+            if readable {
+                assert_eq!(text_of(&mut f, found), b"secret");
+            } else {
+                assert_eq!(found, errno(Errno::EACCES));
+            }
+            assert_eq!(f.ret(3, &[held]), 0);
+        }
+    }
     #[test]
     fn a_handle_opens_a_file_by_the_name_no_mount_hides() {
         let mut f = fixture();
