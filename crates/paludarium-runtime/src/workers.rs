@@ -4,7 +4,7 @@ use paludarium_cpu::compile::{Compiler, run_compiled_until};
 use paludarium_cpu::{
     DecodeCache, flag, reg, run_cached_until, run_cached_with_counted_hook_until, step_traced,
 };
-use paludarium_host::{ClockId, Host, ThreadHandle};
+use paludarium_host::{ArmedStop, ClockId, Host, ThreadHandle};
 use paludarium_jit::CodeCache;
 use paludarium_kernel::{Kernel, Next, Processes, SignalInbox, Thread, ThreadGroup};
 use paludarium_mmu::AddressSpace;
@@ -13,6 +13,50 @@ use std::sync::{
     Arc, Mutex, PoisonError,
     atomic::{AtomicBool, Ordering},
 };
+
+/// The stop armed for the next timer of a thread's process, kept from one run
+/// to the next: arming one for each run would cost each system call.
+#[derive(Default)]
+struct TimerStop(Option<(u64, Arc<AtomicBool>, Box<dyn ArmedStop>)>);
+impl TimerStop {
+    /// Sees to it that the thread's run ends by its process's next timer, at
+    /// `at` ([`Kernel::run_timer`]), by calling what `kicker` gives. A stop
+    /// armed for an earlier time stays, as after the timer was set again or
+    /// taken back: at most one run ends early for it, which costs less than
+    /// taking it back at each call that sets a timer, and the next look arms
+    /// the one still due.
+    fn follow(
+        &mut self,
+        host: &dyn Host,
+        at: Option<u64>,
+        kicker: impl FnOnce() -> Arc<dyn Fn() + Send + Sync>,
+    ) {
+        let Some(at) = at else {
+            return;
+        };
+        if let Some((armed, called, _)) = &self.0
+            && *armed <= at
+            && !called.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let called = Arc::new(AtomicBool::new(false));
+        let kick = kicker();
+        let stop = {
+            let called = Arc::clone(&called);
+            Arc::new(move || {
+                called.store(true, Ordering::SeqCst);
+                kick();
+            })
+        };
+        // From now, not from the checkpoint that saw the timer: the thread
+        // may have waited since, for its tracer or for a CPU of its rseq.
+        let now = host.clock(ClockId::Monotonic).unwrap_or(0);
+        self.0 = host
+            .arm_stop(at.saturating_sub(now), stop)
+            .map(|stop| (at, called, stop));
+    }
+}
 
 pub(crate) struct Execution {
     host: Arc<dyn Host>,
@@ -116,6 +160,7 @@ impl Execution {
         memory: &mut Arc<AddressSpace>,
     ) -> Result<ExitStatus, Error> {
         let mut decode = DecodeCache::new();
+        let mut timer = TimerStop::default();
         loop {
             #[cfg(feature = "cost-profile")]
             paludarium_cpu::jit_cost::add(paludarium_cpu::jit_cost::Counter::Checkpoints, 1);
@@ -142,6 +187,7 @@ impl Execution {
                 }
                 _ => self.stopped.store(false, Ordering::SeqCst),
             }
+            timer.follow(&*self.host, kernel.run_timer(), || kernel.run_kicker());
             // Shorter while a sampling clock counts the thread.
             let budget = kernel.run_budget(self.budget);
             // A deadline task's run ends as its runtime runs out; the timer
@@ -149,6 +195,7 @@ impl Execution {
             let _deadline = kernel
                 .run_deadline()
                 .and_then(|left| self.host.arm_stop(left, kernel.run_kicker()));
+            paludarium_cpu::allow_iterations(budget);
             // JIT blocks execute at most 64 instructions. Smaller explicit
             // budgets retain exact interpreter checkpoint/kill semantics.
             // With the trap flag set, one instruction runs and traps; checked
@@ -331,5 +378,25 @@ impl Execution {
         results
             .pop()
             .unwrap_or_else(|| Err(Error::new(ErrorKind::Internal, "missing worker result")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paludarium_host::testing::RecordingHost;
+
+    /// The stop is armed for the time left as it is armed: a thread that
+    /// waited since it saw the timer takes it no later for that, and one
+    /// whose timer came due meanwhile at once.
+    #[test]
+    fn a_timer_s_stop_is_armed_for_the_time_still_left() {
+        let host = RecordingHost::new();
+        for now in [1_000_000, 3_000_000, 6_000_000] {
+            host.set_clock(ClockId::Monotonic, now);
+            TimerStop::default().follow(&host, Some(5_000_000), || Arc::new(|| {}));
+        }
+        TimerStop::default().follow(&host, None, || Arc::new(|| {}));
+        assert_eq!(host.stops_armed(), [4_000_000, 2_000_000, 0]);
     }
 }
