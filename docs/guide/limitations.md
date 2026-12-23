@@ -2070,6 +2070,7 @@ still follow 7.0 and are moving to master
   before them pass, any other mount on or a move of the generated `/proc` or
   `/dev` (or a file in them, but for `/dev/shm`, the names root made in
   `/dev` and what is below these),
+  a remount of `/dev/pts` or `/dev/mqueue` (in progress; Linux 7.4 takes it),
   `pidns` on a new proc file system, `open_tree`'s copy
   of a link itself in `/proc` or `/dev`
   (`AT_SYMLINK_NOFOLLOW`), and a namespace with `/proc` or `/dev` as its
@@ -2081,7 +2082,11 @@ still follow 7.0 and are moving to master
   `thread-self` for a file of the caller's, nor once `pivot_root` or a move
   makes the place `/proc`. A bind mount of what is generated becomes
   read-only while a file is open for writing through it, where Linux gives
-  `EBUSY`. Not supported either are `fspick` of `/proc` or `/dev`, and an
+  `EBUSY`. `fstatfs` of a file of `/proc` or `/dev` opened while a mount made
+  later shows such files tells the flags of the mount now at the place it was
+  opened at, or of the mount from start-up for one reached by a link of
+  `/dev` (`/dev/fd/.`), where Linux tells those of the mount it was opened on
+  (in progress). Not supported either are `fspick` of `/proc` or `/dev`, and an
   idmapped mount (`mount_setattr`'s and `open_tree_attr`'s
   `MOUNT_ATTR_IDMAP`, after the checks of its user namespace's descriptor).
   The differential test of `FSMOUNT_NAMESPACE`, new in Linux master, runs on
@@ -2143,11 +2148,10 @@ still follow 7.0 and are moving to master
   Linux checks them (a remount that turns on `noswap` or quotas, or
   changes a quota limit, is `EINVAL`) and shown, but do nothing, and
   `casefold` and `strict_encoding` are `EINVAL`, as from a
-  kernel without `CONFIG_UNICODE`. `statfs`'s `f_flags` leaves out
-  `ST_SYNCHRONOUS` and `ST_MANDLOCK`. A remount read-only is not refused
+  kernel without `CONFIG_UNICODE`. A remount read-only is not refused
   for a file that is unlinked but still open (Linux's `s_remove_count`).
-  A remount of a mount from start-up changes only whether its superblock
-  is read-only: a `hostfs` one takes no option but the common ones
+  A remount of a mount from start-up changes only its superblock's common
+  flags: a `hostfs` one takes no option but the common ones
   (`EINVAL`), and the root's tmpfs options are checked but keep nothing.
   A descriptor's mount, for `EROFS` of `fchmod`, `fchown`, `futimens`,
   `fsetxattr` and the like, is found by the path it was opened at, and for

@@ -25,12 +25,12 @@ fn tmpfs(blocks: u64) -> NewTmpfs {
         settings: Settings {
             blocks,
             inodes: 0,
-            common_options: String::new(),
             super_options: format!(",size={}k", blocks * 4),
             parsed: Arc::new(()),
             show: None,
         },
         read_only: false,
+        common: CommonFlags::default(),
         flags: mount_flags::RELATIME,
         source: b"none".to_vec(),
         owner: None,
@@ -528,8 +528,15 @@ fn a_generated_file_system_is_wholly_there_until_a_locked_mount_covers_it() {
         kept: None,
         backing: None,
     };
-    fs.mount_generated(b"/tmp/m", proc, b"proc".to_vec(), 0, false)
-        .unwrap();
+    fs.mount_generated(
+        b"/tmp/m",
+        proc,
+        b"proc".to_vec(),
+        0,
+        false,
+        CommonFlags::default(),
+    )
+    .unwrap();
     use mount_flags::*;
     assert_eq!(fs.fully_visible("proc", RELATIME), Some(0));
     assert_eq!(fs.fully_visible("sysfs", RELATIME), None);
@@ -541,8 +548,10 @@ fn a_generated_file_system_is_wholly_there_until_a_locked_mount_covers_it() {
     // One of a read-only superblock lets only a read-only one be made.
     let id = fs.target(b"/tmp/m").unwrap().id;
     let remade = |read_only| {
-        fs.reconfigure(id, read_only, Some(NOSUID | RELATIME), &mut |_| Ok(None))
-            .unwrap();
+        fs.reconfigure(id, read_only, Some(NOSUID | RELATIME), None, &mut |_| {
+            Ok(None)
+        })
+        .unwrap();
     };
     remade(true);
     assert_eq!(fs.fully_visible("proc", RELATIME), None);
@@ -710,9 +719,12 @@ fn a_writer_keeps_a_mount_and_its_superblock_writable() {
     // The bind mount has no writer of its own, but its superblock has.
     fs.reconfigure_mount(b, mount_flags::READONLY).unwrap();
     let mut keep = |_: InUse<'_>| Ok(None);
-    assert_eq!(fs.reconfigure(b, true, Some(0), &mut keep), Err(EBUSY));
+    assert_eq!(
+        fs.reconfigure(b, true, Some(0), None, &mut keep),
+        Err(EBUSY)
+    );
     drop(writer);
-    fs.reconfigure(b, true, Some(mount_flags::RELATIME), &mut keep)
+    fs.reconfigure(b, true, Some(mount_flags::RELATIME), None, &mut keep)
         .unwrap();
     let ro = fs.read_only(b"/tmp/m", true);
     assert!(ro.mount && ro.superblock);
@@ -1806,9 +1818,10 @@ fn threads_do_not_mount_a_superblock_on_itself() {
 fn a_path_outside_the_start_up_mounts_goes_straight_through() {
     let (_, fs) = machine();
     let source = |kind, base| generated_source(kind, base, true);
+    let dev = fs.generated_super(false, CommonFlags::default());
     fs.mount_devices(
         source("proc", b"/proc"),
-        source("devtmpfs", b"/dev"),
+        (source("devtmpfs", b"/dev"), &dev),
         [
             source("devpts", b"/dev/pts"),
             source("mqueue", b"/dev/mqueue"),
@@ -1830,4 +1843,51 @@ fn a_path_outside_the_start_up_mounts_goes_straight_through() {
     }
     assert_eq!(fs.metadata(b"/tmp/f", false).unwrap().size, 3);
     assert!(fs.metadata(b"/sys", false).is_ok());
+}
+
+/// Two reconfigurations of a superblock from two namespaces at once: the
+/// later one starts from what the earlier one left, so neither's flag is
+/// lost, nor is a read-only one by a call that does not name it.
+#[test]
+fn reconfigurations_from_two_namespaces_keep_each_others_flags() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let lower: Arc<dyn FileSystem> = Arc::new(MemFs::new());
+    let fs = NamespacedFs::new(Arc::clone(&lower), MountTable::new(&*lower));
+    fs.mkdir(b"/m", 0o755).unwrap();
+    fs.mount(b"/m", tmpfs(0)).unwrap();
+    let copy = NamespacedFs::new(Arc::clone(&lower), fs.table().copy(true));
+    let id = fs.target(b"/m").unwrap().id;
+    let other = copy.target(b"/m").unwrap().id;
+    let with = |bit: u64| {
+        move |old: u64| CommonFlags {
+            flags: old | bit,
+            shown: format!(",{:x}", old | bit),
+        }
+    };
+    let (inside, entered) = mpsc::channel();
+    let (done, second_done) = mpsc::channel();
+    let first = &fs;
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let common = |old: u64| {
+                inside.send(()).unwrap();
+                // With nothing to hold it back, the second one ends here.
+                let _ = second_done.recv_timeout(Duration::from_millis(300));
+                with(0x10)(old)
+            };
+            first
+                .reconfigure(id, None, None, Some(&common), &mut |_| Ok(None))
+                .unwrap();
+        });
+        entered.recv().unwrap();
+        let common = with(0x40);
+        copy.reconfigure(other, true, None, Some(&common), &mut |_| Ok(None))
+            .unwrap();
+        let _ = done.send(());
+    });
+    assert_eq!(fs.statfs_flags(b"/m") & 0x51, 0x51);
+    let info = fs.mounts();
+    let line = info.iter().find(|m| m.path == b"/m").unwrap();
+    assert_eq!(line.common_options, ",50");
 }

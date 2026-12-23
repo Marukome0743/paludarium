@@ -12,7 +12,7 @@
 //! (`follow_dotdot`).
 use crate::*;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 /// Linux's per-mount flags (`MNT_*`), as a mount keeps them.
@@ -193,24 +193,37 @@ impl Numbers {
 /// What every mount of a superblock shares, and every file open on one:
 /// whether it is read-only (`SB_RDONLY`), and how many files are open for
 /// writing on its mounts, which a remount read-only refuses
-/// (`sb_prepare_remount_readonly`); and for a [`GeneratedSuper`] its other
-/// flags and its device.
+/// (`sb_prepare_remount_readonly`), its other flags, and for a
+/// [`GeneratedSuper`] its device.
 #[derive(Default)]
 struct SuperState {
     read_only: AtomicBool,
     writers: AtomicUsize,
-    common: Mutex<CommonFlags>,
+    /// [`CommonFlags::flags`], which `open` and `mmap` read with no lock, and
+    /// [`CommonFlags::shown`].
+    common: AtomicU64,
+    shown: Mutex<String>,
+    /// Held while a reconfiguration reads the flags and sets the new ones
+    /// (`s_umount`): its mounts may be in tables of several namespaces.
+    changing: Mutex<()>,
     device: Option<SuperDevice>,
 }
 impl SuperState {
-    /// A new superblock's, read-only with `read_only`.
-    fn new(read_only: bool) -> Arc<Self> {
+    /// A new superblock's, read-only with `read_only` and with the other
+    /// flags `common`.
+    fn new(read_only: bool, common: CommonFlags) -> Arc<Self> {
         Arc::new(Self {
             read_only: AtomicBool::new(read_only),
+            common: AtomicU64::new(common.flags),
+            shown: Mutex::new(common.shown),
             ..Self::default()
         })
     }
 }
+
+/// The flags of a superblock ([`CommonFlags`]) that `statfs` reports, with
+/// the bits it reports them as: `ST_SYNCHRONOUS` and `ST_MANDLOCK`.
+pub const ST_OF_SUPERBLOCK: u64 = 0x10 | 0x40;
 
 /// One mount's identity: its ID, held until the last [`MountPin`] and
 /// the table both let go of it, as Linux frees a mount's ID with it.
@@ -388,9 +401,8 @@ pub struct Settings {
     /// `statfs` reports and its files are held to (`ENOSPC`).
     pub blocks: u64,
     pub inodes: u64,
-    /// What mountinfo shows of the superblock after `rw`: the common
-    /// options (`,sync`), and tmpfs's own (`,size=1024k,inode64`).
-    pub common_options: String,
+    /// What mountinfo shows of the superblock after `rw` and the common
+    /// options: tmpfs's own (`,size=1024k,inode64`).
     pub super_options: String,
     /// The options as the kernel parsed them, which a remount starts from.
     pub parsed: Arc<dyn std::any::Any + Send + Sync>,
@@ -408,8 +420,8 @@ impl std::fmt::Debug for Settings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Settings({} {} {:?} {:?})",
-            self.blocks, self.inodes, self.common_options, self.super_options
+            "Settings({} {} {:?})",
+            self.blocks, self.inodes, self.super_options
         )
     }
 }
@@ -430,8 +442,10 @@ pub struct NewTmpfs {
     /// for.
     pub fs: MemFs,
     pub settings: Settings,
-    /// Its superblock is read-only (`ro`, `MS_RDONLY`).
+    /// Its superblock is read-only (`ro`, `MS_RDONLY`), and its other
+    /// flags (`sync`).
     pub read_only: bool,
+    pub common: CommonFlags,
     /// The per-mount flags ([`mount_flags`]).
     pub flags: u32,
     /// What it was mounted from, `none` if nothing.
@@ -1317,7 +1331,6 @@ fn nullfs(numbers: &Arc<Numbers>) -> Arc<Superblock> {
         settings: Mutex::new(Settings {
             blocks: 0,
             inodes: 0,
-            common_options: String::new(),
             super_options: String::new(),
             parsed: Arc::new(()),
             show: None,
@@ -2169,8 +2182,7 @@ impl NamespacedFs {
     fn new_entry(&self, new: NewTmpfs, parent: u64, point: Vec<u8>) -> Entry {
         let numbers = &self.table.numbers;
         let minor = Numbers::take(&numbers.minors, 1);
-        let state = Arc::new(SuperState::default());
-        state.read_only.store(new.read_only, Ordering::SeqCst);
+        let state = SuperState::new(new.read_only, new.common);
         let usage = new.fs.usage();
         usage.set_limits(new.settings.blocks, new.settings.inodes);
         usage.set_huge(Huge::shown_in(&new.settings.super_options));
@@ -3575,16 +3587,19 @@ impl NamespacedFs {
     /// (`do_remount`), or with none the superblock alone, in whichever
     /// namespace it is: to make the superblock read-only, no file may be
     /// open for writing on any of its mounts (`sb_prepare_remount_readonly`,
-    /// `EBUSY`); then `configure` checks and makes a tmpfs's new settings
+    /// `EBUSY`), and `read_only` none leaves that as it is; then `configure` checks and makes a tmpfs's new settings
     /// from the old ones (none for the lower file system's) and the blocks
-    /// and inodes its files use.
+    /// and inodes its files use, and `common` its other flags from the old
+    /// ones (none leaves them).
     pub fn reconfigure(
         &self,
         id: u64,
-        read_only: bool,
+        read_only: impl Into<Option<bool>>,
         flags: Option<u32>,
+        common: Option<&dyn Fn(u64) -> CommonFlags>,
         configure: &mut dyn FnMut(InUse<'_>) -> Result<Option<Settings>, Errno>,
     ) -> Result<(), Errno> {
+        let read_only = read_only.into();
         let table = self.holder(id).ok_or(Errno::EINVAL)?;
         table.update(|entries| {
             let e = entries
@@ -3592,10 +3607,10 @@ impl NamespacedFs {
                 .find(|e| e.id() == id)
                 .ok_or(Errno::EINVAL)?;
             let state = Arc::clone(&e.token.state);
-            if read_only
-                && !state.read_only.load(Ordering::SeqCst)
-                && state.writers.load(Ordering::SeqCst) != 0
-            {
+            let _changing = lock(&state.changing);
+            let was = state.read_only.load(Ordering::SeqCst);
+            let read_only = read_only.unwrap_or(was);
+            if read_only && !was && state.writers.load(Ordering::SeqCst) != 0 {
                 return Err(EBUSY);
             }
             match e.memory() {
@@ -3615,6 +3630,11 @@ impl NamespacedFs {
                 }
             }
             state.read_only.store(read_only, Ordering::SeqCst);
+            if let Some(common) = common {
+                let new = common(state.common.load(Ordering::SeqCst));
+                state.common.store(new.flags, Ordering::SeqCst);
+                *lock(&state.shown) = new.shown;
+            }
             if let Some(flags) = flags {
                 e.flags = flags & mount_flags::SETTABLE;
             }
@@ -3840,19 +3860,13 @@ impl FileSystem for NamespacedFs {
             .iter()
             .filter(|e| !e.hidden && !detached(&e.point))
             .map(|e| {
-                let (kind, device, root, common_options, super_options) = match &e.backing {
+                let (kind, device, root, super_options) = match &e.backing {
                     Backing::Boot { kind, device } => {
-                        (*kind, *device, b"/".to_vec(), String::new(), String::new())
+                        (*kind, *device, b"/".to_vec(), String::new())
                     }
                     Backing::Lower {
                         kind, device, base, ..
-                    } => (
-                        *kind,
-                        *device,
-                        relative(base, &e.root),
-                        String::new(),
-                        String::new(),
-                    ),
+                    } => (*kind, *device, relative(base, &e.root), String::new()),
                     Backing::Generated(fs) => (
                         fs.0.kind,
                         fs.0.device,
@@ -3861,7 +3875,6 @@ impl FileSystem for NamespacedFs {
                             "nsfs" => e.root[1..].to_vec(),
                             _ => e.root.clone(),
                         },
-                        lock(&e.token.state.common).shown.clone(),
                         fs.0.kept
                             .as_ref()
                             .and_then(|kept| kept.1.as_ref())
@@ -3876,7 +3889,6 @@ impl FileSystem for NamespacedFs {
                             sb.kind,
                             sb.device(),
                             e.root.clone(),
-                            settings.common_options.clone(),
                             shown.unwrap_or_else(|| settings.super_options.clone()),
                         )
                     }
@@ -3915,7 +3927,7 @@ impl FileSystem for NamespacedFs {
                     read_only: e.flags & mount_flags::READONLY != 0,
                     super_read_only: e.read_only().superblock,
                     tags,
-                    common_options,
+                    common_options: lock(&e.token.state.shown).clone(),
                     super_options,
                     unique: e.token.unique,
                     parent_unique,
@@ -3992,7 +4004,9 @@ impl FileSystem for NamespacedFs {
         Some(MountPin::new(token, true))
     }
     /// `ST_VALID` and the flags of the mount holding `path`
-    /// (`flags_by_mnt`), with `ST_RDONLY` for a read-only superblock.
+    /// (`flags_by_mnt`), with those of its superblock (`flags_by_sb`):
+    /// `ST_RDONLY`, and `ST_SYNCHRONOUS` and `ST_MANDLOCK`, whose bits are
+    /// those of the flags `mount` takes.
     fn statfs_flags(&self, path: &[u8]) -> u64 {
         use mount_flags::*;
         let entries = self.table.snapshot();
@@ -4000,7 +4014,7 @@ impl FileSystem for NamespacedFs {
             Ok(loc) => self.entry(&entries, &loc),
             Err(_) => &entries[0],
         };
-        let mut out = 0x20;
+        let mut out = 0x20 | e.token.state.common.load(Ordering::SeqCst) & ST_OF_SUPERBLOCK;
         for (flag, bit) in [
             (NOSUID, 0x2),
             (NODEV, 0x4),
