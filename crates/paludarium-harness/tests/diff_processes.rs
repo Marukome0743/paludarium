@@ -1331,6 +1331,7 @@ mod linux {
         processes_memfd_hugetlb => ("memfd-hugetlb", "process"),
         processes_memfd_secret => ("memfd-secret", "process"),
         processes_memfd_secret_memlock => ("memfd-secret-memlock", "process"),
+        processes_memfd_truncate => ("memfd-truncate", "process"),
         processes_memory_locks => ("memory-locks", "process"),
         processes_mempolicy => ("mempolicy", "process"),
         processes_mincore => ("mincore", "process"),

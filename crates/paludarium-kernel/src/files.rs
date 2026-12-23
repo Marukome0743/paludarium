@@ -13334,6 +13334,14 @@ fn reopen_descriptor(
             if crate::leases::any(caches) {
                 crate::leases::check(caches, key, flags)?;
             }
+            // `do_dentry_open` takes write access for an open to write, and
+            // `handle_truncate` to empty the file whatever the access mode,
+            // which a program running from it refuses.
+            let _access = if flags & (3 | 0o1000) != 0 {
+                Some(caches.write_access((device, memfd.stat()?.inode))?)
+            } else {
+                None
+            };
             crate::page_cache::CoherentFile::with_key(
                 memfd.reopen(flags)?,
                 Arc::clone(caches),
@@ -13341,6 +13349,7 @@ fn reopen_descriptor(
                 Some(key),
             )
             .writing(flags)
+            .map(|file| file.truncated(flags))
         })?;
         return Ok((Arc::new(file), Vec::new()));
     }
