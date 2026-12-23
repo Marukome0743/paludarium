@@ -809,7 +809,7 @@ static void waiting(int root, int a, int b) {
 static void pivoted(int root, int rule, int unused) {
     (void)root, (void)unused;
     static const char *const ruled[] = {"/", "/old", "/side"};
-    make("in/d/f", "secret");
+    close(make("in/d/f", "secret"));
     struct handle h = handle_of(AT_FDCWD, "in/d/f");
     int at = open("in", O_RDONLY | O_DIRECTORY);
     tmpfs("cover");
@@ -819,6 +819,69 @@ static void pivoted(int root, int rule, int unused) {
     only_below(ruled[rule]);
     int fd = by(at, &h, O_RDONLY);
     printf("pivoted, rule on %s: %d\n", ruled[rule], fd < 0 ? fd : 0);
+}
+/* The mount a handle is decoded on, once its descriptor's path no longer
+ * leads to it: what an open for writing asks, and what it keeps in use. */
+static void left_behind(int root, int way, int kind) {
+    (void)root;
+    static const char *const ways[] = {"detached, read-only", "moved, read-only", "detached", "moved"};
+    static const char *const files[] = {"linked", "removed", "temporary"};
+    close(make("in/d/f", "secret"));
+    struct handle h = handle_of(AT_FDCWD, kind == 2 ? "in/d" : "in/d/f");
+    bind_to("in/d", "other/b");
+    if (way < 2 && remount_read_only("other/b")) printf("not read-only: %d\n", errno);
+    int at = open("other/b", O_RDONLY | O_DIRECTORY);
+    int gone = way % 2 ? mount("other/b", "cover", NULL, MS_MOVE, NULL) : umount2("other/b", MNT_DETACH);
+    if (gone) printf("not gone: %d\n", errno);
+    int held = open("in/d/f", O_RDONLY);
+    if (kind == 1) unlink("in/d/f");
+    else close(held);
+    int flags = kind == 2 ? O_TMPFILE | O_RDWR : O_RDWR;
+    int written = by(at, &h, flags), cut = by(at, &h, kind == 2 ? flags | O_TRUNC : O_RDONLY | O_TRUNC);
+    printf("%s bind, %s: %d, truncated %d", ways[way], files[kind], written < 0 ? written : 0, cut < 0 ? cut : 0);
+    if (way == 3) {
+        close(at);
+        close(cut);
+        int in_use = umount2("cover", 0) ? errno : 0;
+        close(written);
+        printf(", umount %d, closed %d", in_use, umount2("cover", 0) ? errno : 0);
+    }
+    printf("\n");
+}
+/* An open of a FIFO that a signal ends keeps nothing, though the FIFO lost
+ * its name while the open waited. */
+static void ended(int signal) { (void)signal; }
+static void interrupted(int root, int a, int b) {
+    (void)root, (void)a, (void)b;
+    int ready[2], done[2];
+    if (pipe(ready) || pipe(done)) printf("no pipe: %d\n", errno);
+    tmpfs("in/d");
+    mkfifo("in/d/p", 0644);
+    struct handle h = handle_of(AT_FDCWD, "in/d/p");
+    fflush(stdout);
+    pid_t pid = fork();
+    if (!pid) {
+        struct sigaction act = {.sa_handler = ended};
+        sigaction(SIGUSR1, &act, NULL);
+        close(done[1]);
+        char byte = 0;
+        if (write(ready[1], &byte, 1) != 1) _exit(1);
+        byte = open("in/d/p", O_RDONLY) < 0 ? (char)errno : 0;
+        if (write(ready[1], &byte, 1) != 1 || read(done[0], &byte, 1)) _exit(3);
+        _exit(0);
+    }
+    close(done[0]);
+    char byte = 0;
+    if (read(ready[0], &byte, 1) != 1) printf("no child\n");
+    for (int i = 0; i < 200 && state_of(pid) != 'S'; i++) usleep(10000);
+    unlink("in/d/p");
+    kill(pid, SIGUSR1);
+    if (read(ready[0], &byte, 1) != 1) printf("not ended\n");
+    int at = open("in/d", O_RDONLY | O_DIRECTORY), found = by(at, &h, O_RDWR | O_NONBLOCK);
+    close(at);
+    printf("fifo, interrupted: %d, by handle %d, umount %d\n", byte, found < 0 ? found : 0, umount2("in/d", 0) ? errno : 0);
+    close(done[1]);
+    waitpid(pid, NULL, 0);
 }
 static void on_mounts(int root) {
     for (int what = 0; what < 6; what++) {
@@ -830,7 +893,11 @@ static void on_mounts(int root) {
     for (int way = 0; way < 7; way++) {
         for (int by_path = 0; by_path < 2; by_path++) apart(temporary_rights, root, way, by_path);
     }
+    for (int way = 0; way < 4; way++) {
+        for (int kind = 0; kind < 3; kind++) apart(left_behind, root, way, kind);
+    }
     apart(waiting, root, 0, 0);
+    apart(interrupted, root, 0, 0);
     for (int rule = 0; rule < 3; rule++) apart(pivoted, root, rule, 0);
 }
 static void child(void (*run)(int), int root) {

@@ -238,6 +238,8 @@ struct Token {
     /// namespace, which a file on it may keep by no [`MountPin`]: it stays
     /// one when `pivot_root` makes it movable.
     boot: bool,
+    /// Whether it was read-only (`MNT_READONLY`) when it left its table.
+    left_read_only: AtomicBool,
     /// The inode of its root, once something holds it
     /// ([`NamespacedFs::note_root`]).
     root: OnceLock<u64>,
@@ -298,6 +300,7 @@ impl Token {
             numbers: Arc::clone(numbers),
             superblock,
             boot,
+            left_read_only: AtomicBool::new(false),
             root: OnceLock::new(),
             pins: AtomicUsize::new(0),
             writers: AtomicUsize::new(0),
@@ -593,6 +596,14 @@ impl Entry {
     /// namespace's nullfs: its own parent, as a detached tree's root is.
     fn on_nothing(&self) -> bool {
         self.parent == self.id() && !detached(&self.point)
+    }
+    /// The device of its file system.
+    fn device(&self) -> u64 {
+        match &self.backing {
+            Backing::Memory(sb) => sb.device(),
+            Backing::Generated(fs) => fs.0.device,
+            Backing::Boot { device, .. } | Backing::Lower { device, .. } => *device,
+        }
     }
     /// Made after start-up, by `mount`: a walk steps into it itself.
     fn runtime(&self) -> bool {
@@ -1291,6 +1302,13 @@ impl MountTable {
                     .all(|e| !e.hidden && generated_place(&e.point) && e.point != b"/"),
             Ordering::SeqCst,
         );
+        for e in guard.iter() {
+            let read_only = e.flags & mount_flags::READONLY != 0;
+            let left = &e.token.left_read_only;
+            if left.load(Ordering::Relaxed) != read_only {
+                left.store(read_only, Ordering::SeqCst);
+            }
+        }
         *guard = Arc::new(entries);
         Ok(out)
     }
@@ -2077,14 +2095,78 @@ impl NamespacedFs {
         let superblock = pin.and_then(|pin| pin.0.token().superblock.as_deref());
         self.files_of(superblock).memory_directories(inode)
     }
-    /// Whether the mount that `pin` keeps is read-only: `None` once this
-    /// namespace has it no more.
+    /// Whether the mount that `pin` keeps is read-only, or was as it left this
+    /// namespace.
     #[must_use]
-    pub fn read_only_on(&self, pin: &MountPin) -> Option<ReadOnly> {
-        let unique = pin.0.token().unique;
+    pub fn read_only_on(&self, pin: &MountPin) -> ReadOnly {
+        let token = pin.0.token();
         let entries = self.table.snapshot();
-        let e = entries.iter().find(|e| e.token.unique == unique)?;
-        Some(e.read_only())
+        if let Some(e) = entries.iter().find(|e| e.token.unique == token.unique) {
+            return e.read_only();
+        }
+        let superblock = token.state.read_only.load(Ordering::SeqCst);
+        ReadOnly {
+            mount: superblock || token.left_read_only.load(Ordering::SeqCst),
+            superblock,
+        }
+    }
+    /// The index in `entries` of the mount that `pin` keeps, without one of
+    /// the mount of `device` from start-up: none once it left them.
+    fn index_of(entries: &[Entry], pin: Option<&MountPin>, device: u64) -> Option<usize> {
+        let unique = pin.map(|pin| pin.0.token().unique);
+        entries.iter().position(|e| match unique {
+            Some(unique) => e.token.unique == unique,
+            None => e.token.boot && e.device() == device,
+        })
+    }
+    /// The paths at which the mount that `pin` keeps, or the one of `device`
+    /// from start-up, shows the in-memory file numbered `inode`, wherever the
+    /// mount is now: none that another mount hides, nor once it is detached.
+    #[must_use]
+    pub fn memory_paths_on(&self, pin: Option<&MountPin>, device: u64, inode: u64) -> Vec<Vec<u8>> {
+        let entries = self.table.snapshot();
+        Self::index_of(&entries, pin, device).map_or_else(Vec::new, |i| {
+            let loc = Loc {
+                at: entries[i].runtime().then_some(i),
+                path: entries[i].point.clone(),
+            };
+            self.memory_paths_at(&entries, &loc, inode)
+        })
+    }
+    /// Whether `path` leads to a file on the mount that `pin` keeps, or on
+    /// the one of `device` from start-up.
+    #[must_use]
+    pub fn is_on(&self, path: &[u8], pin: Option<&MountPin>, device: u64) -> bool {
+        let entries = self.table.snapshot();
+        let Some(i) = Self::index_of(&entries, pin, device) else {
+            return false;
+        };
+        if self.fast() {
+            return self.table.boot_index(&entries, path) == i;
+        }
+        self.walk(&entries, path, false, false, true)
+            .is_ok_and(|loc| self.entry(&entries, &loc).token.unique == entries[i].token.unique)
+    }
+    /// The paths of the in-memory file numbered `inode` on the mount of `loc`,
+    /// which no other mount hides.
+    fn memory_paths_at(&self, entries: &[Entry], loc: &Loc, inode: u64) -> Vec<Vec<u8>> {
+        let (fs, at) = self.backing(entries, loc);
+        let mut found = fs.memory_paths(&at, inode);
+        // Reached from the mount's root, which a bind mount may not be its
+        // file system's.
+        if let Some(e) = loc.at.map(|i| &entries[i]) {
+            found.retain(|path| within(path, &e.root));
+            for path in &mut found {
+                *path = joined(&e.point, &relative(&e.root, path));
+            }
+        }
+        // A mount on the way, or on the file itself, hides it: the path
+        // leads to another file.
+        found.retain(|path| {
+            self.walk(entries, path, false, false, true)
+                .is_ok_and(|there| there.at == loc.at)
+        });
+        found
     }
     /// Keeps with mount `i` of `entries`, which something is about to hold,
     /// the inode of its root, which a walk up still ends at once the mount
@@ -2116,15 +2198,7 @@ impl NamespacedFs {
     ) -> Vec<(u64, u64)> {
         let token = pin.map(|pin| pin.0.token());
         let entries = self.table.snapshot();
-        let number = |e: &Entry| match &e.backing {
-            Backing::Memory(sb) => sb.device(),
-            Backing::Generated(fs) => fs.0.device,
-            Backing::Boot { device, .. } | Backing::Lower { device, .. } => *device,
-        };
-        let mut mount = entries.iter().find(|e| match token {
-            Some(token) => e.token.unique == token.unique,
-            None => e.token.boot && number(e) == device,
-        });
+        let mut mount = Self::index_of(&entries, pin, device).map(|i| &entries[i]);
         // On the mount `e`, at `path` in it.
         let inode = |e: &Entry, path: &[u8]| {
             let at = e
@@ -2163,7 +2237,7 @@ impl NamespacedFs {
                 let mut at = e.point.clone();
                 while at != up.point && at != b"/" {
                     at = parent_path(&at);
-                    found.extend(inode(up, &at).map(|inode| (number(up), inode)));
+                    found.extend(inode(up, &at).map(|inode| (up.device(), inode)));
                 }
             }
             mount = up;
@@ -4218,23 +4292,7 @@ impl FileSystem for NamespacedFs {
         let Ok(loc) = self.walk(&entries, anchor, true, false, true) else {
             return Vec::new();
         };
-        let (fs, at) = self.backing(&entries, &loc);
-        let mut found = fs.memory_paths(&at, inode);
-        // Reached from the mount's root, which a bind mount may not be its
-        // file system's.
-        if let Some(e) = loc.at.map(|i| &entries[i]) {
-            found.retain(|path| within(path, &e.root));
-            for path in &mut found {
-                *path = joined(&e.point, &relative(&e.root, path));
-            }
-        }
-        // A mount on the way, or on the file itself, hides it: the path
-        // leads to another file.
-        found.retain(|path| {
-            self.walk(&entries, path, false, false, true)
-                .is_ok_and(|there| there.at == loc.at)
-        });
-        found
+        self.memory_paths_at(&entries, &loc, inode)
     }
 }
 

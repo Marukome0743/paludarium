@@ -417,14 +417,8 @@ impl Drop for Closing {
                 CLOSE_NOWRITE
             });
         }
-        // `__fput` then lets go of the dentry: a removed file the last of
-        // its opens held ends now.
-        drop(std::mem::take(&mut self.place));
         let key = (self.device, self.node.inode);
-        self.caches.let_go(key);
-        if self.caches.closes_watched() && !self.caches.held(key) {
-            self.caches.last_closed(key);
-        }
+        self.caches.let_go_of(key, std::mem::take(&mut self.place));
     }
 }
 

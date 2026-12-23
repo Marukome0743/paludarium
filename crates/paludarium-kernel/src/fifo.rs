@@ -105,10 +105,17 @@ pub(crate) fn open(
         pin: fs.mount_pin(path),
         space,
     }));
-    let description = join(c, path, key, node, flags)?;
-    if let Some(closing) =
+    let opened = join(c, path, key, node, flags);
+    let closing = opened.as_ref().ok().and_then(|_| {
+        let place = Arc::clone(&place);
         crate::inotify::Closing::opened(&c.files.caches, (&fs, on), place, key.0, node, flags)
-    {
+    });
+    if closing.is_none() {
+        // A name lost while the open waited left the node to this place.
+        c.files.caches.let_go_of(key, place);
+    }
+    let description = opened?;
+    if let Some(closing) = closing {
         description.notify_close(closing);
     }
     Ok(description)

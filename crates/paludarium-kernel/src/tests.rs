@@ -19264,6 +19264,60 @@ mod inotify {
             assert_eq!(f.ret(166, &[other, 0]), 0, "{what}");
         }
     }
+    /// A handle is decoded on its descriptor's mount wherever that is by now,
+    /// and not on what the descriptor's path leads to: nothing is written
+    /// through a read-only bind mount, or made in its place.
+    #[test]
+    fn a_handle_is_decoded_on_a_mount_that_moved_or_is_detached() {
+        const MS_BIND: u64 = 4096;
+        const MS_MOVE: u64 = 8192;
+        const READ_ONLY: u64 = 1 | 32 | MS_BIND;
+        const MNT_DETACH: u64 = 2;
+        const O_TMPFILE_RDWR: u64 = 0o20200002;
+        let (erofs, busy) = (errno(Errno(30)), errno(Errno(16)));
+        for (moved, read_only) in [(false, true), (true, true), (false, false), (true, false)] {
+            let mut f = fixture();
+            let dir = put(&f, DATA, b"/tmp/i");
+            let other = put(&f, DATA + 0x40, b"/tmp/o");
+            let third = put(&f, DATA + 0x80, b"/tmp/t");
+            for at in [dir, other, third] {
+                assert_eq!(f.ret(83, &[at, 0o755]), 0);
+            }
+            let fd = written(&mut f, b"/tmp/i/f", b"secret");
+            assert_eq!(f.ret(3, &[fd]), 0);
+            let (file, folder) = (DATA + 0x200, DATA + 0x2c0);
+            encode_handle(&mut f, b"/tmp/i/f", file);
+            encode_handle(&mut f, b"/tmp/i", folder);
+            assert_eq!(f.ret(165, &[dir, other, 0, MS_BIND, 0]), 0);
+            if read_only {
+                assert_eq!(f.ret(165, &[0, other, 0, READ_ONLY, 0]), 0);
+            }
+            let at = f.ret(2, &[other, 0o200000]);
+            if moved {
+                assert_eq!(f.ret(165, &[other, third, 0, MS_MOVE, 0]), 0);
+            } else {
+                assert_eq!(f.ret(166, &[other, MNT_DETACH]), 0);
+            }
+            for (handle, flags) in [(file, 2), (file, 0o1000), (folder, O_TMPFILE_RDWR)] {
+                let fd = f.ret(304, &[at, handle, flags]);
+                if read_only {
+                    assert_eq!(fd, erofs, "{moved} {flags:o}");
+                    continue;
+                }
+                assert!(fd < 1 << 20, "{moved} {flags:o} {fd:x}");
+                if moved {
+                    assert_eq!(f.ret(3, &[at]), 0);
+                    assert_eq!(f.ret(166, &[third, 0]), busy, "{flags:o}");
+                    assert_eq!(f.ret(2, &[third, 0o200000]), at);
+                }
+                assert_eq!(f.ret(3, &[fd]), 0);
+            }
+            if read_only {
+                let fd = f.ret(304, &[at, file, 0]);
+                assert_eq!(text_of(&mut f, fd), b"secret");
+            }
+        }
+    }
     /// `pivot_root` moves the mounts from start-up: a rule above where one is
     /// now is above its files too, by a descriptor from before.
     #[test]
@@ -19272,7 +19326,8 @@ mod inotify {
             let mut f = fixture();
             let tmp = put(&f, DATA, b"/tmp");
             let root = f.ret(2, &[tmp, 0o200000]);
-            written(&mut f, b"/tmp/f", b"secret");
+            let fd = written(&mut f, b"/tmp/f", b"secret");
+            assert_eq!(f.ret(3, &[fd]), 0);
             encode_handle(&mut f, b"/tmp/f", DATA + 0x200);
             let new = put(&f, DATA + 0x40, b"/tmp/n");
             assert_eq!(f.ret(83, &[new, 0o755]), 0);

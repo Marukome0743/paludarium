@@ -8336,13 +8336,20 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                     || p == anchor
                     || p.starts_with(&anchor) && p.get(anchor.len()) == Some(&b'/')
             };
-            // A removed directory or file is still on its mount, which its
-            // root finds the file on. Of a file's names, one the anchor
-            // reaches.
+            // The names its mount shows, wherever that is by now, else those
+            // of another mount of the file system. A removed directory or file
+            // is still on its mount, which its root finds the file on. Of a
+            // file's names, one the anchor reaches.
             let fs = c.files.fs();
             let mut names = Vec::new();
             if !memfds {
-                names = fs.memory_paths(&anchor, inode);
+                if let Some(on) = &on {
+                    let space = c.files.namespaced();
+                    names = space.memory_paths_on(on.pin.as_ref(), device, inode);
+                }
+                if names.is_empty() {
+                    names = fs.memory_paths(&anchor, inode);
+                }
                 if names.is_empty() {
                     names = fs.memory_paths(&fs.mount_root(&anchor), inode);
                 }
@@ -8360,6 +8367,23 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                     flags,
                 );
             };
+            // Its own mount shows it nowhere: the file itself, on that mount.
+            let elsewhere = on
+                .as_ref()
+                .is_some_and(|_| !on_mount(c, on.as_ref(), &p, device));
+            if elsewhere && path_flags(flags) & O_TMPFILE != O_TMPFILE {
+                let held = open_path(c, &p, O_PATH | O_NOFOLLOW, 0)?.0;
+                let opened = open_nameless(
+                    c,
+                    (device, inode),
+                    (&anchor, on),
+                    (connectable, directory),
+                    directories,
+                    flags,
+                );
+                drop(held);
+                return opened;
+            }
             let stat = c.files.fs().metadata(&p, false)?;
             if directories.is_some() && !decoded_directory(c, &stat) {
                 return Err(ESTALE);
@@ -8387,7 +8411,7 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             }
             // Landlock goes up from the file along the anchor's mount, which
             // may be another than the one the name is on.
-            if c.process.credentials.landlock.handles_fs() {
+            if elsewhere || c.process.credentials.landlock.handles_fs() {
                 if flags & O_TMPFILE != 0 {
                     return open_temporary(c, &p, (device, on), asked);
                 }
@@ -8399,6 +8423,18 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             open_at(c, (-100i32) as u64, p, u64::from(flags), 0, 0)
         }
     }
+}
+/// Whether `path` leads to a file on the mount `on`, one of `device`, in this
+/// process's mount namespace.
+fn on_mount(
+    c: &Context<'_>,
+    on: Option<&Arc<crate::page_cache::OnMount>>,
+    path: &[u8],
+    device: u64,
+) -> bool {
+    on.is_none_or(|on| {
+        Arc::ptr_eq(on.space.table(), c.files.namespaced().table()) && on.shows(path, device)
+    })
 }
 /// Whether a handle's file with status `stat` is one that a caller with
 /// CAP_DAC_READ_SEARCH in its own user namespace alone may decode: a
@@ -8514,13 +8550,20 @@ fn open_temporary(
     };
     // A mount that may not be written comes before any check of rights, and
     // `O_TRUNC` cuts nothing.
-    let opened = crate::permissions::want_write(c.files, p, false)
+    let writable = match on.as_ref().and_then(|on| Some((on, on.pin.as_ref()?))) {
+        Some((on, pin)) if on.space.read_only_on(pin).mount => Err(Errno(30)),
+        Some(_) => Ok(()),
+        None => crate::permissions::want_write(c.files, p, false),
+    };
+    let opened = writable
         .and_then(|()| {
             let itself = (device, directory.inode);
             landlock_held(c, itself, on.as_deref(), &file, flags & !O_TRUNC)
         })
         .and_then(|landlock| {
-            let (opened, pending) = crate::fanotify::asked_by(c, |c| open_tmpfile(c, p, flags, 0));
+            let (opened, pending) = crate::fanotify::asked_by(c, |c| {
+                crate::page_cache::decoded_on(on, || open_tmpfile(c, p, flags, 0))
+            });
             let (file, path) = opened?;
             if flags & O_DIRECT != 0 && !direct_io(&*file, &path, true) {
                 return Err(Errno::EINVAL);
@@ -13894,7 +13937,9 @@ fn reopen_descriptor(
             let file = crate::leases::breaking(c, flags, |_| d.file.reopen(flags))?;
             Ok((file, d.path.clone()))
         }
-        _ => match current_path_in(&*h.fs, &d, stat.inode) {
+        _ => match current_path_in(&*h.fs, &d, stat.inode)
+            .filter(|path| on_mount(c, on, path, d.file.opened_device().unwrap_or(0)))
+        {
             Some(path) => open_path(c, &path, flags, mode),
             // A socket's file of no name, whose inode has no open.
             None if stat.mode & 0o170000 == 0o140000 && flags & O_PATH == 0 => Err(ENXIO),

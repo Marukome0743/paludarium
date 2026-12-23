@@ -713,6 +713,15 @@ impl PageCaches {
                 .get(&key)
                 .is_some_and(|&count| count < 0)
     }
+    /// Lets go of `place`, which an open of file `key` kept, as `__fput` does
+    /// of the dentry: a removed file the last of its opens held ends now.
+    pub(crate) fn let_go_of(&self, key: Key, place: Arc<Mutex<Place>>) {
+        drop(place);
+        self.let_go(key);
+        if self.closes_watched() && !self.held(key) {
+            self.last_closed(key);
+        }
+    }
     /// Lets go of the handle kept of file `key` once nothing else holds
     /// the file.
     pub(crate) fn let_go(&self, key: Key) {
@@ -1911,6 +1920,29 @@ impl Drop for CoherentFile {
     }
 }
 
+thread_local! {
+    /// The mount a file handle was decoded on, while this thread opens a file
+    /// for it by a path on another one ([`decoded_on`]).
+    static DECODED: std::cell::RefCell<Option<Arc<OnMount>>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Runs `f`, whose opens are on the mount `on`, whatever their paths lead to.
+pub(crate) fn decoded_on<T>(on: Option<Arc<OnMount>>, f: impl FnOnce() -> T) -> T {
+    let was = DECODED.with(|decoded| decoded.replace(on));
+    let value = f();
+    let on = DECODED.with(|decoded| decoded.replace(was));
+    drop(on);
+    value
+}
+fn decoded_now() -> Option<Arc<OnMount>> {
+    DECODED.with(|decoded| decoded.borrow().clone())
+}
+impl OnMount {
+    /// Whether `path` leads to a file on this mount, one of `device`.
+    pub(crate) fn shows(&self, path: &[u8], device: u64) -> bool {
+        self.space.is_on(path, self.pin.as_ref(), device)
+    }
+}
 impl CoherentFile {
     /// `inner`, with the device of its own (a memfd's), listed among the
     /// open descriptions, which keep the file there for inotify.
@@ -1933,7 +1965,7 @@ impl CoherentFile {
             inner,
             caches,
             device: Device::Fixed(device),
-            decoded: None,
+            decoded: decoded_now(),
             key: key.map_or_else(OnceLock::new, |key| OnceLock::from(Some(key))),
             write: None,
             writer: None,
@@ -2027,9 +2059,9 @@ impl CoherentFile {
     /// Whether the mount this file is on, or its superblock, is read-only.
     fn on_read_only_mount(&self) -> bool {
         if let Some(on) = &self.decoded
-            && let Some(read_only) = on.pin.as_ref().and_then(|pin| on.space.read_only_on(pin))
+            && let Some(pin) = &on.pin
         {
-            return read_only.mount;
+            return on.space.read_only_on(pin).mount;
         }
         match &self.device {
             Device::Mount(fs, _, place, ..) => fs.read_only(&Place::at(place).0, true).mount,
@@ -2121,7 +2153,7 @@ impl CoherentFile {
                 inner: reopen_unchecked(&inner, flags)?,
                 caches: Arc::clone(&caches),
                 device: device.copy(),
-                decoded: None,
+                decoded: decoded_now(),
                 key: key.map_or_else(OnceLock::new, OnceLock::from),
                 write: None,
                 writer: None,
@@ -2769,7 +2801,7 @@ impl HostFs for CoherentFs {
                 self.inner.mount_pin(path),
                 Arc::clone(&self.whole),
             ),
-            decoded: None,
+            decoded: decoded_now(),
             key: OnceLock::new(),
             write: None,
             writer: None,
@@ -2877,7 +2909,7 @@ impl HostFs for CoherentFs {
                 self.inner.mount_pin(dir),
                 Arc::clone(&self.whole),
             ),
-            decoded: None,
+            decoded: decoded_now(),
             key: OnceLock::new(),
             write: None,
             writer: None,
