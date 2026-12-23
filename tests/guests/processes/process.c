@@ -8707,7 +8707,9 @@ static long nvcsw_get(int who) {
 }
 static void nvcsw_sleep(int times) {
     for (int i = 0; i < times; i++) {
-        struct timespec t = {0, 1000000};
+        /* Longer than the parent's wait moves the virtual clock at once, as
+           in toc_worker, so that each sleep does wait. */
+        struct timespec t = {0, 20000000};
         nanosleep(&t, NULL);
     }
 }
@@ -30488,13 +30490,17 @@ static long pid_status_field(const char *path, const char *name) {
    time, and its status its own voluntary context switches, where the
    process's stat sums its threads' time and its status shows the leader's
    switches. A thread spins for 500 ms of its CPU time and sleeps 20 times
-   while the leader waits for it; only how the counts compare is printed. */
+   while the leader waits for it; only how the counts compare is printed.
+   A sleep whose time has passed before it starts to wait does not switch, on
+   Linux either. On the virtual clock of the tests the leader's wait moves the
+   time by up to 10 ms at once, so each sleep is of 20 ms: before the clock
+   moves again, the thread has had its turns and waits. */
 static void *toc_worker(void *unused) {
     (void)unused;
     struct timespec now;
     do clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
     while (now.tv_sec == 0 && now.tv_nsec < 500000000);
-    for (int i = 0; i < 20; i++) nanosleep(&(struct timespec){0, 1000000}, NULL);
+    for (int i = 0; i < 20; i++) nanosleep(&(struct timespec){0, 20000000}, NULL);
     char own[64], leader[64];
     snprintf(own, sizeof own, "/proc/self/task/%ld/stat", (long)syscall(SYS_gettid));
     snprintf(leader, sizeof leader, "/proc/self/task/%d/stat", (int)getpid());
@@ -58505,7 +58511,11 @@ int main(int argc, char **argv) {
         int kill_fd = -1;
         result("autokill-no-autoreap", clone3_error((struct clone3_args){autokill | 0x1000, (unsigned long)&kill_fd, 0, 0, 0, 0, 0, 0}));
         /* Reaped as it exits, with no SIGCHLD: a wait blocks until then, and
-           then finds no child. Its own CLONE_PARENT is refused. */
+           then finds no child. Its own CLONE_PARENT is refused. It sends no
+           signal, so a wait without __WALL does not count it, and finds no
+           child at once: the child lives until the parent has seen that. */
+        int waited_for[2];
+        if (pipe(waited_for) < 0) return 1;
         sigset_t chld, pending;
         sigemptyset(&chld);
         sigaddset(&chld, SIGCHLD);
@@ -58519,13 +58529,27 @@ int main(int argc, char **argv) {
             if (r == 0) _exit(0);
             printf("autoreap-sibling=%d\n", r < 0 ? errno : 0);
             fflush(stdout);
+            char c;
+            close(waited_for[1]);
+            (void)!read(waited_for[0], &c, 1);
             usleep(20000);
             _exit(5);
         }
         int status = 0;
         errno = 0;
-        long waited = waitpid(pid, &status, 0);
-        printf("autoreap-wait=%ld errno=%d\n", waited == pid ? 0 : waited, errno);
+        long plain = waitpid(pid, &status, 0);
+        int plain_errno = errno;
+        long lives = waitpid(pid, &status, __WALL | WNOHANG);
+        close(waited_for[0]);
+        close(waited_for[1]);
+        errno = 0;
+        long waited = waitpid(pid, &status, __WALL);
+        int waited_errno = errno;
+        /* Printed once the child has exited, after its own line. A PID
+           found shows as 0. */
+        printf("autoreap-plain-wait=%ld errno=%d\n", plain > 0 ? 0 : plain, plain_errno);
+        result("autoreap-lives", lives);
+        printf("autoreap-wait=%ld errno=%d\n", waited > 0 ? 0 : waited, waited_errno);
         sigpending(&pending);
         result("autoreap-sigchld", sigismember(&pending, SIGCHLD));
         sigprocmask(SIG_UNBLOCK, &chld, NULL);
