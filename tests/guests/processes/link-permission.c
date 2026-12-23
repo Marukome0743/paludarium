@@ -118,6 +118,8 @@ int main(int argc, char **argv) {
     /* Another process, whose descriptors only root may see. */
     pid_t child = fork();
     if (child == 0) {
+        /* No longer than this one, whose alarm it does not inherit. */
+        alarm(20);
         pause();
         _exit(0);
     }
@@ -192,6 +194,80 @@ int main(int argc, char **argv) {
         }
         waitpid(one, NULL, 0);
     }
+    /* Another process's working folder and root, from a chroot that has a
+     * folder of other permissions at the same place. */
+    static const struct { const char *name; int mode; } folders[] = {{"private", 0700}, {"public", 0755}};
+    char inside[256];
+    mkdir("jail/tmp", 0755);
+    snprintf(inside, sizeof inside, "jail%s", dir);
+    mkdir(inside, 0755);
+    for (int i = 0; i < 2; i++) {
+        mkdir(folders[i].name, folders[i].mode);
+        chmod(folders[i].name, (mode_t)folders[i].mode);
+        snprintf(inside, sizeof inside, "jail%s/%s", dir, folders[i].name);
+        mkdir(inside, 0755);
+        chmod(inside, (mode_t)folders[1 - i].mode);
+        struct stat meant;
+        stat(folders[i].name, &meant);
+        for (int root = 0; root < 2; root++) {
+            int ready[2];
+            char byte = 0;
+            if (pipe(ready)) {
+                printf("pipe: %d\n", errno);
+                break;
+            }
+            fflush(stdout);
+            pid_t other = fork();
+            if (other == 0) {
+                alarm(20);
+                if (root ? chroot(folders[i].name) || chdir("/") : chdir(folders[i].name)) printf("enter: %d\n", errno);
+                become_user();
+                prctl(PR_SET_DUMPABLE, 1);
+                if (write(ready[1], "r", 1) != 1) _exit(1);
+                for (;;) pause();
+            }
+            /* The end of the pipe, not a wait, if the child is not there. */
+            close(ready[1]);
+            int entered = read(ready[0], &byte, 1) == 1;
+            close(ready[0]);
+            if (!entered) {
+                printf("not ready\n");
+                if (other > 0) {
+                    kill(other, SIGKILL);
+                    waitpid(other, NULL, 0);
+                }
+                break;
+            }
+            pid_t one = fork();
+            if (one == 0) {
+                if (chroot("jail") || chdir("/")) printf("chroot: %d\n", errno);
+                become_user();
+                char link[64];
+                snprintf(link, sizeof link, "%d/%s", (int)other, root ? "root" : "cwd");
+                int fd = openat(proc, link, O_RDONLY | O_DIRECTORY);
+                int why = fd < 0 ? errno : 0;
+                struct stat found = {0};
+                if (fd >= 0) fstat(fd, &found);
+                printf("from a chroot, %s of a %s folder: %d, the one meant %d\n", root ? "root" : "cwd",
+                       folders[i].name, why, fd >= 0 && found.st_ino == meant.st_ino && found.st_dev == meant.st_dev);
+                fflush(stdout);
+                _exit(0);
+            }
+            /* Its row may not go missing unseen, and with no child this
+             * would wait for the other one. */
+            int ended = 0;
+            if (one < 0) printf("no observer: %d\n", errno);
+            else if (waitpid(one, &ended, 0) != one || ended)
+                printf("the observer ended with %#x\n", (unsigned)ended);
+            kill(other, SIGKILL);
+            waitpid(other, NULL, 0);
+        }
+        rmdir(inside);
+        rmdir(folders[i].name);
+    }
+    snprintf(inside, sizeof inside, "jail%s", dir);
+    rmdir(inside);
+    rmdir("jail/tmp");
     kill(child, SIGKILL);
     waitpid(child, NULL, 0);
     for (int i = 0; i < MODES; i++) {
