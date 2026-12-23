@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/aio_abi.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -15,12 +16,20 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#define FS_IOC_SETFLAGS _IOW('f', 2, long)
+#define FS_IMMUTABLE_FL 0x10
+#define FS_APPEND_FL 0x20
+#ifndef SYS_cachestat
+#define SYS_cachestat 451
+#endif
 
 static int err(long result) { return result < 0 ? errno : 0; }
 
@@ -180,7 +189,126 @@ static void others(void) {
     printf(", run beside it: %d\n", errno);
 }
 
-int main(void) {
+static void tell(const char *name, int flags) {
+    int a = open(name, 1 | flags), b = err(a), c = open(name, 3 | flags);
+    printf(" %d %d", b, err(c));
+    close(a), close(c);
+}
+
+static void bound(void) {
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) || mkdir("b", 0755) ||
+        mount(".", "b", NULL, MS_BIND, NULL) || mount(NULL, "b", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL))
+        exit(1);
+    printf("to write or with 3, on a read-only bind mount:");
+    tell("b/f", 0);
+    printf(", with O_CREAT:");
+    tell("b/f", O_CREAT);
+    printf(", with O_TRUNC:");
+    tell("b/f", O_TRUNC);
+    printf(", new:");
+    tell("b/n", O_CREAT);
+    printf(", unnamed:");
+    tell("b", O_TMPFILE);
+    printf("\n");
+}
+
+static void program(void) {
+    int in = open("/proc/self/exe", O_RDONLY), out = open("prog", O_CREAT | O_WRONLY, 0755);
+    while (sendfile(out, in, NULL, 1 << 20) > 0) {}
+    close(out);
+    execl("prog", "prog", "running", (char *)NULL);
+}
+
+static void leases(void) {
+    signal(SIGIO, SIG_IGN);
+    int file = open("f", O_RDONLY);
+    printf("a read lease, opened with 3: %d", err(fcntl(file, F_SETLEASE, F_RDLCK)));
+    printf(" %d", err(open("f", 3 | O_NONBLOCK)));
+    fcntl(file, F_SETLEASE, F_UNLCK);
+    int other = open("f", 3);
+    printf(", a write lease beside it: %d", err(fcntl(file, F_SETLEASE, F_WRLCK)));
+    close(other);
+    printf(", closed: %d\n", err(fcntl(file, F_SETLEASE, F_WRLCK)));
+}
+
+static void seals(void) {
+    char link[40];
+    int m = memfd_create("m", MFD_ALLOW_SEALING);
+    snprintf(link, sizeof link, "/proc/self/fd/%d", m);
+    int three = open(link, 3);
+    printf("a memfd by its link: %d, seals %d, add %d", err(three), fcntl(three, F_GET_SEALS),
+           err(fcntl(three, F_ADD_SEALS, F_SEAL_GROW)));
+    printf(", sealed %d, then to write or with 3:", err(fcntl(m, F_ADD_SEALS, F_SEAL_WRITE)));
+    tell(link, 0);
+    printf("\n");
+}
+
+static void ruled(void) {
+    unsigned long handled = 0xf | 1 << 14; /* EXECUTE, WRITE_FILE, READ_FILE, READ_DIR, TRUNCATE */
+    int rules = syscall(SYS_landlock_create_ruleset, &handled, sizeof handled, 0);
+    if (rules < 0 || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || syscall(SYS_landlock_restrict_self, rules, 0)) exit(1);
+    printf("Landlock allows nothing, to write or with 3:");
+    tell("f", 0);
+    printf(", with O_TRUNC:");
+    tell("f", O_TRUNC);
+    printf(", to read: %d\n", err(open("f", O_RDONLY)));
+}
+
+static void marked(void) {
+    int fd = open("f", O_RDONLY), mark = FS_APPEND_FL;
+    printf("append-only: %d, to write or with 3:", err(ioctl(fd, FS_IOC_SETFLAGS, &mark)));
+    tell("f", 0);
+    printf(", appending:");
+    tell("f", O_APPEND);
+    mark = FS_IMMUTABLE_FL;
+    printf(", immutable: %d:", err(ioctl(fd, FS_IOC_SETFLAGS, &mark)));
+    tell("f", 0);
+    mark = 0;
+    printf(", neither: %d\n", err(ioctl(fd, FS_IOC_SETFLAGS, &mark)));
+}
+
+static void rest(void) {
+    int fd = open("f", 3);
+    char name[40], line[128] = "", b[8] = "";
+    snprintf(name, sizeof name, "/proc/self/fdinfo/%d", fd);
+    FILE *info = fopen(name, "r");
+    while (fgets(line, sizeof line, info) && strncmp(line, "flags:", 6)) {}
+    printf("fdinfo %s", line);
+    aio_context_t ctx = 0;
+    struct iocb cb = {.aio_fildes = fd, .aio_lio_opcode = IOCB_CMD_PREAD, .aio_buf = (unsigned long)b, .aio_nbytes = 4};
+    struct iocb *list[] = {&cb};
+    printf("aio setup %d", err(syscall(SYS_io_setup, 1, &ctx)));
+    printf(", read %d", err(syscall(SYS_io_submit, ctx, 1, list)));
+    cb.aio_lio_opcode = IOCB_CMD_PWRITE;
+    printf(", write %d", err(syscall(SYS_io_submit, ctx, 1, list)));
+    struct iovec v = {b, 4};
+    printf(", vmsplice %d", err(vmsplice(fd, &v, 1, 0)));
+    unsigned long range[2] = {0, 0}, stat[5];
+    printf(", cachestat %d", err(syscall(SYS_cachestat, fd, range, stat, 0)));
+    int main = posix_openpt(O_RDWR | O_NOCTTY);
+    grantpt(main), unlockpt(main);
+    int side = open(ptsname(main), 3 | O_NOCTTY);
+    printf(", terminal %d, read %d, write %d", err(side), err(read(side, b, 1)), err(write(side, b, 1)));
+    fflush(stdout);
+    fd = open("prog", 3);
+    char *const args[] = {"prog", "started", NULL};
+    execveat(fd, "", args, NULL, AT_EMPTY_PATH);
+    printf(", run by it: %d\n", errno);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "running")) {
+        printf("a running program, to write or with 3:");
+        tell("prog", 0);
+        printf(", with O_TRUNC:");
+        tell("prog", O_TRUNC);
+        printf("\n");
+        return 0;
+    }
+    if (argc > 1) {
+        printf(", run by it\n");
+        return 0;
+    }
     signal(SIGPIPE, SIG_IGN);
     char dir[] = "/tmp/open-mode-3-XXXXXX";
     if (!mkdtemp(dir) || chdir(dir) || mount("t", dir, "tmpfs", 0, NULL) || chdir(dir) || chmod(".", 0755)) return 1;
@@ -197,6 +325,13 @@ int main(void) {
     apart(fifo);
     apart(mounts);
     apart(others);
+    apart(bound);
+    apart(program);
+    apart(leases);
+    apart(seals);
+    apart(ruled);
+    apart(marked);
+    apart(rest);
     chdir("/");
     umount2(dir, MNT_DETACH);
     rmdir(dir);
