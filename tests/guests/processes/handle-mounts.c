@@ -235,18 +235,21 @@ static void leader(int root) {
     pthread_create(&thread, NULL, without_leader, NULL);
     pthread_exit(NULL);
 }
-/* Ends in a domain that lets files be read only below `ruled`. */
-static void only_below(const char *ruled) {
-    unsigned long long read_file = 1 << 2 | 1 << 3; /* and directories */
-    int rules = (int)syscall(SYS_landlock_create_ruleset, &read_file, sizeof read_file, 0);
+enum { LL_WRITE = 1 << 1, LL_READ = 1 << 2, LL_LIST = 1 << 3, LL_TRUNCATE = 1 << 14 };
+/* Ends in a domain that lets the rights `granted` of `handled` be used only
+ * below `ruled`. */
+static void only_rights(const char *ruled, unsigned long long handled, unsigned long long granted) {
+    int rules = (int)syscall(SYS_landlock_create_ruleset, &handled, sizeof handled, 0);
     struct __attribute__((packed)) {
         unsigned long long access;
         int parent;
-    } rule = {read_file, open(ruled, O_PATH)};
+    } rule = {granted, open(ruled, O_PATH)};
     if (syscall(SYS_landlock_add_rule, rules, 1, &rule, 0)) printf("no rule: %d\n", errno);
     prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
     if (syscall(SYS_landlock_restrict_self, rules, 0)) printf("not restricted: %d\n", errno);
 }
+/* Lets files and directories be read only below `ruled`. */
+static void only_below(const char *ruled) { only_rights(ruled, LL_READ | LL_LIST, LL_READ | LL_LIST); }
 static void landlock(int root) {
     int below = make("ruled/file", "ruled"), beside = make("beside", "beside");
     struct handle a = handle_of(root, "ruled/file"), b = handle_of(root, "beside");
@@ -594,7 +597,7 @@ static void special_way(int root, enum special way, int rule) {
     if (way == DETACHED_MOUNT_ROOT) gone = "in/d";
     if (way == DETACHED_BIND_ROOT || way == DETACHED_BY_FILE || way == DETACHED_BY_FIFO) gone = "other/b";
     if (way == COPIED_DETACHED || way == DETACHED_TEMPORARY) gone = "other/b";
-    if (way == DETACHED_BY_CWD) gone = "/proc/self/cwd";
+    if (way == DETACHED_BY_CWD) gone = "../../other/b";
     if (way == BIND_OF_BIND) gone = "third";
     if (gone && umount2(gone, MNT_DETACH)) printf("not detached: %d\n", errno);
     only_below(link);
@@ -661,6 +664,174 @@ static void busy(void) {
             forced, closed, detached, again, there);
     }
 }
+/* Runs run(root, a, b) in a mount namespace and a folder of its own. */
+static void apart(void (*run)(int, int, int), int root, int a, int b) {
+    static int count;
+    char top[16];
+    snprintf(top, sizeof top, "t%d", count++);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid) {
+        waitpid(pid, NULL, 0);
+        return;
+    }
+    if (unshare(CLONE_NEWNS)) printf("no namespace: %d\n", errno);
+    mkdir(top, 0755);
+    if (chdir(top)) printf("no %s: %d\n", top, errno);
+    static const char *const folders[] = {"in", "in/d", "other", "other/b", "cover"};
+    for (size_t i = 0; i < 5; i++) mkdir(folders[i], 0755);
+    run(root, a, b);
+    fflush(stdout);
+    _exit(0);
+}
+/* A file removed through another mount than the one its handle is decoded
+ * on: the mount that what the handle opens keeps, and leads a rule along. */
+static const char *const opened_as[] = {"file", "open fifo", "held fifo"};
+static void on_its_mount(int root, int what, int rule) {
+    (void)root;
+    int kind = what % 3, by_path = what >= 3;
+    if (kind) mkfifo("in/d/g", 0644);
+    else close(make("in/d/g", "opened"));
+    int held = open("in/d/g", kind == 2 ? O_PATH : O_RDWR);
+    close(make("in/d/f", "secret"));
+    struct handle g = handle_of(AT_FDCWD, "in/d/g"), f = handle_of(AT_FDCWD, "in/d/f");
+    bind_to("in/d", "other/b");
+    int at = open("other/b", O_RDONLY | O_DIRECTORY);
+    unlink("in/d/g");
+    int fd = by(at, &g, by_path ? O_PATH : O_RDWR | O_NONBLOCK);
+    close(at);
+    if (rule == 4) {
+        int in_use = umount2("other/b", 0) ? errno : 0;
+        close(fd);
+        printf(" umount %d, closed %d", in_use, umount2("other/b", 0) ? errno : 0);
+        return;
+    }
+    if (by_path) fd = through(fd, O_RDWR | O_NONBLOCK);
+    static const char *const ruled[] = {"in/d", "in", "other", "cover"};
+    char link[32];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", open(ruled[rule], O_PATH));
+    only_below(link);
+    int found = by(fd, &f, O_RDONLY);
+    printf(" %d", found < 0 ? -found : 0);
+    close(held);
+}
+static int remount_read_only(const char *at) {
+    return mount(NULL, at, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL) ? errno : 0;
+}
+/* Which mount's MS_RDONLY an open for writing by handle asks. */
+static void read_only_mount(int root, int way, int unused) {
+    (void)unused;
+    static const char *const what[] = {"removed, held on a read-only bind", "removed, decoded on a read-only bind",
+        "temporary on a read-only bind", "temporary on a read-only bind, under no rule"};
+    close(make("in/d/f", "secret"));
+    struct handle h = handle_of(AT_FDCWD, way < 2 ? "in/d/f" : "in/d");
+    bind_to("in/d", "other/b");
+    if (remount_read_only("other/b")) printf("not read-only: %d\n", errno);
+    int held = open(way == 0 ? "other/b/f" : "in/d/f", O_RDONLY);
+    int at = way == 0 ? root : open("other/b", O_RDONLY | O_DIRECTORY);
+    unlink("in/d/f");
+    if (way >= 2) only_below(way == 2 ? "." : "cover");
+    int flags = way < 2 ? O_RDWR : O_TMPFILE | O_RDWR;
+    int written = by(at, &h, flags), cut = by(at, &h, way < 2 ? O_RDONLY | O_TRUNC : flags | O_TRUNC);
+    printf("%s: %d, truncated %d\n", what[way], written < 0 ? written : 0, cut < 0 ? cut : 0);
+    close(held);
+}
+/* The rights O_TMPFILE asks of a rule, and those its file keeps, by handle
+ * and by path. */
+static const struct {
+    const char *what;
+    unsigned long long handled, granted;
+    int flags;
+} temporaries[] = {
+    {"no truncating", LL_READ | LL_WRITE | LL_TRUNCATE, LL_READ | LL_WRITE, O_RDWR},
+    {"no truncating, O_TRUNC", LL_READ | LL_WRITE | LL_TRUNCATE, LL_READ | LL_WRITE, O_RDWR | O_TRUNC},
+    {"all, O_TRUNC", LL_READ | LL_WRITE | LL_TRUNCATE, LL_READ | LL_WRITE | LL_TRUNCATE, O_RDWR | O_TRUNC},
+    {"no listing", LL_READ | LL_LIST, LL_READ, O_RDWR},
+    {"no reading", LL_READ | LL_LIST, LL_LIST, O_RDWR},
+    {"no reading, for writing", LL_READ | LL_LIST, LL_LIST, O_WRONLY},
+    {"no writing", LL_READ | LL_WRITE, LL_READ, O_RDWR},
+};
+static void temporary_rights(int root, int way, int by_path) {
+    struct handle h = handle_of(AT_FDCWD, "in/d");
+    only_rights("in", temporaries[way].handled, temporaries[way].granted);
+    int flags = O_TMPFILE | temporaries[way].flags;
+    int fd = by_path ? open("in/d", flags, 0644) : by(root, &h, flags);
+    if (by_path && fd < 0) fd = -errno;
+    printf("temporary by %s, %s: %d", by_path ? "path" : "handle", temporaries[way].what, fd < 0 ? fd : 0);
+    if (fd >= 0) printf(", cut %d", ftruncate(fd, 1) ? errno : 0);
+    printf("\n");
+}
+/* An open of a FIFO that waits for its other end keeps the mount it began
+ * on, which moves and is covered meanwhile. */
+static char state_of(pid_t pid) {
+    char name[32], line[256] = "";
+    snprintf(name, sizeof name, "/proc/%d/stat", (int)pid);
+    int fd = open(name, O_RDONLY);
+    if (read(fd, line, sizeof line - 1) < 0) printf("no state: %d\n", errno);
+    close(fd);
+    char *end = strrchr(line, ')');
+    return end ? end[2] : '?';
+}
+static void waiting(int root, int a, int b) {
+    (void)root, (void)a, (void)b;
+    int ready[2], done[2];
+    if (pipe(ready) || pipe(done)) printf("no pipe: %d\n", errno);
+    tmpfs("in/d");
+    mkfifo("in/d/p", 0644);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (!pid) {
+        close(done[1]);
+        char byte = 0;
+        if (write(ready[1], &byte, 1) != 1) _exit(1);
+        if (open("in/d/p", O_RDONLY) < 0) _exit(2);
+        if (write(ready[1], &byte, 1) != 1 || read(done[0], &byte, 1)) _exit(3);
+        _exit(0);
+    }
+    close(done[0]);
+    char byte;
+    if (read(ready[0], &byte, 1) != 1) printf("no child\n");
+    for (int i = 0; i < 200 && state_of(pid) != 'S'; i++) usleep(10000);
+    int waits = umount2("in/d", 0) ? errno : 0;
+    int moved = mount("in/d", "other/b", NULL, MS_MOVE, NULL) ? errno : 0;
+    tmpfs("in/d");
+    int writer = open("other/b/p", O_WRONLY | O_NONBLOCK);
+    if (read(ready[0], &byte, 1) != 1) printf("not opened\n");
+    close(writer);
+    int over = umount2("in/d", 0) ? errno : 0, began = umount2("other/b", 0) ? errno : 0;
+    close(done[1]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    printf("fifo, waiting: umount %d, moved %d, the new mount %d, its own %d, closed %d, status %x\n", waits, moved, over,
+        began, umount2("other/b", 0) ? errno : 0, status);
+}
+/* A mount that pivot_root moved, by a descriptor from before. */
+static void pivoted(int root, int rule, int unused) {
+    (void)unused;
+    static const char *const ruled[] = {"/", "/old", "/side"};
+    close(make("in/d/f", "secret"));
+    struct handle h = handle_of(AT_FDCWD, "in/d/f");
+    tmpfs("cover");
+    mkdir("cover/old", 0755);
+    mkdir("cover/side", 0755);
+    if (syscall(SYS_pivot_root, "cover", "cover/old") || chdir("/")) printf("not pivoted: %d\n", errno);
+    only_below(ruled[rule]);
+    int fd = by(root, &h, O_RDONLY);
+    printf("pivoted, rule on %s: %d\n", ruled[rule], fd < 0 ? fd : 0);
+}
+static void on_mounts(int root) {
+    for (int what = 0; what < 6; what++) {
+        printf("on the handle's mount, %s%s:", opened_as[what % 3], what < 3 ? "" : ", path only");
+        for (int rule = 0; rule < 5; rule++) apart(on_its_mount, root, what, rule);
+        printf("\n");
+    }
+    for (int way = 0; way < 4; way++) apart(read_only_mount, root, way, 0);
+    for (int way = 0; way < 7; way++) {
+        for (int by_path = 0; by_path < 2; by_path++) apart(temporary_rights, root, way, by_path);
+    }
+    apart(waiting, root, 0, 0);
+    for (int rule = 0; rule < 3; rule++) apart(pivoted, root, rule, 0);
+}
 static void child(void (*run)(int), int root) {
     fflush(stdout);
     pid_t pid = fork();
@@ -676,7 +847,7 @@ static void child(void (*run)(int), int root) {
 
 int main(void) {
     char dir[] = "/tmp/handle-mounts-XXXXXX";
-    alarm(60);
+    alarm(100);
     umask(0);
     if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) {
         printf("no mount namespace: %d\n", errno);
@@ -701,6 +872,7 @@ int main(void) {
     child(mounted, root);
     child(every_way, root);
     child(special_ways, root);
+    child(on_mounts, root);
     close(root);
     if (chdir("/") || umount2(dir, MNT_DETACH) || rmdir(dir)) printf("left something: %d\n", errno);
     return 0;
