@@ -44,10 +44,12 @@ b=/bin/busybox
 $b mount -t proc proc /proc
 $b mount -t sysfs sys /sys
 $b mount -t devtmpfs dev /dev
+early="$(cd /proc/sys/net/core && $b grep . wmem_max rmem_max wmem_default rmem_default)"
 while read -r m; do $b insmod /mods/$m || echo "insmod $m failed"; done < /mods/order
 i=0
 while [ ! -b /dev/vda ] && [ $i -lt 100 ]; do $b sleep 0.1; i=$((i + 1)); done
 $b mount -t ext4 -o rw /dev/vda /newroot || { echo "NO ROOT"; $b reboot -f; }
+echo "$early" > /newroot/early-sysctls
 $b mount --move /dev /newroot/dev
 $b umount /sys
 $b umount /proc
