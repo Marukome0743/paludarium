@@ -17,7 +17,6 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/sysmacros.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -253,7 +252,11 @@ static void landlock(int root) {
     struct handle a = handle_of(root, "ruled/file"), b = handle_of(root, "beside");
     unlink("ruled/file");
     unlink("beside");
+    int memory = memfd_create("memory", 0);
+    if (write(memory, "memory", 6) != 6) printf("no memfd: %d\n", errno);
+    struct handle m = handle_of(memory, "");
     only_below("ruled");
+    tell("a memfd, under no rule", by(memory, &m, O_RDONLY));
     tell("removed below a rule", by(root, &a, O_RDONLY));
     tell("removed beside it", by(root, &b, O_RDONLY));
     close(below);
@@ -409,10 +412,10 @@ static void mounted(int root) {
         exit(0);
     }
 }
-/* Each kind of file, by each way to it, under a rule on the folder it was in,
+/* Each kind of file but a device node, which not every caller may make, by each way to it, under a rule on the folder it was in,
  * the one above that, the one its mount is in and another: the error of its
  * open by handle, or 0. */
-static const char *const kinds[] = {"file", "open fifo", "fifo", "socket", "device", "folder", "link", "temporary"};
+static const char *const kinds[] = {"file", "open fifo", "fifo", "socket", "folder", "link", "temporary"};
 static const char *const ways_to[] = {"linked", "removed", "folder removed", "folder replaced", "covered", "covered, removed",
     "bound", "bound, removed", "moved", "moved, removed", "detached", "detached, removed", "detached bind",
     "detached bind, removed", "renamed folder, removed"};
@@ -429,11 +432,8 @@ static int put_kind(size_t kind, const char *path) {
         if (bind(fd, (struct sockaddr *)&at, sizeof at)) printf("not bound: %d\n", errno);
         break;
     }
-    case 4:
-        if (mknod(path, S_IFCHR | 0644, makedev(1, 3))) printf("no device: %d\n", errno);
-        break;
-    case 5: mkdir(path, 0755); break;
-    case 6:
+    case 4: mkdir(path, 0755); break;
+    case 5:
         if (symlink("nowhere", path)) printf("no link: %d\n", errno);
         break;
     default: return open("in/d", O_TMPFILE | O_RDWR, 0644);
@@ -457,7 +457,7 @@ static void one_way(int root, size_t kind, size_t way, int rule) {
     static const char *const ruled[] = {"in/d", "in", "other", "cover"};
     char link[32];
     snprintf(link, sizeof link, "/proc/self/fd/%d", open(ruled[rule], O_PATH));
-    if (kind < 7 && (way == 1 || way == 2 || way == 3 || way == 5 || way == 14 || (way > 6 && way % 2))) {
+    if (kind < 6 && (way == 1 || way == 2 || way == 3 || way == 5 || way == 14 || (way > 6 && way % 2))) {
         if (remove("in/d/f")) printf("not removed: %d\n", errno);
     }
     if (way == 2 || way == 3) rmdir("in/d");
