@@ -858,6 +858,8 @@ pub(crate) struct Neighbour {
     /// (`neigh_connected_output`) changes neither.
     pub used: u64,
     pub updated: u64,
+    /// When it last became valid, which no later use or change of it moves.
+    pub resolved: u64,
     /// When it was confirmed: at `confirmed`, or, with `unconfirmed`, two
     /// base reachable times (60 seconds) before it, as `neigh_alloc` and a
     /// new link-layer address set it.
@@ -980,6 +982,7 @@ impl Neighbour {
             probes: 0,
             used: now,
             updated: now,
+            resolved: now,
             confirmed: now,
             unconfirmed: true,
             timer: false,
@@ -1100,6 +1103,9 @@ impl Neighbour {
                     self.probes = 0;
                 }
                 self.state = new;
+                if old & NUD_VALID == 0 {
+                    self.resolved = now;
+                }
                 told = true;
             }
             if fresh {
@@ -1753,7 +1759,9 @@ impl Addresses {
         } else {
             Vec::new()
         };
-        if result.is_ok() && using {
+        // One on a veth end is resolved by what it asks
+        // ([`Self::neigh_output`]), which has to find it as it was.
+        if result.is_ok() && using && device == LOOPBACK_INDEX {
             n.event(now);
         }
         (events, result)
@@ -1901,7 +1909,8 @@ impl Addresses {
     /// `answer`, it is reachable at that address (`arp_process`'s reply, or
     /// a solicited neighbour advertisement, told of); unanswered, it is
     /// incomplete, its first probe sent, and the packet waits for what
-    /// never comes ([`Neighbour::arp_timer`]).
+    /// never comes ([`Neighbour::arp_timer`]), as does one that finds it
+    /// so, which asks nothing (`__neigh_event_send`).
     pub(crate) fn neigh_output(
         &mut self,
         index: i32,
@@ -1921,18 +1930,20 @@ impl Addresses {
         if n.state & NUD_VALID != 0 {
             return (Some(n.lladdr), false, Vec::new());
         }
-        if n.state & NUD_INCOMPLETE == 0 {
+        let begins = n.state & NUD_INCOMPLETE == 0;
+        if begins {
             n.probes = 4;
             n.state = NUD_INCOMPLETE;
             n.updated = now;
             n.timer = true;
         }
         let Some(lladdr) = answer else {
-            return (None, true, Vec::new());
+            return (None, begins, Vec::new());
         };
         n.state = NUD_REACHABLE;
         n.lladdr = lladdr;
         n.updated = now;
+        n.resolved = now;
         n.confirmed = now;
         n.unconfirmed = false;
         (Some(lladdr), true, vec![Event::NewNeighbour(*n)])
@@ -1947,6 +1958,15 @@ impl Addresses {
             .find(|n| n.index == index && n.ip == ip)
             .filter(|n| n.timer && n.state & NUD_INCOMPLETE != 0)
             .map(|n| n.updated + 3 * SECOND)
+    }
+    /// When the neighbour `ip` of the veth end `index` became valid, if it
+    /// is and that was before `end`.
+    pub(crate) fn neigh_resolved(&self, index: i32, ip: IpAddr, end: u64) -> Option<u64> {
+        self.neighbours
+            .iter()
+            .find(|n| n.index == index && n.ip == ip && n.state & NUD_VALID != 0)
+            .map(|n| n.resolved)
+            .filter(|&at| at < end)
     }
     /// Whether the neighbour `ip` of the veth end `index` is valid.
     pub(crate) fn neigh_valid(&self, index: i32, ip: IpAddr) -> bool {
@@ -1974,6 +1994,9 @@ impl Addresses {
             || (n.state & NUD_VALID != 0 && n.lladdr == lladdr)
         {
             return Vec::new();
+        }
+        if n.state & NUD_VALID == 0 {
+            n.resolved = now;
         }
         n.state = NUD_STALE;
         n.lladdr = lladdr;
@@ -6914,7 +6937,10 @@ mod tests {
         assert!(a.expire(start + SECOND).is_empty());
         assert_eq!(find(&a, "10.77.0.9").probes, 5);
         // A packet more waits with the first.
-        let _ = a.neigh_output(1000, ip4("10.77.0.9"), None, start + SECOND);
+        assert!(
+            !a.neigh_output(1000, ip4("10.77.0.9"), None, start + SECOND)
+                .1
+        );
         assert_eq!(a.neigh_gives_up(1000, ip4("10.77.0.9")), gives_up);
         assert_eq!(told(&a.expire(start + 3 * SECOND)), ["+10.77.0.9 0x20 6"]);
         assert_eq!(a.neigh_gives_up(1000, ip4("10.77.0.9")), None);
