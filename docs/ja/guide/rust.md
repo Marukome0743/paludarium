@@ -42,16 +42,17 @@ fn main() -> Result<(), paludarium::Error> {
   ストリームがその大きさの端末になります。既定の `None` では、端末は `Host` に任せます）、
   `jit`（読むのは WebAssembly 版だけです。ネイティブの JIT は[下](#use-the-native-jit)を参照）、
   `limits`、`network` です。
-- `limits` は `Limits` で、既定では上限がありません。`Limits::default().with_tasks(n)`
+- `limits` は `Limits` で、既定ではゲスト自身の上限に何も加えません。`Limits::default().with_tasks(n)`
   は、ゲストが持てるタスクを `n` 個までにします（タスクはスレッドと、回収されるまでの
   プロセスで、cgroup の `pids.max` と同じ数え方です。超える `clone` や `fork` は
-  `EAGAIN` で失敗します）。`with_open_files(n)` は、Linux の `fs.nr_open` と同じように
+  `EAGAIN` で失敗します）。ゲスト自身の `/proc/sys/kernel/threads-max`（最初は 32768）も
+  効き、2 つのうち小さいほうが上限です。`with_open_files(n)` は、Linux の `fs.nr_open` と同じように
   `RLIMIT_NOFILE` の天井を `n` にするので、それ以上ファイルを開くと `EMFILE` になります。
   `with_memory(n)` は、cgroup の `memory.max` と同じように、ゲストが使えるメモリを
   `n` バイトまでにします。超える書き込みをしたプロセスは、OOM killer と同じように
   `SIGKILL` で終わり、収まらない `execve` は `ENOMEM` で失敗します（何を
   数えるかはフィールドのドキュメントにあります）。これらはフィールドの `tasks`、
-  `open_files`、`memory` を設定し、`None` は上限なしです。
+  `open_files`、`memory` を設定し、`None` は上限を加えません。
 - `network` の既定は `None` で、ゲストはネットワークを使えません。
   `with_network(policy)` は、これを `NetworkPolicy` にします。`NetworkPolicy` は
   `NetworkPolicy::new()` から作り、行き先ごとに `allow(entry)` を呼びます

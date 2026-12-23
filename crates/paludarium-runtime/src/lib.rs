@@ -61,14 +61,16 @@ impl TerminalInfo {
     }
 }
 
-/// Limits on what a guest may take from the host; `None` leaves a
-/// resource unlimited, which is the default.
+/// Limits on what a guest may take from the host; `None`, the
+/// default, adds none to the guest's own, which its root can raise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
     /// The most tasks at once: threads, and processes until they are
     /// reaped, as a cgroup's `pids.max`. `clone` and `fork` beyond it fail
-    /// with `EAGAIN`. At least 1, the first process.
+    /// with `EAGAIN`. At least 1, the first process. The guest's
+    /// `/proc/sys/kernel/threads-max` holds as well, with or without this:
+    /// the smaller of the two applies.
     pub tasks: Option<u64>,
     /// The ceiling of `RLIMIT_NOFILE`, as Linux's `fs.nr_open`: the guest
     /// starts with both limits at most this and cannot raise them above it
@@ -132,7 +134,8 @@ pub struct Config {
     /// The WebAssembly build's JIT; the native build does not read it, and
     /// has its own through [`Session::with_compiler`].
     pub jit: bool,
-    /// What the guest may take from the host; unlimited by default.
+    /// What the guest may take from the host; by default only its own
+    /// limits hold.
     pub limits: Limits,
     /// The destinations the guest may reach over TCP, and resolve; no
     /// network without it.

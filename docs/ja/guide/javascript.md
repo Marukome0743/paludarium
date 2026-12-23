@@ -65,7 +65,7 @@ try {
 | `tty` | 端末の大きさ `{ columns, rows }`（0〜65535） |
 | `filesystem` | 使い回す、`createFileSystem()` で作ったファイルシステム（下を参照） |
 | `jit` | `true` にすると、よく通る x86-64 のコードを WebAssembly に変換する（既定は `false`） |
-| `limits` | ゲストに上限を設ける `{ tasks, openFiles, memory }`（既定は上限なし。下を参照） |
+| `limits` | ゲストに上限を設ける `{ tasks, openFiles, memory }`（既定はゲスト自身の上限だけ。下を参照） |
 | `network` | ゲストが届いてよい行き先と、ブラウザではそこに届かせる中継の `{ allow: [...], relay }`（既定はネットワークなし。下を参照） |
 
 このパッケージは、ホストのディレクトリをゲストに見せません。ネットワークは、`network`
@@ -73,7 +73,8 @@ try {
 
 `limits.tasks`（1〜4294967295）は、ゲストが同時に持てるタスクの数です。タスクは
 スレッドと、回収されるまでのプロセスで、cgroup の `pids.max` と同じ数え方です。
-それを超える `clone` や `fork` は `EAGAIN` で失敗します。`limits.openFiles`
+それを超える `clone` や `fork` は `EAGAIN` で失敗します。ゲスト自身の
+`/proc/sys/kernel/threads-max`（最初は 32768）も効き、2 つのうち小さいほうが上限です。`limits.openFiles`
 （0〜1048576）は `RLIMIT_NOFILE` の天井で、Linux の `fs.nr_open` と同じです。
 ゲストは両方の上限がこの値以下の状態で始まり、それより上には上げられません
 （`EPERM`）。そのため、それ以上ファイルを開くと `EMFILE` になります。
