@@ -791,6 +791,8 @@ mod linux {
         // Only master has fchroot (20370a5f5d9b), which needs
         // CAP_SYS_CHROOT; one child refuses it as nobody.
         fchroot => ("fchroot", "fchroot", root, latest),
+        // Makes a network namespace, and its checks depend on CAP_NET_ADMIN.
+        freebind => ("freebind", "freebind", root),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         // Only master has fsmount's FSMOUNT_NAMESPACE (0209e31659d6).
         fsmount_namespace => ("fsmount-namespace", "fsmount-namespace", root, latest),
