@@ -66,9 +66,9 @@ pub(crate) struct PageCaches {
     /// for inotify too.
     holds: Mutex<HashMap<Key, usize>>,
     /// The files of the in-memory file systems that lost their last name
-    /// while a [`Hold`] or a running program held them, each with a handle,
-    /// as those keep none: what a file handle opens ([`Self::nameless`]).
-    /// They go with the last of those.
+    /// while something held them, each with a handle, as a [`Hold`], a
+    /// running program and a FIFO's description keep none: what a file
+    /// handle opens ([`Self::nameless`]). They go with the last holder.
     nameless: Mutex<HashMap<Key, Nameless>>,
     /// The places of the open files the kernel keeps itself
     /// ([`crate::inotify::Closing`]: a FIFO opened by its path, the files
@@ -106,6 +106,10 @@ pub(crate) struct Hold {
 }
 
 impl Hold {
+    /// The device of the file it holds.
+    pub(crate) fn device(&self) -> u64 {
+        self.key.0
+    }
     /// Another hold on the same file, as `copy_fs_struct` takes one.
     pub(crate) fn copy(&self) -> Hold {
         let mut hold = self.caches.hold_of(self.key);
@@ -632,14 +636,12 @@ impl PageCaches {
                 *found.get_or_init(|| (device.number(), stat.inode)) == key
             })
         };
-        opened || self.held_without_handle(key)
-    }
-    /// Whether a [`Hold`] or a running program holds file `key`.
-    fn held_without_handle(&self, key: Key) -> bool {
-        self.holds
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(&key)
+        opened
+            || self
+                .holds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&key)
             || self
                 .writes
                 .lock()
@@ -647,15 +649,46 @@ impl PageCaches {
                 .get(&key)
                 .is_some_and(|&count| count < 0)
     }
-    /// Lets go of the handle kept of file `key` once no [`Hold`] and no
-    /// running program holds it.
-    fn let_go(&self, key: Key) {
+    /// Lets go of the handle kept of file `key` once nothing else holds
+    /// the file.
+    pub(crate) fn let_go(&self, key: Key) {
         let lock = || self.nameless.lock().unwrap_or_else(PoisonError::into_inner);
-        if lock().contains_key(&key) && !self.held_without_handle(key) {
+        let own = match lock().get(&key) {
+            Some((_, Device::Mount(_, _, place, ..))) => Arc::downgrade(place),
+            _ => return,
+        };
+        // The handle's own place is among the kept ones, and an open that
+        // the kernel keeps may share it.
+        let kept = self
+            .kept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|(known, place, _)| {
+                *known == key && place.strong_count() > usize::from(place.ptr_eq(&own))
+            });
+        if !kept && !self.held_otherwise(key) {
             // Dropped with the list unlocked: it may let go of a mount.
             let gone = lock().remove(&key);
             drop(gone);
         }
+    }
+    /// What tells the watches of an open with `flags` of the FIFO `key`,
+    /// which lost its name, at its last place, and later of its close.
+    pub(crate) fn nameless_fifo(
+        self: &Arc<Self>,
+        key: Key,
+        node: &FileStat,
+        flags: u32,
+    ) -> Option<crate::inotify::Closing> {
+        let (fs, place) = {
+            let nameless = self.nameless.lock().unwrap_or_else(PoisonError::into_inner);
+            let (_, Device::Mount(fs, _, place, ..)) = nameless.get(&key)? else {
+                return None;
+            };
+            (Arc::clone(fs), Arc::clone(place))
+        };
+        crate::inotify::Closing::opened_at(self, &fs, place, key.0, node, flags)
     }
     /// An `O_PATH` description of the file `key`, which something of the
     /// machine still holds though no name may link it, at the place of what
@@ -1724,17 +1757,26 @@ impl Drop for CoherentFile {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id);
-        if let Some((_, _, found)) = listed
-            && caches.closes_watched()
+        let nameless = !caches
+            .nameless
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty();
+        if let Some((_, place, found)) = listed
+            && (nameless || caches.closes_watched())
         {
             let key = found.get().copied().or_else(|| {
                 let stat = self.inner.stat().ok()?;
                 Some((self.device.number(), stat.inode))
             });
-            if let Some(key) = key
-                && !caches.held(key)
-            {
-                caches.last_closed(key);
+            if let Some(key) = key {
+                // Its place goes first, which the kept handle may share.
+                let device = Device::Fixed(self.device.number());
+                drop((place, std::mem::replace(&mut self.device, device)));
+                caches.let_go(key);
+                if caches.closes_watched() && !caches.held(key) {
+                    caches.last_closed(key);
+                }
             }
         }
     }
@@ -1981,6 +2023,20 @@ impl FileHandle for CoherentFile {
                 }
             })?;
         }
+        // What the truncation needs comes before it: a mount that may be
+        // written (`EROFS`), and no program running from the file
+        // (`ETXTBSY`).
+        let _truncating = match self.key() {
+            Some(key) if flags & O_TRUNC != 0 && flags & O_PATH == 0 => {
+                if let Device::Mount(fs, _, place, ..) = &self.device
+                    && fs.read_only(&Place::at(place).0, true).mount
+                {
+                    return Err(EROFS);
+                }
+                Some(self.caches.write_access(key)?)
+            }
+            _ => None,
+        };
         let file = CoherentFile {
             inner: self.inner.reopen(flags)?,
             caches: Arc::clone(&self.caches),
@@ -2045,11 +2101,8 @@ impl FileHandle for CoherentFile {
             Device::Fixed(_) => self.inner.guest_path_hint(),
         }
     }
-    fn mount_device(&self) -> Option<u64> {
-        match &self.device {
-            Device::Mount(_, device, ..) => Some(*device),
-            Device::Fixed(_) => None,
-        }
+    fn opened_device(&self) -> Option<u64> {
+        Some(self.device.number())
     }
     fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
         let Device::Mount(_, _, place, ..) = &self.device else {
@@ -2296,8 +2349,8 @@ impl CoherentFs {
     }
     /// A handle of the file `path` names, before that name goes, for
     /// [`PageCaches::nameless`]: only of a file of an in-memory file system,
-    /// whose handles decode, that loses its last name while something that
-    /// keeps no handle holds it. `moving` is what a rename puts there, which
+    /// whose handles decode, that loses its last name while something holds
+    /// it. `moving` is what a rename puts there, which
     /// may be the same file.
     fn losing_name(&self, path: &[u8], moving: Option<&[u8]>) -> Option<(Key, Nameless)> {
         let key = |path: &[u8]| {
@@ -2306,7 +2359,7 @@ impl CoherentFs {
         };
         let (stat, file) = key(path)?;
         if stat.mode & 0o170000 != 0o040000 && stat.links > 1
-            || !self.caches.held_without_handle(file)
+            || !self.caches.held(file)
             || self.inner.statfs(path).ok()?.kind != paludarium_vfs::TMPFS_MAGIC
             || moving.is_some_and(|moving| key(moving).is_none_or(|(_, moved)| moved == file))
         {
@@ -2416,8 +2469,8 @@ impl FileSystem for CoherentFs {
     fn statfs_flags(&self, path: &[u8]) -> u64 {
         self.inner.statfs_flags(path)
     }
-    fn memory_path(&self, anchor: &[u8], inode: u64) -> Option<Vec<u8>> {
-        self.inner.memory_path(anchor, inode)
+    fn memory_paths(&self, anchor: &[u8], inode: u64) -> Vec<Vec<u8>> {
+        self.inner.memory_paths(anchor, inode)
     }
 }
 

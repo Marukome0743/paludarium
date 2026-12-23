@@ -220,6 +220,17 @@ impl Closing {
             flags,
         ))
     }
+    /// [`opened`](Self::opened), of a FIFO that `place` says where it is.
+    pub(crate) fn opened_at(
+        caches: &Arc<PageCaches>,
+        fs: &Arc<dyn FileSystem>,
+        place: Arc<Mutex<Place>>,
+        device: u64,
+        node: &FileStat,
+        flags: u32,
+    ) -> Option<Self> {
+        reported_open().then(|| Self::open_at(caches, fs, place, device, node, flags))
+    }
     /// Tells the watches of exec's open of `file`, which only a descriptor
     /// holds, on `device` with the status `node` (`do_open_execat` of the
     /// descriptor's dentry), and gives what tells them of its close: none
@@ -424,6 +435,7 @@ impl Drop for Closing {
         // its opens held ends now.
         drop(std::mem::take(&mut self.place));
         let key = (self.device, self.node.inode);
+        self.caches.let_go(key);
         if self.caches.closes_watched() && !self.caches.held(key) {
             self.caches.last_closed(key);
         }

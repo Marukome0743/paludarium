@@ -1356,6 +1356,12 @@ impl Files {
             .unwrap_or_else(PoisonError::into_inner)
             .cwd
     }
+    /// The device the working directory is on, whatever its path leads to by
+    /// now: none for one that is not held.
+    fn cwd_device(&self) -> Option<u64> {
+        let home = self.home.lock().unwrap_or_else(PoisonError::into_inner);
+        home.as_ref().map(crate::page_cache::Hold::device)
+    }
     /// The working directory, a path from the machine's root, for a call
     /// that takes it as its file (`AT_EMPTY_PATH` with `AT_FDCWD`):
     /// `EOPNOTSUPP` in failfs, where every operation fails.
@@ -8188,11 +8194,13 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         FD_NSFS_ROOT => HandleMount::Nsfs,
         -100 => {
             let cwd = c.files.cwd_path()?;
-            let device = device(c, &cwd);
-            // A removed one is still on its mount.
-            let kind = match path_kind(c, &cwd, true) {
-                0 if tmpfs_device(c, device) => paludarium_vfs::TMPFS_MAGIC,
-                kind => kind,
+            // A removed one, or one on a mount another covers by now, is
+            // still on its mount.
+            let device = c.files.cwd_device().unwrap_or_else(|| device(c, &cwd));
+            let kind = if tmpfs_device(c, device) {
+                paludarium_vfs::TMPFS_MAGIC
+            } else {
+                path_kind(c, &cwd, true)
             };
             HandleMount::Path(kind, device, cwd)
         }
@@ -8212,13 +8220,22 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                 HandleMount::Nsfs
             } else {
                 own = !opened_elsewhere(c, &d);
-                let kind = descriptor_kind(c, &d).unwrap_or(0);
+                // The mount it was opened on, whatever its path leads to now.
+                let device = match d.file.opened_device() {
+                    Some(device) if !generated(&d.path) => device,
+                    _ => descriptor_device(c, &d),
+                };
+                let kind = if tmpfs_device(c, device) {
+                    paludarium_vfs::TMPFS_MAGIC
+                } else {
+                    descriptor_kind(c, &d).unwrap_or(0)
+                };
                 // Where it is now, as its description tells it.
                 let place = match d.file.dentry_path() {
                     Some((place, _)) => place,
                     None => opened_path(&d),
                 };
-                HandleMount::Path(kind, descriptor_device(c, &d), place)
+                HandleMount::Path(kind, device, place)
             }
         }
         _ => return Err(Errno::EBADF),
@@ -8235,14 +8252,14 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             }
         }
         HandleMount::Nsfs => {}
-        HandleMount::Path(_, _, ref anchor) => {
+        HandleMount::Path(_, device, ref anchor) => {
             const O_DIRECTORY: u32 = 0o200000;
             let creds = &c.process.credentials;
             if !creds.capable(CAP_DAC_READ_SEARCH) {
                 if flags & O_DIRECTORY == 0 || !own || !creds.may_use(CAP_DAC_READ_SEARCH) {
                     return Err(Errno::EPERM);
                 }
-                directories = Some(crate::mounts::handle_reach(c, anchor)?);
+                directories = Some(crate::mounts::handle_reach(c, anchor, device)?);
             }
         }
     }
@@ -8292,15 +8309,28 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             let low = u32::from_le_bytes(bytes[4..8].try_into().map_err(|_| ESTALE)?);
             let high = u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| ESTALE)?);
             let inode = u64::from(high) << 32 | u64::from(low);
-            // A removed directory or file is still on its mount, which its
-            // root finds the file on.
-            let fs = c.files.fs();
-            let named = if memfds {
-                None
-            } else {
-                fs.memory_path(&anchor, inode)
-                    .or_else(|| fs.memory_path(&fs.mount_root(&anchor), inode))
+            // Another file may have its number on a mount that the anchor's
+            // path leads to by now.
+            let below = connectable || directories == Some(crate::mounts::HandleReach::Below);
+            let under = |p: &[u8]| {
+                anchor == b"/"
+                    || p == anchor
+                    || p.starts_with(&anchor) && p.get(anchor.len()) == Some(&b'/')
             };
+            // A removed directory or file is still on its mount, which its
+            // root finds the file on. Of a file's names, one the anchor
+            // reaches.
+            let fs = c.files.fs();
+            let mut names = Vec::new();
+            if !memfds {
+                names = fs.memory_paths(&anchor, inode);
+                if names.is_empty() {
+                    names = fs.memory_paths(&fs.mount_root(&anchor), inode);
+                }
+                names.retain(|p| fs.device(p) == device);
+            }
+            let at = names.iter().position(|p| !below || under(p));
+            let named = (!names.is_empty()).then(|| names.swap_remove(at.unwrap_or(0)));
             let Some(p) = named else {
                 return open_nameless(
                     c,
@@ -8315,16 +8345,12 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             if directories.is_some() && !decoded_directory(c, &stat) {
                 return Err(ESTALE);
             }
-            let below = connectable || directories == Some(crate::mounts::HandleReach::Below);
             let is_directory = stat.mode & 0o170000 == 0o040000;
             // A directory's handle names a directory, and a connectable
             // handle's file must be reached from the mount's directory
             // (`vfs_dentry_acceptable`'s check of the subtree); the
             // decoding's `ENOTDIR` and `EACCES` both become `ESTALE`.
-            let under = |root: &[u8]| {
-                root == b"/" || p == root || p.starts_with(root) && p.get(root.len()) == Some(&b'/')
-            };
-            if directory && !is_directory || below && !under(&anchor) {
+            if directory && !is_directory || below && !under(&p) {
                 return Err(ESTALE);
             }
             // `file_open_root` of the file itself: as the last component of
@@ -8401,33 +8427,22 @@ fn open_nameless(
         }
     }
     let fd = c.files.reserve(c.group.nofile())?;
-    // The file is opened through a link of a table of this call's own,
-    // which no other thread sees.
-    let opened = (|| {
-        let file = match file.link_target() {
-            Some(target) => Arc::new(LinkPath {
-                stat,
-                target: LinkTarget::Fixed(target),
-                node: None,
-                itself: Some(file),
-            }) as Arc<dyn FileHandle>,
-            None => file,
-        };
-        let mut other = c.files.cloned(Some(c.files.copy_slots(None)?), true);
-        if c.files.root() != b"/" {
-            other = other.cloned(None, false);
-            other.enter_root();
-        }
-        let link = other.install_at(file, path, false, u64::MAX)?;
-        let link = format!("/proc/self/fd/{link}").into_bytes();
-        let flags = u64::from(flags & !(O_CREAT | O_EXCL | O_NOFOLLOW));
-        let own = std::mem::replace(&mut *c.files, other);
-        let opened = open_with(c, -100i64 as u64, link, flags, 0, 0, false);
-        *c.files = own;
-        opened
-    })();
+    let file = match file.link_target() {
+        Some(target) => Arc::new(LinkPath {
+            stat,
+            target: LinkTarget::Fixed(target),
+            node: None,
+            itself: Some(file),
+        }) as Arc<dyn FileHandle>,
+        None => file,
+    };
+    let held = Descriptor {
+        path,
+        ..Descriptor::unnamed(file, false)
+    };
+    let opened = open_held(c, held, flags & !(O_CREAT | O_EXCL | O_NOFOLLOW));
     match opened {
-        Ok((_, mut opened)) => {
+        Ok(mut opened) => {
             opened.opened = Some(asked & OPEN_SHOWN);
             opened.cloexec = asked & O_CLOEXEC != 0;
             c.files.fill(fd, opened);
@@ -8438,6 +8453,75 @@ fn open_nameless(
             Err(error)
         }
     }
+}
+/// Opens with `flags` the file that `d` holds itself, as `do_open` opens the
+/// dentry a file handle decoded to: no name leads there, so no walk, no link
+/// of `/proc` and no table of descriptors has a part in it.
+fn open_held(c: &mut Context<'_>, d: Descriptor, flags: u32) -> Result<Descriptor, Errno> {
+    const O_DIRECTORY: u32 = 0o200000;
+    if flags & 3 == 3 {
+        return Err(Errno::EINVAL);
+    }
+    let stat = d.file.stat()?;
+    may_open_linked(c, &stat, flags)?;
+    let landlock = landlock_held(c, &d, &stat, flags)?;
+    // As [`open_with`]: fanotify's groups are asked, and its watches told,
+    // once every other check has passed.
+    let (opened, pending) = crate::fanotify::asked_by(c, |c| {
+        let holder = Holder::of(c);
+        let (file, path) = reopen_descriptor(c, &holder, d, flags, 0)?;
+        if flags & O_DIRECTORY != 0 && file.stat()?.mode & 0o170000 != 0o040000 {
+            return Err(Errno::ENOTDIR);
+        }
+        Ok((PathOnly::of(file, flags), path))
+    });
+    let (file, path) = opened?;
+    if flags & (O_PATH | O_DIRECT) == O_DIRECT && !direct_io(&*file, &path, true) {
+        return Err(Errno::EINVAL);
+    }
+    if crate::fanotify::answers(c, pending)? {
+        file.notify_event(crate::inotify::OPEN);
+    }
+    Ok(Descriptor {
+        path,
+        landlock,
+        ..Descriptor::unnamed(file, false)
+    })
+}
+/// Landlock's check of an open with `flags` of the file `d` holds, of
+/// status `stat`, by the directories it is or was last in, and the rights
+/// its description keeps.
+fn landlock_held(
+    c: &Context<'_>,
+    d: &Descriptor,
+    stat: &FileStat,
+    flags: u32,
+) -> Result<u64, Errno> {
+    const O_TRUNC: u32 = 0o1000;
+    if flags & O_PATH != 0 || c.process.credentials.landlock == Default::default() {
+        return Ok(crate::landlock::FS);
+    }
+    let itself = d.file.opened_device().map(|device| (device, stat.inode));
+    // Its place is a path of the whole machine, whatever the caller's root.
+    let machine = c.files.cloned(None, false);
+    machine.enter_root();
+    let identity = |p: &[u8]| {
+        if p == d.path {
+            itself
+        } else {
+            file_identity(&machine, p)
+        }
+    };
+    let mode = flags & 3;
+    let asked = (mode != 1, mode != 0, false);
+    let rights = crate::landlock::open_known(c, &identity, &d.path, stat, asked)?;
+    if flags & O_TRUNC != 0
+        && stat.mode & 0o170000 == 0o100000
+        && rights & crate::landlock::TRUNCATE == 0
+    {
+        return Err(Errno::EACCES);
+    }
+    Ok(rights)
 }
 /// The status, device and file system (`f_type`) of what path `p` names
 /// (the last link itself without `follow`), as the calls that name a file
@@ -8729,7 +8813,7 @@ pub(crate) fn anon_inode_stat() -> FileStat {
 /// The device of the file a descriptor holds: an internal file system's for
 /// a memfd, a namespace file, a pipe, a socket, a pidfd or a file of no type
 /// (an anonymous inode) that no path opened, else that of the mount it was
-/// opened on ([`FileHandle::mount_device`]), or for a file that does not know
+/// opened on ([`FileHandle::opened_device`]), or for a file that does not know
 /// the one holding its path.
 pub(crate) fn descriptor_device(c: &Context<'_>, d: &Descriptor) -> u64 {
     descriptor_device_in(&*c.files.fs(), d)
@@ -8747,7 +8831,7 @@ pub(crate) fn descriptor_device_in(fs: &dyn FileSystem, d: &Descriptor) -> u64 {
         return crate::namespaces::DEVICE;
     }
     if !d.path.is_empty() {
-        let device = (d.file.mount_device()).unwrap_or_else(|| fs.device(&d.path));
+        let device = (d.file.opened_device()).unwrap_or_else(|| fs.device(&d.path));
         // One opened through a proc file system `mount` made is on its own.
         return match &d.proc_view {
             Some(view) if in_proc(&d.path) && device == fs.device(b"/proc") => view.device,
@@ -10923,15 +11007,15 @@ impl FileHandle for PathOnly {
             Shown::Stat(_) => None,
         }
     }
-    fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
+    fn opened_device(&self) -> Option<u64> {
         match &self.file {
-            Shown::File(file) => file.dentry_path(),
+            Shown::File(file) => file.opened_device(),
             Shown::Stat(_) => None,
         }
     }
-    fn mount_device(&self) -> Option<u64> {
+    fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
         match &self.file {
-            Shown::File(file) => file.mount_device(),
+            Shown::File(file) => file.dentry_path(),
             Shown::Stat(_) => None,
         }
     }
@@ -11046,11 +11130,11 @@ impl FileHandle for DetachedRoot {
     fn guest_path_hint(&self) -> Option<Vec<u8>> {
         self.file.guest_path_hint()
     }
+    fn opened_device(&self) -> Option<u64> {
+        self.file.opened_device()
+    }
     fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
         self.file.dentry_path()
-    }
-    fn mount_device(&self) -> Option<u64> {
-        self.file.mount_device()
     }
     fn out_of_mount(&self) -> bool {
         true
@@ -13634,8 +13718,10 @@ fn reopen_descriptor(
         .is_some_and(|v| v.is::<crate::processes::PidFd>());
     let stat = d.file.stat()?;
     may_open_linked(c, &stat, flags)?;
-    // A FIFO a path opened: its node opened again, at the same dentry.
+    // A FIFO a path opened: its node opened again, at the same dentry, but
+    // for `O_PATH`, which joins no pipe.
     if stat.mode & 0o170000 == 0o010000
+        && flags & O_PATH == 0
         && let Some(result) = crate::fifo::reopen(c, &d.file, &stat, flags)
     {
         return Ok((result?, d.path.clone()));
@@ -13676,6 +13762,20 @@ fn reopen_descriptor(
         }
         _ => match current_path_in(&*h.fs, &d, stat.inode) {
             Some(path) => open_path(c, &path, flags, mode),
+            // A FIFO of no name: the pipe its node is, or with `O_PATH` the
+            // node alone.
+            None if stat.mode & 0o170000 == 0o010000 => {
+                let key = (d.file.opened_device().unwrap_or(0), stat.inode);
+                let file = if flags & O_PATH == 0 {
+                    crate::fifo::open_nameless(c, key, &stat, flags)?
+                } else {
+                    match c.files.caches.nameless(key) {
+                        Some(file) => file?,
+                        None => PathOnly::of(Arc::clone(&d.file), flags),
+                    }
+                };
+                Ok((file, d.path.clone()))
+            }
             None => {
                 let file = crate::leases::breaking(c, flags, |_| d.file.reopen(flags))?;
                 Ok((file, d.path.clone()))
@@ -14216,10 +14316,12 @@ fn current_path(files: &Files, d: &Descriptor, inode: u64) -> Option<Vec<u8>> {
 }
 /// [`current_path`] in the file system `fs`.
 fn current_path_in(fs: &dyn FileSystem, d: &Descriptor, inode: u64) -> Option<Vec<u8>> {
+    // Another mount there by now may have a file of the same number.
+    let on = d.file.opened_device();
     let names = |path: &[u8]| {
         let path = resolved_in(fs, path)?;
         fs.metadata(&path, false)
-            .is_ok_and(|s| s.inode == inode)
+            .is_ok_and(|s| s.inode == inode && on.is_none_or(|on| fs.device(&path) == on))
             .then_some(path)
     };
     d.file

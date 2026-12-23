@@ -131,6 +131,20 @@ pub(crate) fn reopen(
         description as Arc<dyn FileHandle>
     }))
 }
+/// Opens the FIFO `key`, of status `node`, which has no name and no open end
+/// left, only what holds its node: as [`open`], told at its last place.
+pub(crate) fn open_nameless(
+    c: &mut Context<'_>,
+    key: (u64, u64),
+    node: &FileStat,
+    flags: u32,
+) -> Result<Arc<dyn FileHandle>, Errno> {
+    let description = join(c, b"", key, node, flags)?;
+    if let Some(closing) = c.files.caches.nameless_fifo(key, node, flags) {
+        description.notify_close(closing);
+    }
+    Ok(description)
+}
 /// What stamps the time of a write on the FIFO at `path`, whose node
 /// `node` describes: the coarse time now ([`coarse_now`]), unless the FIFO
 /// shows it already (Linux's `inode_needs_update_time`), which its node

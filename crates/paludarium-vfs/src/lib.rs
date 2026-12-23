@@ -302,12 +302,12 @@ pub trait FileSystem: HostFs {
     fn mount_writer(&self, _path: &[u8], _follow: bool) -> Option<MountPin> {
         None
     }
-    /// The path of the file numbered `inode` on the in-memory file system
+    /// The paths of the file numbered `inode` on the in-memory file system
     /// that holds `anchor`, as a tmpfs file handle decoded on that mount
-    /// reaches the file: `None` when `anchor` is on another file system, or
+    /// reaches the file: none when `anchor` is on another file system, or
     /// when no name the guest reaches links the file.
-    fn memory_path(&self, _anchor: &[u8], _inode: u64) -> Option<Vec<u8>> {
-        None
+    fn memory_paths(&self, _anchor: &[u8], _inode: u64) -> Vec<Vec<u8>> {
+        Vec::new()
     }
     fn read_file(&self, path: &[u8]) -> Result<Arc<[u8]>, Errno> {
         let f = self.open(path, 0, 0)?;
@@ -517,15 +517,27 @@ impl Tree {
         }
         Ok(())
     }
-    /// The first path, breadth first and in name order, that links node
-    /// `id` and that `reached` takes; the root's is `/`.
-    fn path_of(&self, id: u64, reached: &dyn Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
+    /// The paths, breadth first and in name order, that link node `id`; the
+    /// root's is `/`.
+    fn paths_of(&self, id: u64) -> Vec<Vec<u8>> {
+        // A directory has one name, and the search ends with a file's last.
+        let names = match self.node(id) {
+            Ok(node) => match lock(&node) {
+                node if matches!(node.kind, Kind::Dir(_)) => 1,
+                node => node.links,
+            },
+            Err(_) => return Vec::new(),
+        };
+        let mut found = Vec::new();
         let mut queue = VecDeque::from([(1, b"/".to_vec())]);
         while let Some((at, path)) = queue.pop_front() {
-            if at == id && reached(&path) {
-                return Some(path);
+            if at == id {
+                found.push(path.clone());
+                if found.len() as u64 >= names {
+                    break;
+                }
             }
-            let node = self.node(at).ok()?;
+            let Ok(node) = self.node(at) else { continue };
             if let Kind::Dir(children) = &lock(&node).kind {
                 for (name, &child) in children {
                     let mut next = path.clone();
@@ -537,7 +549,7 @@ impl Tree {
                 }
             }
         }
-        None
+        found
     }
     fn node(&self, id: u64) -> Result<Arc<Mutex<Node>>, Errno> {
         self.nodes.get(&id).cloned().ok_or(Errno::ENOENT)

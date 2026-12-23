@@ -347,6 +347,22 @@ pub(crate) fn open(
     write: bool,
     exec: bool,
 ) -> Result<u64, Errno> {
+    open_known(
+        c,
+        &|p| crate::files::identity(c, p),
+        path,
+        stat,
+        (read, write, exec),
+    )
+}
+/// [`open`] of a file whose directories, and itself, `identity` tells.
+pub(crate) fn open_known(
+    c: &Context<'_>,
+    identity: Identity<'_>,
+    path: &[u8],
+    stat: &FileStat,
+    (read, write, exec): (bool, bool, bool),
+) -> Result<u64, Errno> {
     let Some(domain) = c.process.credentials.landlock.on_files() else {
         return Ok(FS);
     };
@@ -368,7 +384,7 @@ pub(crate) fn open(
     if is_device(stat) {
         full |= IOCTL_DEV;
     }
-    let allowed = domain.allowed(&|p| crate::files::identity(c, p), path, full);
+    let allowed = domain.allowed(identity, path, full);
     if request & !allowed != 0 {
         return Err(Errno::EACCES);
     }

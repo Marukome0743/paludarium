@@ -1946,9 +1946,12 @@ still follow 7.0 and are moving to master
     file system (ext4's, say). `open_by_handle_at` decodes only pidfs's
     handles, a memfd's and those of the in-memory root's tmpfs; on a host's
     directory it gives `ESTALE`. Being implemented: a directory that a mount
-    covers, a file outside the root of the bind mount it is decoded on, and
-    a removed directory that only a file removed from it still holds
-    (`ESTALE`, where Linux opens them); `O_TMPFILE` in a removed directory
+    covers and a file on a mount that is covered or detached, unless
+    something holds them open, a file outside the root of the bind mount it
+    is decoded on, and a removed directory that only a file removed from it
+    still holds (`ESTALE`, where Linux opens them); on a covered or detached
+    mount, a caller with the capability in its own user namespace alone
+    (`EPERM`, also where Linux lets it decode); `O_TMPFILE` in a removed directory
     (`EOPNOTSUPP`); the access mode 3 (`EINVAL`, where Linux opens the file
     for neither reading nor writing); the name through a bind mount of a
     removed file; and the link count of an open FIFO, which stays what it

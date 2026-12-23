@@ -4057,26 +4057,31 @@ impl FileSystem for NamespacedFs {
             Err(_) => ReadOnly::default(),
         }
     }
-    fn memory_path(&self, anchor: &[u8], inode: u64) -> Option<Vec<u8>> {
+    fn memory_paths(&self, anchor: &[u8], inode: u64) -> Vec<Vec<u8>> {
         if self.fast() {
-            return self.view.memory_path(anchor, inode);
+            return self.view.memory_paths(anchor, inode);
         }
         let entries = self.table.snapshot();
-        let loc = self.walk(&entries, anchor, true, false, true).ok()?;
-        let (fs, at) = self.backing(&entries, &loc);
-        let found = fs.memory_path(&at, inode)?;
-        let found = match loc.at.map(|i| &entries[i]) {
-            // Reached from the mount's root, which a bind mount may not
-            // be its file system's.
-            Some(e) => {
-                within(&found, &e.root).then(|| joined(&e.point, &relative(&e.root, &found)))?
-            }
-            None => found,
+        let Ok(loc) = self.walk(&entries, anchor, true, false, true) else {
+            return Vec::new();
         };
+        let (fs, at) = self.backing(&entries, &loc);
+        let mut found = fs.memory_paths(&at, inode);
+        // Reached from the mount's root, which a bind mount may not be its
+        // file system's.
+        if let Some(e) = loc.at.map(|i| &entries[i]) {
+            found.retain(|path| within(path, &e.root));
+            for path in &mut found {
+                *path = joined(&e.point, &relative(&e.root, path));
+            }
+        }
         // A mount on the way, or on the file itself, hides it: the path
         // leads to another file.
-        let there = self.walk(&entries, &found, false, false, true).ok()?;
-        (there.at == loc.at).then_some(found)
+        found.retain(|path| {
+            self.walk(&entries, path, false, false, true)
+                .is_ok_and(|there| there.at == loc.at)
+        });
+        found
     }
 }
 

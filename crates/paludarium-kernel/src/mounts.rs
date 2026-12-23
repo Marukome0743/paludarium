@@ -712,15 +712,24 @@ pub(crate) enum HandleReach {
     Below,
 }
 /// How far such a caller may decode handles at the directory `anchor` of
-/// its mount namespace: anywhere on a file system whose user namespace it
+/// its mount namespace, on `device`: anywhere on a file system whose user namespace it
 /// has CAP_SYS_ADMIN over; else, with that over its mount namespace, below
 /// `anchor`, unless a locked mount there hides what it may not see
-/// (`EPERM`).
-pub(crate) fn handle_reach(c: &Context<'_>, anchor: &[u8]) -> Result<HandleReach, Errno> {
+/// (`EPERM`). An `anchor` whose mount another one covers, or which is no
+/// longer attached, is not found by its path: `EPERM` too.
+pub(crate) fn handle_reach(
+    c: &Context<'_>,
+    anchor: &[u8],
+    device: u64,
+) -> Result<HandleReach, Errno> {
     let namespaced = c.files.namespaced();
+    let fs = c.files.fs();
+    if fs.device(anchor) != device {
+        return Err(Errno::EPERM);
+    }
     let found = namespaced
         .target(anchor)
-        .or_else(|_| namespaced.target(&c.files.fs().mount_root(anchor)))?;
+        .or_else(|_| namespaced.target(&fs.mount_root(anchor)))?;
     if over_superblock(c, &found) {
         return Ok(HandleReach::FileSystem);
     }
