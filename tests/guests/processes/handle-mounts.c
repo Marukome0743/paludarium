@@ -488,6 +488,117 @@ static void every_way(int root) {
         }
     }
 }
+/* Files that a mount's root, the kind of anchor, a copied namespace, a hard
+ * link or O_TMPFILE makes special, under the rules of one_way and under none,
+ * then the name each has. */
+static const char *const special[] = {"root of a bind", "root of a detached bind", "root of a mount",
+    "root of a detached mount", "folder above a bind's root", "by a file of a bind", "by a fifo of a bind",
+    "by the working folder on a bind", "by a file of a detached bind", "by a fifo of a detached bind",
+    "by the working folder on a detached bind", "by a fifo", "by a removed fifo", "copied bind",
+    "copied bind, detached", "bind of a bind, detached", "anchor from before the copy",
+    "linked in, then other", "linked other, then in", "linked in, other, in again", "bind of the first link",
+    "bind of the last link", "linked in, then other, in renamed", "linked in, then covered other",
+    "temporary in a folder", "temporary in a bind", "temporary in a detached bind",
+    "temporary in a detached mount", "temporary in a removed folder", "first link, other removed",
+    "last link, in removed", "renamed over to in"};
+static void bind_to(const char *from, const char *to) {
+    if (mount(from, to, NULL, MS_BIND, NULL)) printf("not bound: %d\n", errno);
+}
+static void special_way(int root, size_t way, int rule) {
+    if (unshare(CLONE_NEWNS)) printf("no namespace: %d\n", errno);
+    char top[24];
+    snprintf(top, sizeof top, "s%d-%d", (int)way, rule);
+    mkdir(top, 0755);
+    if (chdir(top)) printf("no %s: %d\n", top, errno);
+    static const char *const folders[] = {"in", "in/d", "other", "other/b", "cover", "third"};
+    for (size_t i = 0; i < 6; i++) mkdir(folders[i], 0755);
+    int own = way == 2 || way == 3 || way == 27, links = (way >= 17 && way <= 23) || way >= 29;
+    int bound = way < 2 || (way >= 4 && way <= 10) || (way >= 13 && way <= 16) || way == 25 || way == 26;
+    int temporary = way >= 24 && way <= 28, itself = way < 4 || temporary;
+    int gone = way == 1 || way == 3 || (way >= 8 && way <= 10) || way == 14 || way == 15 || way == 26 || way == 27;
+    if (own) tmpfs("in/d");
+    const char *made = way == 18 || way == 31 ? "other/b/f" : "in/d/f";
+    close(make(made, "secret"));
+    close(make("in/d/h", "anchor"));
+    mkfifo("in/d/g", 0644);
+    if (links) {
+        const char *to = way == 18 ? "in/d/f" : "other/b/f";
+        if (way != 31 && link(made, to)) printf("not linked: %d\n", errno);
+        if (way == 19 && (unlink("in/d/f") || link("other/b/f", "in/d/f"))) printf("not again: %d\n", errno);
+        if (way == 22 && rename("in/d/f", "in/d/k")) printf("not renamed: %d\n", errno);
+        if (way == 23) bind_to("cover", "other/b");
+        if (way == 29) unlink("other/b/f");
+        if (way == 30) unlink("in/d/f");
+        if (way == 31 && rename("other/b/f", "in/d/f")) printf("not moved: %d\n", errno);
+    }
+    const char *target = itself ? "in/d" : way == 4 ? "in" : way == 22 ? "in/d/k" : way == 30 || way == 23 ? "" : "in/d/f";
+    struct handle h;
+    if (way == 30) h = handle_of(AT_FDCWD, "other/b/f");
+    else h = handle_of(AT_FDCWD, *target ? target : "in/d/f");
+    int before = -1;
+    if (bound) bind_to("in/d", "other/b");
+    if (way == 16) before = open("other/b", O_RDONLY | O_DIRECTORY);
+    if (way == 13 || way == 14 || way == 16) {
+        if (unshare(CLONE_NEWNS)) printf("no copy: %d\n", errno);
+    }
+    if (way == 15) bind_to("other/b", "third");
+    if (way == 20) bind_to("in/d", "third");
+    if (way == 21) bind_to("other/b", "third");
+    int at = root;
+    if (bound) at = open("other/b", O_RDONLY | O_DIRECTORY);
+    if (own) at = open("in/d", O_RDONLY | O_DIRECTORY);
+    if (way == 5 || way == 8) at = open("other/b/h", O_RDONLY);
+    if (way == 6 || way == 9) at = open("other/b/g", O_RDWR);
+    if (way == 11 || way == 12) at = open("in/d/g", O_RDWR);
+    if (way == 16) at = before;
+    if (way == 15 || way == 20 || way == 21) at = open("third", O_RDONLY | O_DIRECTORY);
+    if (way == 12) unlink("in/d/g");
+    static const char *const ruled[] = {"in/d", "in", "other", "cover"};
+    char link[32] = "";
+    if (rule < 4) snprintf(link, sizeof link, "/proc/self/fd/%d", open(ruled[rule], O_PATH));
+    if (way == 7 || way == 10) {
+        if (chdir("other/b")) printf("not there: %d\n", errno);
+        at = AT_FDCWD;
+    }
+    if (gone && umount2(own ? "in/d" : way == 15 ? "third" : way == 10 ? "../../other/b" : "other/b", MNT_DETACH))
+        if (way != 10 || umount2("/proc/self/cwd", MNT_DETACH)) printf("not detached: %d\n", errno);
+    if (way == 28) {
+        remove("in/d/f");
+        remove("in/d/g");
+        remove("in/d/h");
+        if (rmdir("in/d")) printf("not removed: %d\n", errno);
+    }
+    if (*link) only_below(link);
+    int fd = by(at, &h, temporary ? O_TMPFILE | O_RDWR : O_RDONLY);
+    if (fd < 0 || rule < 4) {
+        printf(" %d", fd < 0 ? -fd : 0);
+        return;
+    }
+    char path[256] = "", name[40];
+    snprintf(name, sizeof name, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(name, path, sizeof path - 1);
+    path[n < 0 ? 0 : n] = 0;
+    char *shown = strstr(path, top);
+    shown = shown ? shown + strlen(top) : path;
+    char *number = strchr(shown, '#');
+    if (number) *number = 0;
+    printf(" 0 %s", shown);
+}
+static void special_ways(int root) {
+    for (size_t way = 0; way < sizeof special / sizeof *special; way++) {
+        printf("%s:", special[way]);
+        for (int rule = 0; rule < 5; rule++) {
+            fflush(stdout);
+            pid_t pid = fork();
+            if (!pid) {
+                special_way(root, way, rule);
+                exit(0);
+            }
+            waitpid(pid, NULL, 0);
+        }
+        printf("\n");
+    }
+}
 static void child(void (*run)(int), int root) {
     fflush(stdout);
     pid_t pid = fork();
@@ -526,6 +637,7 @@ int main(void) {
     child(parents, root);
     child(mounted, root);
     child(every_way, root);
+    child(special_ways, root);
     close(root);
     if (chdir("/") || umount2(dir, MNT_DETACH) || rmdir(dir)) printf("left something: %d\n", errno);
     return 0;
