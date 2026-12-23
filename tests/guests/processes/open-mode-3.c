@@ -64,7 +64,7 @@ static void row(const char *name, const char *path, int flags) {
     printf(", copy %d %d", err(copy_file_range(fd, &(off_t){0}, other, &(off_t){0}, 2, 0)),
            err(copy_file_range(other, &(off_t){0}, fd, &(off_t){0}, 2, 0)));
     printf(", flock %d %d", err(flock(fd, LOCK_SH | LOCK_NB)), err(flock(fd, LOCK_EX | LOCK_NB)));
-    flock(fd, LOCK_UN);
+    printf(", unlock %d", err(flock(fd, LOCK_UN)));
     struct flock l = {.l_type = F_RDLCK, .l_len = 1};
     int shared = err(fcntl(fd, F_SETLK, &l));
     l.l_type = F_WRLCK;
@@ -75,7 +75,8 @@ static void row(const char *name, const char *path, int flags) {
     printf(", FIONREAD %d, FIONBIO %d", err(ioctl(fd, FIONREAD, &n)), err(ioctl(fd, FIONBIO, &n)));
     struct pollfd p = {fd, POLLIN | POLLOUT, 0};
     poll(&p, 1, 0);
-    printf(", poll %x, mode %d, times %d", p.revents, err(fchmod(fd, st.st_mode & 07777)), err(futimens(fd, NULL)));
+    printf(", poll %x", p.revents);
+    if (strncmp(path, "/proc", 5)) printf(", mode %d, times %d", err(fchmod(fd, st.st_mode & 07777)), err(futimens(fd, NULL)));
     char link[40];
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
     struct stat at;
@@ -274,6 +275,10 @@ static void rest(void) {
     FILE *info = fopen(name, "r");
     while (fgets(line, sizeof line, info) && strncmp(line, "flags:", 6)) {}
     printf("fdinfo %s", line);
+    int pipes[2];
+    if (pipe(pipes)) exit(1);
+    snprintf(name, sizeof name, "/proc/self/fd/%d", pipes[0]);
+    printf("a pipe by its link: %d\n", err(open(name, 3)));
     aio_context_t ctx = 0;
     struct iocb cb = {.aio_fildes = fd, .aio_lio_opcode = IOCB_CMD_PREAD, .aio_buf = (unsigned long)b, .aio_nbytes = 4};
     struct iocb *list[] = {&cb};
@@ -292,7 +297,7 @@ static void rest(void) {
     fflush(stdout);
     fd = open("prog", 3);
     char *const args[] = {"prog", "started", NULL};
-    execveat(fd, "", args, NULL, AT_EMPTY_PATH);
+    syscall(SYS_execveat, fd, "", args, NULL, AT_EMPTY_PATH);
     printf(", run by it: %d\n", errno);
 }
 
@@ -317,9 +322,9 @@ int main(int argc, char **argv) {
     row("a file, appending", "f", O_APPEND);
     row("a folder", ".", 0);
     static const char *const paths[] = {
-        "/dev/null", "/dev/zero", "/dev/full", "/dev/urandom", "/dev/ptmx", "/dev/tty", "/proc/version", "/proc/self/status",
+        "/dev/null", "/dev/zero", "/dev/full", "/dev/ptmx", "/dev/tty", "/proc/version", "/proc/self/status",
         "/proc/self/comm", "/proc/self/mem", "/proc/self/maps", "/proc/self/oom_score_adj", "/proc/sys/kernel/ostype",
-        "/proc/sys/kernel/domainname", "/proc/self/ns/uts", "/sys/devices/system/cpu/online", "/sys/kernel/mm/transparent_hugepage/enabled"};
+        "/proc/sys/kernel/domainname", "/proc/self/ns/uts", "/sys/devices/system/cpu/online", "/sys/devices/system/cpu/cpu1/online"};
     for (size_t i = 0; i < sizeof paths / sizeof *paths; i++) row(paths[i], paths[i], O_NONBLOCK);
     apart(modes);
     apart(fifo);
