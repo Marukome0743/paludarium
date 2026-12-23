@@ -898,8 +898,8 @@ static void from_no_tmpfs(int root, int way, int removed) {
     int before = by(at, &h, O_RDONLY);
     close(before);
     if (umount2(on[way], MNT_DETACH)) printf("no detach: %d\n", errno);
-    printf("a tmpfs detached from %s, removed %d: before %d, after %d\n", on[way], removed, bad(before),
-        bad(by(at, &h, O_RDONLY)));
+    int after = bad(by(at, &h, O_RDONLY));
+    printf("a tmpfs detached from %s, removed %d: before %d, after %d\n", on[way], removed, bad(before), after);
     close(fd);
 }
 static void covered_end(int root, int way, int again) {
@@ -916,8 +916,10 @@ static void covered_end(int root, int way, int again) {
     fstat(end, &s);
     int why = fstat(path, &t) ? errno : 0;
     close(end);
-    printf("a fifo %s, again %d: path %d %d same %d, a writer finds a reader: %d\n", ways[way], again, bad(path), why,
-        s.st_ino == t.st_ino && s.st_dev == t.st_dev && s.st_mode == t.st_mode, bad(by(at, &h, O_WRONLY | O_NONBLOCK)));
+    int same = s.st_ino == t.st_ino && s.st_dev == t.st_dev && s.st_mode == t.st_mode;
+    int opened = bad(path), writer = bad(by(at, &h, O_WRONLY | O_NONBLOCK));
+    printf("a fifo %s, again %d: path %d %d same %d, a writer finds a reader: %d\n", ways[way], again, opened, why, same,
+        writer);
 }
 static void unopened_fifo(int root, int by_path, int detached) {
     (void)root;
@@ -932,12 +934,14 @@ static void unopened_fifo(int root, int by_path, int detached) {
     struct stat s = {0}, t = {0};
     fstat(fd, &s);
     stat("in/d/p", &t);
-    int as = by(fd, &h, O_RDWR | O_NONBLOCK);
+    int as = by(fd, &h, O_RDWR | O_NONBLOCK), opened = bad(fd), anchor = bad(as);
+    int same = s.st_dev == t.st_dev && s.st_ino == t.st_ino;
     close(as);
     close(fd);
-    printf("an unopened fifo, path only %d, detached %d: %d, umount %d, same %d, an anchor %d", by_path, detached, bad(fd),
-        busy, s.st_dev == t.st_dev && s.st_ino == t.st_ino, bad(as));
-    printf(", closed %d, the other mount %d\n", detached ? 0 : in_use("other/b"), by_path ? 0 : in_use("in/d"));
+    printf("an unopened fifo, path only %d, detached %d: %d, umount %d, same %d, an anchor %d", by_path, detached, opened,
+        busy, same, anchor);
+    int closed = detached ? 0 : in_use("other/b"), other = by_path ? 0 : in_use("in/d");
+    printf(", closed %d, the other mount %d\n", closed, other);
 }
 static void first_mount(int root, int kind, int by_path) {
     (void)root;
@@ -952,10 +956,11 @@ static void first_mount(int root, int kind, int by_path) {
     close(at);
     int before = in_use("cover");
     close(first);
-    int after = in_use("cover"), its = in_use("other/b");
+    int after = in_use("cover"), its = in_use("other/b"), opened = bad(fd);
     close(fd);
+    int closed = in_use("other/b");
     printf("the first mount of a %s, path only %d: %d, umount %d, then %d, the handle's %d, then %d\n",
-        kind ? "fifo" : "file", by_path, bad(fd), before, after, its, in_use("other/b"));
+        kind ? "fifo" : "file", by_path, opened, before, after, its, closed);
 }
 /* From a chroot, with another file where its root's path leads in it. */
 static void in_chroot(int root, int way, int held) {
@@ -981,36 +986,137 @@ static void in_chroot(int root, int way, int held) {
     snprintf(wrong + strlen(wrong), 8, "/f");
     close(make(wrong, "wrong"));
     if (chroot("in") || chdir("/")) printf("no chroot: %d\n", errno);
-    int temporary = by(at, &d, O_TMPFILE | O_RDWR), folder = by(at, &d, O_RDONLY | O_DIRECTORY);
-    printf("in a chroot, %s, held %d: temporary %d, folder %d, path %d, ", ways[way], held, bad(temporary), bad(folder),
-        bad(by(at, &h, O_PATH)));
+    int temporary = bad(by(at, &d, O_TMPFILE | O_RDWR)), folder = bad(by(at, &d, O_RDONLY | O_DIRECTORY));
+    int path = bad(by(at, &h, O_PATH));
+    printf("in a chroot, %s, held %d: temporary %d, folder %d, path %d, ", ways[way], held, temporary, folder, path);
     tell("file", by(at, &h, O_RDONLY));
     close(kept);
 }
 static void old_root(int root, int removed, int way) {
     (void)root;
     static const char *const ways[] = {"from before", "from after", "from before, detached"};
-    const char *f = "/handle-mounts-file";
-    unlink(f);
-    close(make(f, "secret"));
+    char f[] = "/handle-mounts-XXXXXX", bound[64], after[64];
+    int made = mkstemp(f);
+    if (made < 0 || write(made, "secret", 6) != 6 || fchmod(made, 0644) || close(made)) printf("not made: %d\n", errno);
+    snprintf(bound, sizeof bound, "cover/w%s", f);
+    snprintf(after, sizeof after, "/w%s", f);
     struct handle h = handle_of(AT_FDCWD, f);
     int at = open("/", O_RDONLY | O_DIRECTORY);
     tmpfs("cover");
     mkdir("cover/old", 0755);
     mkdir("cover/w", 0755);
     bind_to("/", "cover/w");
-    int held = open("cover/w/handle-mounts-file", O_RDONLY);
+    int held = open(bound, O_RDONLY);
     if (removed) unlink(f);
     if (syscall(SYS_pivot_root, "cover", "cover/old") || chdir("/")) printf("not pivoted: %d\n", errno);
     if (remount_read_only("/old")) printf("not read-only: %d\n", errno);
     if (way == 1) at = open("/old", O_RDONLY | O_DIRECTORY);
     if (way == 2 && umount2("/old", MNT_DETACH)) printf("no detach: %d\n", errno);
-    int written = by(at, &h, O_RDWR), cut = by(at, &h, O_RDONLY | O_TRUNC);
+    int written = bad(by(at, &h, O_RDWR)), cut = bad(by(at, &h, O_RDONLY | O_TRUNC));
     struct stat s = {0};
     fstat(held, &s);
-    printf("the old root, read-only, %s, removed %d: %d, truncated %d, %d bytes left\n", ways[way], removed, bad(written),
-        bad(cut), (int)s.st_size);
-    unlink("/w/handle-mounts-file");
+    printf("the old root, read-only, %s, removed %d: %d, truncated %d, %d bytes left\n", ways[way], removed, written, cut,
+        (int)s.st_size);
+    unlink(after);
+}
+/* The mode, owner, group and time of modification a descriptor shows. */
+static void show(const char *what, int fd) {
+    struct stat s = {0};
+    int why = fstat(fd, &s) ? errno : 0;
+    printf(" %s %d %o %d %d %d", what, why, s.st_mode & 07777, (int)s.st_uid, (int)s.st_gid, s.st_mtime == 8);
+}
+/* What changes a FIFO shows to all that hold it, with an open end or not. */
+static void changed_fifo(int root, int way, int with_end) {
+    (void)root;
+    static const char *const ways[] = {"in sight", "covered", "removed"};
+    mkfifo("in/d/p", 0644);
+    struct handle h = handle_of(AT_FDCWD, "in/d/p");
+    int at = open("in/d", O_RDONLY | O_DIRECTORY), end = open("in/d/p", O_RDWR);
+    if (way == 1) tmpfs("in/d");
+    if (way == 2) unlink("in/d/p");
+    int path = by(at, &h, O_PATH), other = by(at, &h, O_PATH);
+    printf("a fifo %s, an end %d:", ways[way], with_end);
+    if (with_end) {
+        int why = fchmod(end, 0640) || fchown(end, 5, 6) ? errno : 0;
+        printf(" by its end %d,", why);
+        show("path", path);
+    } else {
+        close(end);
+    }
+    const struct timespec times[2] = {{7, 0}, {8, 0}};
+    int mode = syscall(452, path, "", 0600, AT_EMPTY_PATH) ? errno : 0;
+    int owner = fchownat(path, "", 1, 2, AT_EMPTY_PATH) ? errno : 0;
+    int time = syscall(SYS_utimensat, path, "", times, AT_EMPTY_PATH) ? errno : 0;
+    printf(", by its path %d %d %d,", mode, owner, time);
+    show("path", path);
+    show(", other", other);
+    if (with_end) {
+        show(", end", end);
+        close(end);
+        show(", closed", other);
+    }
+    if (setgroups(0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) printf(" no user: %d", errno);
+    printf(", a user's open %d\n", bad(through(other, O_RDONLY | O_NONBLOCK)));
+}
+/* A file another owns, on a read-only mount or superblock, opened without
+ * CAP_DAC_OVERRIDE. */
+static void read_only_first(int root, int superblock, int chrooted) {
+    (void)root;
+    tmpfs("in/d");
+    int fd = make("in/d/f", "secret");
+    if (fchown(fd, 5, 5)) printf("no owner: %d\n", errno);
+    close(fd);
+    struct handle h = handle_of(AT_FDCWD, "in/d/f");
+    bind_to("in/d", "other/b");
+    int how = MS_REMOUNT | MS_RDONLY | (superblock ? 0 : MS_BIND);
+    if (mount(NULL, "other/b", NULL, how, NULL)) printf("not read-only: %d\n", errno);
+    int at = open("other/b", O_RDONLY | O_DIRECTORY);
+    if (chrooted && chroot("in/d")) printf("no chroot: %d\n", errno);
+    struct { unsigned version; int pid; } header = {0x20080522, 0};
+    unsigned caps[6];
+    if (syscall(SYS_capget, &header, caps)) printf("no capabilities: %d\n", errno);
+    caps[0] &= ~2u;
+    if (syscall(SYS_capset, &header, caps)) printf("capabilities kept: %d\n", errno);
+    static const int flags[] = {O_RDONLY | O_TRUNC, O_RDWR | O_TRUNC, O_RDWR, O_RDONLY};
+    printf("read-only, superblock %d, chroot %d:", superblock, chrooted);
+    for (int i = 0; i < 4; i++) printf(" %d", bad(by(at, &h, flags[i])));
+    printf("\n");
+}
+/* The status of a file or a FIFO that a handle opened, on a read-only bind
+ * mount, there or detached since, or on a writable one that a read-only one
+ * covers since. */
+static void changed_on_its_mount(int root, int way, int fifo) {
+    (void)root;
+    static const char *const ways[] = {"on a read-only bind", "on a detached read-only bind", "below a read-only bind"};
+    if (fifo) {
+        if (mkfifo("in/d/f", 0644)) printf("no fifo: %d\n", errno);
+    } else {
+        close(make("in/d/f", "secret"));
+    }
+    struct handle h = handle_of(AT_FDCWD, "in/d/f");
+    const char *over = way == 2 ? "in/d" : "other/b";
+    int at = way == 2 ? open("in/d", O_RDONLY | O_DIRECTORY) : -1;
+    bind_to("in/d", over);
+    int why = remount_read_only(over);
+    if (why) printf("not read-only: %d\n", why);
+    if (way != 2) at = open(over, O_RDONLY | O_DIRECTORY);
+    if (way == 1 && umount2(over, MNT_DETACH)) printf("no detach: %d\n", errno);
+    int path = by(at, &h, O_PATH), fd = by(at, &h, O_RDONLY | O_NONBLOCK);
+    char link[40];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", path);
+    const struct timespec times[2] = {{7, 0}, {8, 0}};
+    int mode = syscall(452, path, "", 0600, AT_EMPTY_PATH) ? errno : 0;
+    int owner = fchownat(path, "", 1, 2, AT_EMPTY_PATH) ? errno : 0;
+    int time = syscall(SYS_utimensat, path, "", times, AT_EMPTY_PATH) ? errno : 0;
+    printf("%s %s: by its path %d %d %d", fifo ? "a fifo" : "a file", ways[way], mode, owner, time);
+    mode = fchmod(fd, 0640) ? errno : 0;
+    owner = fchown(fd, 3, 4) ? errno : 0;
+    time = futimens(fd, times) ? errno : 0;
+    printf(", open %d %d %d", mode, owner, time);
+    mode = chmod(link, 0604) ? errno : 0;
+    owner = chown(link, 5, 6) ? errno : 0;
+    time = utimensat(AT_FDCWD, link, times, 0) ? errno : 0;
+    printf(", by its link %d %d %d\n", mode, owner, time);
 }
 static int closing;
 static pthread_barrier_t both;
@@ -1056,9 +1162,13 @@ static void on_mounts(int root) {
             apart(old_root, root, b, way);
         }
     }
+    for (int way = 0; way < 3; way++) {
+        for (int end = 0; end < 2; end++) apart(changed_fifo, root, way, end);
+    }
     for (int a = 0; a < 2; a++) {
         for (int b = 0; b < 2; b++) {
             apart(unopened_fifo, root, a, b);
+            apart(read_only_first, root, a, b);
             apart(first_mount, root, a, b);
         }
         apart(closed_meanwhile, root, a, 0);
@@ -1074,6 +1184,9 @@ static void on_mounts(int root) {
     }
     for (int way = 0; way < 4; way++) {
         for (int kind = 0; kind < 3; kind++) apart(left_behind, root, way, kind);
+    }
+    for (int way = 0; way < 3; way++) {
+        for (int fifo = 0; fifo < 2; fifo++) apart(changed_on_its_mount, root, way, fifo);
     }
     apart(waiting, root, 0, 0);
     apart(interrupted, root, 0, 0);
