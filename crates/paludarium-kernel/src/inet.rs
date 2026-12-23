@@ -5244,12 +5244,11 @@ impl InetSocket {
                             // loopback there: an entry with no port.
                             let held = to.is_some_and(|to| self.ports().held(to, &self.this));
                             if !held && self.network.allows(address, now) {
-                                let stream = c.host.connect(address)?;
+                                let stream = c.host.connect(address, self.hub.stream_memory())?;
                                 // Its segments are the host's.
                                 self.network.mib.tcp(Tcp::ActiveOpens, 1);
                                 stream.set_waker(stream_waker(&self.signals, &self.hub, &stream));
                                 stream.set_clock(realtime(&self.host));
-                                self.hub.limit(&stream);
                                 stream.set_arrival_times(c.host.clocks_are_real());
                                 self.signals.host.store(true, Ordering::SeqCst);
                                 self.signals.time_host_wakes();

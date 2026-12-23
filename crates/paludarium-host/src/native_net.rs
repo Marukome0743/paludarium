@@ -33,9 +33,16 @@ fn spawn(name: &str, task: impl FnOnce() + Send + 'static) -> Result<(), Errno> 
         .map_err(|_| Errno::EAGAIN)
 }
 
-/// Starts connecting to `address`.
-pub(crate) fn connect(address: SocketAddr) -> Result<Arc<Stream>, Errno> {
+/// Starts connecting to `address`. The stream's `memory` is set before its
+/// threads start, so that they take nothing in without counting it.
+pub(crate) fn connect(
+    address: SocketAddr,
+    memory: Option<Arc<dyn crate::net::Memory>>,
+) -> Result<Arc<Stream>, Errno> {
     let stream = Stream::new(address);
+    if let Some(memory) = memory {
+        stream.set_memory(memory);
+    }
     let native = Arc::new(Native::default());
     stream.set_driver(Arc::clone(&native) as Arc<dyn Driver>);
     let driven = Arc::clone(&stream);
@@ -120,8 +127,8 @@ fn receive(stream: &Stream, mut socket: TcpStream) {
 }
 
 /// Gives `bytes` to `stream` with `give`, which says how many it took. It
-/// takes all it had room for when they were read, unless its memory has been
-/// limited since: the rest then wait until it has some.
+/// takes all that memory was kept for; the rest, as of a read whose look
+/// ahead was interrupted, wait until it has some.
 fn hand_over(stream: &Stream, mut bytes: &[u8], give: impl Fn(&[u8]) -> usize) {
     loop {
         bytes = &bytes[give(bytes)..];
@@ -327,9 +334,9 @@ mod tests {
             let (mut peer, _) = listener.accept().unwrap();
             peer.write_all(&bytes).unwrap();
         });
-        let stream = connect(address).unwrap();
         let memory = Arc::new(Full::default());
-        stream.set_memory(Arc::clone(&memory) as Arc<dyn crate::net::Memory>);
+        let limit = Arc::clone(&memory) as Arc<dyn crate::net::Memory>;
+        let stream = connect(address, Some(limit)).unwrap();
         until(|| stream.phase() == Phase::Open);
         // Nobody has looked: what came waits at the host.
         std::thread::sleep(Duration::from_millis(50));
@@ -368,7 +375,7 @@ mod tests {
             peer.read_to_end(&mut rest).unwrap();
             rest
         });
-        let stream = connect(address).unwrap();
+        let stream = connect(address, None).unwrap();
         stream.set_nodelay(true);
         until(|| stream.phase() == Phase::Open);
         assert_eq!(stream.local().map(|a| a.ip()), Some(address.ip()));
@@ -393,7 +400,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let held = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let address = held.local_addr().unwrap();
-        let stream = connect(address).unwrap();
+        let stream = connect(address, None).unwrap();
         until(|| stream.phase() != Phase::Connecting);
         assert_eq!(stream.phase(), Phase::Failed(Errno(111)));
         drop((held, listener));
@@ -459,7 +466,7 @@ mod tests {
             sent.send(before).unwrap();
             went.recv().unwrap();
         });
-        let stream = connect(address).unwrap();
+        let stream = connect(address, None).unwrap();
         stream.set_limits(BUFFER, 0);
         stream.set_arrival_times(times);
         let events = Arc::new(Mutex::new(Vec::new()));

@@ -80,8 +80,14 @@ impl Driver for Coordinated {
     }
 }
 
-pub(crate) fn connect(address: SocketAddr) -> Result<Arc<Stream>, Errno> {
+pub(crate) fn connect(
+    address: SocketAddr,
+    memory: Option<Arc<dyn crate::net::Memory>>,
+) -> Result<Arc<Stream>, Errno> {
     let stream = Stream::new(address);
+    if let Some(memory) = memory {
+        stream.set_memory(memory);
+    }
     let id = register(Entry::Stream(Arc::clone(&stream)))?;
     stream.set_driver(Arc::new(Coordinated(id)));
     let text = address.to_string();
