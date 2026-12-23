@@ -53,6 +53,8 @@ mod deadlines;
 mod dev_mounts_tests;
 mod devices;
 mod dnotify;
+#[cfg(test)]
+mod end_host_thread_tests;
 mod epoll;
 mod events;
 #[cfg(test)]
