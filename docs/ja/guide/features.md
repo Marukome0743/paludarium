@@ -8029,7 +8029,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - `clone3` は、`struct clone_args` を Linux と同じように確かめ（後ろに足された部分が
   0 でない長い構造体には `E2BIG`）、それが表す `clone` として動きます。
   `CLONE_CLEAR_SIGHAND` は、`execve` と同じように子のシグナルの処理の設定を戻します。`set_tid` は上の PID
-  名前空間で書いたとおりで、`CLONE_INTO_CGROUP` は `EINVAL` を返します。Linux master と同じく、
+  名前空間で書いたとおりで、`CLONE_INTO_CGROUP` は、cgroup のものでないディスクリプターに
+  Linux が返すのと同じ `EBADF` です（ここには cgroup を開けるファイルシステムがありません）。
+  Linux master と同じく、
   `CLONE_AUTOREAP` で作った子は、そのときの親が誰であっても終わったときに刈り取られ、
   シグナルを送りません（その子を待つ wait は `ECHILD` で終わります）。ただし親が
   トレースしているあいだは、親がトレーサーとしてその子を待ち、親がトレースをやめたときに、
@@ -8167,10 +8169,18 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 
 - 資源の上限は Linux の既定値（`RLIMIT_NOFILE` は 1024／4096、`RLIMIT_STACK` は
   8 MiB／無制限など）から始まります。`RLIMIT_NPROC` と `RLIMIT_SIGPENDING` は 16384 で、
-  `sysinfo` が示す 4 GiB のマシンに Linux が許すスレッドの数の半分です。上限は `fork` で受け継がれ、読み書きできます。ハードの
-  `RLIMIT_NOFILE` は `fs.nr_open`（最初は 1048576 で、root が `/proc/sys/fs/nr_open` で
+  `sysinfo` が示す 4 GiB のマシンに Linux が許すスレッドの数の半分です。上限は `fork` で
+  受け継がれ、読み書きできます。ハードの `RLIMIT_NOFILE` は `fs.nr_open`（最初は 1048576 で、root が `/proc/sys/fs/nr_open` で
   変えられます）まで、埋め込む側がそれより低い天井を決めたときはその値まで上げられます。ハードの上限を上げるには
-  `CAP_SYS_RESOURCE` が必要です（`EPERM`）。ほかのスレッドへの `prlimit64` は、読むにも
+  `CAP_SYS_RESOURCE` が必要です（`EPERM`）。`RLIMIT_NPROC` は、呼んだ側の実ユーザーが持てる
+  タスクの数です。スレッドは終わるまで、プロセスは回収されるまで数えます。超えると `fork`、
+  `vfork`、`clone`、`clone3` は `EAGAIN` です。実ユーザー ID が 0 のとき、または最初の
+  ユーザー名前空間で `CAP_SYS_RESOURCE` か `CAP_SYS_ADMIN` があるときは止まりません。ユーザー
+  名前空間の中のタスクは、外にいるその持ち主のタスクとしても数え、そこでの上限は、名前空間を
+  作ったときの作り手の上限です（最初の名前空間の root が作ったものには上限がありません）。
+  `setuid`、`setreuid`、`setresuid` は、上限を超えているユーザーへの変更でも通ります。そのあと
+  そのスレッドが最初にする `execve` は、ユーザーがまだ上限を超えていれば、ほかの何よりも先に
+  `EAGAIN` になります。ほかのスレッドへの `prlimit64` は、読むにも
   書くにも、`CAP_SYS_RESOURCE` があるか、呼んだ側の実ユーザー ID と実グループ ID が相手の
   実、実効、保存の ID すべてと同じであることが必要です（`EPERM`。知らない資源より先に
   確かめます）。スレッドの ID はそのプロセスを指します。Linux と同じく

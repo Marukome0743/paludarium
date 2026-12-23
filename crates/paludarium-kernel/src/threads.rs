@@ -3903,6 +3903,7 @@ impl Kernel {
             | 0x400000
             | 0x1000000
             | crate::processes::CLONE_PIDFD
+            | crate::processes::CLONE_INTO_CGROUP
             | crate::namespaces::CLONE_EMPTY_MNTNS
             | crate::namespaces::ALL & !crate::namespaces::CLONE_NEWTIME
             | crate::namespaces::CLONE3_NEWTIME;
@@ -3953,7 +3954,9 @@ impl Kernel {
             .group
             .sched(parent.tid)
             .forked(self.group.nice(parent.tid).unwrap_or(0))?;
-        let task = self.processes.charge_task()?;
+        let task = self
+            .processes
+            .charge_task(&parent.state, &parent.state.credentials)?;
         // copy_files: a copy of the table fails when `fs.nr_open` no longer
         // lets one hold its numbers (`EMFILE`).
         let files = self
@@ -4006,6 +4009,7 @@ impl Kernel {
             cpu.segments[paludarium_cpu::segments::FS] = 0;
         }
         let mut state = parent.state.clone();
+        state.counted = task.counted();
         self.group
             .set_task_ids(tid, parent.state.credentials.task_ids());
         // A new thread shares its maker's credentials, keyrings and all,
