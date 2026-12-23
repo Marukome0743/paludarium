@@ -1,8 +1,9 @@
 /* A netlink dump asked for while the reservations of mq_notify's SIGEV_THREAD
    cookies fill the socket's receive buffer, with nothing queued: what the
    socket gives then, as each reservation goes, which leaves a cookie to
-   read, to a second dump asked for meanwhile, and to later dumps.
-   In a network namespace of its own (so as root). */
+   read, to a second dump asked for meanwhile, and to later dumps; and as the
+   buffer grows instead, which leaves nothing to read.
+   In network and IPC namespaces of its own (so as root). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -65,28 +66,34 @@ static void given(const char *label) {
     }
     printf("\n");
 }
-int main(void) {
+static int queues[COUNT];
+static void receive_buffer(int size) {
+    printf("SO_RCVBUF=%ld\n", result(setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof size)));
+}
+/* The receive buffer takes COUNT reservations, and then is the least there
+   is, which they fill. */
+static void fill(void) {
     static char cookie[32];
-    int queues[COUNT];
-    setvbuf(stdout, NULL, _IOLBF, 0);
-    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
-    fd = socket(AF_NETLINK, SOCK_RAW, 0);
     struct {
         void *value;
         int signal, notify;
         char rest[48];
     } event = {cookie, fd, 2 /* SIGEV_THREAD */, {0}};
+    receive_buffer(65536);
     for (int i = 0; i < COUNT; i++) {
         char name[32];
         snprintf(name, sizeof name, "netlink-dump-full-%d", i);
-        syscall(SYS_mq_unlink, name);
         queues[i] = (int)syscall(SYS_mq_open, name, O_RDWR | O_CREAT | O_EXCL, 0600, NULL);
         syscall(SYS_mq_unlink, name);
         printf("mq_notify=%ld\n", queues[i] < 0 ? (long)queues[i] : result(syscall(SYS_mq_notify, queues[i], &event)));
     }
-    /* The least there is, which they fill. */
-    int one = 1;
-    printf("SO_RCVBUF=%ld\n", result(setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &one, sizeof one)));
+    receive_buffer(1);
+}
+int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET | CLONE_NEWIPC)));
+    fd = socket(AF_NETLINK, SOCK_RAW, 0);
+    fill();
     ask("full");
     given("full");
     for (int i = 0; i < COUNT; i++) {
@@ -98,5 +105,12 @@ int main(void) {
     }
     ask("third");
     given("third");
+    fill();
+    ask("full again");
+    given("full again");
+    receive_buffer(65536);
+    given("room, and nothing to read");
+    ask("fourth");
+    given("fourth");
     return 0;
 }
