@@ -18975,12 +18975,12 @@ mod inotify {
     }
     /// Ends in a Landlock domain that lets files be read only below `path`.
     fn read_only_below(f: &mut Fixture, path: &[u8]) {
-        const READ_FILE: u64 = 4;
+        const READ_FILE_AND_DIR: u64 = 4 | 8;
         const O_PATH: u64 = 0o10000000;
         let name = put(f, DATA + 0x640, path);
         let folder = f.ret(2, &[name, O_PATH]);
         let (handled, rule) = (DATA + 0x680, DATA + 0x6c0);
-        let access = READ_FILE.to_le_bytes();
+        let access = READ_FILE_AND_DIR.to_le_bytes();
         f.mem.write(GuestAddr(handled), &access).unwrap();
         f.mem.write(GuestAddr(rule), &access).unwrap();
         let parent = u32::try_from(folder).unwrap().to_le_bytes();
@@ -19177,6 +19177,117 @@ mod inotify {
             read_only_below(&mut f, rule);
             let found = f.ret(304, &[at, handle, 0]);
             assert_eq!(found, expected, "{kind} {rule:?}");
+        }
+    }
+    /// An open FIFO keeps the mount it was opened on in use until its close,
+    /// as any open file does, and stays open on a mount that is detached.
+    #[test]
+    fn an_open_fifo_keeps_its_mount_in_use() {
+        const MNT_DETACH: u64 = 2;
+        const O_NONBLOCK: u64 = 0o4000;
+        const O_PATH: u64 = 0o10000000;
+        for (what, flags) in [
+            ("read end", O_NONBLOCK),
+            ("write end", 1),
+            ("both ends", 2),
+            ("path only", O_PATH),
+        ] {
+            let mut f = fixture();
+            let dir = put(&f, DATA, b"/tmp/m");
+            let kind = put(&f, DATA + 0x40, b"tmpfs");
+            let name = put(&f, DATA + 0x80, b"/tmp/m/f");
+            assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+            for (how, held) in [(0, errno(Errno(16))), (MNT_DETACH, 0)] {
+                assert_eq!(f.ret(165, &[kind, dir, kind, 0, 0]), 0);
+                assert_eq!(f.ret(133, &[name, 0o010644, 0]), 0);
+                let reader = f.ret(2, &[name, O_NONBLOCK]);
+                let fd = f.ret(2, &[name, flags]);
+                assert!(fd < 1 << 20, "{what} {fd:x}");
+                assert_eq!(f.ret(3, &[reader]), 0);
+                assert_eq!(f.ret(166, &[dir, how]), held, "{what}");
+                assert_eq!(f.ret(3, &[fd]), 0);
+                // Free once closed, or no mount there any more.
+                let after = if how == 0 { 0 } else { errno(Errno::EINVAL) };
+                assert_eq!(f.ret(166, &[dir, 0]), after, "{what}");
+            }
+        }
+    }
+    /// On the file system from start-up: a rule on the folder a file is in,
+    /// or last got a name in, on those above it up to the root of the mount
+    /// of the handle's anchor, whatever kind of file that is, and on no other.
+    #[test]
+    fn landlock_goes_up_to_the_root_of_the_anchors_mount() {
+        const O_PATH_NOFOLLOW: u64 = 0o10400000;
+        const O_TMPFILE_RDWR: u64 = 0o20200002;
+        const MS_BIND: u64 = 4096;
+        const MNT_DETACH: u64 = 2;
+        const CLONE_NEWNS: u64 = 0x20000;
+        for (kind, rule, allowed) in [
+            ("root", &b"/tmp/i/d"[..], true),
+            ("root", b"/tmp/i", false),
+            ("detached", b"/tmp/i/d", true),
+            ("detached", b"/tmp/i", false),
+            ("copied", b"/tmp/i/d", true),
+            ("copied", b"/tmp/i", false),
+            ("fifo", b"/tmp/i", true),
+            ("fifo", b"/tmp/o", false),
+            ("linked", b"/tmp/o", true),
+            ("linked", b"/tmp/i", false),
+            ("temporary", b"/tmp/i", true),
+            ("temporary", b"/tmp/o", false),
+        ] {
+            let mut f = fixture();
+            let tmp = put(&f, DATA, b"/tmp");
+            let dir = put(&f, DATA + 0x40, b"/tmp/i");
+            let other = put(&f, DATA + 0x80, b"/tmp/o");
+            let below = put(&f, DATA + 0xc0, b"/tmp/i/d");
+            let name = put(&f, DATA + 0x100, b"/tmp/i/d/f");
+            let second = put(&f, DATA + 0x140, b"/tmp/o/f");
+            let pipe = put(&f, DATA + 0x180, b"/tmp/i/p");
+            for at in [dir, other, below] {
+                assert_eq!(f.ret(83, &[at, 0o755]), 0);
+            }
+            assert_eq!(f.ret(133, &[name, 0o100644, 0]), 0);
+            assert_eq!(f.ret(133, &[pipe, 0o010644, 0]), 0);
+            if kind == "linked" {
+                assert_eq!(f.ret(86, &[name, second]), 0);
+            }
+            let folder = matches!(kind, "root" | "temporary");
+            let held = f.ret(2, &[if folder { below } else { name }, O_PATH_NOFOLLOW]);
+            assert!(held < 1 << 20, "{held:x}");
+            let (handle, id) = (DATA + 0x200, DATA + 0x2c0);
+            let empty = put(&f, DATA + 0x1c0, b"");
+            f.mem
+                .write(GuestAddr(handle), &128u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(f.ret(303, &[held, empty, handle, id, 0x1000]), 0);
+            if matches!(kind, "root" | "detached" | "copied") {
+                assert_eq!(f.ret(165, &[below, other, 0, MS_BIND, 0]), 0);
+            }
+            if kind == "copied" {
+                assert_eq!(f.ret(272, &[CLONE_NEWNS]), 0);
+            }
+            let at = match kind {
+                "fifo" => f.ret(2, &[pipe, 2]),
+                "linked" | "temporary" => f.ret(2, &[tmp, 0o200000]),
+                _ => f.ret(2, &[other, 0o200000]),
+            };
+            assert!(at < 1 << 20, "{kind} {at:x}");
+            if matches!(kind, "detached" | "copied") {
+                assert_eq!(f.ret(166, &[other, MNT_DETACH]), 0);
+            }
+            read_only_below(&mut f, rule);
+            let flags = if kind == "temporary" {
+                O_TMPFILE_RDWR
+            } else {
+                0
+            };
+            let found = f.ret(304, &[at, handle, flags]);
+            if allowed {
+                assert!(found < 1 << 20, "{kind} {rule:?} {found:x}");
+            } else {
+                assert_eq!(found, errno(Errno::EACCES), "{kind} {rule:?}");
+            }
         }
     }
     #[test]

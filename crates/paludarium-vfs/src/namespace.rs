@@ -234,7 +234,8 @@ struct Token {
     numbers: Arc<Numbers>,
     /// The superblock of a tmpfs mount, which its open files keep.
     superblock: Option<Arc<Superblock>>,
-    /// The inode of its root on that superblock, for a bind mount.
+    /// The inode of its root, once something holds it
+    /// ([`NamespacedFs::note_root`]).
     root: OnceLock<u64>,
     /// How many [`MountPin`]s hold it: Linux's `mnt_count` less the
     /// parent's and the lookup's own references.
@@ -433,10 +434,6 @@ impl Drop for Superblock {
     }
 }
 impl Superblock {
-    /// The inode of the file at `path` in it.
-    fn inode(&self, path: &[u8]) -> Option<u64> {
-        Some(self.fs.metadata(path, false).ok()?.inode)
-    }
     fn device(&self) -> u64 {
         self.minor & 0xff | (self.minor & !0xff) << 12
     }
@@ -634,9 +631,6 @@ impl Entry {
             self.memory().cloned(),
             Arc::clone(&self.token.state),
         );
-        if let Some(top) = self.memory().and_then(|sb| sb.inode(&root)) {
-            token.root.get_or_init(|| top);
-        }
         Self {
             token,
             parent,
@@ -2063,14 +2057,34 @@ impl NamespacedFs {
         let superblock = pin.and_then(|pin| pin.0.token().superblock.as_deref());
         self.files_of(superblock).memory_directories(inode)
     }
-    /// What a walk up comes to (`follow_up` at each mount's root) from a
-    /// file on the mount that `pin` keeps, without one on the mount of
+    /// Keeps with mount `i` of `entries`, which something is about to hold,
+    /// the inode of its root, which a walk up still ends at once the mount
+    /// is in no table ([`Self::climb`]).
+    fn note_root(&self, entries: &[Entry], i: usize) {
+        let e = &entries[i];
+        if e.token.root.get().is_none() {
+            let loc = Loc {
+                at: Some(i),
+                path: e.point.clone(),
+            };
+            if let Ok(stat) = self.lstat(entries, &loc) {
+                let _ = e.token.root.set(stat.inode);
+            }
+        }
+    }
+    /// What a walk up comes to (`follow_up` at each mount's root) from the
+    /// file numbered `file` on the mount that `pin` keeps, without one on the mount of
     /// `device` from start-up, as the devices and inodes of directories:
     /// those of `inside`, the ones above the file in its file system from
     /// the nearest on, up to the mount's root, and then, by where the mounts
     /// are now and whatever covers them, those above each mount.
     #[must_use]
-    pub fn climb(&self, pin: Option<&MountPin>, device: u64, inside: &[u64]) -> Vec<(u64, u64)> {
+    pub fn climb(
+        &self,
+        pin: Option<&MountPin>,
+        (device, file): (u64, u64),
+        inside: &[u64],
+    ) -> Vec<(u64, u64)> {
         let token = pin.map(|pin| pin.0.token());
         let entries = self.table.snapshot();
         let number = |e: &Entry| match &e.backing {
@@ -2080,7 +2094,7 @@ impl NamespacedFs {
         };
         let mut mount = entries.iter().find(|e| match token {
             Some(token) => e.token.unique == token.unique,
-            None => !e.hidden && e.memory().is_none() && number(e) == device,
+            None => !e.hidden && !e.runtime() && number(e) == device,
         });
         // On the mount `e`, at `path` in it.
         let inode = |e: &Entry, path: &[u8]| {
@@ -2095,22 +2109,18 @@ impl NamespacedFs {
         };
         let root = match (mount, token) {
             (Some(e), _) => inode(e, &e.point),
-            // One no longer mounted, whose root is its file system's unless
-            // it is a bind mount.
-            (None, Some(token)) => match (token.root.get(), &token.superblock) {
-                (Some(&root), _) => Some(root),
-                (None, Some(sb)) => sb.inode(b"/"),
-                (None, None) => None,
-            },
+            // One no longer mounted.
+            (None, Some(token)) => token.root.get().copied(),
+            // One from start-up, whose root is its file system's.
             (None, None) => None,
         };
         // A bind mount's root may not be above the file: the walk comes to
         // the file system's root, and goes on from the mount's.
         let end = inside.iter().position(|&at| Some(at) == root);
         let (inside, beside) = match (end, root) {
+            (_, Some(root)) if root == file => (&inside[..0], None),
             (Some(end), _) => (&inside[..=end], None),
-            (None, Some(root)) => (inside, Some(root)),
-            (None, None) => (&inside[..0], None),
+            (None, root) => (inside, root),
         };
         let mut found: Vec<_> = inside
             .iter()
@@ -4101,7 +4111,10 @@ impl FileSystem for NamespacedFs {
         }
         let entries = self.table.snapshot();
         let loc = self.locate(&entries, path);
-        loc.at.map(|i| MountPin::new(&entries[i].token, false))
+        loc.at.map(|i| {
+            self.note_root(&entries, i);
+            MountPin::new(&entries[i].token, false)
+        })
     }
     fn mount_unique(&self, path: &[u8]) -> Option<u64> {
         let entries = self.table.snapshot();

@@ -8183,6 +8183,7 @@ enum HandleMount {
 fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     const O_CREAT: u32 = 0o100;
     const O_EXCL: u32 = 0o200;
+    const O_TMPFILE: u32 = 0o20000000;
     const O_NONBLOCK: u32 = 0o4000;
     const O_LARGEFILE: u32 = 0o100000;
     const O_NOFOLLOW: u32 = 0o400000;
@@ -8387,6 +8388,9 @@ fn open_by_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             // Landlock goes up from the file along the anchor's mount, which
             // may be another than the one the name is on.
             if c.process.credentials.landlock.handles_fs() {
+                if flags & O_TMPFILE != 0 {
+                    return open_temporary(c, &p, (device, on), asked);
+                }
                 let file = open_path(c, &p, O_PATH | O_NOFOLLOW, 0)?.0;
                 return open_itself(c, (file, p), (device, on), asked);
             }
@@ -8463,7 +8467,6 @@ fn open_itself(
     const O_CREAT: u32 = 0o100;
     const O_EXCL: u32 = 0o200;
     const O_NOFOLLOW: u32 = 0o400000;
-    const O_CLOEXEC: u32 = 0o2000000;
     let flags = path_flags(asked);
     let stat = file.stat()?;
     let fd = c.files.reserve(c.group.nofile())?;
@@ -8481,6 +8484,60 @@ fn open_itself(
         ..Descriptor::unnamed(file, false)
     };
     let opened = open_held(c, held, on, flags & !(O_CREAT | O_EXCL | O_NOFOLLOW));
+    opened_as(c, fd, opened, asked)
+}
+/// Opens with the flags `asked`, which have `O_TMPFILE`, a new file with no
+/// name in the directory `p`, which a handle of `device` decoded to on the
+/// mount `on`, and gives its descriptor.
+fn open_temporary(
+    c: &mut Context<'_>,
+    p: &[u8],
+    (device, on): (u64, Option<Arc<crate::page_cache::OnMount>>),
+    asked: u32,
+) -> Result<u64, Errno> {
+    const O_TMPFILE: u32 = 0o20200000;
+    // As [`open_with`] takes them (`build_open_flags`).
+    if asked & (O_TMPFILE | 0o100) != O_TMPFILE || matches!(asked & 3, 0 | 3) {
+        return Err(Errno::EINVAL);
+    }
+    let flags = path_flags(asked);
+    let directory = c.files.fs().metadata(p, false)?;
+    if directory.mode & 0o170000 != 0o040000 {
+        return Err(Errno::ENOTDIR);
+    }
+    let fd = c.files.reserve(c.group.nofile())?;
+    // The file is in that directory, so Landlock asks it first.
+    let file = FileStat {
+        mode: 0o100000,
+        ..directory
+    };
+    let opened = landlock_held(c, (device, directory.inode), on.as_deref(), &file, flags).and_then(
+        |landlock| {
+            let (opened, pending) = crate::fanotify::asked_by(c, |c| open_tmpfile(c, p, flags, 0));
+            let (file, path) = opened?;
+            if flags & O_DIRECT != 0 && !direct_io(&*file, &path, true) {
+                return Err(Errno::EINVAL);
+            }
+            if crate::fanotify::answers(c, pending)? {
+                file.notify_event(crate::inotify::OPEN);
+            }
+            Ok(Descriptor {
+                path,
+                landlock,
+                ..Descriptor::unnamed(file, false)
+            })
+        },
+    );
+    opened_as(c, fd, opened, asked)
+}
+/// Gives `fd` to what an open with the flags `asked` opened, or back.
+fn opened_as(
+    c: &mut Context<'_>,
+    fd: u32,
+    opened: Result<Descriptor, Errno>,
+    asked: u32,
+) -> Result<u64, Errno> {
+    const O_CLOEXEC: u32 = 0o2000000;
     match opened {
         Ok(mut opened) => {
             opened.opened = Some(asked & OPEN_SHOWN);

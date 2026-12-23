@@ -588,6 +588,16 @@ impl PageCaches {
             .find(|namespaced| std::ptr::addr_eq(namespaced.as_ptr(), Arc::as_ptr(whole)))
             .and_then(Weak::upgrade)
     }
+    /// The mount that `device` keeps, if a mount namespace had it.
+    fn on_mount(&self, device: &Device) -> Option<Arc<OnMount>> {
+        let Device::Mount(_, _, _, pin, whole) = device else {
+            return None;
+        };
+        Some(Arc::new(OnMount {
+            space: self.namespaced_of(whole)?,
+            pin: pin.clone(),
+        }))
+    }
     /// Mount namespace `table` has ended ([`paludarium_vfs::MountTable::end`]):
     /// each open description and kept place opened in it is named from
     /// the root of the mount it is in from now on, as Linux's `d_path`
@@ -763,7 +773,7 @@ impl PageCaches {
                 .directories_on(on.pin.as_ref(), key.1)
                 .unwrap_or_default(),
         };
-        space.climb(on.pin.as_ref(), key.0, &inside)
+        space.climb(on.pin.as_ref(), key, &inside)
     }
     /// What tells the watches of an open with `flags` of the FIFO `key`,
     /// which lost its name, at its last place, and later of its close.
@@ -773,14 +783,15 @@ impl PageCaches {
         node: &FileStat,
         flags: u32,
     ) -> Option<crate::inotify::Closing> {
-        let (fs, place) = {
+        let (fs, place, on) = {
             let nameless = self.nameless.lock().unwrap_or_else(PoisonError::into_inner);
-            let (_, Device::Mount(fs, _, place, ..)) = nameless.get(&key)? else {
+            let (_, device) = nameless.get(&key)?;
+            let Device::Mount(fs, _, place, ..) = device else {
                 return None;
             };
-            (Arc::clone(fs), Arc::clone(place))
+            (Arc::clone(fs), Arc::clone(place), self.on_mount(device))
         };
-        crate::inotify::Closing::opened_at(self, &fs, place, key.0, node, flags)
+        crate::inotify::Closing::opened_at(self, (&fs, on), place, key.0, node, flags)
     }
     /// An `O_PATH` description of the file `key`, which something of the
     /// machine still holds though no name may link it, at the place of what
@@ -2214,13 +2225,7 @@ impl FileHandle for CoherentFile {
         Some(self.device.number())
     }
     fn opened_mount(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-        match &self.device {
-            Device::Mount(_, _, _, pin, whole) => Some(Arc::new(OnMount {
-                space: self.caches.namespaced_of(whole)?,
-                pin: pin.clone(),
-            })),
-            Device::Fixed(_) => None,
-        }
+        Some(self.caches.on_mount(&self.device)?)
     }
     fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
         let Device::Mount(_, _, place, ..) = &self.device else {

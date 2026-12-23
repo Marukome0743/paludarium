@@ -488,6 +488,179 @@ static void every_way(int root) {
         }
     }
 }
+/* Files that a mount's root, the kind of anchor, a copied namespace, a hard
+ * link or O_TMPFILE makes special, under the rules of one_way. */
+enum special {
+    BIND_ROOT, DETACHED_BIND_ROOT, MOUNT_ROOT, DETACHED_MOUNT_ROOT,
+    BY_FILE, BY_FIFO, BY_CWD, DETACHED_BY_FILE, DETACHED_BY_FIFO, DETACHED_BY_CWD,
+    FIFO_ANCHOR, REMOVED_FIFO_ANCHOR, COPIED, COPIED_DETACHED, BIND_OF_BIND,
+    IN_THEN_OTHER, OTHER_THEN_IN, IN_AGAIN, BIND_OF_FIRST, BIND_OF_LAST, RENAMED, LAST_COVERED,
+    LAST_REMOVED, FIRST_REMOVED, MOVED_IN,
+    TEMPORARY, BOUND_TEMPORARY, DETACHED_TEMPORARY, SPECIALS,
+};
+static const char *const specials[SPECIALS] = {
+    [BIND_ROOT] = "root of a bind", [DETACHED_BIND_ROOT] = "root of a detached bind",
+    [MOUNT_ROOT] = "root of a mount", [DETACHED_MOUNT_ROOT] = "root of a detached mount",
+    [BY_FILE] = "by a file of a bind", [BY_FIFO] = "by a fifo of a bind",
+    [BY_CWD] = "by the working folder on a bind", [DETACHED_BY_FILE] = "by a file of a detached bind",
+    [DETACHED_BY_FIFO] = "by a fifo of a detached bind",
+    [DETACHED_BY_CWD] = "by the working folder on a detached bind",
+    [FIFO_ANCHOR] = "by a fifo", [REMOVED_FIFO_ANCHOR] = "by a removed fifo", [COPIED] = "copied bind",
+    [COPIED_DETACHED] = "copied bind, detached", [BIND_OF_BIND] = "bind of a bind, detached",
+    [IN_THEN_OTHER] = "linked in, then other", [OTHER_THEN_IN] = "linked other, then in",
+    [IN_AGAIN] = "linked in, other, in again", [BIND_OF_FIRST] = "bind of the first link",
+    [BIND_OF_LAST] = "bind of the last link", [RENAMED] = "linked in, then other, in renamed",
+    [LAST_COVERED] = "linked in, then covered other", [LAST_REMOVED] = "first link, other removed",
+    [FIRST_REMOVED] = "last link, in removed", [MOVED_IN] = "renamed over to in",
+    [TEMPORARY] = "temporary in a folder", [BOUND_TEMPORARY] = "temporary in a bind",
+    [DETACHED_TEMPORARY] = "temporary in a detached bind",
+};
+static void bind_to(const char *from, const char *to) {
+    if (mount(from, to, NULL, MS_BIND, NULL)) printf("not bound: %d\n", errno);
+}
+/* The names of the file: in/d/f, other/b/f or both, in the order of `way`. */
+static void link_names(enum special way) {
+    int other_first = way == OTHER_THEN_IN || way == MOVED_IN;
+    const char *made = other_first ? "other/b/f" : "in/d/f", *to = other_first ? "in/d/f" : "other/b/f";
+    close(make(made, "secret"));
+    if (way < IN_THEN_OTHER || way > MOVED_IN) return;
+    if (way == MOVED_IN ? rename(made, to) : link(made, to)) printf("not linked: %d\n", errno);
+    if (way == IN_AGAIN && (unlink("in/d/f") || link("other/b/f", "in/d/f"))) printf("not again: %d\n", errno);
+    if (way == RENAMED && rename("in/d/f", "in/d/k")) printf("not renamed: %d\n", errno);
+    if (way == LAST_REMOVED) unlink("other/b/f");
+    if (way == FIRST_REMOVED) unlink("in/d/f");
+}
+/* The descriptor the handle is decoded on, once the mounts are made. */
+static int anchor(int root, enum special way) {
+    switch (way) {
+    case MOUNT_ROOT:
+    case DETACHED_MOUNT_ROOT: return open("in/d", O_RDONLY | O_DIRECTORY);
+    case BY_FILE:
+    case DETACHED_BY_FILE: return open("other/b/h", O_RDONLY);
+    case BY_FIFO:
+    case DETACHED_BY_FIFO: return open("other/b/g", O_RDWR);
+    case BIND_ROOT:
+    case DETACHED_BIND_ROOT:
+    case COPIED:
+    case COPIED_DETACHED:
+    case BOUND_TEMPORARY:
+    case DETACHED_TEMPORARY: return open("other/b", O_RDONLY | O_DIRECTORY);
+    case BIND_OF_BIND:
+        bind_to("other/b", "third");
+        break;
+    case BIND_OF_FIRST:
+        bind_to("in/d", "third");
+        break;
+    case BIND_OF_LAST:
+        bind_to("other/b", "third");
+        break;
+    case FIFO_ANCHOR:
+    case REMOVED_FIFO_ANCHOR: {
+        int fifo = open("in/d/g", O_RDWR);
+        if (way == REMOVED_FIFO_ANCHOR) unlink("in/d/g");
+        return fifo;
+    }
+    default: return root;
+    }
+    return open("third", O_RDONLY | O_DIRECTORY);
+}
+static void special_way(int root, enum special way, int rule) {
+    if (unshare(CLONE_NEWNS)) printf("no namespace: %d\n", errno);
+    char top[24];
+    snprintf(top, sizeof top, "s%d-%d", (int)way, rule);
+    mkdir(top, 0755);
+    if (chdir(top)) printf("no %s: %d\n", top, errno);
+    static const char *const folders[] = {"in", "in/d", "other", "other/b", "cover", "third"};
+    for (size_t i = 0; i < 6; i++) mkdir(folders[i], 0755);
+    int own = way == MOUNT_ROOT || way == DETACHED_MOUNT_ROOT, temporary = way >= TEMPORARY;
+    int by_cwd = way == BY_CWD || way == DETACHED_BY_CWD;
+    if (own) tmpfs("in/d");
+    link_names(way);
+    close(make("in/d/h", "anchor"));
+    mkfifo("in/d/g", 0644);
+    struct handle h = handle_of(AT_FDCWD, own || temporary || way <= DETACHED_BIND_ROOT ? "in/d"
+        : way == RENAMED ? "in/d/k" : way == FIRST_REMOVED ? "other/b/f" : "in/d/f");
+    if (way == LAST_COVERED) bind_to("cover", "other/b");
+    if (!own && (way < FIFO_ANCHOR || (way >= COPIED && way <= BIND_OF_BIND) || way > TEMPORARY)) {
+        bind_to("in/d", "other/b");
+    }
+    if ((way == COPIED || way == COPIED_DETACHED) && unshare(CLONE_NEWNS)) printf("no copy: %d\n", errno);
+    int at = by_cwd ? AT_FDCWD : anchor(root, way);
+    static const char *const ruled[] = {"in/d", "in", "other", "cover"};
+    char link[32];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", open(ruled[rule], O_PATH));
+    if (by_cwd && chdir("other/b")) printf("not there: %d\n", errno);
+    const char *gone = NULL;
+    if (way == DETACHED_MOUNT_ROOT) gone = "in/d";
+    if (way == DETACHED_BIND_ROOT || way == DETACHED_BY_FILE || way == DETACHED_BY_FIFO) gone = "other/b";
+    if (way == COPIED_DETACHED || way == DETACHED_TEMPORARY) gone = "other/b";
+    if (way == DETACHED_BY_CWD) gone = "../../other/b";
+    if (way == BIND_OF_BIND) gone = "third";
+    if (gone && umount2(gone, MNT_DETACH)) printf("not detached: %d\n", errno);
+    only_below(link);
+    int fd = by(at, &h, temporary ? O_TMPFILE | O_RDWR : O_RDONLY);
+    printf(" %d", fd < 0 ? -fd : 0);
+}
+static void special_ways(int root) {
+    for (int way = 0; way < SPECIALS; way++) {
+        printf("%s:", specials[way]);
+        for (int rule = 0; rule < 4; rule++) {
+            fflush(stdout);
+            pid_t pid = fork();
+            if (!pid) {
+                special_way(root, way, rule);
+                exit(0);
+            }
+            waitpid(pid, NULL, 0);
+        }
+        printf("\n");
+    }
+}
+/* What keeps a mount in use: an open FIFO on it, by each kind of open, until
+ * its close. */
+static int unmount(int flags) { return umount2("busy", flags) ? errno : 0; }
+static int open_fifo(int way) {
+    int fd = -1, other;
+    switch (way) {
+    case 0: return open("busy/f", O_RDONLY | O_NONBLOCK);
+    case 1:
+        other = open("busy/f", O_RDONLY | O_NONBLOCK);
+        fd = open("busy/f", O_WRONLY);
+        break;
+    case 2: return open("busy/f", O_RDWR);
+    case 3: return open("busy/f", O_PATH);
+    case 4:
+        other = open("busy/f", O_RDWR);
+        fd = through(other, O_RDWR);
+        break;
+    default:
+        fd = open("busy/f", O_RDWR);
+        unlink("busy/f");
+        return fd;
+    }
+    close(other);
+    return fd;
+}
+static void busy(void) {
+    static const char *const opens[] = {"read end", "write end", "both ends", "path only", "by its link", "removed"};
+    mkdir("busy", 0755);
+    for (int way = 0; way < 6; way++) {
+        tmpfs("busy");
+        mkfifo("busy/f", 0644);
+        int fd = open_fifo(way), held = unmount(0), forced = unmount(MNT_FORCE);
+        close(fd);
+        int closed = unmount(0);
+        tmpfs("busy");
+        mkfifo("busy/f", 0644);
+        fd = open_fifo(way);
+        int detached = unmount(MNT_DETACH), again = unmount(0);
+        struct stat still;
+        int there = fstat(fd, &still) ? errno : 0;
+        close(fd);
+        printf("fifo, %s: umount %d, forced %d, closed %d, detached %d, again %d, still there %d\n", opens[way], held,
+            forced, closed, detached, again, there);
+    }
+}
 static void child(void (*run)(int), int root) {
     fflush(stdout);
     pid_t pid = fork();
@@ -520,12 +693,14 @@ int main(void) {
     refused(root);
     mapped(root);
     fifo(root);
+    busy();
     child(slots, root);
     child(leader, root);
     child(landlock, root);
     child(parents, root);
     child(mounted, root);
     child(every_way, root);
+    child(special_ways, root);
     close(root);
     if (chdir("/") || umount2(dir, MNT_DETACH) || rmdir(dir)) printf("left something: %d\n", errno);
     return 0;

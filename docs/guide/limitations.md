@@ -1952,9 +1952,11 @@ still follow 7.0 and are moving to master
     still holds (`ESTALE`, where Linux opens them); on a covered or detached
     mount, a caller with the capability in its own user namespace alone
     (`EPERM`, also where Linux lets it decode); `O_TMPFILE` in a removed directory
-    (`EOPNOTSUPP`); the access mode 3 (`EINVAL`, where Linux opens the file
-    for neither reading nor writing); the name through a bind mount of a
-    removed file; and the link count of an open FIFO, which stays what it
+    or on a detached mount (`EISDIR`); the access mode 3 (`EINVAL`, where Linux opens the file
+    for neither reading nor writing); the name `/proc/self/fd` shows of a
+    removed file through a bind mount, of a file on a detached mount and of
+    one whose name made last is covered or outside the bind mount; and the
+    link count of an open FIFO, which stays what it
     was when the FIFO was opened. A namespace file
     has no nsfs handle (`EOPNOTSUPP`, where Linux 6.18 gives one of type
     `FILEID_NSFS`), so nothing decodes on nsfs (`ESTALE`).

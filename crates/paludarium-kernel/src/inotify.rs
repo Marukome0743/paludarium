@@ -12,7 +12,7 @@
 use crate::events::{CLOEXEC, IN, NONBLOCK, ReadinessHub};
 use crate::fasync::{FileOwner, Notice, Reason, Registration};
 use crate::namespace_counts::{Counted, Item};
-use crate::page_cache::{Key, PageCaches, Place};
+use crate::page_cache::{Key, OnMount, PageCaches, Place};
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::{FileHandle, FileStat, HostFs};
 use paludarium_types::{Errno, GuestAddr};
@@ -152,6 +152,8 @@ pub(crate) struct Closing {
     /// no place when it has none.
     file: Option<Arc<dyn FileHandle>>,
     device: u64,
+    /// The mount the FIFO was opened on, which its description keeps.
+    on: Option<Arc<OnMount>>,
     node: FileStat,
     writing: bool,
     /// Exec's open waits for fanotify's answers to its permission events
@@ -184,7 +186,12 @@ impl Closing {
         if !reported_open() {
             return None;
         }
-        Some(Self::open(caches, fs, whole, path, device, node, flags))
+        let mut closing = Self::open(caches, fs, whole, path, device, node, flags);
+        closing.on = Some(Arc::new(OnMount {
+            space: Arc::clone(whole),
+            pin: fs.mount_pin(path),
+        }));
+        Some(closing)
     }
     /// [`opened`](Self::opened), for an open known to be the guest's.
     pub(crate) fn open(
@@ -211,25 +218,26 @@ impl Closing {
         {
             node = now;
         }
-        Some(Self::open_at(
-            caches,
-            &self.fs,
-            Arc::clone(&self.place),
-            self.device,
-            &node,
-            flags,
-        ))
+        let place = Arc::clone(&self.place);
+        let mut closing = Self::open_at(caches, &self.fs, place, self.device, &node, flags);
+        closing.on.clone_from(&self.on);
+        Some(closing)
     }
-    /// [`opened`](Self::opened), of a FIFO that `place` says where it is.
+    /// [`opened`](Self::opened), of a FIFO that `place` says where it is, on
+    /// the mount `on`.
     pub(crate) fn opened_at(
         caches: &Arc<PageCaches>,
-        fs: &Arc<dyn FileSystem>,
+        (fs, on): (&Arc<dyn FileSystem>, Option<Arc<OnMount>>),
         place: Arc<Mutex<Place>>,
         device: u64,
         node: &FileStat,
         flags: u32,
     ) -> Option<Self> {
-        reported_open().then(|| Self::open_at(caches, fs, place, device, node, flags))
+        reported_open().then(|| {
+            let mut closing = Self::open_at(caches, fs, place, device, node, flags);
+            closing.on = on;
+            closing
+        })
     }
     /// Tells the watches of exec's open of `file`, which only a descriptor
     /// holds, on `device` with the status `node` (`do_open_execat` of the
@@ -271,6 +279,10 @@ impl Closing {
     /// The file's name now, or its last ([`Place::name`]).
     pub(crate) fn name(&self) -> Vec<u8> {
         Place::name(&self.place).0
+    }
+    /// The mount the FIFO was opened on.
+    pub(crate) fn on(&self) -> Option<Arc<OnMount>> {
+        self.on.clone()
     }
     /// The device of the file's node.
     pub(crate) fn device(&self) -> u64 {
@@ -358,6 +370,7 @@ impl Closing {
             place,
             file: None,
             device,
+            on: None,
             node: *node,
             writing: flags & 3 != 0,
             held: AtomicBool::new(false),

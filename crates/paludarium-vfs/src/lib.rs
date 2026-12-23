@@ -368,6 +368,9 @@ struct Node {
     /// `FS_APPEND_FL`, `FS_NODUMP_FL` and `FS_NOATIME_FL`.
     attributes: u32,
     links: u64,
+    /// The names that link it, each its directory and name there, the last
+    /// made at the end: a rename changes one where it is. The root has none.
+    names: Vec<(u64, Vec<u8>)>,
     /// Linux's `I_LINKABLE`: a file `O_TMPFILE` made without `O_EXCL`,
     /// until it is given a name.
     linkable: bool,
@@ -424,6 +427,20 @@ impl Drop for Charge {
     }
 }
 impl Node {
+    /// A rename of its name `from`, a directory and the name there, to `to`.
+    fn renamed(&mut self, from: (u64, &[u8]), to: (u64, &[u8])) {
+        let own = self
+            .names
+            .iter_mut()
+            .find(|(at, own)| (*at, &own[..]) == from);
+        if let Some(own) = own {
+            *own = (to.0, to.1.to_vec());
+        }
+    }
+    /// Its name `name` in directory `at` goes.
+    fn unnamed(&mut self, at: u64, name: &[u8]) {
+        self.names.retain(|(up, own)| (*up, &own[..]) != (at, name));
+    }
     /// A file's large folio past its end split, what that frees
     /// ([`Contents::split_end`]).
     fn split_end(&mut self) -> u64 {
@@ -523,63 +540,53 @@ impl Tree {
         }
         Ok(())
     }
-    /// The paths, breadth first and in name order, that link node `id`; the
-    /// root's is `/`.
+    /// The paths that link node `id`, by the name made last first; the root's
+    /// is `/`.
     fn paths_of(&self, id: u64) -> Vec<Vec<u8>> {
-        // A directory has one name, and the search ends with a file's last.
-        let names = match self.node(id) {
-            Ok(node) => match lock(&node) {
-                node if matches!(node.kind, Kind::Dir(_)) => 1,
-                node => node.links,
-            },
-            Err(_) => return Vec::new(),
+        if id == 1 {
+            return vec![b"/".to_vec()];
+        }
+        let Ok(node) = self.node(id) else {
+            return Vec::new();
         };
-        let mut found = Vec::new();
-        let mut queue = VecDeque::from([(1, b"/".to_vec())]);
-        while let Some((at, path)) = queue.pop_front() {
-            if at == id {
-                found.push(path.clone());
-                if found.len() as u64 >= names {
-                    break;
+        let names = lock(&node).names.clone();
+        names
+            .into_iter()
+            .rev()
+            .filter_map(|(directory, name)| {
+                let mut parts = vec![name];
+                self.climb(directory, |_, part| parts.push(part.to_vec()))?;
+                let mut path = Vec::new();
+                for part in parts.iter().rev() {
+                    path.push(b'/');
+                    path.extend_from_slice(part);
                 }
-            }
-            let Ok(node) = self.node(at) else { continue };
-            if let Kind::Dir(children) = &lock(&node).kind {
-                for (name, &child) in children {
-                    let mut next = path.clone();
-                    if next.last() != Some(&b'/') {
-                        next.push(b'/');
-                    }
-                    next.extend_from_slice(name);
-                    queue.push_back((child, next));
-                }
-            }
-        }
-        found
+                Some(path)
+            })
+            .collect()
     }
-    /// The directories above node `id`, by its first name breadth first,
-    /// from the nearest to the root.
+    /// The directories above node `id`, by the name made last, which Linux's
+    /// `d_find_any_alias` finds, from the nearest to the root.
     fn directories_above(&self, id: u64) -> Option<Vec<u64>> {
-        self.node(id).ok()?;
-        let mut up = std::collections::HashMap::new();
-        let mut queue = VecDeque::from([1]);
-        while let Some(at) = queue.pop_front() {
-            if at == id {
-                return Some(
-                    std::iter::successors(up.get(&id), |at| up.get(*at))
-                        .copied()
-                        .collect(),
-                );
-            }
-            let Ok(node) = self.node(at) else { continue };
-            if let Kind::Dir(children) = &lock(&node).kind {
-                for &child in children.values() {
-                    up.entry(child).or_insert(at);
-                    queue.push_back(child);
-                }
-            }
+        let node = self.node(id).ok()?;
+        let last = lock(&node).names.last().map(|(directory, _)| *directory);
+        let mut above = Vec::new();
+        if let Some(directory) = last {
+            self.climb(directory, |at, _| above.push(at))?;
+            above.push(1);
         }
-        None
+        Some(above)
+    }
+    /// Tells `each` of directory `at` and those above it, but for the root,
+    /// with its name: `None` if one is not there.
+    fn climb(&self, mut at: u64, mut each: impl FnMut(u64, &[u8])) -> Option<()> {
+        while at != 1 {
+            let node = self.node(at).ok()?;
+            let (up, name) = lock(&node).names.last()?.clone();
+            each(at, &name);
+            at = up;
+        }
+        Some(())
     }
     fn node(&self, id: u64) -> Result<Arc<Mutex<Node>>, Errno> {
         self.nodes.get(&id).cloned().ok_or(Errno::ENOENT)
@@ -604,6 +611,7 @@ impl Tree {
                 xattrs: Default::default(),
                 attributes: 0,
                 links,
+                names: Vec::new(),
                 linkable: false,
                 locks: BTreeMap::new(),
                 mtime_ns,
@@ -723,6 +731,7 @@ impl Tree {
                 child.mode |= 0o2000;
             }
         }
+        lock(&*self.node(id)?).names.push((p, name.clone()));
         children.insert(name, id);
         if directory {
             n.links += 1;
@@ -800,6 +809,7 @@ impl MemFs {
             xattrs: Default::default(),
             attributes: 0,
             links: 2,
+            names: Vec::new(),
             linkable: false,
             locks: BTreeMap::new(),
             mtime_ns: 0,
