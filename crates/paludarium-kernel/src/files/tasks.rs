@@ -336,7 +336,7 @@ pub(super) fn check(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Result<()
 /// Whether the reader may read (`MAY_READ`) or look in (`MAY_EXEC`) the
 /// task's `fd`, 0500 and its owner's, as Linux's `proc_fd_permission`
 /// decides: by its mode, and always in the reader's own process.
-fn descriptors_permission(c: &Context<'_>, task: &Task, mask: u32) -> Result<(), Errno> {
+pub(super) fn descriptors_permission(c: &Context<'_>, task: &Task, mask: u32) -> Result<(), Errno> {
     if task.pid == c.process.pid {
         return Ok(());
     }
@@ -2028,6 +2028,12 @@ pub(super) fn environ_file(
 /// The group of the task and the thread a write to its `comm` renames.
 pub(super) fn comm(task: &Task) -> (std::sync::Arc<crate::threads::ThreadGroup>, u32, u32) {
     (std::sync::Arc::clone(&task.view.group), task.pid, task.tid)
+}
+
+/// The program a task's `exe` link leads to: none once the process has
+/// ended.
+pub(super) fn program(task: &Task) -> Option<crate::program_name::ProgramName> {
+    task.holds().then(|| task.view.group.program())
 }
 
 /// Where `exe` or `cwd` leads: the program and the current directory, or

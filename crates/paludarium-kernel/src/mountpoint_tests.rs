@@ -14,6 +14,8 @@ const FORK: u64 = 57;
 const GETCWD: u64 = 79;
 const CHDIR: u64 = 80;
 const RENAME: u64 = 82;
+const SYMLINK: u64 = 88;
+const GETPID: u64 = 39;
 const READLINK: u64 = 89;
 const PIVOT_ROOT: u64 = 155;
 const UMOUNT2: u64 = 166;
@@ -30,10 +32,12 @@ const OPEN_TREE: u64 = 428;
 const MOVE_MOUNT: u64 = 429;
 const FDCWD: u64 = (-100i64) as u64;
 const NEWNS: u64 = 0x2_0000;
+const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
 const MS_SHARED: u64 = 1 << 20;
 const EBUSY: i64 = -16;
 const EINVAL: i64 = -22;
+const ENOTDIR: i64 = -20;
 
 /// A child of `e` in a mount namespace of its own.
 fn elsewhere(e: &mut Env) -> Env {
@@ -544,4 +548,395 @@ fn a_file_from_start_up_keeps_its_name_after_a_pivot() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+const DETACH: u64 = 2;
+const NOFOLLOW: u64 = 8;
+
+/// `umount2` follows a process's `cwd` and `root` links to the mount they
+/// lead to, unless `UMOUNT_NOFOLLOW` has it take the link itself.
+#[test]
+fn umount_follows_the_links_of_proc() {
+    let mut e = Env::new();
+    let link = e.two(SYMLINK, "/proc/self/cwd", "/tmp/link");
+    assert_eq!(link, 0);
+    assert_eq!(e.on(MKDIR, "/tmp/p", [0o755, 0]), 0);
+    let (at, proc) = (e.put(1, "/tmp/p"), e.put(2, "proc"));
+    assert_eq!(e.call(MOUNT, [proc, at, proc, 0, 0]), 0);
+    let paths = [
+        "/proc/self/cwd",
+        "/proc/thread-self/cwd",
+        "/tmp/link",
+        "/tmp/p/self/cwd",
+    ];
+    for path in paths {
+        assert_eq!(e.mount("/tmp/m/d", 0), 0, "{path}");
+        assert_eq!(e.on(CHDIR, "/tmp/m/d", [0, 0]), 0);
+        assert_eq!(e.on(UMOUNT2, path, [NOFOLLOW | DETACH, 0]), EINVAL);
+        assert_eq!(e.on(UMOUNT2, path, [0, 0]), EBUSY, "{path}");
+        assert_eq!(e.on(UMOUNT2, path, [DETACH, 0]), 0, "{path}");
+        assert_eq!(e.on(UMOUNT2, path, [DETACH, 0]), EINVAL, "{path}");
+        assert_eq!(e.on(CHDIR, "/", [0, 0]), 0);
+    }
+    // Mounted on once it was entered, the mount is not in use.
+    assert_eq!(e.on(CHDIR, "/tmp/m/d", [0, 0]), 0);
+    let at = e.put(1, "/proc/self/cwd");
+    let tmpfs = e.put(2, "tmpfs");
+    assert_eq!(e.call(MOUNT, [tmpfs, at, tmpfs, 0, 0]), 0);
+    assert_eq!(e.on(UMOUNT2, "/proc/self/cwd", [0, 0]), 0);
+    assert_eq!(e.on(UMOUNT2, "/proc/self/cwd", [0, 0]), EINVAL);
+}
+/// `mount` follows such a link in its source too, the last name or not.
+#[test]
+fn mount_follows_the_links_of_proc_in_its_source() {
+    const MS_MOVE: u64 = 0x2000;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/to", [0o755, 0]), 0);
+    assert_eq!(e.on(CHDIR, "/tmp/m", [0, 0]), 0);
+    for (source, file) in [("/proc/self/cwd", "d/g"), ("/proc/self/cwd/d", "g")] {
+        assert_eq!(e.bind(source, "/tmp/to"), 0, "{source}");
+        assert_eq!(e.stat(&format!("/tmp/to/{file}")), 0, "{source}");
+        assert_eq!(e.on(UMOUNT2, "/tmp/to", [0, 0]), 0, "{source}");
+    }
+    assert_eq!(e.mount("/tmp/m/d", 0), 0);
+    e.make("/tmp/m/d/moved");
+    let (from, to) = (e.put(0, "/proc/self/cwd/d"), e.put(1, "/tmp/to"));
+    assert_eq!(e.call(MOUNT, [from, to, 0, MS_MOVE, 0]), 0);
+    assert_eq!(e.stat("/tmp/to/moved"), 0);
+}
+/// A link that leads into another mount namespace names no mount of this
+/// one, though one is at the same path here.
+#[test]
+fn a_link_into_another_mount_namespace_unmounts_nothing_here() {
+    let mut e = Env::new();
+    assert_eq!(e.mount("/tmp/m/d", 0), 0);
+    e.make("/tmp/m/d/here");
+    let mut child = elsewhere(&mut e);
+    assert_eq!(child.on(CHDIR, "/tmp/m/d", [0, 0]), 0);
+    let pid = child.call(GETPID, [0; 5]);
+    for link in ["cwd", "cwd/.", "root/tmp/m/d"] {
+        let path = format!("/proc/{pid}/{link}");
+        assert_eq!(e.on(UMOUNT2, &path, [DETACH, 0]), EINVAL, "{link}");
+        assert_eq!(e.bind(&path, "/tmp"), EINVAL, "{link}");
+        assert_eq!(e.stat("/tmp/m/d/here"), 0, "{link}");
+    }
+    // So does a descriptor from before this process had its own.
+    let fd = e.on(OPEN, "/tmp/m/d", [0, 0]);
+    assert_eq!(e.call(UNSHARE, [NEWNS, 0, 0, 0, 0]), 0);
+    for link in ["", "/."] {
+        let path = format!("/proc/self/fd/{fd}{link}");
+        assert_eq!(e.on(UMOUNT2, &path, [DETACH, 0]), EINVAL, "{link}");
+        assert_eq!(e.bind(&path, "/tmp"), EINVAL, "{link}");
+        assert_eq!(e.stat("/tmp/m/d/here"), 0, "{link}");
+    }
+}
+/// Neither does a link that leads to one of those, nor what the kernel
+/// generates past it.
+#[test]
+fn a_link_to_a_link_into_another_mount_namespace_changes_nothing_here() {
+    let mut e = Env::new();
+    assert_eq!(e.mount("/tmp/m/d", 0), 0);
+    e.make("/tmp/m/d/here");
+    let mut child = elsewhere(&mut e);
+    assert_eq!(child.on(CHDIR, "/tmp/m/d", [0, 0]), 0);
+    let pid = child.call(GETPID, [0; 5]);
+    assert_eq!(e.two(SYMLINK, &format!("/proc/{pid}"), "/tmp/pid"), 0);
+    assert_eq!(e.two(SYMLINK, &format!("/proc/{pid}/cwd"), "/tmp/cwd"), 0);
+    let paths = ["/tmp/pid/cwd", "/tmp/pid/cwd/.", "/tmp/cwd", "/tmp/cwd/"];
+    let made = ["proc", "proc/self", "proc/version", "dev/null"];
+    let made = made.map(|name| format!("/proc/{pid}/root/{name}"));
+    for path in paths.into_iter().chain(made.iter().map(String::as_str)) {
+        assert_eq!(e.on(UMOUNT2, path, [DETACH, 0]), EINVAL, "{path}");
+        assert_eq!(e.bind(path, "/tmp"), EINVAL, "{path}");
+        assert_eq!(e.stat("/tmp/m/d/here"), 0, "{path}");
+    }
+    // `/proc/self` is the caller's own, and so is where its link leads.
+    let own = format!("/proc/{pid}/root/proc/self/cwd");
+    assert_eq!(e.on(CHDIR, "/tmp/m/d", [0, 0]), 0);
+    assert_eq!(e.on(UMOUNT2, &own, [DETACH, 0]), 0);
+    assert_eq!(e.stat("/tmp/m/d/here"), ENOENT);
+}
+/// A mount that is unmounted and only held is no source of a copy.
+#[test]
+fn a_held_mount_that_is_unmounted_is_not_copied() {
+    let mut e = Env::new();
+    assert_eq!(e.mount("/tmp/m/d", 0), 0);
+    assert_eq!(e.on(CHDIR, "/tmp/m/d", [0, 0]), 0);
+    assert_eq!(e.on(UMOUNT2, "/proc/self/cwd", [DETACH, 0]), 0);
+    for path in [".", "/proc/self/cwd", "/proc/self/cwd/."] {
+        assert_eq!(e.bind(path, "/tmp"), EINVAL, "{path}");
+        let at = e.put(0, path);
+        // OPEN_TREE_CLONE
+        assert_eq!(e.call(OPEN_TREE, [FDCWD, at, 1, 0, 0]), EINVAL, "{path}");
+    }
+}
+/// The walk to such a link needs the right to search each directory on it.
+#[test]
+fn a_link_of_proc_past_a_directory_not_to_be_searched_is_refused() {
+    const CHMOD: u64 = 90;
+    const EACCES: i64 = -13;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/p", [0o755, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/tmp/p/proc", [0o755, 0]), 0);
+    let (at, proc) = (e.put(1, "/tmp/p/proc"), e.put(2, "proc"));
+    assert_eq!(e.call(MOUNT, [proc, at, proc, 0, 0]), 0);
+    assert_eq!(e.on(CHMOD, "/tmp/p", [0, 0]), 0);
+    assert_eq!(e.mount("/tmp/m/d", 0), 0);
+    assert_eq!(e.on(CHDIR, "/tmp/m/d", [0, 0]), 0);
+    e.t.state.credentials.effective &= !0b110; // CAP_DAC_*
+    for link in ["cwd", "cwd/.", "root"] {
+        let path = format!("/tmp/p/proc/self/{link}");
+        assert_eq!(e.on(UMOUNT2, &path, [DETACH, 0]), EACCES, "{link}");
+        assert_eq!(e.bind(&path, "/tmp"), EACCES, "{link}");
+    }
+}
+/// The `root` link of a process under a root of its own, by a path that
+/// starts outside of it: a plain `umount2` makes the root's file system
+/// read-only, and `MNT_DETACH` takes its mount away.
+#[test]
+fn umount_by_the_root_link_from_outside_the_root() {
+    const CHROOT: u64 = 161;
+    const EROFS: i64 = -30;
+    let mut e = Env::new();
+    assert_eq!(e.mount("/tmp/m/d", 0), 0);
+    assert_eq!(e.on(CHDIR, "/proc/self", [0, 0]), 0);
+    assert_eq!(e.on(CHROOT, "/tmp/m/d", [0, 0]), 0);
+    assert_eq!(e.on(UMOUNT2, "root", [NOFOLLOW, 0]), EINVAL);
+    assert_eq!(e.on(UMOUNT2, "root", [0, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/new", [0o755, 0]), EROFS);
+    assert_eq!(e.on(UMOUNT2, "root", [DETACH, 0]), 0);
+    assert_eq!(e.on(UMOUNT2, "root", [DETACH, 0]), EINVAL);
+}
+/// The links of the process's own directory by a relative path, where that
+/// is the working directory by its `self` link or by its thread's.
+#[test]
+fn umount_by_a_link_from_the_process_directory() {
+    let mut wrong = Vec::new();
+    for directory in ["/proc/self", "/proc/thread-self", "/proc/self/task"] {
+        let mut e = Env::new();
+        assert_eq!(e.mount("/tmp/m/d", 0), 0);
+        let fd = e.on(OPEN, "/tmp/m/d", [0, 0]);
+        assert!(fd >= 0, "{fd}");
+        assert_eq!(e.on(CHDIR, directory, [0, 0]), 0);
+        let up = if directory.ends_with("task") {
+            "../"
+        } else {
+            ""
+        };
+        let link = format!("{up}fd/{fd}");
+        let nofollow = e.on(UMOUNT2, &link, [NOFOLLOW, 0]);
+        let detached = e.on(UMOUNT2, &link, [DETACH, 0]);
+        let again = e.on(UMOUNT2, &link, [DETACH, 0]);
+        if (nofollow, detached, again) != (EINVAL, 0, EINVAL) {
+            wrong.push((directory, nofollow, detached, again));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+/// The `exe` link of a process whose program no path names any more leads to
+/// a file still: it is no mount's root, for the calls that change one, holds
+/// no names, and neither takes a mount nor is bound.
+#[test]
+fn a_removed_program_is_no_mounts_root() {
+    const PIVOT_ROOT: u64 = 155;
+    const MOVE_MOUNT: u64 = 429;
+    const FSPICK: u64 = 433;
+    const MOUNT_SETATTR: u64 = 442;
+    const HERE: u64 = (-100i64) as u64;
+    const ATTRIBUTES: u64 = 0x60_7000;
+    const EXE: &str = "/proc/self/exe";
+    let mut e = Env::new();
+    assert_eq!(e.k.group.program().followed(), None);
+    let read_only = [1u64, 0, 0, 0].map(u64::to_le_bytes).concat();
+    e.m.write(GuestAddr(ATTRIBUTES), &read_only).unwrap();
+    let mut got = vec![
+        ("umount", e.on(UMOUNT2, EXE, [DETACH, 0])),
+        ("nofollow", e.on(UMOUNT2, EXE, [NOFOLLOW, 0])),
+        ("name in it", e.on(UMOUNT2, "/proc/self/exe/x", [0, 0])),
+        ("slash", e.on(UMOUNT2, "/proc/self/exe/", [0, 0])),
+        ("pivot_root", e.two(PIVOT_ROOT, EXE, EXE)),
+    ];
+    let mut mount = |name, from: &str, to: &str, flags| {
+        let (from, to) = (e.put(0, from), e.put(1, to));
+        got.push((name, e.call(165, [from, to, 0, flags, 0])));
+    };
+    mount("remount", "none", EXE, 32);
+    mount("remount bind", "none", EXE, 32 | 4096 | 1);
+    mount("private", "none", EXE, 1 << 18);
+    mount("move", EXE, "/tmp/m", 8192);
+    mount("bind", EXE, "/tmp/m", 4096);
+    mount("on it", "/tmp/m", EXE, 4096);
+    let (exe, to) = (e.put(0, EXE), e.put(1, "/tmp/m"));
+    let calls = [
+        ("move_mount", MOVE_MOUNT, [HERE, exe, HERE, to, 1]),
+        (
+            "mount_setattr",
+            MOUNT_SETATTR,
+            [HERE, exe, 0, ATTRIBUTES, 32],
+        ),
+        ("fspick", FSPICK, [HERE, exe, 0, 0, 0]),
+    ];
+    for (name, call, arguments) in calls {
+        got.push((name, e.call(call, arguments)));
+    }
+    let wrong: Vec<_> = got
+        .into_iter()
+        .filter(|&(name, result)| {
+            result
+                != match name {
+                    "name in it" | "slash" | "pivot_root" => -20,
+                    "bind" | "on it" => -2,
+                    _ => EINVAL,
+                }
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+/// A proc file system in the root of a process with its own: its links lead
+/// to the mounts there, by an absolute path as by any.
+#[test]
+fn mounts_are_named_by_the_links_of_proc_under_a_root() {
+    const CHROOT: u64 = 161;
+    let mut wrong = Vec::new();
+    for path in [
+        "/proc/self/cwd",
+        "/proc/self/cwd/.",
+        "/proc/thread-self/cwd",
+        "/link",
+    ] {
+        let mut e = Env::new();
+        for dir in ["/tmp/r", "/tmp/r/proc", "/tmp/r/mnt", "/tmp/r/to"] {
+            assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+        }
+        let (at, proc) = (e.put(1, "/tmp/r/proc"), e.put(2, "proc"));
+        assert_eq!(e.call(MOUNT, [proc, at, proc, 0, 0]), 0);
+        assert_eq!(e.on(CHROOT, "/tmp/r", [0, 0]), 0);
+        assert_eq!(e.two(SYMLINK, "/proc/self/cwd", "/link"), 0);
+        assert_eq!(e.mount("/mnt", 0), 0);
+        assert_eq!(e.on(CHDIR, "/mnt", [0, 0]), 0);
+        let got = [
+            e.bind(path, "/to"),
+            e.on(UMOUNT2, path, [DETACH, 0]),
+            e.on(UMOUNT2, path, [DETACH, 0]),
+        ];
+        if got != [0, 0, EINVAL] {
+            wrong.push((path, got));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+/// So do those of a proc file system `mount` made, from a directory in it.
+#[test]
+fn umount_by_a_link_from_a_directory_of_a_mounted_proc() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/p", [0o755, 0]), 0);
+    let (at, proc) = (e.put(1, "/tmp/p"), e.put(2, "proc"));
+    assert_eq!(e.call(MOUNT, [proc, at, proc, 0, 0]), 0);
+    assert_eq!(e.mount("/tmp/m/d", 0), 0);
+    let fd = e.on(OPEN, "/tmp/m/d", [0, 0]);
+    assert_eq!(e.on(CHDIR, "/tmp/p/self", [0, 0]), 0);
+    let link = format!("fd/{fd}");
+    assert_eq!(e.on(UMOUNT2, &link, [NOFOLLOW, 0]), EINVAL);
+    assert_eq!(e.on(UMOUNT2, &link, [DETACH, 0]), 0);
+    assert_eq!(e.on(UMOUNT2, &link, [DETACH, 0]), EINVAL);
+}
+/// What a symbolic link past a link of `/proc` names with a slash at its end
+/// is a directory.
+#[test]
+fn a_slash_in_a_links_text_asks_for_a_directory() {
+    let mut e = Env::new();
+    for name in ["f", "to"] {
+        e.make(&format!("/tmp/m/{name}"));
+    }
+    for (target, link) in [("f/", "file"), ("file", "through"), ("d/", "directory")] {
+        assert_eq!(e.two(SYMLINK, target, &format!("/tmp/m/{link}")), 0);
+    }
+    assert_eq!(e.on(MKDIR, "/tmp/onto", [0o755, 0]), 0);
+    assert_eq!(e.on(CHDIR, "/tmp/m", [0, 0]), 0);
+    assert_eq!(e.bind("/proc/self/cwd/file", "/tmp/m/to"), ENOTDIR);
+    assert_eq!(e.bind("/proc/self/cwd/through", "/tmp/m/to"), ENOTDIR);
+    assert_eq!(e.on(UMOUNT2, "/proc/self/cwd/file", [DETACH, 0]), ENOTDIR);
+    assert_eq!(e.bind("/proc/self/cwd/directory", "/tmp/onto"), 0);
+}
+/// Past a link of `/proc`, `.` and `..` in another process's directory of
+/// descriptors need the right to look in it, as its names do.
+#[test]
+fn dots_in_the_descriptors_of_another_process_are_asked_for() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/to", [0o755, 0]), 0);
+    let mut child = elsewhere(&mut e);
+    let directory = format!("/proc/{}", child.call(GETPID, [0; 5]));
+    assert_eq!(e.on(CHDIR, &directory, [0, 0]), 0);
+    // Another user's, without CAP_DAC_* and CAP_SYS_PTRACE.
+    let own = &mut e.t.state.credentials;
+    (own.uid, own.euid, own.suid, own.fsuid) = (1234, 1234, 1234, 1234);
+    own.effective &= !(0b110 | 1 << 19);
+    own.permitted &= !(0b110 | 1 << 19);
+    let mut wrong = Vec::new();
+    for (name, result) in [
+        ("fd/.", -13),
+        ("fd/..", -13),
+        ("fdinfo/.", -13),
+        ("ns/.", EINVAL),
+    ] {
+        let path = format!("/proc/self/cwd/{name}");
+        let got = e.on(UMOUNT2, &path, [NOFOLLOW, 0]);
+        if got != result {
+            wrong.push((name, got));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+/// `pivot_root` asks for directories before it asks whose they are, and
+/// whether the new root is on the root's mount before whose `put_old` is.
+#[test]
+fn pivot_root_to_files_of_another_mount_namespace() {
+    let mut e = Env::new();
+    e.make("/tmp/m/f");
+    let (f, d) = (
+        e.on(OPEN, "/tmp/m/f", [0, 0]),
+        e.on(OPEN, "/tmp/m/d", [0, 0]),
+    );
+    assert_eq!(e.call(UNSHARE, [NEWNS, 0, 0, 0, 0]), 0);
+    let [f, d] = [f, d].map(|fd| format!("/proc/self/fd/{fd}"));
+    assert_eq!(e.two(PIVOT_ROOT, &f, &f), ENOTDIR);
+    assert_eq!(e.two(PIVOT_ROOT, "/", &f), ENOTDIR);
+    assert_eq!(e.two(PIVOT_ROOT, &d, &d), EINVAL);
+    assert_eq!(e.two(PIVOT_ROOT, "/", &d), EBUSY);
+}
+/// What is asked before the mounts are looked at comes before what is wrong
+/// with one of another namespace: that both paths are there, the right to
+/// mount, Landlock, and that `put_old` is on no shared mount.
+#[test]
+fn pivot_root_asks_for_the_rights_before_whose_mounts_they_are() {
+    let mut e = Env::new();
+    let private = e.on(OPEN, "/tmp/m", [0, 0]);
+    assert_eq!(e.mount("/tmp/m/d", 0), 0);
+    let at = e.put(1, "/tmp/m/d");
+    assert_eq!(e.call(MOUNT, [0, at, 0, MS_SHARED, 0]), 0);
+    let shared = e.on(OPEN, "/tmp/m/d", [0, 0]);
+    assert_eq!(e.call(UNSHARE, [NEWNS, 0, 0, 0, 0]), 0);
+    let [private, shared] = [private, shared].map(|fd| format!("/proc/self/fd/{fd}"));
+    let rows = [
+        ("/", &private[..], EBUSY, EPERM),
+        ("/", &shared, EINVAL, EPERM),
+        (&private, &private, EINVAL, EPERM),
+        (&private, "/none", ENOENT, ENOENT),
+        ("/none", &private, ENOENT, ENOENT),
+    ];
+    for (new, put_old, free, _) in rows {
+        assert_eq!(e.two(PIVOT_ROOT, new, put_old), free, "{new} {put_old}");
+    }
+    let own = e.t.state.credentials.clone();
+    e.t.state.credentials.effective &= !(1 << 21); // CAP_SYS_ADMIN
+    for (new, put_old, _, refused) in rows {
+        assert_eq!(e.two(PIVOT_ROOT, new, put_old), refused, "{new} {put_old}");
+    }
+    e.t.state.credentials = own;
+    let handled = e.put(1, "\u{1}\0\0\0\0\0\0\0"); // LANDLOCK_ACCESS_FS_EXECUTE
+    let ruleset = e.call(444, [handled, 8, 0, 0, 0]);
+    assert_eq!(e.call(446, [ruleset as u64, 0, 0, 0, 0]), 0);
+    for (new, put_old, _, refused) in rows {
+        assert_eq!(e.two(PIVOT_ROOT, new, put_old), refused, "{new} {put_old}");
+    }
 }

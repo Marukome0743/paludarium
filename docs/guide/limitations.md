@@ -526,6 +526,11 @@ still follow 7.0 and are moving to master
   `..` in the generated files such a bind mount shows is taken from the
   names as written, where Linux takes a `..` after a link in `/proc` (such
   as `/proc/self/cwd`) from its target.
+  By a path relative to a process's directory in `/proc`, `access` of
+  `cwd/.` and `cwd/..` is `ENOENT`, and so is every call that does not change
+  mounts for `cwd/NAME/..`; Linux finds them. `readlink` of a symbolic link
+  to such a link followed by `/` gives the target of the link in `/proc`,
+  where Linux gives `EINVAL`.
   `fchroot` of a removed directory's descriptor is `ENOENT`, where Linux
   makes it the root.
 - **The program of a removed file, in part**: being implemented is what
@@ -2192,6 +2197,21 @@ still follow 7.0 and are moving to master
   elsewhere, where Linux's holds the superblock itself (in progress). Not
   supported either is an idmapped mount (`mount_setattr`'s and `open_tree_attr`'s
   `MOUNT_ATTR_IDMAP`, after the checks of its user namespace's descriptor).
+  `fspick` through a link of `/proc` into another mount namespace
+  (`/proc/PID/cwd`) is `EINVAL`, where Linux gives a context of that mount's
+  superblock; this is being implemented.
+  Five more differences of the calls that change mounts are being
+  implemented. From a working directory outside of the process's root, a path
+  that goes on after a link of `/proc` to a file outside of it too (`fd/3/.`)
+  is `ENOENT`, where Linux finds the file, and `UMOUNT_NOFOLLOW` with a slash
+  after the link (`fd/3/`) still takes the link itself. After a `cwd` link to
+  a directory that a mount covers, names are those of the covering mount,
+  where Linux's are the directory's. By a path without a link of `/proc`, a
+  symbolic link whose text ends in a slash may lead to a file, where Linux
+  gives `ENOTDIR`. By such a path too, `.` and `..` in another process's `fd`
+  and `fdinfo` ask for no permission to look in them, where Linux gives
+  `EACCES`. And `open_tree` with `OPEN_TREE_CLONE` of a process's `exe` is
+  `ENOENT` once the program's file is removed, where Linux copies its mount.
   The differential test of `FSMOUNT_NAMESPACE`, new in Linux master, runs on
   the latest kernel alone ([The latest
   kernel](../design/quality#the-latest-kernel)). Unique mount IDs and
