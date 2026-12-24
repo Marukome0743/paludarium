@@ -13370,6 +13370,192 @@ mod proc_other {
         assert_eq!(read, 1);
         assert!(!k.inbox.blocked());
     }
+    /// A host that notes, each time the kernel reads its clock, whether the
+    /// thread of `flag` shows asleep.
+    struct LookingHost {
+        inner: paludarium_host::testing::RecordingHost,
+        flag: std::sync::OnceLock<Arc<paludarium_host::blocked::Flag>>,
+        looks: std::sync::Mutex<Vec<bool>>,
+        /// Runs as the guest writes to its standard output.
+        written: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    }
+    impl LookingHost {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: paludarium_host::testing::RecordingHost::new(),
+                flag: std::sync::OnceLock::new(),
+                looks: std::sync::Mutex::default(),
+                written: std::sync::OnceLock::new(),
+            })
+        }
+    }
+    impl paludarium_host::Host for LookingHost {
+        fn clock(&self, clock: paludarium_host::ClockId) -> Result<u64, Errno> {
+            if let Some(flag) = self.flag.get() {
+                let asleep = flag.load(std::sync::atomic::Ordering::SeqCst);
+                self.looks.lock().unwrap().push(asleep);
+            }
+            self.inner.clock(clock)
+        }
+        fn wait_until(
+            &self,
+            clock: paludarium_host::ClockId,
+            deadline: u64,
+            cancel: &std::sync::atomic::AtomicBool,
+        ) -> Result<paludarium_host::WaitOutcome, Errno> {
+            self.inner.wait_until(clock, deadline, cancel)
+        }
+        fn wait_on(
+            &self,
+            token: &paludarium_host::WaitToken,
+            expected: u32,
+            deadline: Option<(paludarium_host::ClockId, u64)>,
+            cancel: &std::sync::atomic::AtomicBool,
+        ) -> Result<paludarium_host::WaitOutcome, Errno> {
+            self.inner.wait_on(token, expected, deadline, cancel)
+        }
+        fn read_stdin(&self, buf: &mut [u8]) -> Result<usize, Errno> {
+            self.inner.read_stdin(buf)
+        }
+        fn write_stdout(&self, buf: &[u8]) -> Result<usize, Errno> {
+            if let Some(written) = self.written.get() {
+                written();
+            }
+            self.inner.write_stdout(buf)
+        }
+        fn write_stderr(&self, buf: &[u8]) -> Result<usize, Errno> {
+            self.inner.write_stderr(buf)
+        }
+        fn random_bytes(&self, buf: &mut [u8]) -> Result<(), paludarium_types::Error> {
+            self.inner.random_bytes(buf)
+        }
+    }
+    /// A thread that sleeps longer than one wait of the host shows asleep
+    /// all the way, also as it looks whether to sleep on: a `poll`, an
+    /// `epoll_wait` and a futex wait of 60 ms.
+    #[test]
+    fn a_long_wait_shows_its_thread_asleep_all_the_way() {
+        let (_, mut t, m) = setup();
+        let host = LookingHost::new();
+        let mut k = Kernel::new(host.clone());
+        k.enter_thread(1);
+        let pipe = syscall(&mut k, &mut t, &m, 293, [DATA, 0, 0, 0, 0, 0]);
+        assert_eq!(pipe, 0);
+        let epoll = syscall(&mut k, &mut t, &m, 291, [0; 6]);
+        assert!(epoll < 100);
+        let mut fds = [0u8; 4];
+        m.read(GuestAddr(DATA), &mut fds).unwrap();
+        // `struct pollfd` for POLLIN of the pipe, and 60 ms.
+        m.write(GuestAddr(DATA + 16), &fds).unwrap();
+        m.write_u64(GuestAddr(DATA + 20), 1).unwrap();
+        m.write_u64(GuestAddr(DATA + 32), 0).unwrap();
+        m.write_u64(GuestAddr(DATA + 40), 60_000_000).unwrap();
+        m.write_u64(GuestAddr(DATA + 48), 0).unwrap();
+        host.flag.set(Arc::clone(k.inbox.blocked_flag())).unwrap();
+        for (n, a, result) in [
+            (7, [DATA + 16, 1, 60, 0, 0, 0], 0),
+            (232, [epoll, DATA + 64, 1, 60, 0, 0], 0),
+            (202, [DATA + 48, 128, 0, DATA + 32, 0, 0], -110i64 as u64),
+        ] {
+            host.looks.lock().unwrap().clear();
+            assert_eq!(syscall(&mut k, &mut t, &m, n, a), result, "{n}");
+            assert!(!k.inbox.blocked());
+            let looks = std::mem::take(&mut *host.looks.lock().unwrap());
+            let slept = looks.iter().position(|&asleep| asleep).unwrap();
+            let last = looks.iter().rposition(|&asleep| asleep).unwrap();
+            assert!(last - slept >= 5, "{n}: {looks:?}");
+            assert!(
+                looks[slept..=last].iter().all(|&asleep| asleep),
+                "{n}: {looks:?}"
+            );
+        }
+    }
+    /// A thread that io_uring task work woke from its wait runs, though
+    /// `/proc` still shows it asleep: with one signal pending already, it
+    /// is still the one a signal of its process's is for, and a sibling that
+    /// sleeps is left alone. Here the work is the write linked to a poll.
+    #[test]
+    fn a_thread_woken_for_its_task_work_takes_its_process_s_signals() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let (_, mut t, m) = setup();
+        let host = LookingHost::new();
+        let mut k = Kernel::new(host.clone());
+        k.enter_thread(1);
+        // Handlers for SIGUSR1 and SIGUSR2, whose default ends the process.
+        for (at, word) in [(0, 0x40_2000), (8, 0x400_0000), (16, 0x40_3000), (24, 0)] {
+            m.write_u64(GuestAddr(DATA + at), word).unwrap();
+        }
+        for number in [10, 12] {
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 13, [number, DATA, 0, 8, 0, 0]),
+                0
+            );
+        }
+        let pipe = syscall(&mut k, &mut t, &m, 293, [DATA, 0, 0, 0, 0, 0]);
+        assert_eq!(pipe, 0);
+        let word = |at: u64| {
+            let mut bytes = [0; 4];
+            m.read(GuestAddr(at), &mut bytes).unwrap();
+            u64::from(u32::from_le_bytes(bytes))
+        };
+        let (reads, writes) = (word(DATA), word(DATA + 4));
+        // The ring: a poll of the pipe, and the write after it.
+        let params = DATA + 0x100;
+        m.write(GuestAddr(params), &[0; 120]).unwrap();
+        let ring = syscall(&mut k, &mut t, &m, 425, [4, params, 0, 0, 0, 0]);
+        assert!(ring < 100, "{ring:#x}");
+        let mut map = |offset| syscall(&mut k, &mut t, &m, 9, [0, 0x1000, 3, 1, ring, offset]);
+        let (rings, entries) = (map(0), map(0x1000_0000));
+        let mut poll = [0u8; 64];
+        (poll[0], poll[1], poll[4], poll[28]) = (6, 4, reads as u8, 1);
+        let mut write = [0u8; 64];
+        (write[0], write[4], write[24]) = (23, 1, 1);
+        write[8..16].fill(0xff);
+        write[16..24].copy_from_slice(&DATA.to_le_bytes());
+        m.write(GuestAddr(entries), &poll).unwrap();
+        m.write(GuestAddr(entries + 64), &write).unwrap();
+        // Its entries in order, 0 and 1.
+        let array = rings + word(params + 64);
+        m.write_u64(GuestAddr(array), 1 << 32).unwrap();
+        m.write(GuestAddr(rings + word(params + 44)), &[2, 0, 0, 0])
+            .unwrap();
+        // A sibling asleep in a wait.
+        let sibling = Arc::new(crate::inbox::SignalInbox::default());
+        k.group.register(99, Arc::clone(&sibling));
+        sibling.blocked_flag().store(true, SeqCst);
+        let mut state = crate::ThreadState::default();
+        state.seat.take(sibling.tif(), 0);
+        k.group.drain_process(&mut state);
+        assert!(!sibling.tif().looks());
+        // As the write runs, two signals come.
+        let ran = Arc::new(AtomicBool::new(false));
+        let written = {
+            let (group, own) = (Arc::clone(&k.group), Arc::clone(&k.inbox));
+            let (ran, caller) = (Arc::clone(&ran), std::thread::current().id());
+            move || {
+                assert_eq!(std::thread::current().id(), caller);
+                // It slept before, and runs now.
+                assert!(own.blocked() && !own.waits());
+                group.send_process_from(10, 9, 0).unwrap();
+                assert!(own.tif().looks());
+                group.send_process_from(12, 9, 0).unwrap();
+                ran.store(true, SeqCst);
+            }
+        };
+        assert!(host.written.set(Box::new(written)).is_ok());
+        let (mut child, mut ct, cm) = fork(&mut k, &mut t, &m);
+        let flag = Arc::clone(k.inbox.blocked_flag());
+        let writer = std::thread::spawn(move || {
+            while !flag.load(SeqCst) {
+                std::thread::yield_now();
+            }
+            syscall(&mut child, &mut ct, &cm, 1, [writes, DATA, 1, 0, 0, 0])
+        });
+        syscall(&mut k, &mut t, &m, 426, [ring, 2, 2, 1, 0, 0]);
+        assert_eq!(writer.join().unwrap(), 1);
+        assert!(ran.load(SeqCst));
+        assert!(!sibling.tif().looks());
+    }
     /// A thread blocked after an entry that was no call (a fault it waits
     /// in, for a userfaultfd) shows `-1` and its two pointers in `syscall`,
     /// and `running` once it is not blocked.

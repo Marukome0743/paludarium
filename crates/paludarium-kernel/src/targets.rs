@@ -9,6 +9,7 @@
 //! thread that is made under the members'. What waits for a signal (a signal
 //! file, `rt_sigtimedwait`, an io_uring poll) is told of it by the wake tokens
 //! alone, which take no lock.
+use paludarium_host::blocked::Flag;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -33,7 +34,7 @@ pub(crate) struct Tif {
     /// It is traced (`t->ptrace`).
     traced: AtomicBool,
     /// Whether it waits in the host, so that it is not `task_curr`.
-    asleep: Arc<AtomicBool>,
+    asleep: Arc<Flag>,
     /// It is in a wait only a fatal signal ends, which looks around now and
     /// then: it sleeps all along.
     killable: AtomicBool,
@@ -61,7 +62,7 @@ pub(crate) struct Tif {
 }
 
 impl Tif {
-    pub(crate) fn new(asleep: Arc<AtomicBool>, wake: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(asleep: Arc<Flag>, wake: Arc<AtomicBool>) -> Self {
         Self {
             // A new thread looks, as `calculate_sigpending` has it.
             look: AtomicBool::new(true),
@@ -186,9 +187,10 @@ impl Tif {
     pub(crate) fn uninterruptible(&self) -> bool {
         self.uninterruptible.load(Ordering::SeqCst)
     }
-    /// Whether it is not `task_curr`.
+    /// Whether it is not `task_curr`: a wait of it lasts, rather than that
+    /// `/proc` still shows it asleep after one ([`Flag::waits`]).
     fn sleeps(&self) -> bool {
-        self.asleep.load(Ordering::SeqCst) || self.killable.load(Ordering::SeqCst)
+        self.asleep.waits() || self.killable.load(Ordering::SeqCst)
     }
     fn blocks(&self, bit: u64) -> bool {
         self.blocked() & !self.waited.load(Ordering::SeqCst) & bit != 0
