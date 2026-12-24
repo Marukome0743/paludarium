@@ -3235,7 +3235,8 @@ fn truncate_permission(
 }
 /// What `truncate` of the generated file at `p` to `len` gives, once
 /// `changed` says it may: any size its file system could hold is taken and
-/// changes nothing.
+/// changes nothing. That is `/proc`: of `/dev`'s files none is regular, so
+/// `changed` has refused them.
 fn truncate_generated(
     c: &mut Context<'_>,
     p: &[u8],
@@ -5613,6 +5614,62 @@ pub(crate) fn has_write_iter(file: &dyn FileHandle) -> bool {
             || crate::seq::is_file(any)
     })
 }
+/// Writes `buffers`, at least one byte in all, to a file without a
+/// `write_iter` ([`has_write_iter`]), from `at` or, with none, from the
+/// file's position: each buffer is a write of its own, as Linux's
+/// `do_loop_readv_writev` makes them. A write not taken whole ends it, and
+/// so does one that fails, whose error counts only with nothing written. An
+/// empty buffer is a write of no bytes when it is the first, and none after
+/// another. Where the next one starts is the file's to say: most of
+/// `/proc`'s move no position.
+fn write_buffers(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    buffers: &[(u64, usize)],
+    mut at: Option<u64>,
+) -> Result<u64, Errno> {
+    let mut done = 0;
+    for (index, buffer) in buffers.iter().enumerate() {
+        if index > 0 && buffer.1 == 0 {
+            continue;
+        }
+        let bytes = written_from(c, file, std::slice::from_ref(buffer), buffer.1, at, 0);
+        let written = bytes.and_then(|bytes| {
+            bytes.write(c, |c, _, b| {
+                let Some(offset) = &mut at else {
+                    return write_io_with(c, file, b, false, false);
+                };
+                let (count, next) = write_from(file, *offset, b)?;
+                *offset = next;
+                Ok(count as u64)
+            })
+        });
+        match written {
+            Ok(count) => {
+                done += count;
+                if count != buffer.1 as u64 {
+                    break;
+                }
+            }
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(done)
+}
+/// What the `write` of a file without a `write_iter` gives for `b` at
+/// `offset`: the count, and the position it leaves.
+fn write_from(file: &Arc<dyn FileHandle>, offset: u64, b: &[u8]) -> Result<(usize, u64), Errno> {
+    if let Some(result) = file
+        .as_any()
+        .and_then(|any| crate::seq::write_from(any, offset, b))
+    {
+        return result;
+    }
+    let count = write_at(file, offset, b, None)?;
+    let moved = if unsigned_offsets(file) { count } else { 0 };
+    Ok((count, offset.wrapping_add(moved as u64)))
+}
 /// Whether the file's positions are unsigned (Linux's
 /// `FOP_UNSIGNED_OFFSET`, `unsigned_offsets`): `/proc/<pid>/mem`'s, whose
 /// positions are addresses.
@@ -7651,11 +7708,19 @@ fn cannot_read_or_write(file: &Arc<dyn FileHandle>) -> bool {
         .is_some_and(crate::memfd::Memfd::is_secret)
 }
 /// Whether `file` has no `write`/`write_iter` (no `FMODE_CAN_WRITE`): a
-/// secret memfd, and a `MFD_HUGETLB` one, as hugetlbfs only reads.
+/// secret memfd, and a `MFD_HUGETLB` one, as hugetlbfs only reads, and the
+/// files of a process in `/proc` that only read. Those of `/proc` that
+/// `proc_create` makes have a `write`, which fails.
 fn cannot_write(file: &Arc<dyn FileHandle>) -> bool {
-    file.as_any()
-        .and_then(|any| any.downcast_ref::<crate::memfd::Memfd>())
-        .is_some_and(|m| m.is_secret() || m.is_huge())
+    file.as_any().is_some_and(|any| {
+        any.downcast_ref::<crate::memfd::Memfd>()
+            .is_some_and(|m| m.is_secret() || m.is_huge())
+            || any.is::<crate::proc::PagemapFile>()
+            || any
+                .downcast_ref::<crate::proc::GeneratedFile>()
+                .is_some_and(crate::proc::GeneratedFile::cannot_write)
+            || crate::seq::cannot_write(any)
+    })
 }
 /// `readv(fd, iov, count)`, and `preadv2` at the file position, as Linux's
 /// `vfs_readv`: the access mode, a file that cannot be read
@@ -7857,6 +7922,15 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     }
     let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
+    if !has_write_iter(&*file) {
+        if total == 0 {
+            return Ok(0);
+        }
+        if flags & !RWF_HIPRI != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        return write_buffers(c, &file, &segments, None);
+    }
     let bytes = written_from(c, &file, &segments, total, None, flags)?;
     if bytes.is_empty() && flags != 0 {
         return Ok(0);
@@ -7923,6 +7997,9 @@ fn positioned_vector(
     flags: u32,
 ) -> Result<u64, Errno> {
     let file = positioned(c, a[0], a[3], write)?;
+    if write && cannot_write(&file) {
+        return Err(Errno::EINVAL);
+    }
     let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
     // A regular file's read copies out up to the page that faults.
     let partial = !write && !writable(c, &segments);
@@ -7931,6 +8008,15 @@ fn positioned_vector(
     let len = request(&file, total as u64, a[3], !write)?;
     if total == 0 && flags != 0 {
         return Ok(0);
+    }
+    if write && !has_write_iter(&*file) {
+        if total == 0 {
+            return Ok(0);
+        }
+        if flags & !RWF_HIPRI != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        return write_buffers(c, &file, &segments, Some(a[3]));
     }
     let flags = rw_flags(&file, flags, write)?;
     if !write {
@@ -9473,10 +9559,14 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if let Some(d) = &d {
                 crate::io_accounting::looked_up(&d.file);
             }
-            if let Some(d) = &d
-                && (cannot_read_or_write(&d.file) || n == 1 && cannot_write(&d.file))
-            {
-                return Err(Errno::EINVAL);
+            if let Some(d) = &d {
+                // As in `vfs_read` and `vfs_write`, the access mode is first.
+                if d.file.flags() & 3 == u32::from(n == 0) {
+                    return Err(Errno::EBADF);
+                }
+                if cannot_read_or_write(&d.file) || n == 1 && cannot_write(&d.file) {
+                    return Err(Errno::EINVAL);
+                }
             }
             // A write holds its file's write lock from before it finds where
             // `O_APPEND` puts it and its `RLIMIT_FSIZE` limit ([`hold_writes`]).

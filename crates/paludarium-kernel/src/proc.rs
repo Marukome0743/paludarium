@@ -2312,6 +2312,11 @@ pub(crate) fn mounts_file(
     file.telling(Box::new(move || mounts.changes()))
 }
 impl GeneratedFile {
+    /// Whether it has no write operation at all, not one that refuses every
+    /// write.
+    pub(crate) fn cannot_write(&self) -> bool {
+        self.write_error == Errno::EINVAL
+    }
     /// A file of a process's `/proc` directory. The files are 0444, but the
     /// guest is root, which may open them for writing anyway; the write
     /// itself then fails, as on Linux: `EINVAL`, as it has no write operation

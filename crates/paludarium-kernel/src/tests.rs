@@ -10764,6 +10764,110 @@ mod io_uring {
         assert_eq!(found, [16, 0x1000, -14]);
     }
 
+    /// A file of /proc with a write of its own takes each buffer of a vector
+    /// as a write by itself.
+    #[test]
+    fn each_buffer_is_a_write_of_its_own_to_a_file_of_proc() {
+        let mut f = fixture();
+        let (path, vector, texts, name) = (DATA + 0x100, DATA + 0x200, DATA + 0x300, DATA + 0x400);
+        let open = |f: &mut Fixture, file: &[u8]| {
+            f.mem.write(GuestAddr(path), file).unwrap();
+            f.ret(2, &[path, 1, 0])
+        };
+        let buffers = |f: &Fixture, list: &[&str]| {
+            let mut at = texts;
+            for (index, text) in list.iter().enumerate() {
+                f.mem.write(GuestAddr(at), text.as_bytes()).unwrap();
+                let entry = vector + 16 * index as u64;
+                for (offset, value) in [(0, at), (8, text.len() as u64)] {
+                    f.mem
+                        .write(GuestAddr(entry + offset), &value.to_le_bytes())
+                        .unwrap();
+                }
+                at += text.len() as u64;
+            }
+            list.len() as u64
+        };
+        let named = |f: &mut Fixture| {
+            assert_eq!(f.ret(157, &[16, name]), 0);
+            let name = bytes(f, name, 16);
+            String::from_utf8(name.split(|&b| b == 0).next().unwrap().to_vec()).unwrap()
+        };
+        let comm = open(&mut f, b"/proc/self/comm\0");
+        for (list, count, last) in [
+            (&["first", "second"][..], 11, "second"),
+            (&["", "third"], 5, "third"),
+            // Only the first empty buffer is a write.
+            (&["fourth", ""], 6, "fourth"),
+        ] {
+            f.mem.write(GuestAddr(name), b"before\0").unwrap();
+            let n = buffers(&f, list);
+            assert_eq!(f.ret(157, &[15, name]), 0);
+            assert_eq!(f.ret(20, &[comm, vector, n]), count, "{list:?}");
+            assert_eq!(named(&mut f), last, "{list:?}");
+        }
+        // It takes no flag there but RWF_HIPRI.
+        let n = buffers(&f, &["fifth", "sixth"]);
+        let flagged =
+            |f: &mut Fixture, flags: u64| f.ret(328, &[comm, vector, n, u64::MAX, 0, flags]);
+        assert_eq!(flagged(&mut f, 4), errno(Errno::EOPNOTSUPP));
+        assert_eq!(named(&mut f), "fourth");
+        assert_eq!(flagged(&mut f, 1), 10);
+        // The bytes before the buffer that fails count, and an empty first
+        // one is a write that can fail.
+        let clear = open(&mut f, b"/proc/self/clear_refs\0");
+        for (list, count) in [(&["1", "x", "1"][..], 1), (&["", "1"], -22)] {
+            let n = buffers(&f, list);
+            assert_eq!(f.ret(20, &[clear, vector, n]) as i32, count);
+        }
+        // Each is at the start of the file, which moves nowhere.
+        let login = open(&mut f, b"/proc/self/loginuid\0");
+        let n = buffers(&f, &["0", "0"]);
+        assert_eq!(f.ret(20, &[login, vector, n]), 2);
+        assert_eq!(f.ret(296, &[login, vector, n, 0]), 2);
+        // The memory's position goes past each.
+        let memory = open(&mut f, b"/proc/self/mem\0");
+        let to = DATA + 0x500;
+        let n = buffers(&f, &["ab", "cd"]);
+        assert_eq!(f.ret(296, &[memory, vector, n, to]), 4);
+        assert_eq!(bytes(&f, to, 4), b"abcd");
+        // A file with no write refuses a vector of no bytes too, before it
+        // looks at it; one whose write fails does not.
+        let n = buffers(&f, &["", ""]);
+        for (file, given) in [
+            (&b"/proc/self/pagemap\0"[..], errno(Errno::EINVAL)),
+            (b"/proc/self/cmdline\0", errno(Errno::EINVAL)),
+            (b"/proc/self/status\0", errno(Errno::EINVAL)),
+            (b"/proc/self/auxv\0", errno(Errno::EINVAL)),
+            (b"/proc/uptime\0", 0),
+            (b"/proc/self/comm\0", 0),
+        ] {
+            let fd = open(&mut f, file);
+            assert_eq!(f.ret(20, &[fd, vector, n]), given, "{file:?}");
+            if given != 0 {
+                assert_eq!(f.ret(20, &[fd, 8, 1]), given, "{file:?}");
+                assert_eq!(f.ret(1, &[fd, 8, 1]), given, "{file:?}");
+            }
+            // One not opened for writing says so first.
+            let reader = f.ret(2, &[path, 0, 0]);
+            for call in [1, 20] {
+                for (at, count) in [(vector, 0), (vector, n), (8, 1)] {
+                    let given = f.ret(call, &[reader, at, count]);
+                    assert_eq!(given, errno(Errno(9)), "{file:?} {call} {count}");
+                }
+            }
+        }
+        let map = open(&mut f, b"/proc/self/pagemap\0");
+        assert_eq!(f.ret(296, &[map, vector, n, 0]), errno(Errno::EINVAL));
+        // So it is for a ring.
+        let r = ring(&mut f);
+        let reader = f.ret(2, &[path, 0, 0]);
+        for (fd, given) in [(map, -22), (reader, -9)] {
+            let e = rw(WRITEV, fd, 0, vector, n as u32);
+            assert_eq!(one(&mut f, &r, &e), given);
+        }
+    }
+
     #[test]
     fn a_ring_wakes_only_what_waits_for_its_completions() {
         let mut f = fixture();
