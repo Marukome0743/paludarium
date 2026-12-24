@@ -28,13 +28,16 @@ REPORTED = Path(__file__).parents[2] / "crates/paludarium-types/src/lib.rs"
 # The suites run-suites.sh runs as a filtered part of a test binary, whose
 # other cases end as filtered out: diff_signals_time's clock_sets, which set
 # the clock, and diff_processes' task_limits, which set kernel.threads-max, and
-# so run last and alone.
-FILTERED = {"clock_sets", "task_limits"}
+# so run last and alone; and diff_processes itself, without the cases of
+# side-by-side.txt, which run first, each with a log of its own (SIDE_BY_SIDE).
+SIDE_BY_SIDE = "side_by_side"
+FILTERED = {"clock_sets", "task_limits", "diff_processes", SIDE_BY_SIDE}
 
-# The new differences whose lines are printed, and how many lines of each, cut
-# to how many characters: together well under the 1 MiB past which GitHub drops
-# a step's summary, though a broken kernel fails every case.
-SHOWN, LINES, WIDTH = 30, 20, 300
+# The new differences whose lines are printed, how many lines of each, which holds
+# every row the harness shows of both outputs, and of all, cut to how many
+# characters: together under the 1 MiB past which GitHub drops a step's summary,
+# though a broken kernel fails every case.
+SHOWN, LINES, ALL_LINES, WIDTH = 30, 170, 700, 300
 
 
 def drift(tag, source):
@@ -100,9 +103,9 @@ def quoted(line):
     return "| " + shown.replace("##[", "##\\[")[:WIDTH]
 
 
-def said(case, log):
+def said(case, log, most=LINES):
     """What `case` said as it failed, each time: its panics' lines, up to the
-    note on backtraces, at most LINES of them."""
+    note on backtraces, at most `most` of them."""
     lines, inside = [], False
     for line in log.split("\n"):
         # A guest's output can leave NULs before a line of the harness's.
@@ -113,33 +116,81 @@ def said(case, log):
             inside = False
         if inside and start.strip():
             lines.append(quoted(line))
-    more = len(lines) - LINES
-    return lines[:LINES] + ([f"({more} more lines)"] if more > 0 else [])
+    if len(lines) <= most:
+        return lines
+    return [*lines[: most - 1], f"({len(lines) - most + 1} more lines)"]
+
+
+def apart(cases, logs):
+    """For cases that each ran in a process with a log of its own: those that
+    failed, those that did not end or cannot be counted, and why."""
+    names, uncounted, why = set(), set(), []
+    for case in sorted(cases):
+        failed, broken = outcome({case}, set(), logs.get(case, ""), filtered=True)
+        if broken:
+            uncounted.add(case)
+            why.append(f"{case}: {broken}")
+        else:
+            names |= failed
+    why += [f"{case}: a log of no listed case" for case in sorted(set(logs) - cases)]
+    return names, uncounted, why
+
+
+def missing(suites, every):
+    """The problems if diff_processes and side_by_side together are not `every`
+    case of the binary, each once. If diff_processes did not start, that is
+    said once and not of each of its cases."""
+    main, side = (suites.get(name, (set(),))[0] for name in ("diff_processes", SIDE_BY_SIDE))
+    return [
+        f"{case}: {what}"
+        for cases, what in (
+            (
+                every - main - side if "diff_processes" in suites else (),
+                "in neither diff_processes nor side_by_side",
+            ),
+            (main & side, "in both diff_processes and side_by_side"),
+            (side - every, "in side-by-side.txt, but there is no such case"),
+        )
+        for case in sorted(cases)
+    ]
 
 
 def judge(suites, listed):
-    """The problems, and how many cases ran and failed."""
-    problems, ran, failures, new = [], 0, 0, 0
+    """The problems, how many cases ran and failed, and the suites not counted,
+    or not all of whose cases are."""
+    problems, ran, failures, new, uncounted, room = [], 0, 0, 0, [], ALL_LINES
     for suite, (cases, ignored, log) in sorted(suites.items()):
-        failed, broken = outcome(cases, ignored, log, suite in FILTERED)
-        if broken:
-            problems.append(f"{suite}: {broken}")
-            continue
-        ran += len(cases) - len(ignored)
+        left = set()
+        if isinstance(log, dict):
+            failed, left, why = apart(cases, log)
+            problems += [f"{suite}: {broken}" for broken in why]
+            if why:
+                uncounted.append(suite)
+        else:
+            failed, broken = outcome(cases, ignored, log, suite in FILTERED)
+            if broken:
+                problems.append(f"{suite}: {broken}")
+                uncounted.append(suite)
+                continue
+        ran += len(cases) - len(ignored) - len(left)
         failures += len(failed)
         expected = {case for name, case in listed if name == suite}
         for case in sorted(failed - expected):
             new += 1
             problem = f"{suite} {case}: a new difference, not in the list"
-            lines = said(case, log) if new <= SHOWN else []
+            text, where = log, f"{suite}.log"
+            if isinstance(log, dict):
+                text, where = log[case], f"{suite}/{case.removeprefix('linux::')}"
+            lines = said(case, text, min(LINES, room)) if new <= SHOWN and room > 0 else []
+            room -= len(lines)
             if lines:
                 # A fenced block in the list item, which keeps the lines apart.
                 block = ["", "", "  ```text", *(f"  {line}" for line in lines), "  ```"]
                 problem += "\n".join(block)
             else:
-                problem += f"; see the artifact's logs/{suite}.log"
+                problem += f"; see the artifact's logs/{where}"
             problems.append(problem)
-        for case in sorted(expected - failed):
+        for case in sorted(expected - failed - left):
             if case not in cases:
                 problems.append(f"{suite} {case}: listed, but there is no such case")
             elif case in ignored:
@@ -148,7 +199,15 @@ def judge(suites, listed):
                 problems.append(f"{suite} {case}: no longer differs; remove it from the list")
     for suite in sorted({name for name, _ in listed} - set(suites)):
         problems.append(f"{suite}: listed, but there is no such suite")
-    return problems, ran, failures
+    return problems, ran, failures, uncounted
+
+
+def summary(kernel, ran, failures, listed, uncounted):
+    """The line above the problems."""
+    text = f"Linux {kernel}: {ran} cases ran, {failures} differ, {listed} are listed."
+    if uncounted:
+        text += f" NOT COUNTED, {len(uncounted)} suites: {', '.join(uncounted)}."
+    return text
 
 
 def self_test():
@@ -206,6 +265,47 @@ def self_test():
     problem = judge({"s": (two, none, differs + log("a"))}, {})[0][0]
     if not problem.endswith("list\n\n  ```text\n  " + "\n  ".join(wanted) + "\n  ```"):
         raise AssertionError(f"the problem does not show its lines: {problem}")
+    # Cases that ran side by side, each with a log of its own.
+    side = {"a": differs + log("a", passed=0, filtered=9), "b": log(filtered=9)}
+    for logs, wanted_problem in (
+        (side, "a new difference"),
+        ({"b": side["b"]}, "a: the suite did not end"),
+        ({"a": log(passed=0, filtered=9), "b": side["b"]}, "a: 0 cases ended, of 1"),
+        ({"a": side["b"], "b": side["b"], "c": side["b"]}, "c: a log of no listed case"),
+        ({"a": side["b"], "b": side["b"]}, None),
+    ):
+        problems, ran, failures, uncounted = judge({SIDE_BY_SIDE: (two, none, logs)}, {})
+        if (wanted_problem or "") not in "".join(problems) or bool(problems) != bool(
+            wanted_problem
+        ):
+            raise AssertionError(f"wanted {wanted_problem}: {problems}")
+        ended = sum("test result" in logs.get(case, "") for case in two)
+        if wanted_problem != "a: 0 cases ended, of 1" and ran != ended:
+            raise AssertionError(f"wrong count: {ran} ran, of {ended} that ended")
+        if bool(uncounted) != (wanted_problem not in (None, "a new difference")):
+            raise AssertionError(f"wrong suites not counted: {uncounted}")
+        if logs is side and (ran, failures, wanted[2] in problems[0]) != (2, 1, True):
+            raise AssertionError(f"the rows of a case side by side are not shown: {problems}")
+    # One that did not end hides neither the rows of the others nor what is listed.
+    logs = {"b": differs.replace("'a'", "'b'") + log("b", passed=0, filtered=9)}
+    problems, ran, failures, uncounted = judge(
+        {SIDE_BY_SIDE: (two, none, logs)}, {(SIDE_BY_SIDE, "a"): "r"}
+    )
+    if (len(problems), ran, failures, uncounted) != (2, 1, 1, [SIDE_BY_SIDE]) or (
+        wanted[2] not in problems[1]
+    ):
+        raise AssertionError(f"a case that did not end hides another: {problems}")
+    if "NOT COUNTED, 1 suites: s." not in summary("7", 1, 0, 0, ["s"]):
+        raise AssertionError("the summary does not name the suites not counted")
+    parts = {"diff_processes": ({"a", "b"}, none, ""), SIDE_BY_SIDE: ({"b", "c"}, none, {})}
+    if [line.split(":")[0] for line in missing(parts, {"a", "b", "d"})] != ["d", "b", "c"]:
+        raise AssertionError(f"wrong cases missing: {missing(parts, {'a', 'b', 'd'})}")
+    if missing(
+        {"diff_processes": parts["diff_processes"], SIDE_BY_SIDE: ({"c"},)}, {"a", "b", "c"}
+    ):
+        raise AssertionError("each case in one part must pass")
+    if missing({SIDE_BY_SIDE: ({"c"},)}, {"a", "b", "c"}):
+        raise AssertionError("a suite that did not start must not be said of each case")
     # What a guest writes neither is a workflow command, ends the block or a
     # line, nor reaches a terminal.
     for line, safe in (
@@ -226,12 +326,23 @@ def self_test():
         f"thread '{case}' (7) panicked at x.rs:1:2:\n{long}" for case in many[: SHOWN + 1]
     )
     problems = judge({"s": (set(many), none, logs + log(*many, passed=0))}, {})[0]
-    if len(problems) != len(many) or sum("```" in problem for problem in problems) != SHOWN:
+    shown = -(-ALL_LINES // LINES)
+    if len(problems) != len(many) or sum("```" in problem for problem in problems) != shown:
         raise AssertionError("not every case is named, or not the first ones are shown")
     if not problems[SHOWN].endswith("; see the artifact's logs/s.log"):
         raise AssertionError(f"it does not say where the lines are: {problems[SHOWN]}")
-    if "  (6 more lines)\n" not in problems[0]:
+    if "  (7 more lines)\n" not in problems[0]:
         raise AssertionError(f"the lines are not cut: {problems[0]}")
+    if (
+        sum(problem.count("\n  |") + problem.count(" more lines)") for problem in problems)
+        != ALL_LINES
+    ):
+        raise AssertionError("not as many lines as there is room for are shown")
+    # Both outputs of a case fit, each with as many rows as the harness shows.
+    rows = "  native:   1\n  emulated: 2\n" * 40 + "  (3 more rows differ)\n"
+    both = f"thread 'a' (7) panicked at x.rs:1:2:\nstdout differs\n{rows}stderr differs\n{rows}status\n"
+    if len(said("a", both)) != 166 or said("a", both)[-1] != "| status":
+        raise AssertionError(f"both outputs do not fit: {len(said('a', both))}")
     if len("\n".join(problems).encode()) >= 1 << 20:
         raise AssertionError("the problems do not fit in a step's summary")
     for text in ("s a\n", "s a r\ns a r\n", "s b r\ns a r\n"):
@@ -257,6 +368,12 @@ def load(results):
     for path in sorted(results.glob("logs/*.cases")):
         log = path.with_suffix(".log")
         text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+        if path.stem == SIDE_BY_SIDE:
+            text = {
+                # An artifact's file names hold no colon, so they leave it out.
+                f"linux::{file.name}": file.read_text(encoding="utf-8", errors="replace")
+                for file in (path.parent / SIDE_BY_SIDE).glob("*")
+            }
         cases, ignored = (
             set(file.read_text(encoding="utf-8").split())
             for file in (path, path.with_suffix(".ignored"))
@@ -279,14 +396,18 @@ def main():
         return 1
     suites = load(results)
     wanted = {line.split()[0] for line in (results / "logs/tests.list").read_text().splitlines()}
-    problems, ran, failures = judge(suites, listed)
-    problems += [f"{suite}: it did not start" for suite in sorted(wanted - set(suites))]
+    problems, ran, failures, uncounted = judge(suites, listed)
+    every = results / "logs/diff_processes.all"
+    if every.exists():
+        problems += missing(suites, set(every.read_text(encoding="utf-8").split()))
+    unstarted = sorted(wanted - set(suites))
+    problems += [f"{suite}: it did not start" for suite in unstarted]
     if not (results / "finished").exists():
         problems.insert(
             0, "the virtual machine stopped, at its time limit or by itself, before every suite ran"
         )
     kernel = (results / "kernel").read_text().strip()
-    print(f"Linux {kernel}: {ran} cases ran, {failures} differ, {len(listed)} are listed.\n")
+    print(summary(kernel, ran, failures, len(listed), uncounted + unstarted) + "\n")
     tag = json.loads((Path(__file__).parent / "kernel.json").read_text())["tag"]
     notice = drift(tag, REPORTED.read_text(encoding="utf-8"))
     if notice:
