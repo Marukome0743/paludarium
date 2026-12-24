@@ -4,10 +4,10 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/aio_abi.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,12 +24,30 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* musl has no <linux/aio_abi.h> and <linux/fs.h>. */
+#define IOCB_CMD_PREAD 0
+#define IOCB_CMD_PWRITE 1
 #define FS_IOC_SETFLAGS _IOW('f', 2, long)
 #define FS_IMMUTABLE_FL 0x10
 #define FS_APPEND_FL 0x20
 #ifndef SYS_cachestat
 #define SYS_cachestat 451
 #endif
+
+struct iocb {
+    uint64_t aio_data;
+    uint32_t aio_key;
+    uint32_t aio_rw_flags;
+    uint16_t aio_lio_opcode;
+    int16_t aio_reqprio;
+    uint32_t aio_fildes;
+    uint64_t aio_buf;
+    uint64_t aio_nbytes;
+    int64_t aio_offset;
+    uint64_t aio_reserved2;
+    uint32_t aio_flags;
+    uint32_t aio_resfd;
+};
 
 static int err(long result) { return result < 0 ? errno : 0; }
 
@@ -299,7 +317,7 @@ static void rest(void) {
     if (pipe(pipes)) exit(1);
     snprintf(name, sizeof name, "/proc/self/fd/%d", pipes[0]);
     printf("a pipe by its link: %d\n", err(open(name, 3)));
-    aio_context_t ctx = 0;
+    unsigned long ctx = 0;
     struct iocb cb = {.aio_fildes = fd, .aio_lio_opcode = IOCB_CMD_PREAD, .aio_buf = (unsigned long)b, .aio_nbytes = 4};
     struct iocb *list[] = {&cb};
     printf("aio setup %d", err(syscall(SYS_io_setup, 1, &ctx)));

@@ -25,7 +25,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/stage"
           for name in open-mode-3; do
-            musl-gcc -static -pthread -O1 -Wall -Wextra -Wno-unused-function -fno-stack-protector -fcf-protection=none -fno-pie -no-pie -idirafter /usr/include -idirafter /usr/include/x86_64-linux-gnu \
+            musl-gcc -static -pthread -O1 -Wall -Wextra -Wno-unused-function -fno-stack-protector -fcf-protection=none -fno-pie -no-pie \
               -o "$RUNNER_TEMP/stage/$name" "tests/guests/processes/$name.c"
           done
           cp ci/exec-probe/run.sh "$RUNNER_TEMP/stage/"
