@@ -3538,6 +3538,8 @@ impl Kernel {
 mod tests;
 
 #[cfg(test)]
+mod access_mode_tests;
+#[cfg(test)]
 mod aio_tests;
 
 #[cfg(test)]

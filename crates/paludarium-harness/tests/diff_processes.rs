@@ -1001,6 +1001,8 @@ mod linux {
         // makes a network namespace (CAP_SYS_ADMIN).
         mctp_no_address => ("mctp-no-address", "mctp-no-address", root, latest),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
+        mount_in_use => ("mount-in-use", "mount-in-use", root),
+        // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         mount_poll => ("mount-poll", "mount-poll", root),
         // Mounts as mount-poll does. Master tells a poll of the mounts of a
         // propagation type or a peer group given by mount(2) or move_mount(2)
@@ -1122,6 +1124,8 @@ mod linux {
         open_emptypath_chroot => ("open-emptypath-chroot", "open-emptypath-chroot", root, latest),
         // Only master has O_EMPTYPATH, for openat, openat2 and io_uring's opens.
         open_emptypath_latest => ("open-emptypath", "open-emptypath-latest", latest),
+        // Mounts, and becomes a user of its own.
+        open_mode_3 => ("open-mode-3", "open-mode-3", root),
         // Mounts in mount namespaces of its own, which needs CAP_SYS_ADMIN.
         own_mount => ("own-mount", "own-mount", root),
         // Its events of the kernel and of CPUs need CAP_PERFMON.

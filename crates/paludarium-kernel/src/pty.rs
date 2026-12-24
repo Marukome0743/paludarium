@@ -1677,7 +1677,7 @@ fn open_slave(
             .then(|| crate::devices::Node::new(crate::devices::Entry::Tty, &c.files.dev_nodes)),
     });
     terminal.changed();
-    if flags & O_NOCTTY == 0 && !alias && flags & 3 != 1 {
+    if flags & O_NOCTTY == 0 && !alias && paludarium_host::fs::lets_read(flags) {
         c.processes.open_terminal(c.process.pid, terminal);
     }
     Ok(slave)
@@ -2289,7 +2289,7 @@ fn terminal_ioctl(
             if !admin {
                 return Err(Errno::EPERM);
             }
-            if side.flags() & 3 == 0 {
+            if !paludarium_host::fs::lets_write(side.flags()) {
                 return Err(Errno::EBADF);
             }
             let devpts = &c.files.devpts;
@@ -2419,7 +2419,7 @@ fn terminal_ioctl(
             write_bytes(c, arg, &session.to_le_bytes())
         }
         TIOCSCTTY => {
-            let readable = side.flags() & 3 != 1;
+            let readable = paludarium_host::fs::lets_read(side.flags());
             c.processes
                 .set_terminal(c.process.pid, &terminal, arg == 1, readable, admin)
                 .map(|()| 0)

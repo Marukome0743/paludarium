@@ -1871,6 +1871,8 @@ still follow 7.0 and are moving to master
   there gives `EBUSY`. The other files and taking a CPU offline are being
   implemented. A write whose writer the call does not tell
   (`copy_file_range` into a switch) is taken as without `CAP_SYS_TIME`.
+  `poll` of a file nothing was read from lacks Linux's `POLLERR` and
+  `POLLPRI`, which are being implemented.
 - **Some system calls**: unimplemented system calls return `ENOSYS`, so some
   programs can carry on without the feature.
   - An io_uring write to a file of `/proc` runs as a thread of its own, but
@@ -2291,7 +2293,11 @@ still follow 7.0 and are moving to master
   (`EINVAL`), and the root's tmpfs options are checked but keep nothing.
   `fchmod`, `fchown` and `futimens` ask the mount the file was opened on for
   `EROFS`, and `mmap` asks it for `noexec`, wherever that mount is now, as
-  Linux does. The other calls find a descriptor's mount by the path it was
+  Linux does. An open file keeps such a mount in use, so `umount2` of it is
+  `EBUSY`, with two exceptions, where it succeeds: a file opened on a mount
+  from start-up before `pivot_root` made that one that can go, and an open end
+  of a FIFO. This is being implemented.
+  The other calls find a descriptor's mount by the path it was
   opened at, or by where the file now is, so a remount or a mount on that path
   since the open counts, where Linux's keep the file's own mount:
   `fsetxattr`, `fremovexattr`, `FS_IOC_SETFLAGS` and `fstatfs` by a

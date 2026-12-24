@@ -11,6 +11,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
+/// A write to a program that runs, or a run of a file open for writing.
+#[cfg(unix)]
+const ETXTBSY: Errno = Errno(26);
 fn err(e: std::io::Error) -> Errno {
     // Only Linux host codes share the guest's errno namespace.
     #[cfg(target_os = "linux")]
@@ -351,6 +354,94 @@ pub struct NativeFs {
     root_path: PathBuf,
 }
 impl NativeFs {
+    /// [`HostFs::open`] of a file, not of a symbolic link itself.
+    fn open_file(&self, p: &[u8], f: u32, m: u32) -> Result<NativeFile, Errno> {
+        let mut o = OpenOptions::new();
+        // Windows requires an explicit directory-capable open. The existing
+        // post-open metadata check still enforces Linux O_DIRECTORY.
+        #[cfg(windows)]
+        o.maybe_dir(f & 65536 != 0);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            o.mode(m);
+        }
+        #[cfg(not(unix))]
+        let _ = m;
+        o.read(f & 3 != 1)
+            .write(f & 3 != 0)
+            .create(f & 64 != 0)
+            .create_new(f & 192 == 192)
+            .truncate(f & 512 != 0)
+            .append(f & 1024 != 0);
+        if f & 131072 != 0 {
+            o.follow(FollowSymlinks::No);
+        }
+        let relative = path(p)?;
+        // Whether the open may make the file: through a symbolic link unless
+        // O_NOFOLLOW, as the open itself goes. A file another process makes
+        // in between is taken as the guest's.
+        let existed = f & 64 == 0
+            || if f & 131072 != 0 {
+                self.root.symlink_metadata(&relative).is_ok()
+            } else {
+                self.root.metadata(&relative).is_ok()
+            };
+        let readonly_create = f & 3 == 0 && f & 64 != 0 && f & (128 | 512) == 0;
+        if readonly_create {
+            o.create(false);
+        }
+        if f & 3 == 0 && f & (128 | 512) != 0 {
+            o.write(true);
+        }
+        let file = match self.root.open_with(&relative, &o) {
+            Ok(file) => file,
+            Err(e) if readonly_create && e.kind() == std::io::ErrorKind::NotFound => {
+                let mut create = o.clone();
+                create.write(true).create_new(true);
+                match self.root.open_with(&relative, &create) {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        self.root.open_with(&relative, &o).map_err(err)?
+                    }
+                    Err(e) => return Err(err(e)),
+                }
+            }
+            Err(e) => return Err(err(e)),
+        }
+        .into_std();
+        if f & 65536 != 0 && !file.metadata().map_err(err)?.is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        if !existed {
+            self.made_key(file_key(&file)?, p);
+        }
+        Ok(NativeFile::new(file, f))
+    }
+    /// An open with the access mode 3, which asks the host for reading and
+    /// writing and then does neither. The host's file is open only to read:
+    /// open for writing it would keep the host from running the file.
+    #[cfg(unix)]
+    fn open_for_neither(&self, p: &[u8], f: u32, m: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        const O_RDWR: u32 = 2;
+        // Without O_APPEND, which would open it for writing (`append`).
+        let to_read = f & !(3 | 64 | 128 | 512 | 1024);
+        let asked = match self.open_file(p, f & !3 | O_RDWR, m) {
+            // A program that runs refuses writers alone.
+            Err(ETXTBSY) if f & 512 == 0 => None,
+            asked => Some(asked?),
+        };
+        let kept = match (self.open_file(p, to_read, 0), asked) {
+            (Ok(file), None) => file,
+            (Err(e), None) => return Err(e),
+            (Ok(file), Some(asked)) if file.same_as(&asked)? => file,
+            // Its mode does not let this process read it, or its name went:
+            // the guest has its file, which the host cannot run meanwhile.
+            (_, Some(asked)) => asked,
+        };
+        *kept.flags.lock().unwrap_or_else(PoisonError::into_inner) = f;
+        Ok(Arc::new(kept))
+    }
     pub fn new(root: &Path) -> Result<Self, Errno> {
         Ok(Self {
             root: Dir::open_ambient_dir(root, cap_std::ambient_authority()).map_err(err)?,
@@ -454,6 +545,12 @@ fn shown_links(key: Key, links: u64) -> u64 {
     links
 }
 impl NativeFile {
+    /// Whether both are open files of one host file.
+    #[cfg(unix)]
+    fn same_as(&self, other: &Self) -> Result<bool, Errno> {
+        let key = |of: &Self| file_key(&of.file.lock().unwrap_or_else(PoisonError::into_inner));
+        Ok(key(self)? == key(other)?)
+    }
     fn new(file: std::fs::File, flags: u32) -> Self {
         Self {
             file: Mutex::new(file),
@@ -466,7 +563,7 @@ impl NativeFile {
     /// up to the end of the file, keeping the position: `zero_range` and
     /// `write_back`.
     fn write_in_place(&self, offset: u64, len: u64, data: Option<&[u8]>) -> Result<(), Errno> {
-        if self.flags() & 3 == 0 {
+        if !self.opened_to_write() {
             return Err(Errno::EBADF);
         }
         let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
@@ -600,24 +697,35 @@ impl FileHandle for NativeFile {
         };
         // O_TRUNC empties the file even for a read-only open, which then
         // stays read-only: the truncation goes through a handle of its own.
-        if flags & 512 != 0 && flags & 3 == 0 {
-            std::fs::OpenOptions::new()
+        // So does the question whether mode 3 may read and write it, asked
+        // with O_APPEND, without which no append-only file opens to write.
+        let neither = flags & 3 == 3;
+        let append = if flags & 1024 != 0 {
+            rustix::fs::OFlags::APPEND.bits() as i32
+        } else {
+            0
+        };
+        if neither || flags & 512 != 0 && flags & 3 == 0 {
+            let asked = std::fs::OpenOptions::new()
+                .read(neither)
                 .write(true)
-                .truncate(true)
+                .truncate(flags & 512 != 0)
+                .custom_flags(append)
                 .open(&link)
-                .map_err(err)?;
+                .map_err(err);
+            match asked {
+                Err(ETXTBSY) if flags & 512 == 0 => {}
+                asked => drop(asked?),
+            }
         }
+        let writes = crate::fs::lets_write(flags);
         // The access mode and O_APPEND as asked: std's `append` would make
         // the host file writable.
         let file = std::fs::OpenOptions::new()
             .read(flags & 3 != 1)
-            .write(flags & 3 != 0)
-            .truncate(flags & 512 != 0 && flags & 3 != 0)
-            .custom_flags(if flags & 1024 != 0 {
-                rustix::fs::OFlags::APPEND.bits() as i32
-            } else {
-                0
-            })
+            .write(writes)
+            .truncate(flags & 512 != 0 && writes)
+            .custom_flags(append)
             .open(link)
             .map_err(err)?;
         if flags & 65536 != 0 && !file.metadata().map_err(err)?.is_dir() {
@@ -651,7 +759,7 @@ impl FileHandle for NativeFile {
         result
     }
     fn read(&self, b: &mut [u8]) -> Result<usize, Errno> {
-        if self.flags() & 3 == 1 {
+        if !self.opened_to_read() {
             return Err(Errno::EBADF);
         }
         self.file
@@ -661,7 +769,7 @@ impl FileHandle for NativeFile {
             .map_err(err)
     }
     fn write_at(&self, offset: u64, b: &[u8]) -> Result<usize, Errno> {
-        if self.flags() & 3 == 0 {
+        if !self.opened_to_write() {
             return Err(Errno::EBADF);
         }
         // One lock over the seek, the write and the restore keeps the file
@@ -677,7 +785,7 @@ impl FileHandle for NativeFile {
     /// `write_in_place`, and the position and flags are put back; a host
     /// that cannot turn it off refuses (`EOPNOTSUPP`).
     fn write_at_unappended(&self, offset: u64, b: &[u8]) -> Result<usize, Errno> {
-        if self.flags() & 3 == 0 {
+        if !self.opened_to_write() {
             return Err(Errno::EBADF);
         }
         let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
@@ -712,7 +820,7 @@ impl FileHandle for NativeFile {
         result
     }
     fn write(&self, b: &[u8]) -> Result<usize, Errno> {
-        if self.flags() & 3 == 0 {
+        if !self.opened_to_write() {
             return Err(Errno::EBADF);
         }
         self.file
@@ -829,6 +937,32 @@ impl FileHandle for NativeFile {
             .map_err(err)
     }
     fn set_flags(&self, f: u32) -> Result<(), Errno> {
+        // The guest's flags take `O_DIRECT` and `O_NOATIME` too, as Linux's
+        // `setfl` does; the host's file is left without them.
+        const SETFL: u32 = 0o2000 | 0o4000 | 0o40000 | 0o1000000;
+        let save = || {
+            let mut saved = self.flags.lock().unwrap_or_else(PoisonError::into_inner);
+            *saved = (*saved & !SETFL) | (f & SETFL);
+        };
+        // With the access mode 3 nothing is read or written by the host's
+        // file, which may be without the guest's flags: they stay here. An
+        // append-only file keeps its `O_APPEND`, as the host would say.
+        let before = self.flags();
+        if before & 3 == 3 {
+            #[cfg(target_os = "linux")]
+            if (before ^ f) & 0o2000 != 0 {
+                use rustix::fs::{AtFlags, StatxAttributes, StatxFlags};
+                let file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+                let itself = AtFlags::EMPTY_PATH;
+                if rustix::fs::statx(&*file, "", itself, StatxFlags::empty())
+                    .is_ok_and(|s| s.stx_attributes.contains(StatxAttributes::APPEND))
+                {
+                    return Err(Errno::EPERM);
+                }
+            }
+            save();
+            return Ok(());
+        }
         #[cfg(unix)]
         {
             let file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
@@ -841,16 +975,11 @@ impl FileHandle for NativeFile {
             wanted.set(rustix::fs::OFlags::NONBLOCK, f & 2048 != 0);
             let flags = (current & !mutable) | wanted;
             rustix::fs::fcntl_setfl(&*file, flags).map_err(|e| err(e.into()))?;
-            // The guest's flags keep `O_DIRECT` and `O_NOATIME` too, as
-            // Linux's `setfl` does; the host's file is left without them.
-            const SETFL: u32 = 0o2000 | 0o4000 | 0o40000 | 0o1000000;
-            let mut saved = self.flags.lock().unwrap_or_else(PoisonError::into_inner);
-            *saved = (*saved & !SETFL) | (f & SETFL);
+            save();
             Ok(())
         }
         #[cfg(not(unix))]
         {
-            let _ = f;
             Err(Errno::ENOSYS)
         }
     }
@@ -991,6 +1120,15 @@ impl HostFs for NativeFs {
                 .map(std::fs::File::from)
                 .map_err(|e| err(e.into()))?
         };
+        // Mode 3 does neither, so it holds the file only to read, as
+        // `open_for_neither` does, if the host's umask lets it be read.
+        #[cfg(target_os = "linux")]
+        let file = if flags & 3 == 3 {
+            use std::os::fd::AsRawFd;
+            std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap_or(file)
+        } else {
+            file
+        };
         #[cfg(target_os = "macos")]
         let (file, name) = {
             use std::os::unix::ffi::OsStrExt;
@@ -1109,67 +1247,11 @@ impl HostFs for NativeFs {
         {
             return Ok(link);
         }
-        let mut o = OpenOptions::new();
-        // Windows requires an explicit directory-capable open. The existing
-        // post-open metadata check still enforces Linux O_DIRECTORY.
-        #[cfg(windows)]
-        o.maybe_dir(f & 65536 != 0);
         #[cfg(unix)]
-        {
-            use cap_std::fs::OpenOptionsExt;
-            o.mode(m);
+        if f & 3 == 3 && f & 0o10000000 == 0 {
+            return self.open_for_neither(p, f, m);
         }
-        #[cfg(not(unix))]
-        let _ = m;
-        o.read(f & 3 != 1)
-            .write(f & 3 != 0)
-            .create(f & 64 != 0)
-            .create_new(f & 192 == 192)
-            .truncate(f & 512 != 0)
-            .append(f & 1024 != 0);
-        if f & 131072 != 0 {
-            o.follow(FollowSymlinks::No);
-        }
-        let relative = path(p)?;
-        // Whether the open may make the file: through a symbolic link unless
-        // O_NOFOLLOW, as the open itself goes. A file another process makes
-        // in between is taken as the guest's.
-        let existed = f & 64 == 0
-            || if f & 131072 != 0 {
-                self.root.symlink_metadata(&relative).is_ok()
-            } else {
-                self.root.metadata(&relative).is_ok()
-            };
-        let readonly_create = f & 3 == 0 && f & 64 != 0 && f & (128 | 512) == 0;
-        if readonly_create {
-            o.create(false);
-        }
-        if f & 3 == 0 && f & (128 | 512) != 0 {
-            o.write(true);
-        }
-        let file = match self.root.open_with(&relative, &o) {
-            Ok(file) => file,
-            Err(e) if readonly_create && e.kind() == std::io::ErrorKind::NotFound => {
-                let mut create = o.clone();
-                create.write(true).create_new(true);
-                match self.root.open_with(&relative, &create) {
-                    Ok(file) => file,
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        self.root.open_with(&relative, &o).map_err(err)?
-                    }
-                    Err(e) => return Err(err(e)),
-                }
-            }
-            Err(e) => return Err(err(e)),
-        }
-        .into_std();
-        if f & 65536 != 0 && !file.metadata().map_err(err)?.is_dir() {
-            return Err(Errno::ENOTDIR);
-        }
-        if !existed {
-            self.made_key(file_key(&file)?, p);
-        }
-        Ok(Arc::new(NativeFile::new(file, f)))
+        Ok(Arc::new(self.open_file(p, f, m)?))
     }
     fn metadata(&self, p: &[u8], follow: bool) -> Result<FileStat, Errno> {
         let p = path(p)?;
@@ -1730,6 +1812,108 @@ mod files_tests {
         /// host's link.
         pub(super) static AFTER_CHECK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { std::cell::RefCell::new(None) };
+    }
+    /// The flags `F_SETFL` changes, each alone, all and none, on a file
+    /// opened with the access mode 3 in every way there is: the guest's
+    /// change, `O_ASYNC` apart, which no regular file keeps, and the host's
+    /// file, whatever flags that way gave it, stays as it is.
+    #[test]
+    fn flags_of_a_file_opened_with_mode_3_stay_the_guests() {
+        const APPEND: u32 = 0o2000;
+        const ASYNC: u32 = 0o20000;
+        const KEPT: u32 = APPEND | 0o4000 | 0o40000 | 0o1000000;
+        let x = Fixture::new();
+        let fs = x.fs();
+        fs.open(b"f", 66, 0o600).unwrap();
+        #[allow(unused_mut)]
+        let mut ways = vec![
+            ("plain", fs.open(b"f", 3, 0).unwrap()),
+            ("appending", fs.open(b"f", 3 | APPEND, 0).unwrap()),
+            ("emptied", fs.open(b"f", 3 | 512, 0).unwrap()),
+            ("made", fs.open(b"n", 3 | 64 | APPEND, 0o600).unwrap()),
+        ];
+        // Unless root made it, this process may not open it to read again.
+        #[cfg(unix)]
+        ways.push((
+            "made unreadable",
+            fs.open(b"u", 3 | 64 | APPEND, 0o200).unwrap(),
+        ));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        ways.push((
+            "unnamed",
+            fs.tmpfile(b".", 0o20200000 | 3 | APPEND, 0o600).unwrap(),
+        ));
+        #[cfg(target_os = "linux")]
+        for (what, flags) in [("again", 3), ("again, appending", 3 | APPEND)] {
+            ways.push((what, ways[0].1.reopen(flags).unwrap()));
+        }
+        for (what, file) in ways {
+            #[cfg(unix)]
+            let host = || {
+                let file = file.as_any().unwrap().downcast_ref::<NativeFile>().unwrap();
+                rustix::fs::fcntl_getfl(&*file.file.lock().unwrap()).unwrap()
+            };
+            #[cfg(unix)]
+            let before = host();
+            let fixed = file.flags() & !KEPT;
+            for asked in [APPEND, 0o4000, 0o40000, 0o1000000, ASYNC, KEPT, 0] {
+                for flags in [asked, asked | APPEND] {
+                    assert_eq!(file.set_flags(flags), Ok(()), "{what} {flags:o}");
+                    assert_eq!(file.flags(), fixed | flags & KEPT, "{what} {flags:o}");
+                    #[cfg(unix)]
+                    assert_eq!(host(), before, "{what} {flags:o}");
+                }
+            }
+        }
+    }
+    /// The host's file of an open with the access mode 3 is open only to
+    /// read, so that the host can run it, after all such an open does to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_opened_with_mode_3_is_open_to_read_on_the_host() {
+        use std::os::unix::fs::PermissionsExt;
+        const TMPFILE: u32 = 0o20200000;
+        let root = std::env::temp_dir().join(format!("paludarium-mode-3-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("f"), b"bytes").unwrap();
+        let fs = NativeFs::new(&root).unwrap();
+        let to_read = |file: &Arc<dyn FileHandle>, what: &str| {
+            assert_eq!(file.flags() & 3, 3, "{what}");
+            let file = file.as_any().unwrap().downcast_ref::<NativeFile>().unwrap();
+            let host = rustix::fs::fcntl_getfl(&*file.file.lock().unwrap()).unwrap();
+            assert_eq!(host.bits() & 3, 0, "{what}");
+        };
+        let plain = fs.open(b"f", 3, 0).unwrap();
+        to_read(&plain, "plain");
+        to_read(&fs.open(b"f", 3 | 1024, 0).unwrap(), "appending");
+        to_read(&fs.open(b"new", 3 | 64 | 128, 0o600).unwrap(), "new");
+        assert!(root.join("new").exists());
+        assert_eq!(
+            fs.open(b"new", 3 | 64 | 128, 0o600).err(),
+            Some(Errno::EEXIST)
+        );
+        #[cfg(target_os = "linux")]
+        {
+            to_read(&plain.reopen(3).unwrap(), "again");
+            to_read(&plain.reopen(3 | 1024).unwrap(), "again, appending");
+            // One this process may only write is refused before it is emptied.
+            std::fs::write(root.join("w"), b"bytes").unwrap();
+            let held = fs.open(b"w", 1, 0).unwrap();
+            std::fs::set_permissions(root.join("w"), PermissionsExt::from_mode(0o200)).unwrap();
+            let readable = std::fs::File::open(root.join("w")).is_ok();
+            assert_eq!(held.reopen(3 | 512).is_ok(), readable);
+            let len = std::fs::metadata(root.join("w")).unwrap().len();
+            assert_eq!(len, if readable { 0 } else { 5 });
+            to_read(&fs.tmpfile(b"dir", TMPFILE | 3, 0o600).unwrap(), "unnamed");
+        }
+        let _ = TMPFILE;
+        to_read(&fs.open(b"f", 3 | 512, 0).unwrap(), "emptied");
+        assert_eq!(std::fs::metadata(root.join("f")).unwrap().len(), 0);
+        // One the host lets nobody but root write is not opened by others.
+        std::fs::set_permissions(root.join("f"), PermissionsExt::from_mode(0o444)).unwrap();
+        let writable = std::fs::OpenOptions::new().write(true).open(root.join("f"));
+        assert_eq!(fs.open(b"f", 3, 0).is_ok(), writable.is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
     }
     /// Removing the last name of a file `O_TMPFILE` made, which it may not
     /// take again, waits for a `link_file` that has found it named, as
