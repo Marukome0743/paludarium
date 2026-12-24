@@ -244,6 +244,9 @@ struct Token {
     /// `MNT_EXPIRE`'s mark (`mnt_expiry_mark`), which any use of the
     /// mount clears (`mntput`).
     expiry: AtomicBool,
+    /// Unmounted while held, and alone since: in no tree that it could be
+    /// attached with or that takes a mount (Linux's `is_mounted`).
+    unmounted: AtomicBool,
     /// What the root of a detached tree keeps until it is attached or its
     /// last pin goes ([`MountPin::keep_while_detached`]).
     kept: Mutex<Option<WhileDetached>>,
@@ -294,6 +297,7 @@ impl Token {
             writers: AtomicUsize::new(0),
             state,
             expiry: AtomicBool::new(false),
+            unmounted: AtomicBool::new(false),
             kept: Mutex::default(),
         })
     }
@@ -327,6 +331,11 @@ impl Pinned for Token {
     }
 }
 impl MountPin {
+    /// The unique ID of the mount it pins.
+    #[must_use]
+    pub fn unique(&self) -> u64 {
+        self.0.token().unique
+    }
     /// A pin of `token`'s mount; with `writer` one that writes to it.
     fn new(token: &Arc<Token>, writer: bool) -> Self {
         let pin = Self(Arc::clone(token) as Arc<dyn Pinned>, writer);
@@ -513,6 +522,7 @@ impl Spread {
 /// What `propagate_umount` takes from one table ([`NamespacedFs::umount_spread`]):
 /// the table's mounts before, the ones that go, and each mount that moves
 /// down onto the parent of one that goes, with that parent.
+#[derive(Clone)]
 struct Unmounted {
     table: Arc<MountTable>,
     entries: Arc<Vec<Entry>>,
@@ -648,11 +658,26 @@ impl Entry {
     }
     /// Whether it shows the same file system as `other`.
     fn same_files(&self, other: &Self) -> bool {
-        self.backing.same_files(&other.backing)
+        self.backing.same_files(&other.backing) && self.base() == other.base()
+    }
+    /// The mount from start-up whose files it shows, by its place: each has
+    /// files of its own, also at a path that another one covers.
+    fn base(&self) -> Option<&[u8]> {
+        match &self.backing {
+            Backing::Boot { .. } => Some(&self.point),
+            Backing::Lower { base, .. } => Some(base),
+            Backing::Memory(_) | Backing::Generated(_) => None,
+        }
+    }
+    /// Whether the file at `path` in it is the one at `at` in `other`.
+    fn same_file(&self, path: &[u8], other: &Self, at: &[u8]) -> bool {
+        self.same_files(other) && self.inside(path) == other.inside(at)
     }
 }
 impl Backing {
-    /// Whether it is the same file system as `other`.
+    /// Whether it is the same file system as `other`, or both are of the
+    /// lower file system, whose mounts from start-up [`Entry::base`] tells
+    /// apart.
     fn same_files(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Memory(a), Self::Memory(b)) => Arc::ptr_eq(a, b),
@@ -671,16 +696,35 @@ impl Backing {
 #[derive(Clone)]
 pub struct Place {
     backing: Backing,
+    /// The mount from start-up whose files it is among ([`Entry::base`]).
+    base: Option<Vec<u8>>,
     path: Vec<u8>,
 }
 impl Place {
+    /// `path` in the file system of the mount `e`.
+    fn on(e: &Entry, path: Vec<u8>) -> Self {
+        Place {
+            backing: e.backing.clone(),
+            base: e.base().map(<[u8]>::to_vec),
+            path,
+        }
+    }
+    fn same_files(&self, other: &Self) -> bool {
+        self.backing.same_files(&other.backing) && self.base == other.base
+    }
+    /// Whether it is the same file as `other`, by where each is.
+    #[must_use]
+    pub fn is(&self, other: &Self) -> bool {
+        self.same_files(other) && self.path == other.path
+    }
     /// Where it is once a rename moved `old` to `new` (places on one file
     /// system), if it is `old` or below it: what Linux's `d_move` does to
     /// the dentries there.
     #[must_use]
     pub fn renamed(&self, old: &Place, new: &Place) -> Option<Place> {
-        (self.backing.same_files(&old.backing) && within(&self.path, &old.path)).then(|| Place {
+        (self.same_files(old) && within(&self.path, &old.path)).then(|| Place {
             backing: new.backing.clone(),
+            base: new.base.clone(),
             path: joined(&new.path, &relative(&old.path, &self.path)),
         })
     }
@@ -688,7 +732,7 @@ impl Place {
     /// or below it.
     #[must_use]
     pub fn rest_from(&self, root: &Place) -> Option<Vec<u8>> {
-        (self.backing.same_files(&root.backing) && within(&self.path, &root.path))
+        (self.same_files(root) && within(&self.path, &root.path))
             .then(|| relative(&root.path, &self.path))
     }
     /// The place `rest` (a path from it, or `/` for itself) is at below it.
@@ -696,6 +740,7 @@ impl Place {
     pub fn below(&self, rest: &[u8]) -> Place {
         Place {
             backing: self.backing.clone(),
+            base: self.base.clone(),
             path: joined(&self.path, rest),
         }
     }
@@ -709,7 +754,7 @@ impl std::fmt::Debug for Place {
 }
 impl PartialEq for Place {
     fn eq(&self, other: &Self) -> bool {
-        self.backing.same_files(&other.backing) && self.path == other.path
+        self.is(other)
     }
 }
 impl Eq for Place {}
@@ -1347,6 +1392,10 @@ fn alone(id: u64) -> Vec<u8> {
 fn detached(point: &[u8]) -> bool {
     point.starts_with(b"/\0")
 }
+/// Whether `stat` is a directory's.
+fn is_directory(stat: &FileStat) -> bool {
+    stat.mode & S_IFMT == S_IFDIR
+}
 /// `name` in the directory `dir`.
 fn child_path(dir: &[u8], name: &[u8]) -> Vec<u8> {
     let mut out = dir.to_vec();
@@ -1376,6 +1425,75 @@ struct Loc {
     path: Vec<u8>,
 }
 
+/// The mounts of one table that `MNT_DETACH` of a mount takes
+/// ([`NamespacedFs::leaving`]).
+pub struct Leaving {
+    table: Arc<MountTable>,
+    entries: Arc<Vec<Entry>>,
+    tree: BTreeSet<u64>,
+}
+impl Leaving {
+    /// The table they are in.
+    #[must_use]
+    pub fn table(&self) -> &Arc<MountTable> {
+        &self.table
+    }
+    /// Where `path`, a file's on the mount with the unique ID `unique`
+    /// (none known: the deepest there), is once that mount is alone: the
+    /// mount's root and the file below it. None for a file on a mount that
+    /// stays.
+    #[must_use]
+    pub fn alone(&self, path: &[u8], unique: Option<u64>) -> Option<(Vec<u8>, Vec<u8>)> {
+        let e = NamespacedFs::held_on(&self.entries, &self.tree, path, unique)?;
+        let root = alone(e.id());
+        let file = joined(&root, &relative(&e.point, path));
+        Some((root, file))
+    }
+    /// Those that stay, each alone, for a path of `paths`, the root and
+    /// working directory of each process on the table, from the machine's
+    /// root; `on` are the unique IDs of the mounts they are on
+    /// ([`NamespacedFs::held_on`]).
+    #[must_use]
+    pub fn staying(&self, paths: &[Vec<u8>], on: &[Option<u64>]) -> Staying {
+        let on = on.iter().copied().chain(std::iter::repeat(None));
+        let mut held: Vec<Entry> = Vec::new();
+        let mut placed = Vec::with_capacity(paths.len());
+        for (path, unique) in paths.iter().zip(on) {
+            let e = NamespacedFs::held_on(&self.entries, &self.tree, path, unique);
+            placed.push(e.map_or_else(
+                || path.clone(),
+                |e| joined(&alone(e.id()), &relative(&e.point, path)),
+            ));
+            if let Some(e) = e
+                && !held.iter().any(|h| h.id() == e.id())
+            {
+                held.push(e.clone());
+            }
+        }
+        Staying {
+            table: Arc::clone(&self.table),
+            held,
+            placed,
+        }
+    }
+}
+/// What `MNT_DETACH` of a mount, or the removal of the file it is on, takes
+/// ([`NamespacedFs::leaving`]): found once, so that a change of what
+/// propagates where, made meanwhile, changes nothing of it.
+pub struct Departure {
+    id: u64,
+    spread: Vec<Unmounted>,
+    /// What goes from each table.
+    pub tables: Vec<Leaving>,
+}
+/// The mounts of a [`Leaving`] that processes are on
+/// ([`Leaving::staying`]).
+pub struct Staying {
+    table: Arc<MountTable>,
+    held: Vec<Entry>,
+    /// Where the paths given are once those mounts are alone.
+    pub placed: Vec<Vec<u8>>,
+}
 /// What `umount2` and `mount` learn of the mount a path is in.
 #[derive(Debug, Clone)]
 pub struct Target {
@@ -1391,6 +1509,9 @@ pub struct Target {
     pub kernel_own: bool,
     /// The namespace's own root, which has no parent.
     pub namespace_root: bool,
+    /// It is in no namespace: in a detached tree, or left alone by
+    /// `MNT_DETACH`.
+    pub detached: bool,
     pub locked: bool,
     /// Other mounts are on it.
     pub covered: bool,
@@ -1545,22 +1666,72 @@ impl NamespacedFs {
             return true;
         }
         let on = self.entry(entries, loc);
-        // Whether two mounts of the lower file system show the same files
-        // is not known here.
-        if !matches!(on.backing, Backing::Memory(_) | Backing::Generated(_)) {
-            return false;
-        }
-        let place = on.inside(&loc.path);
+        Self::mounts_on(entries, on, &loc.path).any(|e| !detached(&e.point))
+    }
+    /// The mounts among `entries`, a table's, on the file at `path` in the
+    /// mount `on` of any table, wherever a mount there shows that file.
+    fn mounts_on<'a>(
+        entries: &'a [Entry],
+        on: &'a Entry,
+        path: &'a [u8],
+    ) -> impl Iterator<Item = &'a Entry> {
         entries
             .iter()
-            .filter(|e| e.runtime() && !detached(&e.point) && e.parent != e.id())
-            .any(|e| {
-                entries.iter().any(|parent| {
-                    parent.id() == e.parent
-                        && parent.same_files(on)
-                        && parent.inside(&e.point) == place
-                })
+            .filter(|e| e.runtime() && e.parent != e.id())
+            .filter(move |e| {
+                Self::by_id(entries, e.parent)
+                    .is_some_and(|parent| parent.same_file(&e.point, on, path))
             })
+    }
+    /// The mount the file at `path` is on and its path from the machine's
+    /// root, its last name not followed and perhaps missing: for what a
+    /// rename changes in other tables, so none without one.
+    fn seen_elsewhere(&self, path: &[u8]) -> Option<(Entry, Vec<u8>)> {
+        if self.table.numbers.tables().len() < 2 {
+            return None;
+        }
+        let entries = self.table.snapshot();
+        let loc = self.walk(&entries, path, false, true, false).ok()?;
+        Some((self.entry(&entries, &loc).clone(), loc.path))
+    }
+    /// The mounts on the file at `path` that keep it from no removal: those
+    /// of the other namespaces and of detached trees, as one in this
+    /// namespace is `EBUSY`. Each is given with its table's file system, to
+    /// take it away ([`Self::umount_keeping`]) once the file is removed or
+    /// replaced, as Linux 7.4 does. The last name of `path` is not followed.
+    #[must_use]
+    pub fn mounts_elsewhere(&self, path: &[u8]) -> Vec<(Self, u64)> {
+        let entries = self.table.snapshot();
+        if self.table.numbers.tables().len() < 2 && !entries.iter().any(|e| detached(&e.point)) {
+            return Vec::new();
+        }
+        let Ok(loc) = self.walk(&entries, path, false, false, false) else {
+            return Vec::new();
+        };
+        let on = self.entry(&entries, &loc);
+        let mut out = Vec::new();
+        for table in self.table.numbers.tables() {
+            let table = table.shared();
+            let own = Arc::ptr_eq(&table, &self.table);
+            let theirs = table.snapshot();
+            for e in Self::mounts_on(&theirs, on, &loc.path) {
+                if !own || detached(&e.point) {
+                    let there = Self::new(Arc::clone(&self.lower), Arc::clone(&table));
+                    out.push((there, e.id()));
+                }
+            }
+        }
+        out
+    }
+    /// [`Self::mounts_elsewhere`] on the file `new` that a rename of `old`
+    /// replaces: none where the two name one file, as nothing is renamed.
+    #[must_use]
+    pub fn mounts_replaced(&self, old: &[u8], new: &[u8]) -> Vec<(Self, u64)> {
+        let mut on = self.mounts_elsewhere(new);
+        if !on.is_empty() && self.one_file(old, new) {
+            on.clear();
+        }
+        on
     }
     /// Into the topmost mount on `loc` (`handle_mounts`).
     fn cross(&self, entries: &[Entry], mut loc: Loc) -> Loc {
@@ -1779,14 +1950,10 @@ impl NamespacedFs {
             path = parent_path(&path);
         }
     }
-    /// Moves the mounts below `old` in the mount `id` to below `new`, as
-    /// a rename moves the dentries they are on.
-    fn moved(&self, id: u64, old: &[u8], new: &[u8]) -> MountPaths {
-        Self::moved_in(&self.table.snapshot(), id, old, new)
-    }
-    /// [`Self::moved`] among `entries`, a table's.
+    /// Moves the mounts on or below `old` in the mount `id` of `entries`, a
+    /// table's, to `new`, as a rename moves the dentries they are on.
     fn moved_in(entries: &[Entry], id: u64, old: &[u8], new: &[u8]) -> MountPaths {
-        let below = |p: &[u8]| p.len() > old.len() && within(p, old) && old != b"/";
+        let below = |p: &[u8]| within(p, old) && old != b"/";
         let mut out = Vec::new();
         for e in entries.iter().filter(|e| e.runtime()) {
             if !below(&e.point) {
@@ -1806,9 +1973,9 @@ impl NamespacedFs {
         out
     }
     /// What a rename of `a` to `b` (both swapped with `swap`), paths in
-    /// the file system of `on`, changes in `entries`, another table's:
-    /// each mount below the renamed directory where a mount there shows it
-    /// moves along, and each mount whose root is the directory or below it
+    /// the file system of `on`, changes in `entries`, a table's: each mount
+    /// on or below the renamed file wherever a mount there shows it moves
+    /// along, and each mount whose root is the directory or below it
     /// keeps it, as Linux's mounts are on their dentries.
     fn followed(
         entries: &[Entry],
@@ -1839,19 +2006,51 @@ impl NamespacedFs {
         }
         (moves, roots)
     }
-    /// Has every other table's mounts on the files of `on` follow a rename
-    /// of `a` to `b` there (both swapped with `swap`) ([`Self::followed`]).
+    /// Whether `old` and `new` name one file through one mount, so that a
+    /// rename of one to the other does nothing.
+    fn one_file(&self, old: &[u8], new: &[u8]) -> bool {
+        let entries = self.table.snapshot();
+        let file = |path| {
+            let loc = self.walk_keeping(&entries, path, false, false, false)?;
+            let inode = self.lstat(&entries, &loc)?.inode;
+            Ok::<_, Errno>((self.id_of(&entries, &loc), inode))
+        };
+        file(old).is_ok_and(|a| a.1 != 0 && file(new).is_ok_and(|b| a == b))
+    }
+    /// The directory the file `path` is in, with a `/` at its end, and the
+    /// names it lists: none where it cannot be read.
+    fn beside<'a>(fs: &dyn FileSystem, path: &'a [u8]) -> (&'a [u8], Vec<Vec<u8>>) {
+        let at = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
+        let names = fs.read_dir(&path[..at.max(1)]).unwrap_or_default();
+        let names = names.into_iter().map(|e| e.name).collect();
+        (&path[..path.len().min(at + 1)], names)
+    }
+    /// Whether a rename of `old`, whose inode is `inode`, to another name of
+    /// the same file gave it another spelling, by the names its directory
+    /// listed `before`: a host that takes the two for one name, as in upper
+    /// and lower case, does so, where a rename between two hard links
+    /// changes nothing.
+    fn respelled(fs: &dyn FileSystem, old: &[u8], inode: u64, before: &[Vec<u8>]) -> bool {
+        let (directory, after) = Self::beside(fs, old);
+        before.iter().any(|name| !after.contains(name))
+            && after.iter().any(|name| {
+                !before.contains(name)
+                    && fs
+                        .metadata(&[directory, name].concat(), false)
+                        .is_ok_and(|new| new.inode == inode)
+            })
+    }
+    /// Has the mounts of every table follow a rename of `a` to `b`, paths in
+    /// the mount `on` (both swapped with `swap`) ([`Self::followed`]).
     /// Locks are taken in one order: the kernel's paths lock, which the
     /// caller of a rename holds; the list of tables, only while `tables`
-    /// reads it; then each table's own, one at a time, once the renaming
-    /// table's is let go. None is taken inside another the other way round.
-    fn followed_elsewhere(&self, on: &Entry, a: &[u8], b: &[u8], swap: bool) -> Result<(), Errno> {
+    /// reads it; then each table's own, one at a time. None is taken inside
+    /// another the other way round.
+    fn renamed(&self, on: &Entry, a: &[u8], b: &[u8], swap: bool) -> Result<(), Errno> {
+        let (a, b) = (on.inside(a), on.inside(b));
         for table in self.table.numbers.tables() {
             let table = table.shared();
-            if Arc::ptr_eq(&table, &self.table) {
-                continue;
-            }
-            let (moves, roots) = Self::followed(&table.snapshot(), on, a, b, swap);
+            let (moves, roots) = Self::followed(&table.snapshot(), on, &a, &b, swap);
             if moves.is_empty() && roots.is_empty() {
                 continue;
             }
@@ -2005,10 +2204,7 @@ impl NamespacedFs {
         let entries = self.table.snapshot();
         let loc = self.walk_keeping(&entries, path, false, true, false)?;
         let e = self.entry(&entries, &loc);
-        Ok(Place {
-            backing: e.backing.clone(),
-            path: e.inside(&loc.path),
-        })
+        Ok(Place::on(e, e.inside(&loc.path)))
     }
     /// Each path from the machine's root at which a mount of this table
     /// shows `old`, with what the same mount shows of `new` (a place on the
@@ -2022,8 +2218,10 @@ impl NamespacedFs {
         let entries = self.table.snapshot();
         let entries: Vec<&Entry> = entries.iter().filter(|e| !e.hidden).collect();
         let through = |e: &Entry, at: &Place| {
-            (e.backing.same_files(&at.backing) && within(&at.path, &e.root))
-                .then(|| joined(&e.point, &relative(&e.root, &at.path)))
+            (e.backing.same_files(&at.backing)
+                && e.base() == at.base.as_deref()
+                && within(&at.path, &e.root))
+            .then(|| joined(&e.point, &relative(&e.root, &at.path)))
         };
         entries
             .iter()
@@ -2034,10 +2232,7 @@ impl NamespacedFs {
                 }
                 let shown = through(e, new).map_or_else(
                     || {
-                        let root = Place {
-                            backing: e.backing.clone(),
-                            path: e.root.clone(),
-                        };
+                        let root = Place::on(e, e.root.clone());
                         // Another mount that shows the file where it goes,
                         // the mount's root too if one does.
                         let other = entries
@@ -2067,6 +2262,7 @@ impl NamespacedFs {
             namespace_root: entries
                 .get(Self::root_index(entries))
                 .is_some_and(|root| root.id() == id),
+            detached: detached(&e.point),
             locked: e.locked,
             covered: entries.iter().any(|c| c.parent == id && c.id() != id),
             owner: e.memory().and_then(|sb| sb.owner.clone()),
@@ -3043,6 +3239,7 @@ impl NamespacedFs {
                 if kept.contains(&e.id()) {
                     (e.group, e.master) = (0, 0);
                     e.point = alone(e.id());
+                    e.token.unmounted.store(true, Ordering::SeqCst);
                     e.parent = e.id();
                     pins.push(MountPin::new(&e.token, false));
                 }
@@ -3078,62 +3275,93 @@ impl NamespacedFs {
         path: &[u8],
         unique: Option<u64>,
     ) -> Option<&'a Entry> {
-        let shown = |e: &&Entry| !e.hidden && !detached(&e.point) && within(path, &e.point);
+        // A path in a detached tree is on that tree's mounts only.
+        let shown = |e: &&Entry| {
+            !e.hidden && detached(&e.point) == detached(path) && within(path, &e.point)
+        };
         match unique {
             Some(unique) => entries.iter().find(|e| e.token.unique == unique),
             None => entries.iter().filter(shown).max_by_key(|e| e.point.len()),
         }
         .filter(|e| shown(e) && tree.contains(&e.id()))
     }
-    /// [`Self::umount`] with `detach` of the mount `id`, where each mount
-    /// that goes and that a path of `paths` is on stays as a tree of its
-    /// own that no list shows, alone, as Linux's `umount_mnt` leaves it, kept
-    /// while it is held. `paths` are each process's root and working
-    /// directory, from the machine's root, and `on` the unique IDs of the
-    /// mounts they are on ([`Self::held_on`]); this gives where they are
-    /// now, and pins that keep the mounts they are on while they move.
-    pub fn umount_keeping(
-        &self,
-        id: u64,
-        paths: &[Vec<u8>],
-        on: &[Option<u64>],
-    ) -> Result<(Vec<Vec<u8>>, Vec<MountPin>), Errno> {
-        let before = self.table.snapshot();
-        let tree = Self::subtree(&before, id);
-        let on: Vec<Option<&Entry>> = paths
-            .iter()
-            .zip(on.iter().copied().chain(std::iter::repeat(None)))
-            .map(|(path, unique)| Self::held_on(&before, &tree, path, unique))
-            .collect();
-        let mut held: Vec<Entry> = Vec::new();
-        for e in on.iter().flatten() {
-            if !held.iter().any(|h| h.id() == e.id()) {
-                held.push((*e).clone());
+    /// Whether `path` is on a mount that was unmounted and is only held,
+    /// which takes no mount.
+    #[must_use]
+    pub fn on_unmounted(&self, path: &[u8]) -> bool {
+        detached(path) && {
+            let entries = self.table.snapshot();
+            let loc = self.locate(&entries, path);
+            let on = self.entry(&entries, &loc);
+            on.token.unmounted.load(Ordering::SeqCst)
+        }
+    }
+    /// What `MNT_DETACH` of the mount `id` takes, as the mounts are now: it
+    /// and those on it, and with `propagates` what the unmount propagates
+    /// to, table by table ([`Self::umount_spread`]). The removal of the file
+    /// it is on takes each mount there, but propagates nowhere.
+    #[must_use]
+    pub fn leaving(&self, id: u64, propagates: bool) -> Departure {
+        let entries = self.table.snapshot();
+        let tree = Self::subtree(&entries, id);
+        let mut out = vec![Leaving {
+            table: Arc::clone(&self.table),
+            entries: Arc::clone(&entries),
+            tree: tree.clone(),
+        }];
+        let spread = if propagates && Self::runtime_index(&entries, id).is_some() {
+            self.umount_spread(&entries, &tree, id)
+        } else {
+            Vec::new()
+        };
+        for u in spread.iter().cloned() {
+            match out.iter_mut().find(|l| Arc::ptr_eq(&l.table, &u.table)) {
+                Some(leaving) => leaving.tree.extend(u.gone),
+                None => out.push(Leaving {
+                    table: u.table,
+                    entries: u.entries,
+                    tree: u.gone,
+                }),
             }
         }
-        let placed = paths
+        Departure {
+            id,
+            spread,
+            tables: out,
+        }
+    }
+    /// Takes away what `departure` says ([`Self::leaving`]), where the
+    /// mounts `staying` that go stay as trees of their own that
+    /// no list shows, each alone, as Linux's `umount_mnt` leaves it, kept
+    /// while it is held. This gives pins that keep them while the processes
+    /// on them move there.
+    pub fn umount_keeping(
+        &self,
+        departure: Departure,
+        staying: Vec<Staying>,
+    ) -> Result<Vec<MountPin>, Errno> {
+        let pins = staying
             .iter()
-            .zip(&on)
-            .map(|(path, on)| match on {
-                Some(e) => joined(&alone(e.id()), &relative(&e.point, path)),
-                None => path.clone(),
-            })
-            .collect();
-        self.umount(id, true)?;
-        let pins = held
-            .iter()
+            .flat_map(|stay| &stay.held)
             .map(|e| MountPin::new(&e.token, false))
             .collect();
-        self.table.update(|entries| {
-            for mut e in held {
-                (e.group, e.master) = (0, 0);
-                e.point = alone(e.id());
-                e.parent = e.id();
-                entries.push(e);
+        self.take(departure.id, true, departure.spread)?;
+        for Staying { table, held, .. } in staying {
+            if held.is_empty() {
+                continue;
             }
-            Ok(())
-        })?;
-        Ok((placed, pins))
+            table.update(|entries| {
+                for mut e in held {
+                    (e.group, e.master) = (0, 0);
+                    e.point = alone(e.id());
+                    e.token.unmounted.store(true, Ordering::SeqCst);
+                    e.parent = e.id();
+                    entries.push(e);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(pins)
     }
     /// Unmounts the tmpfs mount `id` (`umount_tree`): with `detach` it and
     /// every mount on it go at once, its open files staying usable;
@@ -3167,8 +3395,16 @@ impl NamespacedFs {
         {
             return Err(EBUSY);
         }
+        self.take(id, detach, spread)
+    }
+    /// [`Self::umount`] of `id`, with `spread` as what goes and moves
+    /// elsewhere.
+    fn take(&self, id: u64, detach: bool, spread: Vec<Unmounted>) -> Result<(), Errno> {
         let gone = self.table.update(|entries| {
             let i = Self::runtime_index(entries, id).ok_or(Errno::EINVAL)?;
+            if entries[i].on_nothing() {
+                return Err(Errno::EINVAL);
+            }
             if !detach
                 && (entries.iter().any(|e| e.parent == id)
                     || entries[i].token.pins.load(Ordering::SeqCst) != 0)
@@ -4158,7 +4394,7 @@ impl HostFs for NamespacedFs {
     }
     /// A mount point in this namespace is `EBUSY` to `rmdir` and `unlink`,
     /// as Linux's `vfs_rmdir` and `vfs_unlink` find it
-    /// `is_local_mountpoint`.
+    /// `is_local_mountpoint`, once it is of the kind the call removes.
     fn unlink(&self, path: &[u8], directory: bool) -> Result<(), Errno> {
         if let Some(out) = self.quick(&[path], || self.view.unlink(path, directory)) {
             return out;
@@ -4166,7 +4402,9 @@ impl HostFs for NamespacedFs {
         let entries = self.table.snapshot();
         self.trailing_directory(&entries, path)?;
         let loc = self.walk(&entries, path, false, false, false)?;
-        if self.mounted_on(&entries, &loc) {
+        if self.mounted_on(&entries, &loc)
+            && is_directory(&self.lstat(&entries, &loc)?) == directory
+        {
             return Err(EBUSY);
         }
         let (fs, at) = self.backing(&entries, &loc);
@@ -4223,66 +4461,66 @@ impl HostFs for NamespacedFs {
     /// Across mounts `EXDEV`; of a mount point in this namespace `EBUSY`
     /// (`vfs_rename`'s `is_local_mountpoint`). The mounts below a renamed
     /// directory move with it, and a bind mount of a file it renames
-    /// keeps showing that file, as a mount holds its root's dentry.
+    /// keeps showing that file, as a mount holds its root's dentry. Between
+    /// two names of one file nothing is refused (`vfs_rename` returns first),
+    /// and the mounts move only if the host spells it anew.
     fn rename_with(&self, old: &[u8], new: &[u8], flags: u32) -> Result<(), Errno> {
+        const NOREPLACE: u32 = 1;
         const EXCHANGE: u32 = 2;
-        if let Some(out) = self.quick(&[old, new], || self.view.rename_with(old, new, flags)) {
-            out?;
-            // Straight through on the lower filesystem, from the root.
-            let (a, b) = (joined(&self.root, old), joined(&self.root, new));
-            let entries = self.table.snapshot();
-            let on = entries[self.table.boot_index(&entries, &a)].clone();
-            return self.followed_elsewhere(&on, &a, &b, flags & EXCHANGE != 0);
+        let exchange = flags & EXCHANGE != 0;
+        if self.fast_for(old) && self.fast_for(new) {
+            let places = self.seen_elsewhere(old).zip(self.seen_elsewhere(new));
+            let same = places.is_some() && self.one_file(old, new);
+            let before = same.then(|| {
+                let inode = self.view.metadata(old, false).map_or(0, |s| s.inode);
+                (inode, Self::beside(&*self.view, old).1)
+            });
+            if let Some(out) = self.quick(&[old, new], || self.view.rename_with(old, new, flags)) {
+                out?;
+                let stayed = before.is_some_and(|(inode, before)| {
+                    !Self::respelled(&*self.view, old, inode, &before)
+                });
+                return match places {
+                    Some(((on, a), (_, b))) if !stayed => self.renamed(&on, &a, &b, exchange),
+                    _ => Ok(()),
+                };
+            }
         }
         let entries = self.table.snapshot();
         self.trailing_directory(&entries, old)?;
-        if flags & EXCHANGE != 0 {
+        if exchange {
             self.trailing_directory(&entries, new)?;
         }
         let from = self.walk(&entries, old, false, false, false)?;
-        let to = self.walk(&entries, new, false, flags & EXCHANGE == 0, false)?;
+        let to = self.walk(&entries, new, false, !exchange, false)?;
         if from.at != to.at {
             return Err(EXDEV);
         }
-        if self.mounted_on(&entries, &from) || self.mounted_on(&entries, &to) {
-            return Err(EBUSY);
-        }
-        let id = self.id_of(&entries, &from);
-        let mut moves = self.moved(id, &from.path, &to.path);
-        if flags & EXCHANGE != 0 {
-            moves.extend(self.moved(id, &to.path, &from.path));
-        }
+        let source = self.lstat(&entries, &from)?;
+        let target = self.lstat(&entries, &to).ok();
         let (fs, a) = self.backing(&entries, &from);
         let (_, b) = self.backing(&entries, &to);
+        // Two names of one file.
+        let same = target
+            .as_ref()
+            .is_some_and(|t| t.inode != 0 && t.inode == source.inode)
+            && self.id_of(&entries, &from) == self.id_of(&entries, &to);
+        // What Linux finds before the mounts, which the file system refuses.
+        let refused = same
+            || within(&to.path, &from.path)
+            || within(&from.path, &to.path)
+            || target.is_some_and(|t| {
+                flags & NOREPLACE != 0 || !exchange && is_directory(&t) != is_directory(&source)
+            });
+        if !refused && (self.mounted_on(&entries, &from) || self.mounted_on(&entries, &to)) {
+            return Err(EBUSY);
+        }
+        let before = same.then(|| Self::beside(fs, &a).1);
         fs.rename_with(&a, &b, flags)?;
-        let on = self.entry(&entries, &from).clone();
-        let mut roots = Vec::new();
-        for e in entries.iter().filter(|e| e.runtime() && e.same_files(&on)) {
-            let renamed = |old: &[u8], new: &[u8]| {
-                (old != b"/" && within(&e.root, old)).then(|| joined(new, &relative(old, &e.root)))
-            };
-            let root = renamed(&a, &b)
-                .or_else(|| (flags & EXCHANGE != 0).then(|| renamed(&b, &a)).flatten());
-            if let Some(root) = root {
-                roots.push((e.id(), root));
-            }
+        if before.is_some_and(|before| !Self::respelled(fs, &a, source.inode, &before)) {
+            return Ok(());
         }
-        if !moves.is_empty() || !roots.is_empty() {
-            self.table.update(|entries| {
-                for (id, point) in moves {
-                    if let Some(e) = entries.iter_mut().find(|e| e.id() == id) {
-                        e.point = point;
-                    }
-                }
-                for (id, root) in roots {
-                    if let Some(e) = entries.iter_mut().find(|e| e.id() == id) {
-                        e.root = root;
-                    }
-                }
-                Ok(())
-            })?;
-        }
-        self.followed_elsewhere(&on, &a, &b, flags & EXCHANGE != 0)
+        self.renamed(self.entry(&entries, &from), &from.path, &to.path, exchange)
     }
     fn read_dir(&self, path: &[u8]) -> Result<Vec<DirectoryEntry>, Errno> {
         if let Some(out) = self.quick(&[path], || self.view.read_dir(path)) {

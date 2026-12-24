@@ -1348,12 +1348,37 @@ impl HostFs for NativeFs {
         let _held = lock
             .as_ref()
             .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
-        if d {
+        let removed = if d {
             self.root.remove_dir(path(p)?)
         } else {
             self.root.remove_file(path(p)?)
-        }
-        .map_err(err)
+        };
+        removed.map_err(|error| {
+            // Linux says itself what is of the wrong kind. For a directory
+            // to unlink macOS gives EPERM, whether or not the one above
+            // lets anything be removed, which Linux finds first; Windows
+            // has one ERROR_ACCESS_DENIED.
+            #[cfg(not(target_os = "linux"))]
+            {
+                let unclear = if cfg!(windows) {
+                    true
+                } else {
+                    !d && error.raw_os_error() == Some(1) // EPERM
+                };
+                match self.metadata(p, false).map(|s| is_directory(&s)) {
+                    Ok(true) if unclear && !d => {
+                        #[cfg(target_os = "macos")]
+                        if let Err(refused) = self.changes_names_beside(p) {
+                            return refused;
+                        }
+                        return Errno::EISDIR;
+                    }
+                    Ok(false) if unclear && d => return Errno::ENOTDIR,
+                    _ => {}
+                }
+            }
+            err(error)
+        })
     }
     fn link(&self, a: &[u8], b: &[u8]) -> Result<(), Errno> {
         self.root
@@ -1405,13 +1430,38 @@ impl HostFs for NativeFs {
         let _held = lock
             .as_ref()
             .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
-        self.root
-            .rename(path(a)?, &self.root, path(b)?)
-            .map_err(err)
+        let rename = || -> Result<(), Errno> {
+            #[cfg(windows)]
+            if self.rename_ends_before(a, b)? {
+                return Ok(());
+            }
+            self.root
+                .rename(path(a)?, &self.root, path(b)?)
+                .map_err(err)
+        };
+        // Of a directory `b` that `a` is in, Linux says that it is not empty
+        // (`ENOTEMPTY`), once both are found on one file system; the host may
+        // say first that it is a directory, and Windows that it may not.
+        #[cfg(not(target_os = "linux"))]
+        {
+            rename().map_err(|error| {
+                let unclear = error == Errno::EISDIR || cfg!(windows) && error == Errno(13);
+                if unclear && self.holds(b, a) {
+                    Errno(39)
+                } else {
+                    error
+                }
+            })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            rename()
+        }
     }
     /// The host's own `renameat2` (Linux) or `renameatx_np` (macOS), on the
     /// final names in their parent directories, which are opened within the
-    /// mount. Other hosts have neither flag (`EINVAL`).
+    /// mount. Other hosts have neither flag (`EINVAL`), which Linux finds
+    /// after a name that is missing (`ENOENT`) or in the way (`EEXIST`).
     fn rename_with(&self, a: &[u8], b: &[u8], flags: u32) -> Result<(), Errno> {
         if flags == 0 {
             return self.rename(a, b);
@@ -1444,8 +1494,20 @@ impl HostFs for NativeFs {
         }
         #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
         {
-            let _ = (a, b);
-            Err(Errno::EINVAL)
+            self.metadata(a, false)?;
+            let new = self.metadata(b, false);
+            // A name that is not there has a directory it would be in.
+            if new.is_err()
+                && let Some(at) = b.iter().rposition(|&c| c == b'/').filter(|&at| at > 0)
+                && !is_directory(&self.metadata(&b[..at], true)?)
+            {
+                return Err(Errno::ENOTDIR);
+            }
+            match (flags, new) {
+                (1, Ok(_)) => Err(Errno::EEXIST),
+                (2, Err(error)) => Err(error),
+                _ => Err(Errno::EINVAL),
+            }
         }
     }
     fn read_dir(&self, p: &[u8]) -> Result<Vec<DirectoryEntry>, Errno> {
@@ -1483,6 +1545,111 @@ impl HostFs for NativeFs {
                 })
             })
             .collect()
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn is_directory(stat: &FileStat) -> bool {
+    stat.mode & 0o170_000 == 0o040_000
+}
+#[cfg(not(target_os = "linux"))]
+impl NativeFs {
+    /// Whether the name `p` is in the directory `directory` or in one below
+    /// it, wherever the links in its path lead.
+    fn holds(&self, directory: &[u8], p: &[u8]) -> bool {
+        let found = || {
+            if !is_directory(&self.metadata(directory, false)?) {
+                return Ok(false);
+            }
+            let directory = self.key(directory, false)?;
+            let p = path(p)?;
+            let above = p.parent().filter(|p| !p.as_os_str().is_empty());
+            let above = above.unwrap_or(Path::new("."));
+            let above = self.root.canonicalize(above).map_err(err)?;
+            Ok::<_, Errno>(above.ancestors().any(|above| {
+                !above.as_os_str().is_empty()
+                    && self
+                        .key(&bytes(above), false)
+                        .is_ok_and(|key| key == directory)
+            }))
+        };
+        found().unwrap_or(false)
+    }
+}
+#[cfg(target_os = "macos")]
+impl NativeFs {
+    /// Whether the directory `p` is in lets its names be removed, or why
+    /// not: it may be written, and if it is sticky, it or `p` is the
+    /// caller's own (`EPERM`).
+    fn changes_names_beside(&self, p: &[u8]) -> Result<(), Errno> {
+        use rustix::fs::{Access, AtFlags};
+        let relative = path(p)?;
+        let above = match relative.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => self.root.open_dir(parent),
+            None => self.root.try_clone(),
+        }
+        .map_err(err)?;
+        rustix::fs::accessat(
+            &above,
+            ".",
+            Access::WRITE_OK | Access::EXEC_OK,
+            AtFlags::EACCESS,
+        )
+        .map_err(|e| err(e.into()))?;
+        // The owners the host knows, not those a guest's `chown` gave.
+        let name = relative.file_name().ok_or(Errno::EINVAL)?;
+        let file = rustix::fs::statat(&above, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|e| err(e.into()))?;
+        let above = rustix::fs::fstat(&above).map_err(|e| err(e.into()))?;
+        let caller = rustix::process::geteuid().as_raw();
+        let owners = [above.st_uid, file.st_uid];
+        if kept_by_sticky(u32::from(above.st_mode), owners, caller) {
+            return Err(Errno(1)); // EPERM
+        }
+        Ok(())
+    }
+}
+/// Whether a directory of the mode `mode` keeps a name from `caller`, as
+/// neither of the two `owners`, its own and the file's, is that user: only
+/// in a sticky one, and not from root.
+#[cfg(target_os = "macos")]
+fn kept_by_sticky(mode: u32, owners: [u32; 2], caller: u32) -> bool {
+    mode & 0o1000 != 0 && caller != 0 && !owners.contains(&caller)
+}
+#[cfg(windows)]
+impl NativeFs {
+    /// Whether a rename of `a` to `b` has nothing to do, as the two name one
+    /// file, or the error Linux finds in what they are: Windows would take
+    /// `a` away for the first, and tells the others apart by no error of
+    /// their own. Between two volumes it has one, which Linux gives first too.
+    fn rename_ends_before(&self, a: &[u8], b: &[u8]) -> Result<bool, Errno> {
+        if self.volume_of(a)? != self.volume_of(b)? {
+            return Ok(false);
+        }
+        let (Ok(old), Ok(new)) = (self.metadata(a, false), self.metadata(b, false)) else {
+            return Ok(false);
+        };
+        if a == b {
+            return Ok(true);
+        }
+        // One name in another case is one the host renames.
+        let lower = |p: &[u8]| String::from_utf8_lossy(p).to_lowercase();
+        if old.links > 1 && old.inode != 0 && old.inode == new.inode && lower(a) != lower(b) {
+            return Ok(true);
+        }
+        match (is_directory(&old), is_directory(&new)) {
+            (true, false) => Err(Errno::ENOTDIR),
+            (false, true) => Err(Errno::EISDIR),
+            _ => Ok(false),
+        }
+    }
+    /// The serial number of the volume the name `p` is on, that of the
+    /// directory it is in.
+    fn volume_of(&self, p: &[u8]) -> Result<u64, Errno> {
+        use cap_fs_ext::MetadataExt;
+        let p = path(p)?;
+        let above = p.parent().filter(|p| !p.as_os_str().is_empty());
+        let above = above.unwrap_or(Path::new("."));
+        Ok(self.root.metadata(above).map_err(err)?.dev())
     }
 }
 fn cap_stat(m: cap_std::fs::Metadata) -> Result<FileStat, Errno> {
@@ -2115,6 +2282,11 @@ mod files_tests {
         x.fs().mkdir(b"d", 0o755).unwrap();
         let size = |p: &[u8]| x.fs().metadata(p, false).map(|s| s.size);
         assert_eq!(x.fs().rename_with(b"a", b"b", 3), Err(Errno::EINVAL));
+        for flags in [1, 2] {
+            let to = |new| x.fs().rename_with(b"a", new, flags);
+            assert_eq!(to(b"none/c"), Err(Errno::ENOENT));
+            assert_eq!(to(b"b/c"), Err(Errno::ENOTDIR));
+        }
         if cfg!(any(target_os = "linux", target_vendor = "apple")) {
             assert_eq!(x.fs().rename_with(b"a", b"b", 1), Err(Errno::EEXIST));
             x.fs().rename_with(b"a", b"d/c", 1).unwrap();
@@ -2122,8 +2294,110 @@ mod files_tests {
             assert_eq!((size(b"b"), size(b"d/c")), (Ok(3), Ok(0)));
             assert_eq!(x.fs().rename_with(b"b", b"e", 2), Err(Errno::ENOENT));
         } else {
-            assert_eq!(x.fs().rename_with(b"a", b"b", 1), Err(Errno::EINVAL));
-            assert_eq!(x.fs().rename_with(b"a", b"c", 2), Err(Errno::EINVAL));
+            assert_eq!(x.fs().rename_with(b"a", b"b", 1), Err(Errno::EEXIST));
+            assert_eq!(x.fs().rename_with(b"a", b"c", 1), Err(Errno::EINVAL));
+            assert_eq!(x.fs().rename_with(b"a", b"b", 2), Err(Errno::EINVAL));
+            assert_eq!(x.fs().rename_with(b"a", b"c", 2), Err(Errno::ENOENT));
+            assert_eq!(x.fs().rename_with(b"c", b"a", 1), Err(Errno::ENOENT));
+        }
+    }
+    /// What a rename and a removal find in the names' files is Linux's
+    /// error, and two names of one file both stay, whatever the host says.
+    #[test]
+    fn names_of_the_wrong_kind_are_refused_as_on_linux() {
+        let x = Fixture::new();
+        let fs = x.fs();
+        fs.open(b"f", 66, 0o600).unwrap().write(b"abc").unwrap();
+        fs.mkdir(b"d", 0o755).unwrap();
+        fs.mkdir(b"e", 0o755).unwrap();
+        fs.open(b"d/in", 66, 0o600).unwrap();
+        fs.link(b"f", b"link").unwrap();
+        for (from, to, out) in [
+            (&b"f"[..], &b"e"[..], Err(Errno::EISDIR)),
+            (b"e", b"f", Err(Errno::ENOTDIR)),
+            (b"d/in", b"d", Err(Errno(39))),
+            (b"none", b"e", Err(Errno::ENOENT)),
+            (b"f", b"link", Ok(())),
+            (b"f", b"f", Ok(())),
+            (b"e", b"e", Ok(())),
+        ] {
+            let names = [from, b" ", to].concat();
+            assert_eq!(fs.rename(from, to), out, "{}", names.escape_ascii());
+        }
+        assert_eq!(fs.unlink(b"e", false), Err(Errno::EISDIR));
+        assert_eq!(fs.unlink(b"f", true), Err(Errno::ENOTDIR));
+        for name in [&b"f"[..], b"link"] {
+            assert_eq!(
+                fs.metadata(name, false).map(|s| (s.size, s.links)),
+                Ok((3, 2))
+            );
+        }
+        fs.rename(b"f", b"F").unwrap();
+        fs.rename(b"F", b"new").unwrap();
+        assert!(fs.metadata(b"f", false).is_err());
+        fs.rename(b"new", b"link").unwrap();
+        fs.unlink(b"link", false).unwrap();
+    }
+    /// Whether the renamed file is in the directory it would replace is told
+    /// by where the links on its way lead, not by the path.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_onto_a_directory_above_follows_the_links_on_the_way() {
+        let x = Fixture::new();
+        let fs = x.fs();
+        for directory in [&b"d"[..], b"d/in", b"beside"] {
+            fs.mkdir(directory, 0o755).unwrap();
+        }
+        for file in [&b"d/in/f"[..], b"beside/f"] {
+            fs.open(file, 66, 0o600).unwrap();
+        }
+        fs.symlink(b"../beside", b"d/jump").unwrap();
+        fs.symlink(b"../d/in", b"beside/back").unwrap();
+        for (from, out) in [
+            (&b"d/in/f"[..], Errno(39)),
+            (b"d/jump", Errno(39)),
+            (b"d/jump/f", Errno::EISDIR),
+            (b"beside/f", Errno::EISDIR),
+            (b"beside/back/f", Errno(39)),
+            (b"beside/back", Errno::EISDIR),
+            (b"d/in", Errno(39)),
+            (b"d/in/none", Errno::ENOENT),
+        ] {
+            assert_eq!(fs.rename(from, b"d"), Err(out), "{}", from.escape_ascii());
+        }
+    }
+    /// A directory that lets nothing in it be removed is what Linux finds
+    /// first, whatever the name is.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_refuses_a_removal_is_found_before_its_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let x = Fixture::new();
+        x.fs().mkdir(b"d", 0o755).unwrap();
+        x.fs().mkdir(b"d/in", 0o755).unwrap();
+        let shut = x.base.join("root/d");
+        let mode = |mode| std::fs::set_permissions(&shut, PermissionsExt::from_mode(mode)).unwrap();
+        mode(0o555);
+        // Root may write there all the same.
+        let root = std::fs::write(shut.join("probe"), b"").is_ok();
+        let out = x.fs().unlink(b"d/in", false);
+        mode(0o755);
+        assert_eq!(out, Err(if root { Errno::EISDIR } else { Errno(13) }));
+    }
+    /// A sticky directory keeps a name but from its own owner, the file's
+    /// and root.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_sticky_directory_keeps_the_names_of_others() {
+        let (sticky, open) = (0o041_777, 0o040_777);
+        assert!(super::kept_by_sticky(sticky, [0, 502], 501));
+        for (mode, owners, caller) in [
+            (sticky, [501, 502], 501),
+            (sticky, [0, 501], 501),
+            (sticky, [501, 502], 0),
+            (open, [0, 502], 501),
+        ] {
+            assert!(!super::kept_by_sticky(mode, owners, caller));
         }
     }
     #[test]

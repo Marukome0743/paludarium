@@ -810,6 +810,14 @@ pub(crate) enum Relocation {
     /// takes away; the others stay as they are.
     Detach,
 }
+/// The processes on a mount table ([`Files::users_of`]): the root and then
+/// the working directory of each, from the machine's root, and the unique
+/// IDs of the mounts those are on.
+struct TableUsers {
+    views: Vec<FilesView>,
+    paths: Vec<Vec<u8>>,
+    on: Vec<Option<u64>>,
+}
 impl FilesView {
     /// Puts the root at `root` and the working directory at `cwd`, both
     /// from the machine's root, as the working directory is kept (a path
@@ -897,7 +905,63 @@ impl Files {
         place: impl FnOnce(&[Vec<u8>], &[Option<u64>]) -> Result<Vec<Vec<u8>>, Errno>,
     ) -> Result<(), Errno> {
         let _moving = self.caches.moving_paths();
-        let table = self.mount_table();
+        let users = self.users_of(&self.mount_table());
+        let placed = place(&users.paths, &users.on)?;
+        self.put(&users, &placed, how);
+        Ok(())
+    }
+    /// Takes away the mounts `gone` of other namespaces, which were on a
+    /// file that is now removed or replaced
+    /// ([`paludarium_vfs::NamespacedFs::mounts_elsewhere`]): each process on
+    /// one stays there, as with `MNT_DETACH`. The caller holds
+    /// [`crate::page_cache::PageCaches::moving_paths`].
+    fn detach_mounts(&self, gone: Vec<(paludarium_vfs::NamespacedFs, u64)>) {
+        for (there, id) in gone {
+            // One that was on another of them went with it.
+            let _ = self.detach_on(&there, id, false);
+        }
+    }
+    /// `MNT_DETACH` of the mount `id` of this mount namespace: what is open
+    /// on a mount that goes, and each process on one, stays on it, now alone.
+    pub(crate) fn detach_mount(&self, id: u64) -> Result<(), Errno> {
+        let _moving = self.caches.moving_paths();
+        self.detach_on(&self.namespaced(), id, true)
+    }
+    /// [`Self::detach_mount`] in the namespace of `there`, or with no
+    /// `propagates` as the removal of the file the mount is on takes it
+    /// ([`paludarium_vfs::NamespacedFs::leaving`]); the caller holds
+    /// [`crate::page_cache::PageCaches::moving_paths`].
+    fn detach_on(
+        &self,
+        there: &paludarium_vfs::NamespacedFs,
+        id: u64,
+        propagates: bool,
+    ) -> Result<(), Errno> {
+        let departure = there.leaving(id, propagates);
+        self.caches.detaching(departure, |departure| {
+            let (users, staying): (Vec<_>, Vec<_>) = departure
+                .tables
+                .iter()
+                .map(|leaving| {
+                    let users = self.users_of(leaving.table());
+                    let staying = leaving.staying(&users.paths, &users.on);
+                    (users, staying)
+                })
+                .unzip();
+            let placed: Vec<_> = staying.iter().map(|stay| stay.placed.clone()).collect();
+            // The mounts the processes are on, until they are at their
+            // places.
+            let kept = there.umount_keeping(departure, staying)?;
+            for (users, placed) in users.iter().zip(&placed) {
+                self.put(users, placed, Relocation::Detach);
+            }
+            drop(kept);
+            Ok(())
+        })
+    }
+    /// The processes on `table`, with where their roots and working
+    /// directories are.
+    fn users_of(&self, table: &Arc<paludarium_vfs::MountTable>) -> TableUsers {
         let mut views = self.caches.fs_structs();
         let mut seen = BTreeSet::new();
         views.retain(|v| {
@@ -908,7 +972,7 @@ impl Files {
                         .unwrap_or_else(PoisonError::into_inner)
                         .namespaced
                         .table(),
-                    &table,
+                    table,
                 )
             }) && seen.insert(v.root.as_ptr().addr())
         });
@@ -920,8 +984,17 @@ impl Files {
             let (root, cwd) = v.on_mounts();
             mounts.extend([root, cwd]);
         }
-        let placed = place(&paths, &mounts)?;
-        for ((v, pair), was) in views.iter().zip(placed.chunks(2)).zip(paths.chunks(2)) {
+        TableUsers {
+            views,
+            paths,
+            on: mounts,
+        }
+    }
+    /// Puts the root and then the working directory of each of `users` at
+    /// `placed`, as `how` says.
+    fn put(&self, users: &TableUsers, placed: &[Vec<u8>], how: Relocation) {
+        let was = users.paths.chunks(2);
+        for ((v, pair), was) in users.views.iter().zip(placed.chunks(2)).zip(was) {
             // An unmount leaves alone those not on a mount it takes.
             if how == Relocation::Detach && pair == was {
                 continue;
@@ -930,7 +1003,6 @@ impl Files {
                 v.relocate(&self.caches, root.clone(), cwd, how);
             }
         }
-        Ok(())
     }
     /// The roots and working directories of every process, this one too,
     /// that a rename of `old` to `new` (both swapped if `exchange`) moves,
@@ -983,12 +1055,16 @@ impl Files {
                 if Arc::ptr_eq(namespaced.table(), ours.table()) {
                     moves.push((from.to_vec(), paludarium_vfs::Shown::At(to.to_vec())));
                 }
-                if let (Some(at), Some((from, to))) = (at, places) {
+                if let (Some(at), Some((place, to))) = (at, places) {
                     moves.extend(
                         namespaced
-                            .paths_showing(from, to)
+                            .paths_showing(place, to)
                             .into_iter()
-                            .filter(|(from, _)| key(&*theirs, from).as_ref() == Some(at)),
+                            // There, or under a mount on it, which goes along.
+                            .filter(|(from, _)| {
+                                key(&*theirs, from).as_ref() == Some(at)
+                                    || namespaced.place_of(from).is_ok_and(|p| p.is(place))
+                            }),
                     );
                 }
             }
@@ -3635,7 +3711,8 @@ pub(crate) fn names_dev(c: &Context<'_>, ptr: u64) -> Result<bool, Errno> {
 /// `dir` is an entry of a process's `fd`, `fdinfo`, `map_files` or `net`,
 /// none of them a directory, on which nothing can be mounted
 /// ([`crate::proc::takes_no_mount`]): in the kernel's own `/proc`, in a
-/// proc file system mounted elsewhere, or shown by a bind mount.
+/// proc file system mounted elsewhere, or shown by a bind mount. So can
+/// nothing be on a mount that `MNT_DETACH` took and that is only held.
 pub(crate) fn takes_no_mount(
     c: &Context<'_>,
     found: Option<&[u8]>,
@@ -3643,11 +3720,13 @@ pub(crate) fn takes_no_mount(
     follow: bool,
 ) -> Result<bool, Errno> {
     Ok(match found {
-        Some(found) => c
-            .files
-            .namespaced()
-            .generated_in(&c.files.root(), found, false)
-            .is_some_and(|at| crate::proc::takes_no_mount(&at.file)),
+        Some(found) => {
+            let namespaced = c.files.namespaced();
+            namespaced.on_unmounted(found)
+                || namespaced
+                    .generated_in(&c.files.root(), found, false)
+                    .is_some_and(|at| crate::proc::takes_no_mount(&at.file))
+        }
         None => crate::proc::takes_no_mount(&place_at(c, dir, raw, follow)?),
     })
 }
@@ -9997,7 +10076,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 access.check(&c.process.credentials)?;
             }
             let others = c.files.renaming(&old, &new, flags == 2);
+            let replaced = if flags & 2 == 0 {
+                c.files.namespaced().mounts_replaced(&old, &new)
+            } else {
+                Vec::new()
+            };
             c.files.fs().rename_with(&old, &new, flags)?;
+            c.files.detach_mounts(replaced);
             // The paths of descriptors under a name that moved; an exchange
             // moves both names.
             let moved = |p: &[u8]| renamed_path(p, &old, &new, flags == 2);
@@ -10112,7 +10197,12 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 };
                 landlock_name(c, &p, request)?;
             }
+            let caches = Arc::clone(&c.files.caches);
+            let moving = caches.moving_paths();
+            let on = c.files.namespaced().mounts_elsewhere(&p);
             c.files.fs().unlink(&p, dir)?;
+            c.files.detach_mounts(on);
+            drop(moving);
             Ok(0)
         }
         86 | 265 => link(c, n, a),
@@ -14894,8 +14984,8 @@ fn named_target(h: &Holder, d: &Descriptor) -> Result<Vec<u8>, Errno> {
                 b"/".to_vec()
             }
         }
-        // On a mount its namespace's end detached: `d_path` names it from
-        // that mount's root.
+        // On a mount that `MNT_DETACH` or its namespace's end detached:
+        // `d_path` names it from that mount's root.
         _ if let Some((name, unlinked)) = d.file.detached_name() => {
             if unlinked || stat.links == 0 {
                 [&name[..], b" (deleted)"].concat()
