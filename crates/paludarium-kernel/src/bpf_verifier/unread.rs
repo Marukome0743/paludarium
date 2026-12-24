@@ -14,6 +14,9 @@ pub(super) type Mask = u16;
 
 const ALL: Mask = (1 << REGS) - 1;
 
+/// The source register of a call of a function of the program.
+const PSEUDO_CALL: u8 = 1;
+
 fn bit(reg: u8) -> Mask {
     1 << reg
 }
@@ -39,7 +42,8 @@ pub(super) fn atomic_target(insn: Insn) -> Option<u8> {
     }
 }
 
-/// What `insn` reads, and what it writes without reading.
+/// What `insn` reads, and what it writes without reading. What a function
+/// called reads is [`read_from`]'s to add.
 fn reads_and_writes(insn: Insn) -> (Mask, Mask) {
     let (dst, src) = (bit(insn.dst), bit(insn.src));
     let operand = if insn.x() { src } else { 0 };
@@ -68,6 +72,7 @@ fn reads_and_writes(insn: Insn) -> (Mask, Mask) {
             jmp::EXIT => (bit(0), 0),
             jmp::CALL => {
                 let n = match insn.imm {
+                    _ if insn.src == PSEUDO_CALL => 0,
                     _ if insn.src != 0 => 5,
                     func::MAP_PUSH_ELEM => 3,
                     func::MAP_POP_ELEM | func::MAP_PEEK_ELEM => 2,
@@ -106,11 +111,23 @@ where
     on | target.map_or(M::default(), at)
 }
 
+/// Where the function begins that the instruction at `i` calls.
+fn called(insns: &[Insn], i: usize) -> Option<usize> {
+    let insn = insns[i];
+    (insn.jumps() && insn.op() == jmp::CALL && insn.src == PSEUDO_CALL)
+        .then(|| usize::try_from(i as i64 + i64::from(insn.imm) + 1).ok())
+        .flatten()
+        .filter(|&to| to < insns.len())
+}
+
 /// What the instruction at `i` and those after it read, of what `read`
-/// has of them.
+/// has of them. A call of a function reads the arguments that the function
+/// reads, itself or through those it calls: found from master's traces
+/// (the call register trial of 2026-12-23, run on 7.4).
 fn read_from(insns: &[Insn], read: &[Mask], i: usize) -> Mask {
     let (reads, writes) = reads_and_writes(insns[i]);
-    reads | after(insns, read, i) & !writes
+    let taken = called(insns, i).map_or(0, |to| read[to] & arguments(5));
+    reads | taken | after(insns, read, i) & !writes
 }
 
 /// The jumps of a program by where they land: those to `to` are
@@ -122,15 +139,24 @@ pub(super) struct Landings {
 
 impl Landings {
     pub(super) fn new(insns: &[Insn]) -> Landings {
+        Landings::of(insns.len(), |i| next(insns, i).1)
+    }
+
+    /// The same of the calls of functions, by where those begin.
+    fn of_calls(insns: &[Insn]) -> Landings {
+        Landings::of(insns.len(), |i| called(insns, i))
+    }
+
+    fn of(len: usize, target: impl Fn(usize) -> Option<usize>) -> Landings {
         let jumps = || {
-            (0..insns.len()).filter_map(|i| {
-                let to = next(insns, i).1?;
-                (to < insns.len()).then_some((i, to))
+            (0..len).filter_map(|i| {
+                let to = target(i)?;
+                (to < len).then_some((i, to))
             })
         };
         // Where each one's end, then, as each jump is put before the
         // last, where they begin.
-        let mut first = vec![0u32; insns.len() + 1];
+        let mut first = vec![0u32; len + 1];
         for (_, to) in jumps() {
             first[to] += 1;
         }
@@ -157,20 +183,25 @@ impl Landings {
 ///
 /// That is linear in the program, however its jumps go: one is looked at
 /// once, once more if it jumps back, and then only when one of the at most
-/// two it leads to reads more, which each does at most once a register:
-/// `2 + 2 * REGS` times at most. None waits twice, so what waits is no
-/// longer than the program.
+/// two it leads to, or the function it calls and the one after it, reads
+/// more, which each does at most once a register: `2 + 2 * REGS` times at
+/// most. None waits twice, so what waits is no longer than the program.
 pub(super) fn reads(insns: &[Insn], landings: &Landings) -> (Vec<Mask>, usize) {
-    solve(insns, landings, 0, |read, i| read_from(insns, read, i))
+    let calls = Landings::of_calls(insns);
+    solve(insns, landings, Some(&calls), 0, |read, i| {
+        read_from(insns, read, i)
+    })
 }
 
 /// The least that `read_from` gives for each instruction from what it
 /// gives for those it leads to, `nothing` at first, and how many times it
-/// was asked: once each, once more for a jump back, and then at most twice
-/// for each bit of an `M`.
+/// was asked: once each, once more for a jump back or a call of a function
+/// before it, and then at most twice for each bit of an `M`. `calls` are those of functions, where what
+/// `read_from` gives for one depends on where the function begins.
 pub(super) fn solve<M: Copy + PartialEq>(
     insns: &[Insn],
     landings: &Landings,
+    calls: Option<&Landings>,
     nothing: M,
     read_from: impl Fn(&[M], usize) -> M,
 ) -> (Vec<M>, usize) {
@@ -179,13 +210,18 @@ pub(super) fn solve<M: Copy + PartialEq>(
     let mut read = vec![nothing; insns.len()];
     let mut work: Vec<u32> = Vec::new();
     let mut waits = vec![false; insns.len()];
+    let calls_of = |i: usize| calls.map_or(&[][..], |calls| calls.at(i));
     // Instructions come after those they lead to but where a jump goes
-    // back, so one pass from the end finds all else.
+    // back or a function called is before its caller, so one pass from the
+    // end finds all else.
     for i in (0..insns.len()).rev() {
         read[i] = read_from(&read, i);
-        if next(insns, i).1.is_some_and(|to| to <= i) {
-            work.push(i as u32);
-            waits[i] = true;
+        let back = next(insns, i).1.is_some_and(|to| to <= i);
+        let after = calls_of(i).iter().filter(|&&call| call as usize > i);
+        for &again in back.then_some(i as u32).iter().chain(after) {
+            if !std::mem::replace(&mut waits[again as usize], true) {
+                work.push(again);
+            }
         }
     }
     let mut looked = insns.len();
@@ -199,7 +235,8 @@ pub(super) fn solve<M: Copy + PartialEq>(
         }
         read[i] = now;
         let before = i.checked_sub(1).filter(|&b| next(insns, b).0);
-        for from in before.map(|b| b as u32).iter().chain(landings.at(i)) {
+        let before = before.map(|b| b as u32);
+        for from in before.iter().chain(landings.at(i)).chain(calls_of(i)) {
             if !std::mem::replace(&mut waits[*from as usize], true) {
                 work.push(*from);
             }
@@ -307,6 +344,40 @@ mod tests {
 
     /// However a program's jumps go, an instruction is looked at a bounded
     /// number of times, so that a guest cannot make the pass slow.
+    /// What a function reads through one it calls is found wherever that
+    /// one is, before it too.
+    #[test]
+    fn a_call_reads_what_a_function_before_its_caller_reads() {
+        let (mov, exit) = (insn(0xb7, 0, 0, 0, 0), insn(0x95, 0, 0, 0, 0));
+        let call = |off: i32| insn(0x85, 0, 1, 0, off);
+        // The program calls the function at 5, which calls the one at 3.
+        let p = [
+            call(4),
+            mov,
+            exit,
+            insn(0xbf, 0, 1, 0, 0),
+            exit,
+            call(-3),
+            exit,
+        ];
+        check(&p);
+        assert_eq!(reads(&p, &Landings::new(&p)).0[0], bit(1));
+        // Through one more, the last first.
+        let p = [
+            call(6),
+            mov,
+            exit,
+            insn(0xbf, 0, 3, 0, 0),
+            exit,
+            call(-3),
+            exit,
+            call(-3),
+            exit,
+        ];
+        check(&p);
+        assert_eq!(reads(&p, &Landings::new(&p)).0[0], bit(3));
+    }
+
     #[test]
     fn the_work_is_linear_in_the_program() {
         let (small, large) = (check(&chain_back(5_000)), check(&chain_back(50_000)));
@@ -323,10 +394,11 @@ mod tests {
                 .map(|i| {
                     let reg = random(10) as u8;
                     let off = (random(len) as i64 - i as i64 - 1) as i16;
-                    match random(4) {
+                    match random(5) {
                         0 => insn(0x15, reg, 0, off, 1),
                         1 => insn(0x05, 0, 0, off, 0),
                         2 => insn(0xb7, reg, 0, 0, 0),
+                        3 => insn(0x85, 0, 1, 0, i32::from(off)),
                         _ => insn(0x07, reg, 0, 0, 1),
                     }
                 })

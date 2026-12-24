@@ -2763,6 +2763,8 @@ impl Walk {
             };
             let step = match step {
                 Step::Split(mut other) => {
+                    // Its history gets no change: master explains a refusal
+                    // on this way without the AND or OR (rows of 2026-12-23).
                     other.insn = at + 1;
                     Trace::waits(&mut other);
                     pending.push((*other, trace.as_ref().map(Trace::here).unwrap_or_default()));
@@ -8802,6 +8804,28 @@ mod tests {
     /// (`STACK_MISC`), so its result may be null even in an array.
     fn unknown_key(fd: i32) -> Vec<Insn> {
         lookup_at(fd, &[i(0x62, 10, 0, -4, 1)], -4)
+    }
+
+    /// A register that only a function before the one called reads is still
+    /// a copy when a jump tells its number.
+    #[test]
+    fn a_copy_a_function_before_the_one_called_reads_is_told() {
+        ok(&[
+            call(7),
+            i(0xbc, 6, 0, 0, 0),
+            mov_reg(3, 6),
+            i(0x55, 6, 0, 1, 0),
+            i(0x85, 0, 1, 0, 6),
+            mov(0, 0),
+            exit(),
+            // Reads R9, which nothing wrote, unless R3 is known to be 0.
+            i(0x15, 3, 0, 1, 0),
+            mov_reg(0, 9),
+            mov(0, 0),
+            exit(),
+            i(0x85, 0, 1, 0, -5),
+            exit(),
+        ]);
     }
 
     /// What a map's helper is to read of the stack is read: such a slot
