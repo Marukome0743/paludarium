@@ -2070,7 +2070,7 @@ impl Files {
     /// running call reached the kernel's `file` through, and whether it is
     /// read-only: the kernel's own for a file no other was noted for, which
     /// a remount may have changed since start-up.
-    pub(crate) fn generated_flags(&self, file: &[u8]) -> Option<(u32, bool)> {
+    pub(crate) fn generated_flags(&self, file: &[u8]) -> Option<(u32, paludarium_vfs::ReadOnly)> {
         let Some(through) = crate::proc_mounts::reached(file) else {
             let (_, base, _) = generated_mount(file)?;
             let own = self.namespaced().kernels_own_flags(base);
@@ -4577,7 +4577,7 @@ fn mount_statfs_flags(
         .into_iter()
         .filter(|(flag, _)| flags & flag != 0)
         .fold(
-            0x20 | u64::from(read_only) | common & paludarium_vfs::ST_OF_SUPERBLOCK,
+            0x20 | u64::from(read_only.mount) | common & paludarium_vfs::ST_OF_SUPERBLOCK,
             |out, (_, bit)| out | bit,
         );
     }
@@ -4596,7 +4596,7 @@ fn generated_statfs(
     path: &[u8],
     namespace: bool,
     opened: bool,
-) -> Option<(u32, bool, u64)> {
+) -> Option<(u32, paludarium_vfs::ReadOnly, u64)> {
     use crate::proc_mounts::Through;
     let holds = |kind: &str| !namespace || kind == "nsfs";
     let on = |place: &[u8]| {
@@ -4621,7 +4621,7 @@ fn generated_statfs(
     }
     let (_, base, first) = generated_mount(path)?;
     let own = c.files.namespaced().kernels_own_flags(base);
-    Some(own.unwrap_or((first, false, 0)))
+    Some(own.unwrap_or((first, paludarium_vfs::ReadOnly::default(), 0)))
 }
 /// `fstatfs`'s `f_flags` for `d`, whose file system `stats` describes: a
 /// memfd is on the kernel's own tmpfs mount, else [`mount_statfs_flags`]
@@ -12533,13 +12533,19 @@ pub(crate) fn open_with(
         .and_then(|created| {
             // `file_get_write_access`, once it may be opened: of a regular
             // file, which in the kernel's own mounts `/proc` alone has; the
-            // open itself tells of a name that is not there.
+            // open itself tells of a name that is not there and of a link it
+            // may not follow (`ELOOP`).
             if flags & O_PATH == 0
-                && flags & 3 != 0
+                && opens_to_write(flags)
                 && in_proc(&p)
-                && let Ok(Some((stat, ..))) = generated_stat(c, &p, true)
+                && let Ok(Some((stat, ..))) = generated_stat(c, &p, flags & O_NOFOLLOW == 0)
                 && stat.mode & 0o170000 == 0o100000
             {
+                // Before either, it is no directory.
+                if flags & O_DIRECTORY != 0 {
+                    return Err(Errno::ENOTDIR);
+                }
+                generated_may_open(c, &p, &stat, flags)?;
                 crate::permissions::want_write(c.files, &p, true)?;
             }
             Ok(created)
@@ -12760,7 +12766,7 @@ fn open_gone(
             return Err(Errno::EISDIR);
         }
         if flags & O_PATH == 0 {
-            if flags & 3 != 0 {
+            if opens_to_write(flags) {
                 return Err(Errno::EISDIR);
             }
             end.permission(c, &inode, crate::permissions::MAY_READ)?;
@@ -13299,7 +13305,18 @@ fn open_path(
                     crate::proc_mounts::reached(p).map(crate::proc_mounts::Through::into_place);
                 crate::pty::open_master(c, flags, devpts, place)?
             }
-            crate::devices::Entry::Slave(Some(n)) => crate::pty::open_named(c, n, flags)?,
+            // `may_open`'s `inode_permission` of the mode and owner the
+            // terminal has now, before `tty_open` looks at its state.
+            crate::devices::Entry::Slave(Some(n)) => {
+                if let Some((stat, ..)) = generated_stat(c, p, true)? {
+                    crate::permissions::permission(
+                        &c.process.credentials,
+                        &stat,
+                        open_mask(flags),
+                    )?;
+                }
+                crate::pty::open_named(c, n, flags)?
+            }
             // No controlling terminal here, in the session outside the
             // emulator: the host's `/dev/tty` where a mount shows it, else
             // none to open (`ENXIO`), as Linux's `tty_open_current_tty`.
@@ -13308,7 +13325,9 @@ fn open_path(
                 opened => opened?,
             },
             // A directory opens only for reading, a device not as one.
-            crate::devices::Entry::Directory | crate::devices::Entry::Pts if flags & 3 != 0 => {
+            crate::devices::Entry::Directory | crate::devices::Entry::Pts
+                if opens_to_write(flags) =>
+            {
                 return Err(Errno::EISDIR);
             }
             // `may_open` of the mode `/dev` or `/dev/pts` has now, and an
@@ -13393,7 +13412,7 @@ fn open_path(
             (flags, stat, owner),
         ))
     } else if tasks::is_root(p) {
-        if flags & 3 != 0 {
+        if opens_to_write(flags) {
             return Err(Errno::EISDIR);
         }
         directory_open_check(c, p, flags)?;
@@ -13636,7 +13655,7 @@ fn open_path(
             return open_path(c, &target, flags, mode);
         } else {
             let (stat, ..) = tasks::stat(c, p, &task, path.entry, false)?;
-            if flags & 3 != 0 {
+            if opens_to_write(flags) {
                 return Err(Errno::EISDIR);
             }
             let directory = crate::proc::OwnDirectory::opened(flags, stat)
@@ -13666,7 +13685,7 @@ fn open_path(
     } else if let Some(entry) = crate::sysctl::entry(c, p) {
         crate::sysctl::open(c, entry, flags)?
     } else if crate::proc::is_sysvipc(p) {
-        if flags & 3 != 0 {
+        if opens_to_write(flags) {
             return Err(Errno::EISDIR);
         }
         directory_open_check(c, p, flags)?;
@@ -13728,6 +13747,14 @@ fn open_path(
             // `/proc/self` is a link, which O_NOFOLLOW does not follow.
             crate::proc::OwnEntry::Directory if p == b"/proc/self" && flags & O_NOFOLLOW != 0 => {
                 return Err(Errno(40)); // ELOOP
+            }
+            // A directory opens only for reading.
+            crate::proc::OwnEntry::Directory
+            | crate::proc::OwnEntry::Descriptors
+            | crate::proc::OwnEntry::DescriptorInfos
+                if opens_to_write(flags) =>
+            {
+                return Err(Errno::EISDIR);
             }
             // Its owner at each `fstat` (`pid_getattr`).
             crate::proc::OwnEntry::Directory => Arc::new(
@@ -13914,15 +13941,11 @@ fn reopen(
 /// directory is `ENOTDIR` first.
 fn may_open_linked(c: &Context<'_>, stat: &FileStat, flags: u32) -> Result<(), Errno> {
     const O_CREAT: u32 = 0o100;
-    const O_TRUNC: u32 = 0o1000;
     const O_DIRECTORY: u32 = 0o200000;
     if flags & O_PATH != 0 {
         return Ok(());
     }
-    let mut mask = open_mask(flags);
-    if flags & O_TRUNC != 0 {
-        mask |= crate::permissions::MAY_WRITE;
-    }
+    let mask = open_mask(flags);
     match stat.mode & 0o170000 {
         0o120000 => return Ok(()),
         0o040000 if flags & O_CREAT != 0 || mask & crate::permissions::MAY_WRITE != 0 => {
@@ -16193,10 +16216,42 @@ fn opened_namespace(
 /// What an open with `flags` asks of a file's mode: to read, to write, or
 /// both.
 fn open_mask(flags: u32) -> u32 {
-    match flags & 3 {
+    const O_TRUNC: u32 = 0o1000;
+    let cut = if flags & O_TRUNC != 0 {
+        crate::permissions::MAY_WRITE
+    } else {
+        0
+    };
+    cut | match flags & 3 {
         0 => crate::permissions::MAY_READ,
         1 => crate::permissions::MAY_WRITE,
         _ => crate::permissions::MAY_READ | crate::permissions::MAY_WRITE,
+    }
+}
+/// Whether an open with `flags` asks to write the file, which no directory
+/// allows (`EISDIR`).
+pub(crate) fn opens_to_write(flags: u32) -> bool {
+    open_mask(flags) & crate::permissions::MAY_WRITE != 0
+}
+/// `may_open` of the kernel's regular file at `p`, of `stat`, for an open
+/// that writes, as far as it comes before the mount's own `EROFS`: that of
+/// the superblock, then the file's permission. One that cuts the file asks
+/// the mount first (`mnt_want_write` of `O_TRUNC`), and a link out of
+/// `/proc` leads to a file its own open checks.
+fn generated_may_open(c: &Context<'_>, p: &[u8], stat: &FileStat, flags: u32) -> Result<(), Errno> {
+    const O_TRUNC: u32 = 0o1000;
+    if flags & O_TRUNC != 0 || crate::proc::leads_out(p) {
+        return Ok(());
+    }
+    if let Some((_, read_only)) = c.files.generated_flags(p)
+        && read_only.superblock
+    {
+        return Err(Errno(30)); // EROFS
+    }
+    let credentials = &c.process.credentials;
+    match crate::sysctl::entry(c, p) {
+        Some(entry) => crate::sysctl::permission(c, entry, credentials, open_mask(flags).into()),
+        None => crate::permissions::permission(credentials, stat, open_mask(flags)),
     }
 }
 /// [`generated_stat`] of a path outside `/dev`.
