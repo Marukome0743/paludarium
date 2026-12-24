@@ -13,6 +13,16 @@ use super::{FP, Insn, REGS, alu, atomic, class, constant, func, jmp, mode, size}
 use std::collections::HashMap;
 use std::rc::Rc;
 
+/// How large a map's keys and values are: of the map a BPF_LD_IMM64 names,
+/// for a register that has it since, and else the most any map the program
+/// may come by has. Where a map went through a slot or a function is not
+/// followed, so what a helper reads is never taken for less than it is.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) struct MapSizes {
+    pub(super) key: u32,
+    pub(super) value: u32,
+}
+
 /// The most places a pointer is followed to, as in master.
 const PLACES: usize = 4;
 
@@ -298,8 +308,9 @@ impl Ran {
 pub(super) struct Program<'a> {
     pub(super) insns: &'a [Insn],
     starts: &'a [usize],
-    /// The size of a value of the map a BPF_LD_IMM64 names.
-    value_size: &'a dyn Fn(usize) -> Option<u32>,
+    /// Those of the map the BPF_LD_IMM64 at an instruction names, or the
+    /// most of all.
+    map_sizes: &'a dyn Fn(Option<usize>) -> MapSizes,
     /// The numbers known beforehand, which are the lengths a helper is given.
     numbers: constant::Numbers,
     /// Where paths may meet.
@@ -368,23 +379,23 @@ impl<'a> Program<'a> {
     pub(super) fn new(
         insns: &'a [Insn],
         starts: &'a [usize],
-        value_size: &'a dyn Fn(usize) -> Option<u32>,
+        map_sizes: &'a dyn Fn(Option<usize>) -> MapSizes,
     ) -> Program<'a> {
-        Program::with(insns, starts, value_size, EFFORT)
+        Program::with(insns, starts, map_sizes, EFFORT)
     }
 
     /// The same, looking at `effort` instructions at most.
     pub(super) fn with(
         insns: &'a [Insn],
         starts: &'a [usize],
-        value_size: &'a dyn Fn(usize) -> Option<u32>,
+        map_sizes: &'a dyn Fn(Option<usize>) -> MapSizes,
         effort: usize,
     ) -> Program<'a> {
         let landings = Landings::new(insns);
         Program {
             insns,
             starts,
-            value_size,
+            map_sizes,
             numbers: constant::Numbers::new(insns, starts),
             meets: (0..insns.len())
                 .map(|i| unread::meet(insns, starts, &landings, i))
@@ -608,10 +619,21 @@ impl Question<'_, '_> {
                     let ran = self.run(call)?;
                     (ran.reads(ran.start), false)
                 }
-                // What a helper reads is a key or a value the program
-                // wrote for it, which is forgotten after the call if not
-                // before.
                 None => {
+                    let named = match s[1] {
+                        At::Map(at) => Some(at as usize),
+                        _ => None,
+                    };
+                    let sizes = (self.program.map_sizes)(named);
+                    let (key, value) = (i64::from(sizes.key), i64::from(sizes.value));
+                    let read = match insn.imm {
+                        func::MAP_LOOKUP_ELEM | func::MAP_DELETE_ELEM => self.reads(s[2], 0, key),
+                        func::MAP_UPDATE_ELEM => {
+                            self.reads(s[2], 0, key) || self.reads(s[3], 0, value)
+                        }
+                        func::MAP_PUSH_ELEM => self.reads(s[2], 0, value),
+                        _ => false,
+                    };
                     let (to, bytes) = match insn.imm {
                         func::SKB_LOAD_BYTES | func::SKB_LOAD_BYTES_RELATIVE => {
                             match self.program.numbers.at(i, 4) {
@@ -619,16 +641,12 @@ impl Question<'_, '_> {
                                 None => (At::Elsewhere, 0),
                             }
                         }
-                        func::MAP_POP_ELEM | func::MAP_PEEK_ELEM => match s[1] {
-                            At::Map(at) => {
-                                let bytes = (self.program.value_size)(at as usize);
-                                (s[2], i64::from(bytes.unwrap_or(0)))
-                            }
-                            _ => (At::Elsewhere, 0),
-                        },
+                        func::MAP_POP_ELEM | func::MAP_PEEK_ELEM if named.is_some() => {
+                            (s[2], value)
+                        }
                         _ => (At::Elsewhere, 0),
                     };
-                    (false, self.writes(to, 0, bytes))
+                    (read, self.writes(to, 0, bytes))
                 }
             },
             _ => (false, false),
