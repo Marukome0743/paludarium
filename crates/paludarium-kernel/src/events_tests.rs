@@ -1048,6 +1048,56 @@ fn an_edge_triggered_listener_hears_of_each_connection() {
     assert!((f.ret(43, [listener, 0, 0, 0, 0, 0]) as i64) >= 0);
     assert_eq!(f.poll(e, 0), 0);
 }
+/// Room for a writer that no read made ends its wait: a larger send buffer,
+/// and a larger pipe; and a socket that connects is hung up no more.
+#[test]
+fn an_epoll_finds_room_and_a_connection_no_wake_up_tells_of() {
+    const OUT: u32 = 4;
+    let mut f = Fixture::new();
+    let fill = |f: &mut Fixture, fd: u64| {
+        while (f.ret(1, [fd, DATA + 0x1000, 4096, 0, 0, 0]) as i64) > 0 {}
+    };
+    let (_reader, writer) = pair(&mut f, 293, [DATA + 0x780, 0x800, 0, 0, 0, 0]);
+    let e = f.epoll();
+    fill(&mut f, writer);
+    assert_eq!(f.add(e, writer, OUT, 1), 0);
+    assert_eq!(f.poll(e, 0), 0);
+    assert_eq!(f.ret(72, [writer, 1031, 1 << 17, 0, 0, 0]), 1 << 17);
+    assert_eq!(f.poll(e, 0), 1);
+
+    let (_peer, socket) = pair(&mut f, 53, [1, 1 | 0x800, 0, DATA + 0x780, 0, 0]);
+    let e = f.epoll();
+    // A socket is writable while a quarter of its buffer holds what waits,
+    // so the buffer starts small enough to grow that much (`wmem_max`).
+    let send_buffer = |f: &mut Fixture, size: u32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x200), &size.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [socket, 1, 7, DATA + 0x200, 4, 0]), 0);
+    };
+    send_buffer(&mut f, 8192);
+    fill(&mut f, socket);
+    assert_eq!(f.add(e, socket, OUT, 2), 0);
+    assert_eq!(f.poll(e, 0), 0);
+    send_buffer(&mut f, 1 << 20);
+    assert_eq!(f.poll(e, 0), 1);
+
+    f.mem
+        .write(GuestAddr(DATA + 0x100), &[1, 0, 0, b'r'])
+        .unwrap();
+    let listener = f.ret(41, [1, 1, 0, 0, 0, 0]);
+    assert_eq!(f.ret(49, [listener, DATA + 0x100, 4, 0, 0, 0]), 0);
+    assert_eq!(f.ret(50, [listener, 4, 0, 0, 0, 0]), 0);
+    let client = f.ret(41, [1, 1, 0, 0, 0, 0]);
+    let e = f.epoll();
+    // Edge-triggered: hung up and writable, told once.
+    assert_eq!(f.add(e, client, OUT | (1 << 31), 3), 0);
+    assert_eq!(f.poll(e, 0), 1);
+    assert_eq!(f.poll(e, 0), 0);
+    assert_eq!(f.ret(42, [client, DATA + 0x100, 4, 0, 0, 0]), 0);
+    // `State::check` fails here unless the connection told of itself.
+    f.poll(e, 0);
+}
 #[test]
 fn unix_datagram_sockets_send_to_names() {
     let mut f = Fixture::new();
@@ -10580,3 +10630,36 @@ fn an_epoll_lists_a_host_connection_at_the_time_its_bytes_came() {
 
 #[path = "socket_memory_tests.rs"]
 mod socket_memory_tests;
+/// `EPOLLEXCLUSIVE` is taken and ignored: each epoll that watches the file
+/// has its event, and `epoll_ctl` accepts what Linux refuses with `EINVAL`:
+/// the flag in an `EPOLL_CTL_MOD`, a change of an interest added with it,
+/// one with `EPOLLONESHOT` or `EPOLLRDHUP`, and one in an epoll.
+#[test]
+fn epoll_exclusive_is_accepted_and_ignored() {
+    const IN: u32 = 1;
+    const RDHUP: u32 = 0x2000;
+    const EXCLUSIVE: u32 = 1 << 28;
+    const ONESHOT: u32 = 1 << 30;
+    let mut f = network_fixture(&[]);
+    let fd = f.event(0);
+    let epolls = [f.epoll(), f.epoll()];
+    for e in epolls {
+        assert_eq!(f.add(e, fd, IN | EXCLUSIVE, 7), 0);
+    }
+    assert_eq!(f.put(fd, 1), 8);
+    for e in epolls {
+        assert_eq!(f.poll(e, 0), 1);
+        assert_eq!(read_u32(&f, DATA + 64), IN);
+        assert_eq!(f.data(), 7);
+    }
+    for events in [IN | EXCLUSIVE, IN] {
+        f.mem.write(GuestAddr(DATA), &events.to_le_bytes()).unwrap();
+        assert_eq!(f.ret(233, [epolls[0], 3, fd, DATA, 0, 0]), 0);
+    }
+    for events in [ONESHOT, RDHUP] {
+        let e = f.epoll();
+        assert_eq!(f.add(e, fd, IN | EXCLUSIVE | events, 1), 0);
+    }
+    let outer = f.epoll();
+    assert_eq!(f.add(outer, epolls[1], IN | EXCLUSIVE, 1), 0);
+}
