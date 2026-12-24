@@ -609,3 +609,405 @@ fn a_relative_change_of_directory_asks_the_file_system_it_enters() {
     become_user(&mut e, 1000);
     assert_eq!(e.on(80, "../sysvipc", [0, 0]), 0);
 }
+/// The path the `n` call (`getcwd`) or the link at `path` (`readlink`) gives.
+fn name_of(e: &mut Env, link: Option<&str>) -> String {
+    let length = match link {
+        Some(link) => e.on(89, link, [OUT, 200]),
+        None => e.call(79, [OUT, 200, 0, 0, 0]) - 1,
+    };
+    let Ok(length) = usize::try_from(length) else {
+        return format!("{length}");
+    };
+    let mut bytes = vec![0; length];
+    e.m.read(GuestAddr(OUT), &mut bytes).unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+/// `chroot` to the root of a mounted proc file system, however it is named,
+/// makes that one the root, not the kernel's own `/proc`.
+#[test]
+fn a_root_by_any_name_is_the_mounted_proc_file_system() {
+    const CHROOT: u64 = 161;
+    let mut got = Vec::new();
+    for how in 0..6 {
+        let mut e = Env::new();
+        mounted(&mut e, "/tmp/p");
+        let fd = e.on(OPEN, "/tmp/p", [0, 0]) as u64;
+        assert_eq!(e.call(FSTAT, [fd, OUT, 0, 0, 0]), 0);
+        let mut device = [0; 8];
+        e.m.read(GuestAddr(OUT), &mut device).unwrap();
+        let own = device;
+        let done = match how {
+            0 => e.on(CHROOT, "/tmp/p", [0, 0]),
+            1 => e.call(472, [fd, 0, 0, 0, 0]),
+            2 => e.on(CHROOT, &format!("/proc/self/fd/{fd}"), [0, 0]),
+            3 => e.on(CHROOT, &format!("/tmp/p/self/fd/{fd}"), [0, 0]),
+            _ => {
+                assert_eq!(e.on(80, "/tmp/p", [0, 0]), 0);
+                let way = ["/proc/self/cwd", "/tmp/p/self/cwd"][how - 4];
+                e.on(CHROOT, way, [0, 0])
+            }
+        };
+        let stat = e.on(4, "/", [OUT, 0]);
+        e.m.read(GuestAddr(OUT), &mut device).unwrap();
+        let uptime = e.on(OPEN, "/uptime", [0, 0]).min(0);
+        got.push((how, done, stat, device == own, uptime));
+    }
+    let wanted: Vec<_> = (0..6).map(|how| (how, 0, 0, true, 0)).collect();
+    assert_eq!(got, wanted);
+}
+/// `chdir` by a link to the working directory, which another proc file
+/// system holds, stays in that one.
+#[test]
+fn a_chdir_by_a_cwd_link_keeps_the_place() {
+    let mut got = Vec::new();
+    for at in ["/tmp/p", "/tmp/p/sysvipc"] {
+        for link in ["/proc/self/cwd", "/tmp/q/self/cwd", "/proc/self/cwd/."] {
+            let mut e = Env::new();
+            mounted(&mut e, "/tmp/p");
+            mounted(&mut e, "/tmp/q");
+            assert_eq!(e.on(80, at, [0, 0]), 0);
+            let done = e.on(80, link, [0, 0]);
+            got.push((link, done, name_of(&mut e, None) == at));
+        }
+    }
+    assert!(got.iter().all(|row| row.1 == 0 && row.2), "{got:?}");
+}
+/// The names below a proc mount that is on no directory (`fsmount`).
+#[test]
+fn a_detached_proc_mount_has_its_names() {
+    let mut e = Env::new();
+    let kind = e.put(4, "proc");
+    let context = e.call(430, [kind, 0, 0, 0, 0]) as u64;
+    assert_eq!(e.call(431, [context, 6, 0, 0, 0]), 0);
+    let mount = e.call(432, [context, 0, 0, 0, 0]) as u64;
+    assert!(mount < 1 << 12, "{}", mount as i64);
+    let mut got = Vec::new();
+    for name in [
+        "version",
+        "sysvipc",
+        "sysvipc/msg",
+        "self/comm",
+        "sys/kernel",
+    ] {
+        let path = e.put(5, name);
+        let opened = e.call(257, [mount, path, 0, 0, 0]);
+        let path = e.put(5, name);
+        let stat = e.call(262, [mount, path, OUT, 0, 0]);
+        got.push((name, opened.min(0), stat));
+    }
+    got.push(("fchdir", e.call(81, [mount, 0, 0, 0, 0]), 0));
+    for name in ["version", "sysvipc/msg", ".", "self/comm"] {
+        let opened = e.on(OPEN, name, [0, 0]).min(0);
+        got.push((name, opened, e.on(4, name, [OUT, 0])));
+    }
+    got.push(("chdir", e.on(80, "sysvipc", [0, 0]), 0));
+    got.push(("msg", e.on(OPEN, "msg", [0, 0]).min(0), 0));
+    assert!(got.iter().all(|row| row.1 == 0 && row.2 == 0), "{got:#?}");
+}
+/// `chroot` and `chdir` follow no link the kernel makes on a `nosymfollow`
+/// mount of a proc file system.
+#[test]
+fn a_root_by_a_link_of_a_nosymfollow_proc_is_refused() {
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    let place = e.put(5, "/tmp/p");
+    // MS_REMOUNT | MS_BIND | MS_NOSYMFOLLOW
+    assert_eq!(e.call(165, [0, place, 0, 0x1120, 0]), 0);
+    for n in [80, 161] {
+        for path in [
+            "/tmp/p/self",
+            "/tmp/p/self/",
+            "/tmp/p/self/cwd",
+            "/tmp/p/self/.",
+        ] {
+            assert_eq!(e.on(n, path, [0, 0]), -40, "{n} {path}");
+        }
+        assert_eq!(e.on(n, "/tmp/p/sysvipc", [0, 0]), 0, "{n}");
+        assert_eq!(e.on(80, "/", [0, 0]), 0);
+    }
+}
+/// The device and inode the last `stat` call wrote.
+fn identity(e: &Env) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    e.m.read(GuestAddr(OUT), &mut bytes).unwrap();
+    bytes
+}
+/// A `cwd` link in a mounted proc file system, to a directory of the
+/// kernel's own `/proc`: entered, it is that one.
+#[test]
+fn a_cwd_link_of_a_mounted_proc_leads_to_the_kernels_own() {
+    let mut wrong = Vec::new();
+    for at in [
+        "/proc",
+        "/proc/sysvipc",
+        "/proc/1",
+        "/tmp/p/sysvipc",
+        "/tmp/p/1",
+    ] {
+        for link in ["/tmp/q/self/cwd", "/tmp/q/self/cwd/", "/proc/self/cwd"] {
+            let mut e = Env::new();
+            mounted(&mut e, "/tmp/p");
+            mounted(&mut e, "/tmp/q");
+            assert_eq!(e.on(80, at, [0, 0]), 0);
+            assert_eq!(e.on(4, at, [OUT, 0]), 0);
+            let own = identity(&e);
+            let done = e.on(80, link, [0, 0]);
+            let name = name_of(&mut e, None);
+            let stat = e.on(4, ".", [OUT, 0]);
+            if (done, stat) != (0, 0) || name != at || identity(&e) != own {
+                wrong.push((at, link, done, name));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+/// Another process's `cwd` and `root` are followed only by one that may
+/// read it.
+#[test]
+fn a_directory_of_a_process_the_caller_may_not_read_is_refused() {
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    let pid = e.call(57, [0; 5]);
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let _child = Env { k, t, m };
+    let paths = ["/proc", "/tmp/p"]
+        .iter()
+        .flat_map(|proc| {
+            ["cwd", "root", "cwd/", "cwd/.", "cwd/tmp"].map(|l| format!("{proc}/{pid}/{l}"))
+        })
+        // Names after a link of a mounted one are not found yet.
+        .filter(|path| !path.starts_with("/tmp/p") || !path.ends_with("tmp"))
+        .collect::<Vec<_>>();
+    let went: Vec<_> = paths
+        .iter()
+        .map(|path| (path, e.on(80, path, [0, 0])))
+        .collect();
+    let wanted: Vec<_> = paths.iter().map(|path| (path, 0)).collect();
+    assert_eq!(went, wanted);
+    become_user(&mut e, 1000);
+    let got: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            let opened = e.on(OPEN, path, [0, 0]);
+            (
+                path,
+                e.on(80, path, [0, 0]),
+                e.on(161, path, [0, 0]),
+                opened,
+            )
+        })
+        .collect();
+    let wanted: Vec<_> = paths
+        .iter()
+        .map(|path| (path, EACCES, EACCES, EACCES))
+        .collect();
+    assert_eq!(got, wanted);
+}
+/// A symbolic link on a `nosymfollow` mount is not followed into `/proc`.
+#[test]
+fn a_link_of_a_nosymfollow_mount_into_proc_is_refused() {
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    assert_eq!(e.on(MKDIR, "/tmp/n", [0o755, 0]), 0);
+    let (kind, at) = (e.put(4, "tmpfs"), e.put(5, "/tmp/n"));
+    assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+    for (name, target) in [
+        ("own", "/proc"),
+        ("other", "/tmp/p"),
+        ("cwd", "/proc/self/cwd"),
+    ] {
+        let (target, link) = (e.put(4, target), e.put(5, &format!("/tmp/n/{name}")));
+        assert_eq!(e.call(88, [target, link, 0, 0, 0]), 0);
+    }
+    let paths = ["own", "own/sysvipc", "other", "other/sysvipc", "cwd"];
+    for path in paths {
+        assert_eq!(e.on(80, &format!("/tmp/n/{path}"), [0, 0]), 0, "{path}");
+    }
+    let (kind, at) = (e.put(4, "tmpfs"), e.put(5, "/tmp/n"));
+    assert_eq!(e.call(MOUNT, [kind, at, kind, 32 | 4096 | 256, 0]), 0);
+    for path in paths {
+        for n in [80, 161] {
+            let got = e.on(n, &format!("/tmp/n/{path}"), [0, 0]);
+            assert_eq!(got, -40, "{n} {path}");
+        }
+    }
+}
+/// `exe` is no directory, once the reader may follow it and it leads
+/// anywhere.
+#[test]
+fn a_program_is_no_directory_to_one_that_may_follow_it() {
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    e.k.set_executable(b"/tmp/exe");
+    let pid = e.call(57, [0; 5]);
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let _child = Env { k, t, m };
+    let mut got = Vec::new();
+    for user in [0, 1000] {
+        if user != 0 {
+            become_user(&mut e, user);
+        }
+        for proc in ["/proc", "/tmp/p"] {
+            for n in [80, 161] {
+                got.push(e.on(n, &format!("{proc}/{pid}/exe"), [0, 0]));
+            }
+        }
+    }
+    assert_eq!(got, [-20, -20, -20, -20, EACCES, EACCES, EACCES, EACCES]);
+}
+/// A link into the directory of a process that `hidepid=noaccess` hides
+/// goes no further in than its name does.
+#[test]
+fn a_link_into_a_hidden_process_is_refused() {
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    assert_eq!(e.on(MKDIR, "/tmp/h", [0o755, 0]), 0);
+    let (kind, at, data) = (
+        e.put(4, "proc"),
+        e.put(5, "/tmp/h"),
+        e.put(6, "hidepid=noaccess"),
+    );
+    assert_eq!(e.call(MOUNT, [kind, at, kind, 0, data]), 0);
+    let pid = e.call(57, [0; 5]);
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let _child = Env { k, t, m };
+    assert_eq!(e.on(80, &format!("/tmp/h/{pid}"), [0, 0]), 0);
+    become_user(&mut e, 1000);
+    let mut got = Vec::new();
+    for path in [
+        "/proc/self/cwd",
+        "/proc/self/cwd/",
+        "/tmp/p/self/cwd",
+        "/tmp/h/self/cwd",
+        "/tmp/h/self/cwd/",
+    ] {
+        for n in [80, 161] {
+            let done = e.on(n, path, [0, 0]);
+            if done != EPERM {
+                got.push((path, n, done));
+            }
+        }
+    }
+    assert!(got.is_empty(), "{got:?}");
+}
+/// `chdir` and `chroot` go where a link of a process leads, however the
+/// path comes to the link: by another proc file system, a bind mount,
+/// symbolic links before it and to it, `/dev/fd`, a relative path, or from
+/// below another root.
+#[test]
+fn a_link_of_a_process_is_followed_by_every_way_to_it() {
+    let new = || {
+        let mut e = Env::new();
+        mounted(&mut e, "/tmp/p");
+        for at in ["/tmp/b", "/tmp/r", "/tmp/r/x"] {
+            assert_eq!(e.on(MKDIR, at, [0o755, 0]), 0);
+        }
+        mounted(&mut e, "/tmp/r/p");
+        let (from, to) = (e.put(4, "/proc"), e.put(5, "/tmp/b"));
+        assert_eq!(e.call(MOUNT, [from, to, 0, 4096, 0]), 0);
+        e.k.set_executable(b"/tmp/m/f");
+        let fd = e.on(OPEN, "/tmp/m/in", [0, 0]);
+        for (target, at) in [
+            ("/proc/self/cwd", "/tmp/cwd"),
+            ("/proc/self/root", "/tmp/root"),
+            ("/proc/self", "/tmp/self"),
+            ("/tmp/p/self/cwd", "/tmp/pcwd"),
+            ("/tmp/p/self", "/tmp/pself"),
+            ("/tmp/cwd", "/tmp/twice"),
+            ("p/self/root", "/tmp/r/root"),
+            (&format!("/dev/fd/{fd}"), "/tmp/dev"),
+            (&format!("/proc/self/fd/{fd}"), "/tmp/fd"),
+        ] {
+            assert_eq!(e.two(88, target, at), 0);
+        }
+        (e, fd)
+    };
+    let fd = new().1;
+    let mut rows = Vec::new();
+    let work = "/tmp/m/d";
+    for proc in ["/proc", "/tmp/p", "/tmp/b", "/tmp/r/p"] {
+        for after in ["", "/", "/."] {
+            rows.push(("/", work, format!("{proc}/self/cwd{after}"), work));
+            rows.push(("/", work, format!("{proc}/self/root{after}"), "/"));
+            rows.push(("/", work, format!("{proc}/1/fd/{fd}{after}"), "/tmp/m/in"));
+            rows.push(("/", work, format!("{proc}/self/exe{after}"), "-20"));
+        }
+        rows.push(("/", work, format!("{proc}/self/fd/99"), "-2"));
+        rows.push(("/", work, format!("{proc}/self/none"), "-2"));
+    }
+    for after in ["", "/", "/."] {
+        for (path, wanted) in [
+            ("/tmp/cwd", work),
+            ("/tmp/root", "/"),
+            ("/tmp/self/cwd", work),
+            ("/tmp/self/root", "/"),
+            ("/tmp/self/exe", "-20"),
+            ("/tmp/pcwd", work),
+            ("/tmp/pself/cwd", work),
+            ("/tmp/pself/exe", "-20"),
+            ("/tmp/twice", work),
+            ("/tmp/dev", "/tmp/m/in"),
+            ("/tmp/fd", "/tmp/m/in"),
+        ] {
+            rows.push(("/", work, format!("{path}{after}"), wanted));
+        }
+        rows.push(("/", work, format!("/dev/fd/{fd}{after}"), "/tmp/m/in"));
+    }
+    for at in ["/proc/1", "/tmp/p/1", "/tmp/b/1", "/tmp/r/p/1"] {
+        for (path, wanted) in [
+            ("cwd", at),
+            ("cwd/", at),
+            ("root", "/"),
+            ("../self/cwd", at),
+            ("../self/root", "/"),
+            ("exe", "-20"),
+            ("fd/99", "-2"),
+        ] {
+            rows.push(("/", at, path.into(), wanted));
+        }
+        rows.push(("/", at, format!("fd/{fd}"), "/tmp/m/in"));
+    }
+    for (at, path, wanted) in [
+        ("/x", "/p/self/cwd", "/x"),
+        ("/x", "/p/self/root", "/"),
+        ("/x", "/root", "/"),
+        ("/x", "../p/self/cwd/", "/x"),
+        ("/p/1", "cwd", "/p/1"),
+        ("/p/1", "root", "/"),
+        ("/p/1", "exe", "-20"),
+    ] {
+        rows.push(("/tmp/r", at, path.into(), wanted));
+    }
+    let mut wrong = Vec::new();
+    for (root, at, path, wanted) in rows {
+        let mut went = Vec::new();
+        for n in [80, 161] {
+            let (mut e, _) = new();
+            assert_eq!(e.on(161, root, [0, 0]), 0);
+            assert_eq!(e.on(80, at, [0, 0]), 0, "{root} {at}");
+            let there = wanted.starts_with('/');
+            assert!(!there || e.on(4, wanted, [OUT, 0]) == 0, "{wanted}");
+            let place = identity(&e);
+            let done = e.on(n, &path, [0, 0]);
+            went.push(if done != 0 {
+                done.to_string()
+            } else if e.on(4, if n == 80 { "." } else { "/" }, [OUT, 0]) != 0
+                || identity(&e) != place
+            {
+                "elsewhere".into()
+            } else if n == 80 {
+                name_of(&mut e, None)
+            } else {
+                wanted.into()
+            });
+        }
+        println!("row {root} {at} {path}: {went:?}");
+        if went != [wanted, wanted] {
+            wrong.push(format!("{root} {at} {path}: {went:?}, not {wanted}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
