@@ -10,6 +10,7 @@ const DATA: u64 = 0x60_0000;
 const OPEN: u64 = 2;
 const IOCTL: u64 = 16;
 const MKDIR: u64 = 83;
+const SYMLINK: u64 = 88;
 const CHMOD: u64 = 90;
 const CHOWN: u64 = 92;
 const MOUNT: u64 = 165;
@@ -166,5 +167,125 @@ fn a_link_and_a_file_that_is_no_directory_come_first() {
                 assert_eq!(as_user(&mut e, path, flags | more), want, "{label}");
             }
         }
+    }
+}
+
+/// A symbolic link elsewhere, to the file or to its directory, opens to
+/// write as the file's own path does.
+#[test]
+fn a_link_to_a_file_of_proc_opens_to_write_as_its_path_does() {
+    let mut e = Env::new();
+    let files = [
+        ("/proc", "uptime"),
+        ("/proc/self", "comm"),
+        ("/proc/sys/kernel", "ostype"),
+        ("/proc/sys/kernel", "domainname"),
+    ];
+    for (n, (dir, name)) in files.into_iter().enumerate() {
+        assert_eq!(e.two(SYMLINK, dir, &format!("/tmp/d{n}")), 0);
+        let to = format!("{dir}/{name}");
+        assert_eq!(e.two(SYMLINK, &to, &format!("/tmp/n{n}")), 0);
+    }
+    for how in [MS_BIND, MS_BIND | MS_RDONLY, MS_RDONLY] {
+        remount(&mut e, "/proc", how);
+        for (n, (dir, name)) in files.into_iter().enumerate() {
+            for flags in [WRONLY, RDWR, RDONLY | TRUNC, RDWR | TRUNC, RDONLY] {
+                let path = format!("{dir}/{name}");
+                let (root, user) = (e.open(&path, flags), as_user(&mut e, &path, flags));
+                for link in [format!("/tmp/d{n}/{name}"), format!("/tmp/n{n}")] {
+                    let label = format!("{how} {link} to {path} {flags:o}");
+                    assert_eq!(e.open(&link, flags), root, "{label}");
+                    assert_eq!(as_user(&mut e, &link, flags), user, "{label}");
+                }
+            }
+        }
+    }
+}
+/// A new file by a link that leaves `/proc` again goes where `..` leads from
+/// the directory the kernel's own link is at, whether or not the root's file
+/// system has mounts and directories of its own there.
+#[test]
+fn a_new_file_through_a_link_of_proc_and_up_is_beside_its_target() {
+    const CHDIR: u64 = 80;
+    const CREAT: u64 = 0o100;
+    for mounted in [false, true] {
+        let mut e = Env::new();
+        for dir in ["/tmp/work", "/tmp/work/b", "/tmp/bound"] {
+            assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+        }
+        if mounted {
+            let at = e.put(1, "/tmp/bound");
+            let source = e.put(2, "/tmp/work");
+            assert_eq!(e.call(MOUNT, [source, at, 0, MS_BIND, 0]), 0);
+        }
+        assert_eq!(e.on(CHDIR, "/tmp/work/b", [0, 0]), 0);
+        assert_eq!(e.two(SYMLINK, "/proc/self/cwd/..", "/tmp/up"), 0);
+        assert!(e.open("/tmp/up/new", RDWR | CREAT) >= 0, "{mounted}");
+        assert!(e.open("/tmp/work/new", RDONLY) >= 0, "{mounted}");
+        assert!(e.open("/tmp/up/new", RDWR | CREAT) >= 0, "{mounted}");
+        assert_eq!(e.open("/proc/self/new", RDWR | CREAT), -2, "{mounted}");
+    }
+}
+/// The same out of a proc file system mounted on `/proc`, whose own names
+/// are not where its links lead: `..` goes up from the working directory.
+#[test]
+fn a_new_file_far_up_a_link_of_a_mounted_proc_is_above_its_target() {
+    const CHDIR: u64 = 80;
+    const CREAT: u64 = 0o100;
+    let mut e = Env::new();
+    for dir in ["/tmp/work", "/tmp/work/b", "/tmp/work/b/c"] {
+        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+    }
+    let (kind, at) = (e.put(1, "proc"), e.put(2, "/proc"));
+    assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+    assert_eq!(e.on(CHDIR, "/tmp/work/b/c", [0, 0]), 0);
+    assert_eq!(e.two(SYMLINK, "/proc/self/cwd/../../..", "/tmp/up"), 0);
+    assert!(e.open("/tmp/up/new", RDWR | CREAT) >= 0);
+    assert!(e.open("/tmp/new", RDONLY) >= 0);
+    assert_eq!(e.open("/new", RDONLY), -2);
+}
+/// What is wrong past a link into `/proc` is told after the search of the
+/// directories before the link and the check of the link itself, and after
+/// there is no descriptor free.
+#[test]
+fn a_link_with_a_wrong_end_is_refused_for_its_own_way_first() {
+    const CREAT: u64 = 0o100;
+    const SETRLIMIT: u64 = 160;
+    const EMFILE: i64 = -24;
+    const ENOENT: i64 = -2;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/closed", [0o700, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/tmp/sticky", [0, 0]), 0);
+    assert_eq!(e.on(CHMOD, "/tmp/sticky", [0o1777, 0]), 0);
+    assert_eq!(e.on(CHOWN, "/tmp/sticky", [7, 7]), 0);
+    let ends = [
+        ("/proc/self/comm/../x", ENOTDIR),
+        ("/proc/none/../x", ENOENT),
+        ("/proc/self/none", ENOENT),
+    ];
+    for (n, (to, _)) in ends.into_iter().enumerate() {
+        for dir in ["closed", "sticky"] {
+            assert_eq!(e.two(SYMLINK, to, &format!("/tmp/{dir}/{n}")), 0);
+        }
+    }
+    let protect = |e: &Env, on| {
+        let protected = &e.k.processes.sysctls.protected_symlinks;
+        protected.store(on, std::sync::atomic::Ordering::Relaxed);
+    };
+    for (n, (to, error)) in ends.into_iter().enumerate() {
+        let (closed, sticky) = (format!("/tmp/closed/{n}"), format!("/tmp/sticky/{n}"));
+        protect(&e, 0);
+        assert_eq!(e.open(&closed, RDWR | CREAT), error, "{to}");
+        assert_eq!(as_user(&mut e, &closed, RDWR | CREAT), EACCES, "{to}");
+        assert_eq!(as_user(&mut e, &sticky, RDWR | CREAT), error, "{to}");
+        protect(&e, 1);
+        assert_eq!(as_user(&mut e, &sticky, RDWR | CREAT), EACCES, "{to}");
+    }
+    let none = e.put(3, &"\0".repeat(16));
+    assert_eq!(e.call(SETRLIMIT, [7, none, 0, 0, 0]), 0);
+    for (n, (to, _)) in ends.into_iter().enumerate() {
+        let closed = format!("/tmp/closed/{n}");
+        assert_eq!(e.open(&closed, RDWR | CREAT), EMFILE, "{to}");
+        assert_eq!(as_user(&mut e, &closed, RDWR | CREAT), EMFILE, "{to}");
     }
 }

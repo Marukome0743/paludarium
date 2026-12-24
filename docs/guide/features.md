@@ -4222,9 +4222,11 @@ kernel.
   Landlock domain that leaves no `CLONE_NEWNS` (`EPERM`). A proc file system
   made so shows the PID namespace of the process that made it, and its
   descriptor keeps the detached mount until its last close
-  (`dissolve_on_fput`). `fspick` gives a context of a mount's superblock
+  (`dissolve_on_fput`). `fspick` gives a context of a mount's superblock,
+  the kernel's own `/proc` and `/dev` too
   (`EINVAL` anywhere but its root), whose `FSCONFIG_CMD_RECONFIGURE`
-  changes the flags named and tmpfs's options as `MS_REMOUNT` does (`EPERM`
+  changes the flags named and the options of a tmpfs or of `/dev` as
+  `MS_REMOUNT` does (`EPERM`
   without `CAP_SYS_ADMIN` over the superblock's user namespace, which also
   leaves the context failed, `EBUSY` from then on). A context goes on
   naming the flags it was given before `fsmount` or an earlier
