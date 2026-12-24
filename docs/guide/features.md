@@ -6131,7 +6131,11 @@ kernel.
   The kernel's own from start-up are numbered as a machine makes them, from
   the lowest minor free after the root's and the `--mount`s': devtmpfs on
   `/dev` first, then sysfs on `/sys`, procfs on `/proc`, devpts on
-  `/dev/pts`, the tmpfs on `/dev/shm` and mqueue on `/dev/mqueue`. A
+  `/dev/pts`, the tmpfs on `/dev/shm` and mqueue on `/dev/mqueue`. A tmpfs
+  or a proc file system that `mount` made gives its number back once its last
+  mount is gone and nothing on it is open, and the next one takes it. An
+  open file of a mounted proc keeps its mount in use (`umount2` gives
+  `EBUSY`), and a bind mount of a file of a read-only one stays read-only. A
   bind mount shares its source's `st_dev`, as in Linux, so `df` leaves it
   out once it has listed that device. A pipe, a socket, a
   pidfd, a memfd, a `memfd_secret` file, a namespace file and an anonymous

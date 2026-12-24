@@ -223,3 +223,141 @@ fn a_mount_a_rename_moves_onto_another_stays_on_each_that_shares_it() {
     assert_eq!(child.stat("/tmp/s/onto/x"), 0);
     assert_eq!(child.stat("/tmp/p/onto/x"), 0);
 }
+
+const CLOSE: u64 = 3;
+const FSTAT: u64 = 5;
+const MNT_DETACH: u64 = 2;
+
+/// Mounts a new proc file system on `/tmp/d`: its device number.
+fn proc_on(e: &mut Env) -> u64 {
+    let (kind, dir) = (e.put(4, "proc"), e.put(5, "/tmp/d"));
+    assert_eq!(e.call(165, [kind, dir, kind, 0, 0]), 0);
+    assert_eq!(e.call(4, [dir, OUT, 0, 0, 0]), 0);
+    e.m.read_u64(GuestAddr(OUT)).unwrap()
+}
+/// The open file `fd` of a proc file system still reads, on its device.
+fn proc_works(e: &mut Env, fd: u64, device: u64) {
+    assert_eq!(e.call(LSEEK, [fd, 0, 0, 0, 0]), 0);
+    let length = e.call(READ, [fd, OUT, 64, 0, 0]);
+    // The name of a process of no program is empty.
+    assert!(length > 0, "{length}");
+    assert_eq!(text(e, length).last(), Some(&b'\n'));
+    assert_eq!(e.call(FSTAT, [fd, OUT, 0, 0, 0]), 0);
+    assert_eq!(e.m.read_u64(GuestAddr(OUT)).unwrap(), device);
+}
+/// A file open on a proc mount taken away with `MNT_DETACH` works, and the
+/// device number is free once it is closed.
+#[test]
+fn a_file_open_on_a_detached_proc_mount_works_and_keeps_its_number() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/d", [0o755, 0]), 0);
+    let mut child = elsewhere(&mut e);
+    let device = proc_on(&mut child);
+    let fd = child.on(OPEN, "/tmp/d/self/comm", [0, 0]) as u64;
+    assert_eq!(child.on(UMOUNT2, "/tmp/d", [0, 0]), EBUSY);
+    assert_eq!(child.on(UMOUNT2, "/tmp/d", [MNT_DETACH, 0]), 0);
+    proc_works(&mut child, fd, device);
+    assert_ne!(proc_on(&mut child), device);
+    assert_eq!(child.on(UMOUNT2, "/tmp/d", [0, 0]), 0);
+    assert_eq!(child.call(CLOSE, [fd, 0, 0, 0, 0]), 0);
+    assert_eq!(proc_on(&mut child), device);
+}
+/// The file open on it does not keep the directory below from its removal
+/// in another namespace, which takes the mount away.
+#[test]
+fn a_file_open_on_a_proc_mount_does_not_keep_its_directory_elsewhere() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/d", [0o755, 0]), 0);
+    let mut child = elsewhere(&mut e);
+    let device = proc_on(&mut child);
+    let fd = child.on(OPEN, "/tmp/d/self/comm", [0, 0]) as u64;
+    assert_eq!(e.on(RMDIR, "/tmp/d", [0, 0]), 0);
+    assert_eq!(child.stat("/tmp/d"), ENOENT);
+    proc_works(&mut child, fd, device);
+    assert_eq!(e.on(MKDIR, "/tmp/d", [0o755, 0]), 0);
+    assert_ne!(proc_on(&mut child), device);
+    assert_eq!(child.on(UMOUNT2, "/tmp/d", [0, 0]), 0);
+    assert_eq!(child.call(CLOSE, [fd, 0, 0, 0, 0]), 0);
+    assert_eq!(proc_on(&mut child), device);
+}
+
+/// The directory `/tmp/d` with a proc file system on it: its device.
+fn on_proc(e: &mut Env) -> u64 {
+    assert_eq!(e.on(MKDIR, "/tmp/d", [0o755, 0]), 0);
+    proc_on(e)
+}
+/// A file that a link in a proc file system leads to is on another mount,
+/// so it does not keep that of the link; the link itself is on it.
+#[test]
+fn a_file_a_link_in_proc_leads_to_does_not_keep_the_links_mount() {
+    let mut e = Env::new();
+    on_proc(&mut e);
+    assert_eq!(e.on(CHDIR, "/tmp", [0, 0]), 0);
+    let file = e.on(OPEN, "/tmp/f", [0o102, 0o644]);
+    assert!(file >= 0, "{file}");
+    let linked = format!("/tmp/d/self/fd/{file}");
+    for link in [
+        "/tmp/d/self/ns/mnt",
+        "/tmp/d/self/cwd",
+        "/tmp/d/self/root",
+        &linked,
+    ] {
+        let fd = e.on(OPEN, link, [0, 0]);
+        assert!(fd >= 0, "{link}: {fd}");
+        assert_eq!(e.on(UMOUNT2, "/tmp/d", [0, 0]), 0, "{link}");
+        assert_eq!(e.call(CLOSE, [fd as u64, 0, 0, 0, 0]), 0);
+        proc_on(&mut e);
+    }
+    let fd = e.on(OPEN, "/tmp/d/self/ns/mnt", [0o10_400_000, 0]);
+    assert!(fd >= 0, "{fd}");
+    assert_eq!(e.on(UMOUNT2, "/tmp/d", [0, 0]), EBUSY);
+}
+/// A file opened again by its descriptor, by the link in `/proc/self/fd` or
+/// an empty path, keeps the mount of the first one once that is closed.
+#[test]
+fn a_proc_file_opened_again_keeps_its_mount() {
+    const OPENAT: u64 = 257;
+    const O_EMPTYPATH: u64 = 1 << 26;
+    for by_link in [true, false] {
+        let mut e = Env::new();
+        let device = on_proc(&mut e);
+        let first = e.on(OPEN, "/tmp/d/self/comm", [0, 0]) as u64;
+        let again = if by_link {
+            e.on(OPEN, &format!("/proc/self/fd/{first}"), [0, 0])
+        } else {
+            let empty = e.put(4, "");
+            e.call(OPENAT, [first, empty, O_EMPTYPATH, 0, 0])
+        };
+        assert!(again >= 0, "{by_link}: {again}");
+        let again = again as u64;
+        assert_eq!(e.call(CLOSE, [first, 0, 0, 0, 0]), 0);
+        assert_eq!(e.on(UMOUNT2, "/tmp/d", [0, 0]), EBUSY, "{by_link}");
+        assert_eq!(e.on(UMOUNT2, "/tmp/d", [MNT_DETACH, 0]), 0);
+        proc_works(&mut e, again, device);
+        assert_ne!(proc_on(&mut e), device);
+        assert_eq!(e.on(UMOUNT2, "/tmp/d", [0, 0]), 0);
+        assert_eq!(e.call(CLOSE, [again, 0, 0, 0, 0]), 0);
+        assert_eq!(proc_on(&mut e), device);
+    }
+}
+/// An open again that fails keeps nothing of the first descriptor's.
+#[test]
+fn a_failed_open_again_does_not_keep_the_mount() {
+    const O_DIRECT: u64 = 0o40_000;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/d", [0o755, 0]), 0);
+    for (name, flags, again, error) in [
+        ("self/ns/mnt", 0o10_400_000, 0, -40),
+        ("self/ns/mnt", 0o10_400_000, 0o200_000, -20),
+        ("self/comm", 0, 0o200_000, -20),
+        ("self/comm", 0, O_DIRECT, EINVAL),
+    ] {
+        proc_on(&mut e);
+        let fd = e.on(OPEN, &format!("/tmp/d/{name}"), [flags, 0]);
+        assert!(fd >= 0, "{name}: {fd}");
+        let link = format!("/proc/self/fd/{fd}");
+        assert_eq!(e.on(OPEN, &link, [again, 0]), error, "{name} {again:o}");
+        assert_eq!(e.call(CLOSE, [fd as u64, 0, 0, 0, 0]), 0);
+        assert_eq!(e.on(UMOUNT2, "/tmp/d", [0, 0]), 0, "{name} {again:o}");
+    }
+}

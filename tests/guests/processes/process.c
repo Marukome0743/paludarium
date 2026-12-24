@@ -43251,6 +43251,105 @@ static void procm_namespace(const char *dir) {
     }
     if (fd >= 0) close(fd);
 }
+/* A new proc file system on `dir`: its st_dev. */
+static dev_t procm_device(const char *dir) {
+    struct stat st = {0};
+    if (mount("proc", dir, "proc", 0, NULL) || stat(dir, &st)) return 0;
+    return st.st_dev;
+}
+/* The device number of a proc file system is free after its umount, and taken
+   while a file on it is open. Another program may take or free one in
+   between, so a few tries are made. */
+static void procm_devices(const char *dir, const char *comm) {
+    int again = 0;
+    for (int i = 0; i < 20 && !again; i++) {
+        dev_t first = procm_device(dir);
+        umount2(dir, 0);
+        again = first && first == procm_device(dir);
+        umount2(dir, 0);
+    }
+    dev_t held = procm_device(dir);
+    int fd = open(comm, O_RDONLY | O_CLOEXEC);
+    int busy = procm_result(umount2(dir, 0));
+    int detached = procm_result(umount2(dir, MNT_DETACH));
+    printf("device: again=%d open=%d busy=%d detached=%d held=%d\n", again, fd >= 0, busy, detached,
+           held != procm_device(dir));
+    if (fd >= 0) close(fd);
+    umount2(dir, 0);
+}
+/* Which mount an open file is on: that of the link in proc's own directory
+   for the link itself alone, and that of the first descriptor for one that
+   opens its file again. */
+static void procm_open_on(const char *dir, const char *comm) {
+    static const char *links[] = {"self/ns/mnt", "self/cwd", "self/root", "self/exe"};
+    char path[300];
+    for (int i = 0; i < 5; i++) {
+        const char *link = links[i < 4 ? i : 0];
+        mount("proc", dir, "proc", 0, NULL);
+        snprintf(path, sizeof path, "%s/%s", dir, link);
+        int fd = open(path, i < 4 ? O_RDONLY | O_CLOEXEC : O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        printf("%s %d: open=%d", link, i, fd >= 0);
+        printf(" umount=%d\n", procm_result(umount2(dir, 0)));
+        if (fd >= 0) close(fd);
+        umount2(dir, 0);
+    }
+    mount("proc", dir, "proc", 0, NULL);
+    int first = open(comm, O_RDONLY | O_CLOEXEC);
+    snprintf(path, sizeof path, "/proc/self/fd/%d", first);
+    int again = open(path, O_RDONLY | O_CLOEXEC);
+    close(first);
+    printf("again=%d", again >= 0);
+    printf(" umount=%d", procm_result(umount2(dir, 0)));
+    if (again >= 0) close(again);
+    printf(" closed=%d\n", procm_result(umount2(dir, 0)));
+    /* An open again that fails holds nothing. */
+    mount("proc", dir, "proc", 0, NULL);
+    snprintf(path, sizeof path, "%s/self/ns/mnt", dir);
+    first = open(path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    snprintf(path, sizeof path, "/proc/self/fd/%d", first);
+    printf("link again=%d", procm_result(open(path, O_RDONLY | O_CLOEXEC) < 0));
+    close(first);
+    printf(" umount=%d\n", procm_result(umount2(dir, 0)));
+}
+/* The device number of a mount that no descriptor of fsmount holds any more
+   is free for another mount namespace, with a few tries as above. */
+static void procm_device_elsewhere(const char *dir) {
+    int same = 0;
+    for (int i = 0; i < 20 && !same; i++) {
+        struct stat st = {0};
+        int old = open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC);
+        int ctx = (int)syscall(430, "proc", 0);
+        syscall(431, ctx, 6 /* CMD_CREATE */, NULL, NULL, 0);
+        int m = (int)syscall(432, ctx, 0, 0);
+        close(ctx);
+        if (old < 0 || m < 0 || fstat(m, &st) || syscall(SYS_unshare, CLONE_NEWNS)) return;
+        close(m);
+        same = st.st_dev == procm_device(dir);
+        umount2(dir, 0);
+        if (syscall(SYS_setns, old, CLONE_NEWNS)) return;
+        close(old);
+    }
+    printf("device elsewhere=%d\n", same);
+}
+/* A bind mount of a file in a read-only proc file system: made writable
+   itself, it is still of the read-only superblock. */
+static void procm_read_only_bind(const char *dir) {
+    char version[300], file[] = "/tmp/proc-mount-file-XXXXXX";
+    int fd = mkstemp(file);
+    if (fd < 0) return;
+    close(fd);
+    snprintf(version, sizeof version, "%s/version", dir);
+    printf("read-only=%d", procm_result(mount("proc", dir, "proc", MS_RDONLY, NULL)));
+    printf(" bind=%d", procm_result(mount(version, file, NULL, MS_BIND, NULL)));
+    printf(" writable=%d", procm_result(mount(NULL, file, NULL, MS_REMOUNT | MS_BIND, NULL)));
+    struct statfs fs = {0};
+    printf(" statfs=%d", procm_result(statfs(file, &fs)));
+    printf(" flag=%d", (int)(fs.f_flags & 1));
+    printf(" chmod=%d\n", procm_result(chmod(file, 0444)));
+    umount2(file, 0);
+    umount2(dir, 0);
+    unlink(file);
+}
 static int procm_inner(void) {
     const unsigned long quiet = MS_NOSUID | MS_NODEV | MS_NOEXEC;
     if (syscall(SYS_unshare, CLONE_NEWNS)) return 80;
@@ -43292,6 +43391,10 @@ static int procm_inner(void) {
     printf("umount proc=%d\n", procm_result(umount2("/proc", 0)));
     printf("umount dir=%d\n", procm_result(umount2(dir, 0)));
     printf("listed=%d\n", procm_lines(NULL, NULL, 0) - before);
+    procm_devices(dir, comm);
+    procm_open_on(dir, comm);
+    procm_device_elsewhere(dir);
+    procm_read_only_bind(dir);
     /* The same through fsopen, fsconfig, fsmount and move_mount. */
     int ctx = (int)syscall(430, "proc", 0);
     printf("fsopen=%d\n", ctx < 0 ? errno : 0);

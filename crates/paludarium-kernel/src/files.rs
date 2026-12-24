@@ -50,10 +50,11 @@ pub(crate) struct Descriptor {
     /// view calls on it take ([`crate::proc_mounts`]); none for the
     /// kernel's own `/proc` and any other file.
     pub(crate) proc_view: Option<Arc<crate::proc_mounts::View>>,
-    /// The detached mount its open file description keeps, as Linux's
-    /// `dissolve_on_fput` keeps the one `fsmount` gives a descriptor of,
-    /// until its last close: a mount of a file system whose files the
-    /// kernel makes, which hold none themselves.
+    /// The mount its open file description keeps in use until its last
+    /// close, of a file system whose files the kernel makes, which hold
+    /// none themselves: the one it was opened through (`umount2` gives
+    /// `EBUSY`), or the detached one that `fsmount` gave it for, as Linux's
+    /// `dissolve_on_fput` keeps it.
     pub(crate) keeps: Option<Arc<paludarium_vfs::MountPin>>,
     /// The keyrings of the credentials its open file description was opened
     /// with, which it keeps until its last close as Linux's `f_cred` keeps
@@ -12587,20 +12588,26 @@ pub(crate) fn open_with(
         }),
         Err(error) => Err(error),
     };
+    // Taken after a failed open too, which keeps no mount in use.
+    let reopened = REOPENED.take();
     match opened {
         Ok(((file, path), landlock)) => {
             let cloexec = flags & 0x80000 != 0;
+            // An open by a descriptor's link is at the place that descriptor
+            // was opened through, on the mount it keeps.
+            let (shown, keeps) = reopened.unwrap_or_else(|| {
+                let keeps = mount_opened(c, &p, shown.as_deref(), flags).map(Arc::new);
+                (shown, keeps)
+            });
             Ok((
                 fd,
                 Descriptor {
-                    // An open by a descriptor's link is at the place that
-                    // descriptor was opened through.
-                    shown: REOPENED.take().unwrap_or(shown),
+                    shown,
                     // The proc file system it came through, which calls on
                     // it take again.
                     proc_view: crate::proc_mounts::current()
                         .filter(|_| Generated::of(&path).kernels()),
-                    keeps: None,
+                    keeps,
                     opener: None,
                     mount_namespace: None,
                     file,
@@ -13845,13 +13852,35 @@ fn open_path(
     };
     Ok((file, p.to_vec()))
 }
+/// The place a descriptor was opened through ([`Descriptor::shown`]), and
+/// the mount it keeps ([`Descriptor::keeps`]).
+type OpenedAt = (Option<Vec<u8>>, Option<Arc<paludarium_vfs::MountPin>>);
 thread_local! {
-    /// The place of the descriptor whose file the running open opened again
+    /// Those of the descriptor whose file the running open opened again
     /// ([`reopen_descriptor`]), which another thread may have closed since:
     /// none for an open of another file.
-    static REOPENED: std::cell::RefCell<Option<Option<Vec<u8>>>> = const {
+    static REOPENED: std::cell::RefCell<Option<OpenedAt>> = const {
         std::cell::RefCell::new(None)
     };
+}
+/// The mount that the file an open of `p` with `flags` gave keeps in use:
+/// the one that shows `p` at `shown`, for a file the kernel makes. A link of
+/// a process's directory leads away from it, unless a bind mount of the file
+/// it leads to is at `shown`.
+fn mount_opened(
+    c: &Context<'_>,
+    p: &[u8],
+    shown: Option<&[u8]>,
+    flags: u32,
+) -> Option<paludarium_vfs::MountPin> {
+    const O_NOFOLLOW: u32 = 0o400000;
+    let place = shown?;
+    let there = flags & O_NOFOLLOW != 0
+        || !crate::proc::leads_out(p)
+        || c.files.fs().mount_root(place) == place;
+    there
+        .then(|| c.files.namespaced().mount_pin(place))
+        .flatten()
 }
 /// Opening `/proc/self/fd/<n>`: a new handle on the file descriptor `n`
 /// holds, as Linux opens the link's file again. A file with a path is opened
@@ -13924,7 +13953,7 @@ fn reopen_descriptor(
     mode: u32,
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
     const ENXIO: Errno = Errno(6);
-    REOPENED.set(Some(d.shown.clone()));
+    REOPENED.set(Some((d.shown.clone(), d.keeps.clone())));
     // The descriptor of a symbolic link itself: following its link reaches
     // that symbolic link, which an open does not follow again (ELOOP), and
     // which `O_DIRECTORY` finds no directory first (ENOTDIR). `O_PATH`
