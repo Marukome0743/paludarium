@@ -146,6 +146,9 @@ pub struct Files {
     pub(crate) devpts: Arc<crate::pty::Devpts>,
     /// What was changed of the machine's `/dev` nodes.
     pub(crate) dev_nodes: Arc<crate::devices::Changes>,
+    /// The modes and owners root gave `/proc`'s system-wide files, shared as
+    /// `dev_nodes` is.
+    pub(crate) proc_nodes: Arc<crate::proc_nodes::Nodes>,
     /// The names in the machine's `/dev` that the kernel does not make,
     /// which root adds there and devtmpfs keeps for the whole machine.
     pub(crate) dev_names: paludarium_vfs::GeneratedBacking,
@@ -538,6 +541,7 @@ impl Default for Files {
             unix: Arc::default(),
             devpts,
             dev_nodes: Arc::default(),
+            proc_nodes: Arc::default(),
             dev_names,
             proc_super,
             dev_super,
@@ -1449,6 +1453,17 @@ impl Files {
             .unwrap_or_else(PoisonError::into_inner)
             .clone())
     }
+    /// [`Self::cwd_path`] as a call that names the working directory itself
+    /// reaches it: a directory the kernel generates by its own path, through
+    /// the mount that shows it ([`Self::through_generated`]).
+    fn cwd_reached(&self) -> Result<Vec<u8>, Errno> {
+        Ok(self.reached_at(self.cwd_path()?))
+    }
+    /// [`Self::cwd_reached`] of `cwd`, which was the working directory.
+    fn reached_at(&self, cwd: Vec<u8>) -> Vec<u8> {
+        self.through_generated(&cwd, false)
+            .map_or(cwd, |(file, _)| file)
+    }
     /// What the mappings of the ELF interpreter at `path` keep: a hold on
     /// its file, as each of Linux's mappings holds its file (`vm_file`).
     pub(crate) fn interpreter_keep(&self, path: &[u8]) -> Option<paludarium_loader::Keep> {
@@ -1933,9 +1948,15 @@ impl Files {
     /// followed.
     pub(crate) fn path(&self, dir: u64, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
         let p = self.named(dir, p)?;
-        Ok(self
-            .through_generated(&p, false)
-            .map_or(p, |(file, _)| file))
+        Ok(match self.through_generated(&p, false) {
+            // A slash after its name goes on to what a link leads to.
+            Some((mut file, _)) if p.ends_with(b"/") && !file.ends_with(b"/") => {
+                file.push(b'/');
+                file
+            }
+            Some((file, _)) => file,
+            None => p,
+        })
     }
     /// Where the kernel finds the file at `p`, a path from the machine's
     /// root (its last link followed with `follow`), when a bind mount
@@ -3208,11 +3229,11 @@ enum Change {
 /// system's `setattr`. Procfs refuses a new mode of a process's file
 /// (`proc_setattr`) and a new mode or owner of a sysctl's
 /// (`proc_sys_setattr`) with `EPERM`. A slave in `/dev/pts` keeps a new
-/// mode and owner; times, a size and the owner a process's file takes again
-/// at its next lookup (`pid_revalidate`) leave nothing to keep, nor does a
-/// mode or owner that stays. Any other new mode or owner, which only root
-/// may give these files of root's, is `EPERM`: no other file here keeps
-/// one.
+/// mode and owner; a size and the times and owner a process's file takes again
+/// at its next lookup (`pid_revalidate`) leave nothing to keep. `/proc`
+/// itself, its links, its system-wide files and those in `/proc/net` keep
+/// what is changed ([`crate::proc_nodes`]). Any other new mode or owner is `EPERM`: no
+/// other file here keeps one.
 fn change_generated(
     c: &Context<'_>,
     p: &[u8],
@@ -3232,6 +3253,8 @@ fn change_generated_file(
 ) -> Result<u64, Errno> {
     // A name too long is `ENAMETOOLONG` before any lookup.
     paludarium_vfs::normalize_path(p)?;
+    // A slash after a link's name goes on to the directory it leads to.
+    let follow = follow || p.ends_with(b"/");
     let (stat, ..) = generated_stat(c, p, follow)?.ok_or(Errno::ENOENT)?;
     let creds = &c.process.credentials;
     let want_write = || crate::permissions::want_write(c.files, p, follow);
@@ -3249,18 +3272,47 @@ fn change_generated_file(
     // `/proc/self` and `/proc/thread-self` not followed are procfs's own
     // links, not a process's files.
     let own_link = !follow && matches!(&target[..], b"/proc/self" | b"/proc/thread-self");
-    let task = !own_link && dentry(c, &target).is_some();
+    // `/proc/net` and `/proc/mounts` followed lead to a process's.
+    let leads = follow
+        && matches!(
+            crate::permissions::trimmed(&target),
+            b"/proc/net" | b"/proc/mounts"
+        );
+    let entry = dentry(c, &target).filter(|_| !own_link);
+    let task = leads || entry.is_some();
+    // The directory of a process or a thread is immutable.
+    let fixed = match change {
+        Change::Mode(_) => true,
+        Change::Owner(uid, gid) => uid.is_some() || gid.is_some(),
+        // Both times left out ask nothing before this.
+        Change::Times { .. } => true,
+        Change::Size => false,
+    };
+    if fixed && entry.is_some_and(|(.., rest)| rest.is_empty()) {
+        return Err(Errno::EPERM);
+    }
     let sysctl = crate::sysctl::entry(c, &target).is_some();
+    let net = tasks::net_nodes(c, &target);
+    let kept = net.is_some() || crate::proc_nodes::kept(&target, !follow);
+    let keep = |new| match &net {
+        Some((nodes, name)) => nodes.change(name, new),
+        None => crate::proc_nodes::change(c.files, &target, !follow, new),
+    };
     match change {
         Change::Mode(mode) => {
             if stat.mode & 0o170000 == 0o120000 {
                 return Err(Errno::EOPNOTSUPP);
             }
-            if task || sysctl {
+            if !kept && (task || sysctl) {
                 return Err(Errno::EPERM);
             }
             let mode = crate::permissions::chmod(creds, &stat, mode)?;
-            if let Some(number) = slave {
+            if kept {
+                keep(crate::proc_nodes::Changed {
+                    mode: Some(mode),
+                    ..Default::default()
+                });
+            } else if let Some(number) = slave {
                 crate::pty::set_slave(c, number, Some(mode), None, None)?;
             } else if let Some(entry) = node {
                 c.files
@@ -3274,10 +3326,17 @@ fn change_generated_file(
             if sysctl && (uid.is_some() || gid.is_some()) {
                 return Err(Errno::EPERM);
             }
-            crate::permissions::chown(creds, &stat, uid, gid)?;
+            let keeps_sgid = crate::permissions::chown(creds, &stat, uid, gid)?;
             let stays =
                 uid.is_none_or(|uid| uid == stat.uid) && gid.is_none_or(|gid| gid == stat.gid);
-            if let Some(number) = slave {
+            if kept {
+                keep(crate::proc_nodes::Changed {
+                    mode: mode_after_chown(stat.mode, keeps_sgid),
+                    uid,
+                    gid,
+                    mtime_ns: None,
+                });
+            } else if let Some(number) = slave {
                 crate::pty::set_slave(c, number, None, uid, gid)?;
             } else if let Some(entry) = node {
                 c.files.dev_nodes.change(entry, None, uid, gid, None);
@@ -3289,6 +3348,11 @@ fn change_generated_file(
             crate::permissions::times(creds, &stat, touch, set)?;
             if let Some(entry) = node {
                 c.files.dev_nodes.change(entry, None, None, None, mtime);
+            } else if crate::proc_nodes::times_kept(&target, !follow) {
+                keep(crate::proc_nodes::Changed {
+                    mtime_ns: mtime,
+                    ..Default::default()
+                });
             }
         }
         Change::Size => truncate_permission(c, p, follow, &stat)?,
@@ -4052,6 +4116,9 @@ fn read_link(c: &mut Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
     // entry of its `fd` to a descriptor's file.
     let p = generated_dots(c, &p)?;
     let p = crate::devices::through_link(&p).unwrap_or(p);
+    if outside_subset(c, &p) {
+        return Err(Errno::ENOENT);
+    }
     generated_directories_on_the_way(c, &p, true)?;
     Ok(if p == b"/proc/self" {
         // Its number where the reader's `/proc` shows it; none outside the
@@ -4217,10 +4284,15 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
     // The descriptor asked about, by its number or through its link.
     let mut held = None;
     let (stat, at, follow) = if raw.is_empty() && flags & AT_EMPTY_PATH != 0 {
-        let d = c.files.descriptor(dir)?;
-        let found = (d.file.stat()?, d.path.clone(), false);
-        held = Some(d);
-        found
+        if dir as i32 == -100 {
+            let cwd = c.files.cwd_reached()?;
+            (named(c, &cwd, true)?.0, cwd, true)
+        } else {
+            let d = c.files.descriptor(dir)?;
+            let found = (descriptor_stat(c, &d)?, d.path.clone(), false);
+            held = Some(d);
+            found
+        }
     } else {
         no_generated_link_followed(c, dir, &raw, follow)?;
         let p = relative_through_magic_links(c, &raw, c.files.path(dir, raw.clone())?)?;
@@ -4581,6 +4653,9 @@ fn set_times_at(
             c.files.descriptor(a[0])?.file
         };
         let d = c.files.descriptor(a[0])?;
+        if let Some(changed) = change_open(c, &d.path, Change::Times { touch, set, mtime }) {
+            return changed;
+        }
         crate::permissions::want_write(c.files, &d.path, false)?;
         let stat = file.stat()?;
         crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
@@ -4768,6 +4843,10 @@ fn chown_file(
     uid: u64,
     gid: u64,
 ) -> Result<u64, Errno> {
+    if crate::proc_nodes::kept(path, true) {
+        let (uid, gid) = owner_ids(c, uid, gid)?;
+        return change_generated_file(c, path, false, Change::Owner(uid, gid));
+    }
     crate::permissions::want_write(c.files, path, false)?;
     let stat = file.stat()?;
     let (uid, gid) = owner_ids(c, uid, gid)?;
@@ -4796,7 +4875,7 @@ fn chown_path(
     uid: u64,
     gid: u64,
 ) -> Result<u64, Errno> {
-    match reached(c, path, follow)? {
+    match reached_inode(c, path, follow)? {
         Some(Followed::Path { path, follow }) => return chown_path(c, &path, follow, uid, gid),
         Some(Followed::File(d)) => return chown_file(c, &d.file, &d.path, uid, gid),
         None => {}
@@ -4832,6 +4911,9 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let (p, stat) = if raw.is_empty() && a[3] & AT_EMPTY_PATH != 0 {
         if a[0] as i32 != -100 {
             let d = c.files.descriptor(a[0])?;
+            if let Some(changed) = change_open(c, &d.path, Change::Mode(a[2] as u32)) {
+                return changed;
+            }
             crate::permissions::want_write(c.files, &d.path, false)?;
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &d.file.stat()?, a[2] as u32)?;
@@ -4839,13 +4921,16 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             fifo_node_takes_attributes(c, &d.file, &d.path);
             return Ok(0);
         }
-        let cwd = c.files.cwd_path()?;
+        let cwd = c.files.cwd_reached()?;
+        if let Some(changed) = change_generated(c, &cwd, true, Change::Mode(a[2] as u32)) {
+            return changed;
+        }
         let stat = c.files.fs().metadata(&cwd, true)?;
         (cwd, stat)
     } else {
         let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
         let (p, _) = lookup_linked(c, a[0], raw, follow)?;
-        if let Some(target) = reached(c, &p, follow)? {
+        if let Some(target) = reached_inode(c, &p, follow)? {
             return chmod_followed(c, target, a[2] as u32);
         }
         if let Some(changed) = change_generated(c, &p, follow, Change::Mode(a[2] as u32)) {
@@ -5331,6 +5416,9 @@ fn chmod_followed(c: &Context<'_>, target: Followed, mode: u32) -> Result<u64, E
             Ok(0)
         }
         Followed::File(d) => {
+            if let Some(changed) = change_open(c, &d.path, Change::Mode(mode)) {
+                return changed;
+            }
             crate::permissions::want_write(c.files, &d.path, false)?;
             let mode = crate::permissions::chmod(creds, &d.file.stat()?, mode)?;
             d.file.set_mode(mode)?;
@@ -5352,7 +5440,7 @@ fn fchownat(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             let d = c.files.descriptor(a[0])?;
             return chown_file(c, &d.file, &d.path, a[2], a[3]);
         }
-        let cwd = c.files.cwd_path()?;
+        let cwd = c.files.cwd_reached()?;
         return chown_path(c, &cwd, true, a[2], a[3]);
     }
     let follow = a[4] & AT_SYMLINK_NOFOLLOW == 0;
@@ -8102,9 +8190,10 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         if raw.is_empty() && flags & AT_EMPTY_PATH != 0 {
             if dir as i32 == -100 {
                 let cwd = c.files.cwd_path()?;
+                let (stat, device, _) = named(c, &c.files.reached_at(cwd.clone()), true)?;
                 (
-                    c.files.fs().metadata(&cwd, true)?,
-                    device(c, &cwd),
+                    stat,
+                    device,
                     path_block_size(&cwd),
                     c.files.fs().with_attributes(&cwd, true, noop).is_ok(),
                     cwd.clone(),
@@ -8114,7 +8203,7 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             } else {
                 let d = c.files.descriptor(dir)?;
                 let device = descriptor_device(c, &d);
-                let stat = d.file.stat()?;
+                let stat = descriptor_stat(c, &d)?;
                 // A named fifo's descriptor is a pipe's to `fstatfs`, so its
                 // device tells what mount it is on.
                 let fifo = stat.mode & 0o170000 == 0o010000 && d.path.first() == Some(&b'/');
@@ -9462,7 +9551,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 // With AT_FDCWD, the working directory itself, as Linux's
                 // `vfs_fstatat` hands a dfd that is no descriptor to statx.
                 if raw.is_empty() && a[3] & 0x1000 != 0 && a[0] as i32 == -100 {
-                    let cwd = c.files.cwd_path()?;
+                    let cwd = c.files.cwd_reached()?;
                     let (s, device, _) = named(c, &cwd, true)?;
                     return stat(c, a[2], s, device, path_block_size(&cwd));
                 }
@@ -9471,7 +9560,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     return stat(
                         c,
                         a[2],
-                        d.file.stat()?,
+                        descriptor_stat(c, &d)?,
                         descriptor_device(c, &d),
                         descriptor_block_size(c, &d),
                     );
@@ -9505,7 +9594,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             stat(
                 c,
                 a[1],
-                d.file.stat()?,
+                descriptor_stat(c, &d)?,
                 descriptor_device(c, &d),
                 descriptor_block_size(c, &d),
             )
@@ -9846,71 +9935,59 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             }
             // The mount the descriptor `fchdir` takes left, if it did.
             let mut out: Option<Option<Left>> = None;
-            let p = if n == 80 {
+            let (p, stat) = if n == 80 {
                 let raw = path(c, a[0])?;
                 let named = c.files.named((-100i32) as u64, raw.clone())?;
-                match generated_place(c, &named, true) {
-                    Some((file, shown)) => {
-                        let (stat, ..) = generated_stat(c, &file, true)?.ok_or(Errno::ENOENT)?;
-                        if stat.mode & 0o170000 != 0o040000 {
-                            return Err(Errno::ENOTDIR);
-                        }
-                        task_directory_entered(c, &file)?;
-                        shown
+                let shown = generated_place(c, &named, true);
+                let p = match &shown {
+                    Some((file, _)) => {
+                        // The walk asks each directory on its way.
+                        let creds = &c.process.credentials;
+                        let view = crate::proc_mounts::current();
+                        crate::permissions::search(c.files, creds, AT_FDCWD, &raw, true)?;
+                        // It may start in another proc file system.
+                        crate::proc_mounts::restore(view);
+                        file.clone()
                     }
-                    None => {
-                        let p = lookup_linked(c, (-100i32) as u64, raw, true)?.0;
-                        match followed(c, &p, true)? {
-                            // A symbolic link an `O_PATH | O_NOFOLLOW` descriptor
-                            // holds is not followed again: it is no directory.
-                            Some(Followed::Path { path, follow }) => {
-                                if path_stat(c, &path, follow)?.mode & 0o170000 != 0o040000 {
-                                    return Err(Errno::ENOTDIR);
-                                }
-                                path
-                            }
-                            Some(Followed::File(d))
-                                if d.file.stat()?.mode & 0o170000 != 0o040000 =>
-                            {
-                                return Err(Errno::ENOTDIR);
-                            }
-                            Some(Followed::File(d)) => d.path,
-                            // A magic link to a directory (`/proc/self/cwd`,
-                            // `/proc/self/fd/3`) is jumped through, so the
-                            // working directory is where it leads.
-                            None if let Some(target) = magic_link_directory(c, &p) => {
-                                jumped_to(target?)?
-                            }
-                            None if Generated::of(&p).kernels() => p,
-                            // The directory itself, its `.`, `..` and links
-                            // taken, as Linux keeps the dentry the walk ends
-                            // at and `getcwd` names it (`d_path`).
-                            None => looked_up_at(c.files, &p).unwrap_or(p),
-                        }
+                    None => lookup_linked(c, (-100i32) as u64, raw, true)?.0,
+                };
+                // A descriptor's link leads to its directory, looked up
+                // once, as another thread may put another file there.
+                if let Some(d) = linked_descriptor(c, &p)? {
+                    descriptor_entered(c, d)?
+                } else if let Some((file, shown)) = shown {
+                    let (stat, ..) = generated_stat(c, &file, true)?.ok_or(Errno::ENOENT)?;
+                    if stat.mode & 0o170000 != 0o040000 {
+                        return Err(Errno::ENOTDIR);
                     }
+                    task_directory_entered(c, &file)?;
+                    (shown, stat)
+                } else {
+                    // A magic link to a directory (`/proc/self/cwd`) is
+                    // jumped through, so the working directory is where it
+                    // leads.
+                    let p = if let Some(target) = magic_link_directory(c, &p) {
+                        jumped_to(target?)?
+                    } else if Generated::of(&p).kernels() {
+                        p
+                    } else {
+                        // The directory itself, its `.`, `..` and links
+                        // taken, as Linux keeps the dentry the walk ends at
+                        // and `getcwd` names it (`d_path`).
+                        looked_up_at(c.files, &p).unwrap_or(p)
+                    };
+                    let stat = path_stat(c, &p, true)?;
+                    (p, stat)
                 }
             } else {
                 let d = c.files.descriptor(a[0])?;
-                task_directory_entered(c, &d.path)?;
                 out = Some(
                     d.file
                         .left_mount()
                         .map(|(point, root)| Left { point, root }),
                 );
-                match d.shown.clone() {
-                    Some(shown) => shown,
-                    None if d.path.is_empty() || generated(&d.path) => d.path,
-                    // The directory itself, its `.`, `..` and links taken,
-                    // as the descriptor holds the dentry its walk ended at.
-                    None => d
-                        .file
-                        .stat()
-                        .ok()
-                        .and_then(|stat| current_path(c.files, &d, stat.inode))
-                        .unwrap_or(d.path),
-                }
+                descriptor_entered(c, d)?
             };
-            let stat = path_stat(c, &p, true)?;
             if stat.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
             }
@@ -10009,7 +10086,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 return Ok(0);
             }
             let d = c.files.descriptor(a[0])?;
-            let stat = d.file.stat()?;
+            let stat = descriptor_stat(c, &d)?;
             if stat.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
             }
@@ -10335,7 +10412,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 (looked_up_linked(c, a[0], a[1], true)?, a[2])
             };
             let (p, found) = p;
-            if let Some(target) = reached(c, &p, true)? {
+            if let Some(target) = reached_inode(c, &p, true)? {
                 return chmod_followed(c, target, mode as u32);
             }
             if let Some(changed) = change_generated(c, &p, true, Change::Mode(mode as u32)) {
@@ -10355,6 +10432,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         91 => {
             let file = io_descriptor(c, a[0])?;
             let path = c.files.descriptor(a[0])?.path;
+            if let Some(changed) = change_open(c, &path, Change::Mode(a[1] as u32)) {
+                return changed;
+            }
             crate::permissions::want_write(c.files, &path, false)?;
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &file.stat()?, a[1] as u32)?;
@@ -12275,6 +12355,7 @@ pub(crate) fn open_with(
         Some((file, shown)) => (file, Some(shown)),
         None => (p, None),
     };
+    REOPENED.set(None);
     // The walk of `openat2` with `RESOLVE_*` flags, which ends at a path
     // the rest of the open takes as it is.
     let (dir, raw, p) = if resolve == 0 {
@@ -12376,7 +12457,9 @@ pub(crate) fn open_with(
             Ok((
                 fd,
                 Descriptor {
-                    shown,
+                    // An open by a descriptor's link is at the place that
+                    // descriptor was opened through.
+                    shown: REOPENED.take().unwrap_or(shown),
                     // The proc file system it came through, which calls on
                     // it take again.
                     proc_view: crate::proc_mounts::current()
@@ -12994,6 +13077,9 @@ fn open_path(
     if let Some(target) = crate::devices::through_link(p) {
         return open_path(c, &target, flags, mode);
     }
+    if outside_subset(c, p) {
+        return Err(Errno::ENOENT);
+    }
     generated_directories_on_the_way(c, p, flags & O_CREAT == 0)?;
     if flags & (O_PATH | O_NOFOLLOW) == O_PATH | O_NOFOLLOW
         && let Some(link) = LinkPath::of(c, p)?
@@ -13166,6 +13252,7 @@ fn open_path(
         if flags & 3 != 0 {
             return Err(Errno::EISDIR);
         }
+        directory_open_check(c, p, flags)?;
         Arc::new(crate::proc::OwnDirectory::opened(
             flags,
             crate::proc::directory_stat(),
@@ -13438,6 +13525,7 @@ fn open_path(
         if flags & 3 != 0 {
             return Err(Errno::EISDIR);
         }
+        directory_open_check(c, p, flags)?;
         Arc::new(crate::proc::OwnDirectory::opened(
             flags,
             crate::proc::directory_stat(),
@@ -13620,6 +13708,14 @@ fn open_path(
     };
     Ok((file, p.to_vec()))
 }
+thread_local! {
+    /// The place of the descriptor whose file the running open opened again
+    /// ([`reopen_descriptor`]), which another thread may have closed since:
+    /// none for an open of another file.
+    static REOPENED: std::cell::RefCell<Option<Option<Vec<u8>>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
 /// Opening `/proc/self/fd/<n>`: a new handle on the file descriptor `n`
 /// holds, as Linux opens the link's file again. A file with a path is opened
 /// again by it while the path still names that file, and a removed one of
@@ -13691,6 +13787,7 @@ fn reopen_descriptor(
     mode: u32,
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
     const ENXIO: Errno = Errno(6);
+    REOPENED.set(Some(d.shown.clone()));
     // The descriptor of a symbolic link itself: following its link reaches
     // that symbolic link, which an open does not follow again (ELOOP), and
     // which `O_DIRECTORY` finds no directory first (ENOTDIR). `O_PATH`
@@ -13739,8 +13836,9 @@ fn reopen_descriptor(
         .file
         .as_any()
         .is_some_and(|v| v.is::<crate::processes::PidFd>());
-    let stat = d.file.stat()?;
+    let stat = descriptor_stat(c, &d)?;
     may_open_linked(c, &stat, flags)?;
+    enter_own(&d);
     // A FIFO a path opened: its node opened again, at the same dentry.
     if stat.mode & 0o170000 == 0o010000
         && let Some(result) = crate::fifo::reopen(c, &d.file, &stat, flags)
@@ -14382,6 +14480,50 @@ fn linked_descriptor(c: &Context<'_>, p: &[u8]) -> Result<Option<Descriptor>, Er
     tasks::check(c, &task, task_path.entry)?;
     tasks::descriptor(&task, n).ok_or(Errno::ENOENT).map(Some)
 }
+/// The directory descriptor `d` holds, for a call that goes into it: where
+/// it is ([`directory_place`]), and its status now. `ENOTDIR` for another
+/// file, a symbolic link an `O_PATH | O_NOFOLLOW` descriptor holds too.
+fn descriptor_entered(c: &Context<'_>, d: Descriptor) -> Result<(Vec<u8>, FileStat), Errno> {
+    enter_own(&d);
+    task_directory_entered(c, &d.path)?;
+    let link = d.file.as_any().is_some_and(|v| v.is::<LinkPath>());
+    if link || d.file.stat()?.mode & 0o170000 != 0o040000 {
+        return Err(Errno::ENOTDIR);
+    }
+    let made = if Generated::of(&d.path).kernels() {
+        generated_stat(c, &d.path, true)?
+    } else {
+        None
+    };
+    let place = directory_place(c.files, d);
+    let stat = match made {
+        Some((stat, ..)) => stat,
+        None => path_stat(c, &place, true)?,
+    };
+    Ok((place, stat))
+}
+/// Where the directory `d` holds is: the place it was opened through, for
+/// one the kernel generates, or its path with its `.`, `..` and links taken,
+/// as the descriptor holds the dentry its walk ended at.
+fn directory_place(files: &Files, d: Descriptor) -> Vec<u8> {
+    match d.shown.clone() {
+        Some(shown) => shown,
+        None if d.path.is_empty() || generated(&d.path) => d.path,
+        None => d
+            .file
+            .stat()
+            .ok()
+            .and_then(|stat| current_path(files, &d, stat.inode))
+            .unwrap_or(d.path),
+    }
+}
+/// The link of descriptor `d` leads to the proc file system its file is of,
+/// whichever one the link was found in.
+fn enter_own(d: &Descriptor) {
+    if in_proc(&d.path) {
+        crate::proc_mounts::restore(d.proc_view.clone());
+    }
+}
 /// Where the file descriptor `d` holds is reached: by the path that still
 /// names it, or through the descriptor itself.
 fn descriptor_followed(files: &Files, d: Descriptor) -> Result<Followed, Errno> {
@@ -14621,6 +14763,7 @@ fn followed(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>,
         return Ok(None);
     }
     linked_descriptor(c, p)?
+        .inspect(enter_own)
         .map(|d| descriptor_followed(c.files, d))
         .transpose()
 }
@@ -14940,6 +15083,24 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
         listed: Arc::default(),
         landlock: crate::landlock::FS,
     })))
+}
+/// [`reached`] for a new mode or owner: an open file of `/proc/net` is
+/// reached through its descriptor, as its path may name that of another
+/// network namespace by now. The link is looked up once: the proc file
+/// system its file is in may have no `self` for the caller.
+fn reached_inode(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, Errno> {
+    let Some(d) = follow
+        .then(|| linked_descriptor(c, p))
+        .transpose()?
+        .flatten()
+    else {
+        return reached(c, p, follow);
+    };
+    if crate::seq::keeps(&*d.file) {
+        return Ok(Some(Followed::File(d)));
+    }
+    enter_own(&d);
+    descriptor_followed(c.files, d).map(Some)
 }
 /// What a link in `/proc/self/fd` reads: the path of a file on a mount
 /// (marked ` (deleted)` once removed), `pipe:[<inode>]`, `socket:[<inode>]`,
@@ -15337,7 +15498,10 @@ fn generated_stat(
     generated_directories_on_the_way(c, path, true)?;
     let stat = generated_stat_of_last(c, path, follow)?;
     let fs = c.files.fs();
-    Ok(stat.map(|(stat, device, mode)| (stat, proc_device(&*fs, device), mode)))
+    Ok(stat.map(|(stat, device, mode)| {
+        let stat = crate::proc_nodes::changed(c.files, path, !follow, stat);
+        (stat, proc_device(&*fs, device), mode)
+    }))
 }
 /// `device`, the device of a file the kernel's own `/proc` has, or of
 /// another, as a proc file system `mount` made has it: on its own device
@@ -15806,7 +15970,38 @@ fn own_open_check(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errno> {
     if stat.mode & 0o170000 != 0o100000 {
         return Ok(());
     }
+    let stat = crate::proc_nodes::changed(c.files, p, false, stat);
     crate::permissions::permission(&c.process.credentials, &stat, open_mask(flags))
+}
+/// The open for reading of `/proc` or its directory at `p`, any mode root
+/// gave it checked as [`own_open_check`] checks a file's.
+fn directory_open_check(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errno> {
+    if flags & O_PATH != 0 {
+        return Ok(());
+    }
+    let stat = crate::proc_nodes::changed(c.files, p, false, crate::proc::directory_stat());
+    crate::permissions::permission(&c.process.credentials, &stat, open_mask(flags))
+}
+/// The `stat` of `d`'s open file, with what was changed of a file of
+/// `/proc`'s own since ([`crate::proc_nodes`]).
+fn descriptor_stat(c: &Context<'_>, d: &Descriptor) -> Result<FileStat, Errno> {
+    let stat = d.file.stat()?;
+    Ok(if in_proc(&d.path) {
+        crate::proc_mounts::viewing(d.proc_view.clone(), || {
+            crate::proc_nodes::changed(c.files, &d.path, true, stat)
+        })
+    } else {
+        stat
+    })
+}
+/// The change `change` of an open file at `path` when it is one of
+/// `/proc`'s own that keeps it: that of its path.
+fn change_open(c: &Context<'_>, path: &[u8], change: Change) -> Option<Result<u64, Errno>> {
+    let keeps = match change {
+        Change::Times { .. } => crate::proc_nodes::times_kept(path, true),
+        _ => crate::proc_nodes::kept(path, true),
+    };
+    keeps.then(|| change_generated_file(c, path, false, change))
 }
 /// The file of `namespace` as an open with `flags` gives it, which its mode
 /// lets anyone read and nobody may write or truncate (`EPERM`).
@@ -15932,7 +16127,7 @@ fn other_generated_stat(
             let d = c.files.descriptor(u64::from(n)).ok()?;
             if follow {
                 return Some((
-                    d.file.stat().ok()?,
+                    descriptor_stat(c, &d).ok()?,
                     descriptor_device(c, &d),
                     descriptor_block_size(c, &d),
                 ));

@@ -139,6 +139,8 @@ pub(crate) struct SeqFile {
     /// Its inode's owner, for a file of a process's `/proc` directory
     /// ([`crate::proc::Owners`]).
     owner: Option<crate::proc::Owner>,
+    /// Its mode and owner, for a file of `/proc/net`, which keeps new ones.
+    kept: Option<crate::proc_nodes::Opened>,
     /// What a poll of it tells of, if it has one ([`Self::telling`]), and
     /// the change it was open at or a poll last told of, which a `dup` and
     /// a child share.
@@ -167,6 +169,7 @@ impl SeqFile {
             largest: PROC_LARGEST,
             stat: crate::proc::entry_stat(),
             owner: None,
+            kept: None,
             changes: None,
             state: Mutex::new(State {
                 pending: Vec::new(),
@@ -193,10 +196,11 @@ impl SeqFile {
             ..Self::open(records, flags)
         }
     }
-    /// The same, for a system-wide file that `owner` owns.
-    pub(crate) fn owned_by(self, owner: crate::proc::Owner) -> Self {
+    /// The same, for a file of `/proc/net`, which keeps a new mode and
+    /// owner in `kept`.
+    pub(crate) fn keeping(self, kept: crate::proc_nodes::Opened) -> Self {
         Self {
-            owner: Some(owner),
+            kept: Some(kept),
             ..self
         }
     }
@@ -308,6 +312,12 @@ pub(crate) fn is_file(file: &dyn std::any::Any) -> bool {
 pub(crate) fn seq_opened(file: &dyn std::any::Any) -> bool {
     file.downcast_ref::<SeqFile>()
         .is_some_and(|file| file.seq_opened)
+}
+/// Whether `file` keeps a new mode and owner itself ([`SeqFile::keeping`]).
+pub(crate) fn keeps(file: &dyn FileHandle) -> bool {
+    file.as_any()
+        .and_then(|any| any.downcast_ref::<SeqFile>())
+        .is_some_and(|file| file.kept.is_some())
 }
 /// Whether a poll of `file` tells of changes ([`SeqFile::telling`]).
 pub(crate) fn tells(file: &dyn FileHandle) -> bool {
@@ -495,10 +505,32 @@ impl FileHandle for SeqFile {
     }
     /// Size 0, as Linux's `/proc`: a reader goes by what `read` gives.
     fn stat(&self) -> Result<FileStat, Errno> {
-        Ok(match &self.owner {
-            Some(owner) => crate::proc::owned(self.stat, owner),
-            None => self.stat,
+        Ok(match (&self.kept, &self.owner) {
+            (Some(kept), _) => kept.stat(),
+            (None, Some(owner)) => crate::proc::owned(self.stat, owner),
+            (None, None) => self.stat,
         })
+    }
+    fn set_mode(&self, mode: u32) -> Result<(), Errno> {
+        self.kept
+            .as_ref()
+            .ok_or(Errno::EPERM)?
+            .change(crate::proc_nodes::Changed {
+                mode: Some(mode),
+                ..Default::default()
+            });
+        Ok(())
+    }
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
+        self.kept
+            .as_ref()
+            .ok_or(Errno::EPERM)?
+            .change(crate::proc_nodes::Changed {
+                uid,
+                gid,
+                ..Default::default()
+            });
+        Ok(())
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {
         Err(Errno::EINVAL)
