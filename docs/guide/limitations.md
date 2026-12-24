@@ -617,6 +617,10 @@ still follow 7.0 and are moving to master
   (the link was removed or renamed), it shows the status the link had when
   it was opened, where Linux reads the link's inode and shows it as it is
   now (with no link left, after a removal).
+- **The mode and times by a read-only descriptor on Windows**: in a host
+  directory mounted on a Windows host, `fchmod` and `futimens` of a descriptor
+  opened for reading only are `EACCES`, as the host's handle has no right to
+  change the file's attributes, where Linux asks only who owns the file.
 - **Network**: without an allow list (`--allow-net`,
   `Config::with_network`, or the JavaScript `network` option, which a
   browser needs a [relay](./relay) for) `socket()` returns `EAFNOSUPPORT` for every family.
@@ -2242,11 +2246,26 @@ still follow 7.0 and are moving to master
   A remount of a mount from start-up changes only its superblock's common
   flags: a `hostfs` one takes no option but the common ones
   (`EINVAL`), and the root's tmpfs options are checked but keep nothing.
-  A descriptor's mount, for `EROFS` of `fchmod`, `fchown`, `futimens`,
-  `fsetxattr` and the like, is found by the path it was opened at, and for
-  `noexec` of `mmap` by where its file now is, so a remount or a mount on
-  that path since the open counts, where Linux's keeps the file's own
-  mount.
+  `fchmod`, `fchown` and `futimens` ask the mount the file was opened on for
+  `EROFS`, and `mmap` asks it for `noexec`, wherever that mount is now, as
+  Linux does. The other calls find a descriptor's mount by the path it was
+  opened at, or by where the file now is, so a remount or a mount on that path
+  since the open counts, where Linux's keep the file's own mount:
+  `fsetxattr`, `fremovexattr`, `FS_IOC_SETFLAGS` and `fstatfs` by a
+  descriptor, and a change of the mode, owner or times, an open, `truncate`,
+  `access` or an exec by a link in `/proc/self/fd` to a file that still has a
+  name there. Such a call even reaches another file system's file mounted over
+  it that has the same path and inode number. A change of the owner or times by
+  the link of a descriptor that holds a symbolic link itself
+  (`O_PATH | O_NOFOLLOW`) is `ENOENT` once that symbolic link is removed, where
+  Linux changes it. A mode, owner or times given by the descriptor of an open
+  FIFO show in its open ends, but reach its file only while the path it was
+  opened at still names it: not once it was renamed or another mount covers it,
+  where `stat` by another path shows the old ones. Those given by an `O_PATH`
+  descriptor of a FIFO reach its file and do not show in its open ends, and a
+  `chmod` or `chown` by a path gives the open ends both the mode and the owner
+  its file has, so an earlier change that only they took is lost. On Linux the
+  file and its open ends are one inode. This is being implemented.
   `MNT_EXPIRE`'s mark is cleared by a lookup that ends on the mount and by
   the close of a file on it, but not by a lookup that only passes through
   it, as Linux's every `mntput` does.

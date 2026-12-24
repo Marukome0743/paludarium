@@ -334,15 +334,21 @@ pub trait FileHandle: Send + Sync {
     fn mount_device(&self) -> Option<u64> {
         None
     }
-    /// The number of the mount from start-up it was opened on, in the mount
-    /// namespace it was opened in: none for one that has [`Self::mount_held`].
-    fn mount_from_start(&self) -> Option<u64> {
+    /// The number of the mount it was opened through, which stays its own
+    /// wherever that mount is now; none if it does not know.
+    fn mount_held(&self) -> Option<u64> {
         None
     }
-    /// The number of the mount it was opened through and holds, which stays
-    /// its own wherever that mount is now; none for a file on no mount, or
-    /// on one from start-up, which its path finds.
-    fn mount_held(&self) -> Option<u64> {
+    /// The flags that mount has now, as `mount` takes them, `MS_RDONLY` for a
+    /// read-only superblock too: those it was detached with, for one that is
+    /// in no namespace. None if it does not know its mount.
+    fn mount_flags(&self) -> Option<u32> {
+        None
+    }
+    /// A copy of that mount, which is in no namespace and has the flags the
+    /// mount has now, for [`Self::reopen_on`]. None if it does not know its
+    /// mount.
+    fn mount_copy(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
         None
     }
     /// Whether a rename moved the file out of the root of the mount the
@@ -518,6 +524,15 @@ pub trait FileHandle: Send + Sync {
     /// path names any more. Kinds without it give `ENXIO`.
     fn reopen(&self, _flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         Err(Errno(6))
+    }
+    /// [`Self::reopen`] through `_mount` ([`Self::mount_copy`]) instead of
+    /// the mount this one was opened through.
+    fn reopen_on(
+        &self,
+        flags: u32,
+        _mount: &(dyn std::any::Any + Send + Sync),
+    ) -> Result<Arc<dyn FileHandle>, Errno> {
+        self.reopen(flags)
     }
 }
 pub trait HostFs: Send + Sync {

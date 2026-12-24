@@ -281,11 +281,30 @@ pub trait FileSystem: HostFs {
     fn mount_unique(&self, _path: &[u8]) -> Option<u64> {
         None
     }
-    /// The number of the mount of `device` from start-up in this mount
-    /// namespace, which was made before every bind mount of its files; none
-    /// once it is gone.
-    fn mount_from_start(&self, _device: u64) -> Option<u64> {
+    /// The mount holding `path`, for a file opened there, a last symbolic
+    /// link itself unless `_follow`: none where there are no mounts.
+    fn held_mount(&self, _path: &[u8], _follow: bool) -> Option<HeldMount> {
         None
+    }
+    /// [`HostFs::open`], and the mount the file is on where the open finds it
+    /// on its way; else [`Self::held_mount`] looks for it.
+    fn open_held(
+        &self,
+        path: &[u8],
+        flags: u32,
+        mode: u32,
+    ) -> Result<(Arc<dyn FileHandle>, Option<FoundMount>), Errno> {
+        Ok((self.open(path, flags, mode)?, None))
+    }
+    /// [`HostFs::open`], and the device of the mount among [`Self::mounts`]
+    /// that the file is on where the open knows it.
+    fn open_on_device(
+        &self,
+        path: &[u8],
+        flags: u32,
+        mode: u32,
+    ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
+        Ok((self.open(path, flags, mode)?, None))
     }
     /// `statfs`'s `f_flags` for `path`: `ST_VALID`, and `ST_RELATIME` as
     /// mountinfo shows.
@@ -844,11 +863,11 @@ pub use mount::MountedFs;
 
 mod namespace;
 pub use namespace::{
-    Along, CommonFlags, Departure, EndHook, Escape, FIRST_NAMESPACE_ID, GeneratedAt,
-    GeneratedBacking, GeneratedSource, GeneratedSuper, InUse, Kept, Leaving, MemoryAt, MountChange,
-    MountHook, MountPin, MountTable, NamespacedFs, NewTmpfs, Place, Propagation, Reach,
-    ReleaseHook, ST_OF_SUPERBLOCK, Settings, Show, Showing, Shown, Staying, SuperblockHook, Target,
-    UNIQUE_OFFSET, WeakGeneratedSuper, keeping_expiry, mount_flags, next_namespace_id,
+    Along, CommonFlags, Departure, EndHook, Escape, FIRST_NAMESPACE_ID, FoundMount, GeneratedAt,
+    GeneratedBacking, GeneratedSource, GeneratedSuper, HeldMount, InUse, Kept, Leaving, MemoryAt,
+    MountChange, MountHook, MountPin, MountTable, NamespacedFs, NewTmpfs, Place, Propagation,
+    Reach, ReleaseHook, ST_OF_SUPERBLOCK, Settings, Show, Showing, Shown, Staying, SuperblockHook,
+    Target, UNIQUE_OFFSET, WeakGeneratedSuper, keeping_expiry, mount_flags, next_namespace_id,
 };
 
 mod open_file;

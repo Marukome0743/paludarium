@@ -1,0 +1,446 @@
+//! The mount an open file goes by, which is the one it was opened on wherever
+//! that is by now. The expected results are Linux 7.4's.
+#![allow(clippy::unwrap_used, clippy::panic)]
+use crate::nosymfollow_tests::Env;
+use paludarium_types::GuestAddr;
+
+const TIMES: u64 = 0x60_5000;
+const OPEN: u64 = 2;
+const MMAP: u64 = 9;
+const MKDIR: u64 = 83;
+const UNLINK: u64 = 87;
+const CHMOD: u64 = 90;
+const FCHMOD: u64 = 91;
+const CHOWN: u64 = 92;
+const FCHOWN: u64 = 93;
+const MKNOD: u64 = 133;
+const MOUNT: u64 = 165;
+const UMOUNT2: u64 = 166;
+const FCHOWNAT: u64 = 260;
+const UNSHARE: u64 = 272;
+const UTIMENSAT: u64 = 280;
+const FCHMODAT2: u64 = 452;
+const MS_RDONLY: u64 = 1;
+const MS_NOEXEC: u64 = 8;
+const MS_REMOUNT: u64 = 32;
+const MS_BIND: u64 = 4096;
+const MNT_DETACH: u64 = 2;
+const CLONE_NEWNS: u64 = 0x2_0000;
+const O_PATH: u64 = 0o10000000;
+const O_NONBLOCK: u64 = 0o4000;
+const AT_EMPTY_PATH: u64 = 0x1000;
+const EROFS: i64 = -30;
+const EPERM: i64 = -1;
+
+/// A tmpfs on `/tmp/a`, and an empty `/tmp/b`.
+fn made() -> Env {
+    let mut e = Env::new();
+    for dir in ["/tmp/a", "/tmp/b"] {
+        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+    }
+    let (at, kind) = (e.put(0, "/tmp/a"), e.put(1, "tmpfs"));
+    assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+    e
+}
+/// Binds `from` on `/tmp/b`, unless it is empty, whose mount then has `flags`.
+fn bind(e: &mut Env, from: &str, flags: u64) {
+    let at = e.put(1, "/tmp/b");
+    if !from.is_empty() {
+        let from = e.put(0, from);
+        assert_eq!(e.call(MOUNT, [from, at, 0, MS_BIND, 0]), 0);
+    }
+    let flags = MS_REMOUNT | MS_BIND | flags;
+    assert_eq!(e.call(MOUNT, [0, at, 0, flags, 0]), 0);
+}
+/// Where the mount of a file opened on `/tmp/b` is once `place` ran, and
+/// whether its flag counts.
+const WAYS: [(&str, bool); 6] = [
+    ("there", true),
+    ("set since", true),
+    ("detached", true),
+    ("covered by one set", false),
+    ("covered by one not set", true),
+    ("another namespace's is set", false),
+];
+/// Mounts `/tmp/b` for [`WAYS`]'s `way`.
+fn before(e: &mut Env, way: &str, flag: u64) {
+    let first = matches!(way, "there" | "detached" | "covered by one not set");
+    bind(e, "/tmp/a", if first { flag } else { 0 });
+}
+fn place(e: &mut Env, way: &str, flag: u64) {
+    match way {
+        "set since" => bind(e, "", flag),
+        "detached" => assert_eq!(e.on(UMOUNT2, "/tmp/b", [MNT_DETACH, 0]), 0),
+        "covered by one set" => bind(e, "/tmp/a", flag),
+        "covered by one not set" => bind(e, "/tmp/a", 0),
+        "another namespace's is set" => {
+            assert_eq!(e.call(UNSHARE, [CLONE_NEWNS, 0, 0, 0, 0]), 0);
+            bind(e, "", flag);
+        }
+        _ => {}
+    }
+}
+fn opened(e: &mut Env, path: &str, flags: u64) -> u64 {
+    let fd = e.on(OPEN, path, [flags, 0]);
+    u64::try_from(fd).unwrap_or_else(|_| panic!("{path}: {fd}"))
+}
+
+#[test]
+fn a_descriptors_file_changes_as_its_own_mount_allows() {
+    for (way, read_only) in WAYS {
+        for (kind, removed) in [(0o100644, false), (0o010644, false), (0o100644, true)] {
+            let mut e = made();
+            assert_eq!(e.on(MKNOD, "/tmp/a/f", [kind, 0]), 0);
+            before(&mut e, way, MS_RDONLY);
+            let open = opened(&mut e, "/tmp/b/f", O_NONBLOCK);
+            let path = opened(&mut e, "/tmp/b/f", O_PATH);
+            if removed {
+                assert_eq!(e.on(UNLINK, "/tmp/a/f", [0, 0]), 0);
+            }
+            place(&mut e, way, MS_RDONLY);
+            let times = [7u64, 0, 8, 0].map(u64::to_le_bytes).concat();
+            e.m.write(GuestAddr(TIMES), &times).unwrap();
+            let none = e.put(0, "");
+            let link = e.put(1, &format!("/proc/self/fd/{path}"));
+            let here = (-100i64) as u64;
+            let calls = [
+                (FCHMOD, [open, 0o600, 0, 0, 0]),
+                (FCHOWN, [open, 1, 2, 0, 0]),
+                (UTIMENSAT, [open, 0, TIMES, 0, 0]),
+                (FCHMODAT2, [path, none, 0o600, AT_EMPTY_PATH, 0]),
+                (FCHOWNAT, [path, none, 1, 2, AT_EMPTY_PATH]),
+                (UTIMENSAT, [path, none, TIMES, AT_EMPTY_PATH, 0]),
+                (CHMOD, [link, 0o600, 0, 0, 0]),
+                (CHOWN, [link, 1, 2, 0, 0]),
+                (UTIMENSAT, [here, link, TIMES, 0, 0]),
+            ];
+            // The link of a file whose name another mount shows goes by that
+            // one (a limitation).
+            let own = removed || matches!(way, "there" | "set since" | "detached");
+            for (n, a) in calls.into_iter().take(if own { 9 } else { 6 }) {
+                let expected = if read_only { EROFS } else { 0 };
+                assert_eq!(e.call(n, a), expected, "{way} {kind:o} {removed} {n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_file_maps_to_run_as_its_own_mount_allows() {
+    const READ_EXEC: u64 = 5;
+    const MAP_PRIVATE: u64 = 2;
+    for (way, noexec) in WAYS {
+        let mut e = made();
+        assert_eq!(e.on(MKNOD, "/tmp/a/f", [0o100755, 0]), 0);
+        before(&mut e, way, MS_NOEXEC);
+        let fd = opened(&mut e, "/tmp/b/f", 0);
+        place(&mut e, way, MS_NOEXEC);
+        let mapped = e.call(MMAP, [0, 4096, READ_EXEC, MAP_PRIVATE, fd]);
+        assert_eq!(mapped == EPERM, noexec, "{way}: {mapped:x}");
+        assert!(noexec || mapped > 0, "{way}: {mapped:x}");
+    }
+}
+
+#[test]
+fn a_writer_of_a_file_on_a_detached_mount_keeps_its_superblock_writable() {
+    const CLOSE: u64 = 3;
+    const O_RDWR: u64 = 2;
+    const EBUSY: i64 = -16;
+    for removed in [false, true] {
+        let mut e = made();
+        assert_eq!(e.on(MKNOD, "/tmp/a/f", [0o100644, 0]), 0);
+        bind(&mut e, "/tmp/a", 0);
+        let fd = opened(&mut e, "/tmp/b/f", 0);
+        if removed {
+            assert_eq!(e.on(UNLINK, "/tmp/a/f", [0, 0]), 0);
+        }
+        assert_eq!(e.on(UMOUNT2, "/tmp/b", [MNT_DETACH, 0]), 0);
+        let link = format!("/proc/self/fd/{fd}");
+        let writer = opened(&mut e, &link, O_RDWR);
+        let at = e.put(1, "/tmp/a");
+        let remount = [0, at, 0, MS_REMOUNT | MS_RDONLY, 0];
+        assert_eq!(e.call(MOUNT, remount), EBUSY, "{removed}");
+        if removed {
+            // On Linux the open file itself refuses it too.
+            continue;
+        }
+        assert_eq!(e.call(CLOSE, [writer, 0, 0, 0, 0]), 0);
+        assert_eq!(e.call(MOUNT, remount), 0);
+        assert_eq!(e.on(OPEN, &link, [O_RDWR, 0]), EROFS);
+    }
+}
+
+/// The mode, owner, group, size and modification time in seconds of the file
+/// itself at `path`.
+fn status(e: &mut Env, path: &str) -> (u64, u64, u64, u64, u64) {
+    const LSTAT: u64 = 6;
+    const OUT: u64 = 0x60_5100;
+    assert_eq!(e.on(LSTAT, path, [OUT, 0]), 0, "{path}");
+    let word = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+    let (mode, owner, group) = (word(24), word(24) >> 32, word(32) & 0xffff_ffff);
+    (mode & 0o777, owner, group, word(48), word(88))
+}
+/// The descriptor of a symbolic link itself goes by the link's mount, not by
+/// the one its target is on, and changes the link where another mount covers
+/// it.
+#[test]
+fn a_symbolic_links_descriptor_goes_by_the_links_own_mount() {
+    const SYMLINK: u64 = 88;
+    const EOPNOTSUPP: i64 = -95;
+    for covered in [false, true] {
+        let mut e = made();
+        assert_eq!(e.on(MKNOD, "/tmp/a/f", [0o100644, 0]), 0);
+        assert_eq!(e.two(SYMLINK, "/tmp/b/f", "/tmp/a/l"), 0);
+        bind(&mut e, "/tmp/a", if covered { 0 } else { MS_RDONLY });
+        let path = if covered { "/tmp/b/l" } else { "/tmp/a/l" };
+        let fd = opened(&mut e, path, O_PATH | 0o400000);
+        if covered {
+            bind(&mut e, "/tmp/a", MS_RDONLY);
+        }
+        let times = [7u64, 0, 8, 0].map(u64::to_le_bytes).concat();
+        e.m.write(GuestAddr(TIMES), &times).unwrap();
+        let none = e.put(0, "");
+        let link = e.put(1, &format!("/proc/self/fd/{fd}"));
+        let owned = e.call(FCHOWNAT, [fd, none, 1, 2, AT_EMPTY_PATH]);
+        assert_eq!(owned, 0, "{covered}");
+        assert_eq!(status(&mut e, "/tmp/a/l").1, 1, "{covered}");
+        assert_eq!(status(&mut e, "/tmp/a/f").1, 0, "{covered}");
+        if covered {
+            // Its link goes by the other mount (a limitation).
+            continue;
+        }
+        assert_eq!(e.call(CHOWN, [link, 5, 6, 0, 0]), 0, "{covered}");
+        let here = (-100i64) as u64;
+        assert_eq!(e.call(UTIMENSAT, [here, link, TIMES, 0, 0]), 0, "{covered}");
+        assert_eq!(e.call(CHMOD, [link, 0o600, 0, 0, 0]), EOPNOTSUPP);
+        let (mode, owner, group, _, time) = status(&mut e, "/tmp/a/l");
+        assert_eq!((mode, owner, group, time), (0o777, 5, 6, 8), "{covered}");
+        assert_eq!(status(&mut e, "/tmp/a/f").1, 0, "{covered}");
+    }
+}
+
+#[test]
+fn an_open_that_a_read_only_mount_refuses_does_not_empty_the_file() {
+    const O_RDWR: u64 = 2;
+    const O_TRUNC: u64 = 0o1000;
+    const TRUNCATE: u64 = 76;
+    let mut e = made();
+    assert_eq!(e.on(MKNOD, "/tmp/a/f", [0o100644, 0]), 0);
+    assert_eq!(e.on(TRUNCATE, "/tmp/a/f", [5, 0]), 0);
+    bind(&mut e, "/tmp/a", MS_RDONLY);
+    let fd = opened(&mut e, "/tmp/b/f", 0);
+    assert_eq!(e.on(UMOUNT2, "/tmp/b", [MNT_DETACH, 0]), 0);
+    let link = format!("/proc/self/fd/{fd}");
+    for flags in [O_RDWR | O_TRUNC, O_TRUNC] {
+        assert_eq!(e.on(OPEN, &link, [flags, 0]), EROFS, "{flags:o}");
+        assert_eq!(status(&mut e, "/tmp/a/f").3, 5, "{flags:o}");
+    }
+}
+
+/// A FIFO's change does not reach the file of another file system that has
+/// its path and its inode number.
+#[test]
+fn a_fifos_change_stays_off_the_file_that_covers_it() {
+    const INODE: u64 = 0x60_5108;
+    let mut e = made();
+    let mut inodes = [0; 2];
+    let mut open = 0;
+    for inode in &mut inodes {
+        let (at, kind) = (e.put(0, "/tmp/b"), e.put(1, "tmpfs"));
+        assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+        assert_eq!(e.on(MKNOD, "/tmp/b/f", [0o010644, 0]), 0);
+        status(&mut e, "/tmp/b/f");
+        *inode = e.m.read_u64(GuestAddr(INODE)).unwrap();
+        if open == 0 {
+            open = opened(&mut e, "/tmp/b/f", O_NONBLOCK);
+        }
+    }
+    assert_eq!(inodes[0], inodes[1]);
+    let before = status(&mut e, "/tmp/b/f");
+    bind(&mut e, "", MS_RDONLY);
+    let times = [7u64, 0, 8, 0].map(u64::to_le_bytes).concat();
+    e.m.write(GuestAddr(TIMES), &times).unwrap();
+    assert_eq!(e.call(FCHMOD, [open, 0o600, 0, 0, 0]), 0);
+    assert_eq!(e.call(FCHOWN, [open, 1, 2, 0, 0]), 0);
+    assert_eq!(e.call(UTIMENSAT, [open, 0, TIMES, 0, 0]), 0);
+    assert_eq!(status(&mut e, "/tmp/b/f"), before);
+}
+
+/// The copy `open_tree` makes of a removed file's mount keeps the flags that
+/// one had, whatever a later remount gives it.
+#[test]
+fn a_copy_of_a_mount_keeps_its_own_flags() {
+    const OPEN_TREE: u64 = 428;
+    const O_RDWR: u64 = 2;
+    for (first, later) in [(0, MS_RDONLY), (MS_RDONLY, 0)] {
+        let mut e = made();
+        assert_eq!(e.on(MKNOD, "/tmp/a/f", [0o100644, 0]), 0);
+        bind(&mut e, "/tmp/a", first);
+        let fd = opened(&mut e, "/tmp/b/f", 0);
+        assert_eq!(e.on(UNLINK, "/tmp/a/f", [0, 0]), 0);
+        let none = e.put(0, "");
+        let copy = e.call(OPEN_TREE, [fd, none, AT_EMPTY_PATH | 1, 0, 0]);
+        let copy = u64::try_from(copy).unwrap();
+        bind(&mut e, "", later);
+        let result = |flags| if flags == MS_RDONLY { EROFS } else { 0 };
+        for (fd, flags) in [(copy, first), (fd, later)] {
+            let none = e.put(0, "");
+            let changed = e.call(FCHMODAT2, [fd, none, 0o600, AT_EMPTY_PATH, 0]);
+            assert_eq!(changed, result(flags), "{first} {later}");
+            let again = e.on(OPEN, &format!("/proc/self/fd/{fd}"), [O_RDWR, 0]);
+            assert_eq!(again.min(0), result(flags), "{first} {later}");
+        }
+    }
+}
+
+/// Among start-up mounts alone, a file opened through a link into another one
+/// goes by the mount it is on, not by the link's.
+#[test]
+fn a_file_reached_by_a_link_goes_by_the_start_up_mount_it_is_on() {
+    const EBUSY: i64 = -16;
+    const CLOSE: u64 = 3;
+    let mut e = Env::new();
+    let base = paludarium_vfs::MemFs::new();
+    let mut mounted = paludarium_vfs::MountedFs::new(base);
+    let host = std::env::temp_dir().join(format!("paludarium-start-up-{}", std::process::id()));
+    std::fs::create_dir_all(&host).unwrap();
+    let data = std::sync::Arc::new(paludarium_host::NativeFs::new(&host).unwrap());
+    mounted.mount(b"/data".to_vec(), data).unwrap();
+    e.k.files.set_file_system(std::sync::Arc::new(mounted));
+    let made = u64::try_from(e.on(OPEN, "/data/f", [0o101, 0o644])).unwrap();
+    assert_eq!(e.call(CLOSE, [made, 0, 0, 0, 0]), 0);
+    assert_eq!(e.two(88, "/data/f", "/l"), 0);
+    let read_only = |e: &mut Env| {
+        let at = e.put(1, "/data");
+        let flags = MS_REMOUNT | MS_BIND | MS_RDONLY;
+        e.call(MOUNT, [0, at, 0, flags, 0])
+    };
+    let writer = opened(&mut e, "/l", 1);
+    assert_eq!(read_only(&mut e), EBUSY);
+    assert_eq!(e.call(CLOSE, [writer, 0, 0, 0, 0]), 0);
+    let fd = opened(&mut e, "/l", 0);
+    // Not its mode, which a Windows host changes only by a file it writes.
+    assert_eq!(e.call(FCHOWN, [fd, 1, 2, 0, 0]), 0);
+    assert_eq!(read_only(&mut e), 0);
+    assert_eq!(e.call(FCHOWN, [fd, 3, 4, 0, 0]), EROFS);
+    let link = format!("/proc/self/fd/{fd}");
+    assert_eq!(e.on(CHOWN, &link, [3, 4]), EROFS);
+    let _ = std::fs::remove_dir_all(&host);
+}
+/// Where the descriptor `fd` says its file is.
+fn named(e: &mut Env, fd: u64) -> String {
+    const OUT: u64 = 0x60_6000;
+    let length = e.on(89, &format!("/proc/self/fd/{fd}"), [OUT, 200]);
+    let Ok(length) = usize::try_from(length) else {
+        return format!("{length}");
+    };
+    let mut bytes = vec![0; length];
+    e.m.read(GuestAddr(OUT), &mut bytes).unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+/// The name a removed file has once its mount is detached, or once a rename
+/// took it out of the root of its mount: the same while it is open on a copy
+/// of that mount too. The list of open files has no fixed order, so each is
+/// tried often.
+#[test]
+fn a_copy_of_a_mount_leaves_a_removed_files_name_as_it_is() {
+    const OPEN_TREE: u64 = 428;
+    let mut got = std::collections::BTreeMap::new();
+    for out in [false, true] {
+        for copied in [false, true] {
+            for _ in 0..60 {
+                let mut e = made();
+                assert_eq!(e.on(MKDIR, "/tmp/a/r", [0o755, 0]), 0);
+                assert_eq!(e.on(MKDIR, "/tmp/a/r/d", [0o755, 0]), 0);
+                bind(&mut e, "/tmp/a/r", 0);
+                assert_eq!(e.on(MKNOD, "/tmp/b/d/f", [0o100644, 0]), 0);
+                let fd = opened(&mut e, "/tmp/b/d/f", 0);
+                assert_eq!(e.on(UNLINK, "/tmp/b/d/f", [0, 0]), 0);
+                if copied {
+                    let none = e.put(0, "");
+                    let copy = e.call(OPEN_TREE, [fd, none, AT_EMPTY_PATH | 1, 0, 0]);
+                    assert!(copy >= 0, "{copy}");
+                    opened(&mut e, &format!("/proc/self/fd/{copy}"), 0);
+                }
+                let done = if out {
+                    e.two(82, "/tmp/a/r/d", "/tmp/a/d")
+                } else {
+                    e.on(UMOUNT2, "/tmp/b", [MNT_DETACH, 0])
+                };
+                assert_eq!(done, 0);
+                *got.entry((out, copied, named(&mut e, fd))).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut wanted = std::collections::BTreeMap::new();
+    for copied in [false, true] {
+        wanted.insert((false, copied, "/d/f (deleted)".to_string()), 60);
+        wanted.insert((true, copied, "/ (deleted)".to_string()), 60);
+    }
+    assert_eq!(got, wanted);
+}
+/// A file that an open made by way of links, the last of its path or one
+/// before it, goes by the mount it was made on: once that is set read-only
+/// or detached, or another covers it. `O_EXCL` follows no last link.
+#[test]
+fn a_file_made_by_way_of_a_link_goes_by_the_mount_it_was_made_on() {
+    const CLOSE: u64 = 3;
+    const CHDIR: u64 = 80;
+    const SYMLINK: u64 = 88;
+    const CREAT: u64 = 0o102;
+    const EXCL: u64 = 0o302;
+    const EEXIST: i64 = -17;
+    let linked = || {
+        let mut e = made();
+        bind(&mut e, "/tmp/a", 0);
+        for (to, at) in [
+            ("/tmp/b/new", "/tmp/l"),
+            ("/tmp/b", "/tmp/d"),
+            ("/proc/self/cwd", "/tmp/c"),
+        ] {
+            assert_eq!(e.two(SYMLINK, to, at), 0);
+        }
+        assert_eq!(e.on(CHDIR, "/tmp/b", [0, 0]), 0);
+        e
+    };
+    assert_eq!(linked().on(OPEN, "/tmp/l", [EXCL, 0o644]), EEXIST);
+    // By the descriptor that made it, or by a later one that only reads: a
+    // writer keeps its mount from being set read-only.
+    for (way, again) in [
+        ("set", true),
+        ("detached", true),
+        ("covered", true),
+        ("detached", false),
+        ("covered", false),
+    ] {
+        for (path, flags) in [
+            ("/tmp/l", CREAT),
+            ("/tmp/d/new", CREAT),
+            ("/tmp/d/new", EXCL),
+            ("/tmp/b/new", EXCL),
+            ("/tmp/c/new", CREAT),
+            ("/tmp/c/new", EXCL),
+        ] {
+            let label = format!("{way} {again} {path} {flags:o}");
+            let mut e = linked();
+            let mut fd = opened(&mut e, path, flags);
+            assert_eq!(e.on(CHMOD, "/tmp/a/new", [0o644, 0]), 0, "{label}");
+            if again {
+                assert_eq!(e.call(CLOSE, [fd, 0, 0, 0, 0]), 0);
+                fd = opened(&mut e, path, 0);
+            }
+            match way {
+                "set" => bind(&mut e, "", MS_RDONLY),
+                "detached" => assert_eq!(e.on(UMOUNT2, "/tmp/b", [MNT_DETACH, 0]), 0),
+                _ => bind(&mut e, "/tmp/a", MS_RDONLY),
+            }
+            let (expected, mode) = if way == "set" {
+                (EROFS, 0o644)
+            } else {
+                (0, 0o600)
+            };
+            assert_eq!(e.call(FCHMOD, [fd, 0o600, 0, 0, 0]), expected, "{label}");
+            assert_eq!(status(&mut e, "/tmp/a/new").0, mode, "{label}");
+        }
+    }
+}

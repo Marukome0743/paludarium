@@ -3551,6 +3551,16 @@ pub(crate) fn mount_says(files: &Files, path: &[u8], flag: u64) -> bool {
     }
     files.fs().statfs_flags(path) & flag != 0
 }
+/// `path_noexec` of the file `file` holds, which is at `path`: of the mount
+/// it was opened on, wherever that is now, or for one that does not know its
+/// mount, or one of the kernel's own files, of the one at `path`
+/// ([`mount_says`]).
+pub(crate) fn runs_nothing(files: &Files, file: &dyn FileHandle, path: &[u8]) -> bool {
+    match file.mount_flags().filter(|_| !generated(path)) {
+        Some(flags) => flags & paludarium_vfs::mount_flags::NOEXEC != 0,
+        None => mount_says(files, path, ST_NOEXEC),
+    }
+}
 /// [`mount_target`] of a directory, its links followed (`LOOKUP_FOLLOW |
 /// LOOKUP_DIRECTORY`, `ENOTDIR` for another file).
 pub(crate) fn mount_directory(c: &Context<'_>, ptr: u64) -> Result<Option<Vec<u8>>, Errno> {
@@ -4823,7 +4833,7 @@ fn set_times_at(
         if let Some(changed) = change_open(c, &d.path, Change::Times { touch, set, mtime }) {
             return changed;
         }
-        crate::permissions::want_write(c.files, &d.path, false)?;
+        crate::permissions::want_write_held(c.files, &*d.file, &d.path)?;
         let stat = file.stat()?;
         crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
         return set_descriptor_times(c, &d, &file, &stat, atime, mtime).map(|()| 0);
@@ -4844,7 +4854,7 @@ fn set_times_at(
             return Ok(0);
         }
         Some(Followed::File(d)) => {
-            crate::permissions::want_write(c.files, &d.path, false)?;
+            crate::permissions::want_write_held(c.files, &*d.file, &d.path)?;
             let stat = d.file.stat()?;
             crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
             return set_descriptor_times(c, &d, &d.file, &stat, atime, mtime).map(|()| 0);
@@ -4871,15 +4881,24 @@ fn fifo_ends_take_times(c: &Context<'_>, path: &[u8], stat: &FileStat, mtime: Op
         crate::fifo::set_times(c, (device(c, path), stat.inode), mtime);
     }
 }
-/// Whether `path`, where a FIFO that `stat` describes was opened, still
-/// names its node, which is then the open ends' inode on Linux.
-fn fifo_named(c: &Context<'_>, path: &[u8], stat: &FileStat) -> bool {
+/// Whether `path`, where the FIFO `file` that `stat` describes was opened,
+/// still names its node, which is then the open ends' inode on Linux: by the
+/// device too, as another file system may be on that path by now.
+fn fifo_named(c: &Context<'_>, file: &dyn FileHandle, path: &[u8], stat: &FileStat) -> bool {
+    let end = || {
+        let end = file.as_any()?.downcast_ref::<crate::sockets::PipeEnd>()?;
+        Some(end.closing()?.device())
+    };
     stat.mode & 0o170000 == 0o010000
         && path.first() == Some(&b'/')
         && c.files
             .fs()
             .metadata(path, false)
             .is_ok_and(|now| now.inode == stat.inode)
+        && file
+            .mount_device()
+            .or_else(end)
+            .is_none_or(|own| own == device(c, path))
 }
 /// The node of the FIFO `file`, opened at `path`, takes the mode and owner
 /// its open ends now have, while that path still names it (`fchmod`,
@@ -4890,7 +4909,7 @@ fn fifo_node_takes_attributes(c: &Context<'_>, file: &Arc<dyn FileHandle>, path:
     let Ok(stat) = file.stat() else {
         return;
     };
-    if !fifo_named(c, path, &stat) {
+    if !fifo_named(c, &**file, path, &stat) {
         return;
     }
     let fs = c.files.fs();
@@ -4918,7 +4937,7 @@ fn set_descriptor_times(
     atime: Option<i128>,
     mtime: Option<i128>,
 ) -> Result<(), Errno> {
-    if fifo_named(c, &d.path, stat) {
+    if fifo_named(c, &**file, &d.path, stat) {
         c.files.fs().set_times(&d.path, false, atime, mtime)?;
     }
     file.set_times(atime, mtime)
@@ -5014,7 +5033,7 @@ fn chown_file(
         let (uid, gid) = owner_ids(c, uid, gid)?;
         return change_generated_file(c, path, false, Change::Owner(uid, gid));
     }
-    crate::permissions::want_write(c.files, path, false)?;
+    crate::permissions::want_write_held(c.files, &**file, path)?;
     let stat = file.stat()?;
     let (uid, gid) = owner_ids(c, uid, gid)?;
     let keeps_sgid = crate::permissions::chown(&c.process.credentials, &stat, uid, gid)?;
@@ -5081,7 +5100,7 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             if let Some(changed) = change_open(c, &d.path, Change::Mode(a[2] as u32)) {
                 return changed;
             }
-            crate::permissions::want_write(c.files, &d.path, false)?;
+            crate::permissions::want_write_held(c.files, &*d.file, &d.path)?;
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &d.file.stat()?, a[2] as u32)?;
             d.file.set_mode(mode)?;
@@ -5586,7 +5605,7 @@ fn chmod_followed(c: &Context<'_>, target: Followed, mode: u32) -> Result<u64, E
             if let Some(changed) = change_open(c, &d.path, Change::Mode(mode)) {
                 return changed;
             }
-            crate::permissions::want_write(c.files, &d.path, false)?;
+            crate::permissions::want_write_held(c.files, &*d.file, &d.path)?;
             let mode = crate::permissions::chmod(creds, &d.file.stat()?, mode)?;
             d.file.set_mode(mode)?;
             fifo_node_takes_attributes(c, &d.file, &d.path);
@@ -10097,7 +10116,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         crate::permissions::truncate(
                             &c.process.credentials,
                             &d.file.stat()?,
-                            || crate::permissions::want_write(c.files, &d.path, false),
+                            || crate::permissions::want_write_held(c.files, &*d.file, &d.path),
                         )?;
                         crate::leases::breaking(c, 1, |_| {
                             crate::inotify::unnoticed(|| d.file.reopen(1))
@@ -10679,7 +10698,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if let Some(changed) = change_open(c, &path, Change::Mode(a[1] as u32)) {
                 return changed;
             }
-            crate::permissions::want_write(c.files, &path, false)?;
+            crate::permissions::want_write_held(c.files, &*file, &path)?;
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &file.stat()?, a[1] as u32)?;
             file.set_mode(mode)?;
@@ -11199,6 +11218,23 @@ impl FileHandle for LinkPath {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+    fn mount_held(&self) -> Option<u64> {
+        self.itself.as_ref()?.mount_held()
+    }
+    fn mount_flags(&self) -> Option<u32> {
+        self.itself.as_ref()?.mount_flags()
+    }
+    fn set_mode(&self, _: u32) -> Result<(), Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
+        let link = self.itself.as_ref().ok_or(Errno::EPERM)?;
+        link.set_owner(uid, gid)
+    }
+    fn set_times(&self, atime: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        let link = self.itself.as_ref().ok_or(Errno::EPERM)?;
+        link.set_times(atime, mtime)
+    }
     fn read(&self, _: &mut [u8]) -> Result<usize, Errno> {
         Err(Errno::EBADF)
     }
@@ -11353,6 +11389,12 @@ impl FileHandle for PathOnly {
             Shown::Stat(_) => None,
         }
     }
+    fn mount_flags(&self) -> Option<u32> {
+        match &self.file {
+            Shown::File(file) => file.mount_flags(),
+            Shown::Stat(_) => None,
+        }
+    }
     fn out_of_mount(&self) -> bool {
         match &self.file {
             Shown::File(file) => file.out_of_mount(),
@@ -11420,6 +11462,9 @@ pub(crate) struct DetachedRoot {
     /// and another copy know by its type; an open through its link shows
     /// the file's own type instead.
     own: bool,
+    /// The copy's mount, which a change of the one it was made from does not
+    /// reach ([`FileHandle::mount_copy`]).
+    mount: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 impl DetachedRoot {
     /// The copy of `source`, opened `O_PATH` as `file`.
@@ -11427,11 +11472,16 @@ impl DetachedRoot {
         file: Arc<dyn FileHandle>,
         source: Arc<dyn FileHandle>,
     ) -> Arc<dyn FileHandle> {
+        let mount = file.mount_copy();
         Arc::new(Self {
             file,
             source,
             own: true,
+            mount,
         })
+    }
+    fn mount(&self) -> Option<&paludarium_vfs::HeldMount> {
+        self.mount.as_ref()?.downcast_ref()
     }
     /// Whether `file` is such a copy's own descriptor.
     pub(crate) fn is(file: &dyn FileHandle) -> bool {
@@ -11469,6 +11519,15 @@ impl FileHandle for DetachedRoot {
     }
     fn mount_device(&self) -> Option<u64> {
         self.file.mount_device()
+    }
+    fn mount_held(&self) -> Option<u64> {
+        self.mount().map(paludarium_vfs::HeldMount::id)
+    }
+    fn mount_flags(&self) -> Option<u32> {
+        self.mount().map(paludarium_vfs::HeldMount::flags)
+    }
+    fn mount_copy(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        Some(Arc::new(self.mount()?.copy()))
     }
     fn out_of_mount(&self) -> bool {
         true
@@ -11570,12 +11629,23 @@ impl FileHandle for DetachedRoot {
         self.file.fault(offset, order, advised)
     }
     fn reopen(&self, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
-        let file = self.source.reopen(flags)?;
+        let file = match &self.mount {
+            Some(mount) => self.source.reopen_on(flags, &**mount)?,
+            None => self.source.reopen(flags)?,
+        };
         Ok(Arc::new(Self {
             file: Arc::clone(&file),
             source: file,
             own: false,
+            mount: self.mount.clone(),
         }))
+    }
+    fn reopen_on(
+        &self,
+        flags: u32,
+        mount: &(dyn std::any::Any + Send + Sync),
+    ) -> Result<Arc<dyn FileHandle>, Errno> {
+        self.source.reopen_on(flags, mount)
     }
 }
 pub(crate) struct StandardFile {

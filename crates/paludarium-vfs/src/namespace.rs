@@ -12,7 +12,7 @@
 //! (`follow_dotdot`).
 use crate::*;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 /// Linux's per-mount flags (`MNT_*`), as a mount keeps them.
@@ -241,6 +241,9 @@ struct Token {
     /// How many of them are files open for writing (`mnt_writers`).
     writers: AtomicUsize,
     state: Arc<SuperState>,
+    /// The flags the mount has ([`Entry::flags`]), and keeps once it left its
+    /// table: those a file opened on it goes by, wherever the mount is.
+    flags: AtomicU32,
     /// `MNT_EXPIRE`'s mark (`mnt_expiry_mark`), which any use of the
     /// mount clears (`mntput`).
     expiry: AtomicBool,
@@ -296,6 +299,7 @@ impl Token {
             pins: AtomicUsize::new(0),
             writers: AtomicUsize::new(0),
             state,
+            flags: AtomicU32::new(0),
             expiry: AtomicBool::new(false),
             unmounted: AtomicBool::new(false),
             kept: Mutex::default(),
@@ -348,10 +352,10 @@ impl MountPin {
     pub fn keep_while_detached(&self, what: Arc<dyn std::any::Any + Send + Sync>) {
         *lock(&self.0.token().kept) = Some(what);
     }
-    /// The mount's number.
+    /// The mount it is on.
     #[must_use]
-    pub fn id(&self) -> u64 {
-        self.0.token().id
+    pub fn mount(&self) -> HeldMount {
+        HeldMount(Arc::clone(&self.0))
     }
     fn take(&self) {
         let token = self.0.token();
@@ -386,6 +390,70 @@ impl Drop for MountPin {
 impl std::fmt::Debug for MountPin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "MountPin({})", self.0.token().id)
+    }
+}
+
+/// The mount an open found its file on, on its own way there: a lookup after
+/// it could find one that was mounted there meanwhile.
+pub struct FoundMount {
+    /// The mount.
+    pub mount: HeldMount,
+    /// What keeps it in use: none for one from start-up.
+    pub pin: Option<MountPin>,
+}
+
+/// The mount a file was opened on, which stays its own once the mount is
+/// covered, moved, detached or in another mount namespace. It does not keep
+/// the mount in use, as a [`MountPin`] does.
+#[derive(Clone)]
+pub struct HeldMount(Arc<dyn Pinned>);
+impl HeldMount {
+    /// The mount's number.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.0.token().id
+    }
+    /// The mount's flags now ([`mount_flags`]), or those it left its
+    /// namespace with, `READONLY` for a read-only superblock too.
+    #[must_use]
+    pub fn flags(&self) -> u32 {
+        let token = self.0.token();
+        let mut flags = token.flags.load(Ordering::SeqCst);
+        if token.state.read_only.load(Ordering::SeqCst) {
+            flags |= mount_flags::READONLY;
+        }
+        flags
+    }
+    /// A copy of the mount, as `open_tree(OPEN_TREE_CLONE)` makes of one: a
+    /// mount in no namespace, with the flags this one has now and the same
+    /// superblock.
+    #[must_use]
+    pub fn copy(&self) -> Self {
+        let token = self.0.token();
+        let copy = Token::new(
+            Numbers::take(&token.numbers.ids, 21),
+            &token.numbers,
+            token._superblock.clone(),
+            Arc::clone(&token.state),
+        );
+        let flags = token.flags.load(Ordering::SeqCst);
+        copy.flags.store(flags, Ordering::SeqCst);
+        Self(copy)
+    }
+    /// What an open file on it holds while it lasts.
+    #[must_use]
+    pub fn pin(&self) -> MountPin {
+        let pin = MountPin(Arc::clone(&self.0), false);
+        pin.take();
+        pin
+    }
+    /// What a file open for writing on it holds while it lasts
+    /// (`mnt_get_write_access`), wherever the mount is.
+    #[must_use]
+    pub fn writer(&self) -> MountPin {
+        let pin = MountPin(Arc::clone(&self.0), true);
+        pin.take();
+        pin
     }
 }
 
@@ -1016,6 +1084,7 @@ impl MountTable {
     /// `table`, which the changes of a peer group now reach.
     fn registered(table: Self) -> Arc<Self> {
         let table = Arc::new(table);
+        Self::flags_kept(&table.snapshot());
         let listed: Arc<dyn Listed> = Arc::clone(&table) as Arc<dyn Listed>;
         lock(&table.numbers.tables).push(Arc::downgrade(&listed));
         table
@@ -1333,6 +1402,12 @@ impl MountTable {
             hook(changes, false);
         }
     }
+    /// Gives each mount's identity the flags the mount has ([`HeldMount`]).
+    fn flags_kept(entries: &[Entry]) {
+        for e in entries {
+            e.token.flags.store(e.flags, Ordering::SeqCst);
+        }
+    }
     fn snapshot(&self) -> Arc<Vec<Entry>> {
         Arc::clone(&self.entries.read().unwrap_or_else(PoisonError::into_inner))
     }
@@ -1374,6 +1449,7 @@ impl MountTable {
                     .all(|e| !e.hidden && generated_place(&e.point) && e.point != b"/"),
             Ordering::SeqCst,
         );
+        Self::flags_kept(&entries);
         *guard = Arc::new(entries);
         Ok(out)
     }
@@ -1679,6 +1755,51 @@ impl NamespacedFs {
         self.fast()
             || self.fast_for(path)
                 && (self.root != b"/" || self.lower.metadata(path, follow).is_ok())
+    }
+    /// [`HostFs::open`] through the mounts, one name at a time, and the mount
+    /// its walk ends on.
+    fn open_walked(
+        &self,
+        path: &[u8],
+        flags: u32,
+        mode: u32,
+    ) -> Result<(Arc<dyn FileHandle>, FoundMount), Errno> {
+        const O_CREAT: u32 = 0o100;
+        const O_EXCL: u32 = 0o200;
+        const O_DIRECTORY: u32 = 0o200000;
+        const O_NOFOLLOW: u32 = 0o400000;
+        if flags & (O_CREAT | O_DIRECTORY) == O_CREAT | O_DIRECTORY {
+            return Err(Errno::EINVAL);
+        }
+        let entries = self.table.snapshot();
+        if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL
+            && self.walk(&entries, path, false, false, true).is_ok()
+        {
+            return Err(Errno::EEXIST);
+        }
+        let loc = self.walk(
+            &entries,
+            path,
+            flags & O_NOFOLLOW == 0,
+            flags & O_CREAT != 0,
+            true,
+        )?;
+        let (fs, at) = self.backing(&entries, &loc);
+        let file = fs.open(&at, flags, mode)?;
+        let mount = HeldMount(Arc::clone(&self.entry(&entries, &loc).token) as Arc<dyn Pinned>);
+        let pin = loc.at.is_some().then(|| mount.pin());
+        Ok((file, FoundMount { mount, pin }))
+    }
+    /// The boot mount a call on `path` that goes straight through
+    /// ([`Self::fast_found`]) reaches, a link into another one followed: the
+    /// only one there is without a walk.
+    fn boot_reached(&self, entries: &[Entry], path: &[u8], follow: bool) -> usize {
+        let one = entries.iter().filter(|e| !e.runtime()).nth(1).is_none();
+        let walked = (!one).then(|| self.walk(entries, path, follow, true, true));
+        match walked {
+            Some(Ok(loc)) => (loc.at).unwrap_or_else(|| self.table.boot_index(entries, &loc.path)),
+            _ => self.table.boot_index(entries, path),
+        }
     }
     /// `call` straight through when [`Self::fast_for`] `paths`: its result,
     /// but for a missing file (`ENOENT`, `ENOTDIR`) with mounts in `/proc`,
@@ -4380,25 +4501,47 @@ impl FileSystem for NamespacedFs {
         let loc = self.locate(&entries, path);
         Some(self.entry(&entries, &loc).token.unique)
     }
-    fn mount_from_start(&self, device: u64) -> Option<u64> {
+    fn open_held(
+        &self,
+        path: &[u8],
+        flags: u32,
+        mode: u32,
+    ) -> Result<(Arc<dyn FileHandle>, Option<FoundMount>), Errno> {
+        // Those before the open, as the walk takes them.
         let entries = self.table.snapshot();
-        let on_device = entries.iter().filter(|e| {
-            !e.hidden
-                && matches!(
-                    e.backing,
-                    Backing::Boot { device: of, .. } | Backing::Lower { device: of, .. }
-                        if of == device
-                )
+        let quick = self.quick(&[path], || self.view.open_on_device(path, flags, mode));
+        let Some(opened) = quick else {
+            let (file, on) = self.open_walked(path, flags, mode)?;
+            return Ok((file, Some(on)));
+        };
+        let (file, on) = opened?;
+        let held = entries.iter().find(|e| {
+            !e.runtime() && matches!(e.backing, Backing::Boot { device, .. } if Some(device) == on)
         });
-        on_device.map(Entry::id).min()
+        let held = held.map(|e| FoundMount {
+            mount: HeldMount(Arc::clone(&e.token) as Arc<dyn Pinned>),
+            pin: None,
+        });
+        Ok((file, held))
     }
-    /// A boot mount's too, which a remount read-only of it also checks;
-    /// while there are only boot mounts, the one whose mount point the
-    /// path is under, its links not followed.
+    fn held_mount(&self, path: &[u8], follow: bool) -> Option<HeldMount> {
+        let entries = self.table.snapshot();
+        let token = if self.fast_found(path, follow) {
+            &entries[self.boot_reached(&entries, path, follow)].token
+        } else {
+            let itself = (!follow).then(|| self.walk(&entries, path, false, false, true));
+            let loc = itself
+                .and_then(Result::ok)
+                .unwrap_or_else(|| self.locate(&entries, path));
+            &self.entry(&entries, &loc).token
+        };
+        Some(HeldMount(Arc::clone(token) as Arc<dyn Pinned>))
+    }
+    /// A boot mount's too, which a remount read-only of it also checks.
     fn mount_writer(&self, path: &[u8], follow: bool) -> Option<MountPin> {
         let entries = self.table.snapshot();
         let token = if self.fast_found(path, follow) {
-            &entries[self.table.boot_index(&entries, path)].token
+            &entries[self.boot_reached(&entries, path, follow)].token
         } else {
             let loc = self.walk(&entries, path, follow, false, true).ok()?;
             &self.entry(&entries, &loc).token
@@ -4484,28 +4627,7 @@ impl HostFs for NamespacedFs {
         if let Some(out) = self.quick(&[path], || self.view.open(path, flags, mode)) {
             return out;
         }
-        const O_CREAT: u32 = 0o100;
-        const O_EXCL: u32 = 0o200;
-        const O_DIRECTORY: u32 = 0o200000;
-        const O_NOFOLLOW: u32 = 0o400000;
-        if flags & (O_CREAT | O_DIRECTORY) == O_CREAT | O_DIRECTORY {
-            return Err(Errno::EINVAL);
-        }
-        let entries = self.table.snapshot();
-        if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL
-            && self.walk(&entries, path, false, false, true).is_ok()
-        {
-            return Err(Errno::EEXIST);
-        }
-        let loc = self.walk(
-            &entries,
-            path,
-            flags & O_NOFOLLOW == 0,
-            flags & O_CREAT != 0,
-            true,
-        )?;
-        let (fs, at) = self.backing(&entries, &loc);
-        fs.open(&at, flags, mode)
+        Ok(self.open_walked(path, flags, mode)?.0)
     }
     fn metadata(&self, path: &[u8], follow: bool) -> Result<FileStat, Errno> {
         if let Some(out) = self.quick(&[path], || self.view.metadata(path, follow)) {
