@@ -27,12 +27,12 @@
 //! - what the verifier does not check yet ([`crate::bpf_verifier`]).
 //!
 //! The log gets the line of the check that refuses a program and the
-//! `processed ... insns` line, not Linux's trace of each instruction (at
-//! log level 1) or of each state (level 2), whose text each kernel
-//! changes.
+//! `processed ... insns` line, and at log level 1 master's trace of the
+//! refused path before them. The trace of each state (level 2) is not
+//! written yet.
 use crate::bpf_info::Asked;
 use crate::bpf_log::Log;
-use crate::bpf_verifier::{self, Insn, Options};
+use crate::bpf_verifier::{self, Insn, Options, Sink};
 use crate::syscalls::Context;
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr, PAGE_SIZE};
@@ -415,6 +415,8 @@ fn verify(
     options: Options,
 ) -> Result<(bpf_verifier::Verified, Vec<Arc<crate::bpf::Map>>), Errno> {
     let mut lines: Vec<String> = Vec::new();
+    // The trace is there before the reason a path is refused for.
+    let mut writer = log.writer(c);
     let mut maps = ProgramMaps {
         c,
         fd_array: word(attr, 120),
@@ -432,7 +434,8 @@ fn verify(
             wired: None,
         })
     } else {
-        bpf_verifier::check_after(insns, options, &mut maps, || late(c, attr))
+        let sink = log.wants_trace().then_some(&mut writer as &mut dyn Sink);
+        bpf_verifier::check_after(insns, options, &mut maps, || late(c, attr), sink)
     };
     let result = result.inspect_err(|rejection| {
         // Master's explanation, which begins and ends with an empty line
@@ -497,7 +500,8 @@ fn verify(
             }
         }
     }
-    let verified = log.leave(c, &text, result.map_err(|r| r.errno))?;
+    writer.write(&text);
+    let verified = writer.leave(result.map_err(|r| r.errno))?;
     let used = verified
         .maps
         .iter()

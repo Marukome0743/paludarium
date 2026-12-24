@@ -1201,8 +1201,10 @@ still follow 7.0 and are moving to master
   master (7.0 makes one). A narrower spill or fill is a copy, as in
   Linux, when the value fits in it (a 4-byte fill of a 4-byte spill
   makes one if the spill was none), and otherwise none. A copy nothing
-  reads any more is not among the five, as in master. A
-  sign-extending fill is a copy only when the sign bit is clear, as in
+  reads any more is not among the five, as in master; for the slots of the
+  stack, at most 32 million instructions are looked at to tell, and past
+  that, which only a very long program may reach, a slot stays among them,
+  so a program master takes may be refused. A sign-extending fill is a copy only when the sign bit is clear, as in
   master (7.0 makes one whenever the value fits). It also prunes no
   states: a path that reaches a state another was in is not walked
   again, but its instructions are counted all the same, so a program
@@ -1284,15 +1286,25 @@ still follow 7.0 and are moving to master
   for (`EACCES`), which is taken here, and takes any program with a map
   whose hash is all zeros, which is `EACCES` here; and for another
   program's map with a wrong instruction after the one that names it, it
-  gives the hash's error, where here the instruction's comes first. The
-  log has no trace yet of each instruction or state, which Linux
-  writes at levels 1 and 2 and which is to be added here after the
-  explanations below, nor master's explanation after most refusals
-  (below), so its size (`log_true_size`) is smaller than Linux's. At
-  level 1 Linux writes that trace and takes it back once it takes the
-  program, so a log that runs into an unmapped page holds the trace's
-  start before the page, where here it holds the start of the log's own
-  lines. At level 1 master explains a refusal after its line
+  gives the hash's error, where here the instruction's comes first. At
+  level 1 the log has master's trace: each instruction of the path refused,
+  with the registers and stack slots it read or changed as they are after
+  it, and the whole state where the text goes on from a branch's other way.
+  As on Linux, the text of a path that ends well is taken back, so a
+  program taken leaves none, but `log_true_size` is the longest the text
+  was, and a log too small for that is `ENOSPC` for a program taken too.
+  The `latest` case bpf-prog-trace checks it against master. Three things
+  are not as on master: a map's instruction shows the map's descriptor, not
+  its address in the kernel; a path that comes to a state another left is
+  ended here only where the two are the same, and in master also where they
+  differ in what no way on needs, so the longest text, and `log_true_size`
+  with it, may be longer;
+  and the counts of states in the "processed %d insns" line are 0. Around a
+  call of a function, the trace may also show a register master has
+  forgotten by then; forgetting those here too is being added. Level 2,
+  where master writes each state and keeps the text of every path, is being
+  added: there the log has no trace yet. At level 1 master explains a
+  refusal after its line
   (5ad746166341): "Verification failed: " with its kind and problem, the
   reason, the instruction with the two before and after it as master's
   log writes instructions, and what to do. It is being added here in

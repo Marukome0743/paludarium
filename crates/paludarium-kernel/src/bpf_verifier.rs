@@ -34,9 +34,8 @@
 //! rejects programs Linux accepts, and never the other way round.
 //! - What is known of a scalar ([`scalar`]: its known bits and the values
 //!   it and its low half may have) is never more than master knows, and
-//!   less in places: so a jump
-//!   decided here is decided by master the same way, and one master
-//!   decides may be walked both ways here.
+//!   less in places: so a jump decided here is decided by master the same
+//!   way, and one master decides may be walked both ways here.
 //! - No state is pruned: every path is counted, against the same limit of
 //!   1,000,000 instructions and 8,192 pending branches, which Linux's
 //!   pruning only keeps it further from. A path that reaches a state one
@@ -75,10 +74,13 @@ mod history;
 mod pins;
 mod rewrite;
 mod scalar;
+mod trace;
 mod unread;
 mod unread_slots;
 
 use scalar::{Cond, Op, Outcome, Scalar, Width};
+pub(crate) use trace::Sink;
+use trace::{Mark, Shown, Trace};
 
 const EACCES: Errno = Errno(13);
 const EPROTO: Errno = Errno(71);
@@ -100,8 +102,9 @@ const MAX_STACK: i64 = 2048;
 const MAX_VAR_OFF: i64 = 1 << 29;
 /// `BPF_MAX_VAR_SIZ`.
 const MAX_VAR_SIZE: u64 = 1 << 29;
-/// The largest number `tnum_strn` writes in decimal (`U16_MAX`).
-const UNUM_MAX_DECIMAL: u64 = 0xffff;
+/// The largest number `tnum_strn` writes in decimal, `S16_MAX`,
+/// by master's logs.
+const UNUM_MAX_DECIMAL: u64 = 0x7fff;
 /// `MAX_BPF_REG`: R0 to R10.
 const REGS: usize = 11;
 /// The frame pointer, R10.
@@ -831,16 +834,18 @@ pub(crate) fn check(
     options: Options,
     maps: &mut dyn Maps,
 ) -> Result<Verified, Rejection> {
-    check_after(insns, options, maps, || Ok(()))
+    check_after(insns, options, maps, || Ok(()), None)
 }
 
 /// [`check`] with `process_fd_array` first, then `late`: the checks
-/// `bpf_check` makes between it and the instructions.
+/// `bpf_check` makes between it and the instructions. `sink` gets the
+/// walk's trace ([`trace`]) of a program refused in it.
 pub(crate) fn check_after(
     insns: &[Insn],
     options: Options,
     maps: &mut dyn Maps,
     late: impl FnOnce() -> Result<(), (Errno, String)>,
+    sink: Option<&mut dyn Sink>,
 ) -> Result<Verified, Rejection> {
     debug_assert!(!insns.is_empty() && !ends_in_half(insns));
     let mut walk = Walk {
@@ -872,7 +877,14 @@ pub(crate) fn check_after(
         .and_then(|()| structure(insns, options, maps, &mut walk))
         .and_then(|()| {
             wired = constant::wire(insns, &walk.starts);
-            walk.run(wired.as_deref().unwrap_or(insns), options)
+            walk.meets = unread::meets(insns, &walk.starts);
+            let wired = wired.as_deref().unwrap_or(insns);
+            let start = sink.is_some().then(|| walk.clone());
+            let result = walk.walk(wired, options, &mut None);
+            if let (Some(sink), Some(start)) = (sink, start) {
+                start.trace(wired, insns, options, sink, (&result, &walk.taken));
+            }
+            result
         })
         .and_then(|()| walk.max_stack_depth(wired.as_deref().unwrap_or(insns)))
         .and_then(|()| rewrite::len(&walk.facts(wired.as_deref().unwrap_or(insns), options)));
@@ -1682,6 +1694,10 @@ impl Link {
     fn if_fits(self, fits: bool) -> Link {
         if fits { self } else { Link::NONE }
     }
+    /// Whether what a jump tells of this copy is told to `copy` too.
+    fn told(self, copy: Link) -> bool {
+        self.id != 0 && self.id == copy.id && self.tells(Scalar::ANY, copy).is_some()
+    }
     /// What is known of `copy`, a copy of the same value, where this one is
     /// `now`: the same if they hold the same, and else `now` moved by what
     /// their constants are apart, in 32 bits if either was added in 32.
@@ -1723,13 +1739,28 @@ enum Ptr {
     /// `PTR_TO_MAP_VALUE`, into a value of the map, at the register's
     /// fixed offset plus a variable one (`var_off` and the bounds), which
     /// a scalar the verifier does not know moved it by ([`FIXED`] where
-    /// none did).
-    Value(u8, Scalar),
+    /// none did), and the ID of the lookup's result it was.
+    Value(u8, Scalar, Lookup),
     /// `PTR_TO_MAP_VALUE | PTR_MAYBE_NULL`, a lookup's result before the
     /// program compares it with 0, with the ID every copy of it shares; with
     /// [`MAP_OF_MAPS`], a map of maps' lookup's,
     /// `CONST_PTR_TO_MAP | PTR_MAYBE_NULL` of the map of the other bits.
     MaybeNull(u8, u32),
+}
+
+/// The ID of the lookup's result a value was before its null check, which
+/// only the log tells (0 none): no part of what the pointer is.
+#[derive(Clone, Copy, Debug, Default)]
+struct Lookup(u32);
+
+impl PartialEq for Lookup {
+    fn eq(&self, _: &Lookup) -> bool {
+        true
+    }
+}
+impl Eq for Lookup {}
+impl std::hash::Hash for Lookup {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
 }
 
 impl Ptr {
@@ -1747,7 +1778,7 @@ impl Ptr {
     /// The variable offset.
     fn variable(self) -> Scalar {
         match self {
-            Ptr::Ctx(var) | Ptr::Stack(_, var) | Ptr::Value(_, var) => var,
+            Ptr::Ctx(var) | Ptr::Stack(_, var) | Ptr::Value(_, var, _) => var,
             Ptr::Map(_) | Ptr::MaybeNull(..) => FIXED,
         }
     }
@@ -1756,17 +1787,17 @@ impl Ptr {
         match self {
             Ptr::Ctx(_) => Ptr::Ctx(var),
             Ptr::Stack(frame, _) => Ptr::Stack(frame, var),
-            Ptr::Value(map, _) => Ptr::Value(map, var),
+            Ptr::Value(map, _, id) => Ptr::Value(map, var, id),
             Ptr::Map(_) | Ptr::MaybeNull(..) => self,
         }
     }
     /// `mark_ptr_not_null_reg` of a lookup's result of `map`: a pointer to
     /// a value, or to the map a map of maps holds.
-    fn not_null(map: u8) -> Ptr {
+    fn not_null(map: u8, id: u32) -> Ptr {
         if map & MAP_OF_MAPS != 0 {
             Ptr::Map(map & !MAP_OF_MAPS)
         } else {
-            Ptr::Value(map, FIXED)
+            Ptr::Value(map, FIXED, Lookup(id))
         }
     }
 }
@@ -1950,6 +1981,8 @@ struct State {
     /// The registers of the current frame master has forgotten, for an
     /// explanation; no part of its identity ([`unread`]).
     forgotten: Forgotten,
+    /// What the trace shows of it; no part of its identity.
+    shown: Shown,
     /// The last ID given to a value on any way; no part of its identity.
     ids: u32,
 }
@@ -2074,6 +2107,7 @@ impl State {
         let mut state = self.clone();
         state.history = History::default();
         state.forgotten = Forgotten::default();
+        state.shown = Shown::default();
         state.ids = 0;
         state.stack.trim();
         for caller in &mut state.callers {
@@ -2128,7 +2162,7 @@ impl State {
                 *reg = if null {
                     value(0)
                 } else {
-                    Reg::Ptr(Ptr::not_null(map), 0)
+                    Reg::Ptr(Ptr::not_null(map, id), 0)
                 };
             }
         };
@@ -2231,6 +2265,14 @@ struct Memo {
     open: Vec<(State, Taken, usize, usize)>,
 }
 
+/// Whether a state is looked for among those walked whole, and whether it
+/// is to be one of them if not.
+#[derive(Clone, Copy)]
+struct Kept {
+    ask: bool,
+    begin: bool,
+}
+
 /// The instructions processed, in all and by each function: what it
 /// processed itself and while on the chain of calls.
 #[derive(Clone, Default)]
@@ -2281,11 +2323,26 @@ impl Memo {
         }
     }
 
+    /// Whether states are kept where a jump lands: at each of them.
+    fn kept(&self, at: usize) -> Kept {
+        let lands = self.targets[at];
+        Kept {
+            ask: lands,
+            begin: lands,
+        }
+    }
+
     /// The instructions the paths from `state` process, if it was walked
     /// before and they stay within the limits; if not, it begins to be
     /// walked from, while there is room.
-    fn reached(&mut self, state: &State, taken: &Taken, pending: usize) -> Option<&Taken> {
-        if !self.targets[state.insn] {
+    fn reached(
+        &mut self,
+        state: &State,
+        taken: &Taken,
+        pending: usize,
+        kept: Kept,
+    ) -> Option<&Taken> {
+        if !kept.ask {
             return None;
         }
         let state = &state.canonical();
@@ -2299,7 +2356,7 @@ impl Memo {
             self.pushed(pending + deepest);
             return self.walked.get(state).map(|(count, _)| count);
         }
-        if self.walked.len() + self.open.len() < MEMO_STATES {
+        if kept.begin && self.walked.len() + self.open.len() < MEMO_STATES {
             self.open
                 .push((state.clone(), taken.clone(), pending, pending));
         }
@@ -2329,7 +2386,7 @@ impl Memo {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Walk {
     /// `insn_processed`, and each function's share.
     taken: Taken,
@@ -2369,9 +2426,12 @@ struct Walk {
     /// What the instruction being walked did to the stacks so far.
     touched: Touched,
     /// Where each slot asked about is read, by its frame and place, and how
-    /// much more may be looked at for it.
+    /// much more may be looked at for all of them together: past that, a
+    /// slot is taken as read, so no more is accepted for it.
     slot_reads: HashMap<(u8, i64), Option<unread_slots::Read>>,
     slot_effort: usize,
+    /// Where paths may meet ([`unread::meets`]).
+    meets: Vec<bool>,
 }
 
 impl Walk {
@@ -2380,7 +2440,8 @@ impl Walk {
     fn drop_unread(&mut self, insns: &[Insn], s: &mut State) {
         let at = s.insn;
         let calls: Vec<usize> = s.callers.iter().map(|caller| caller.ret - 1).collect();
-        let (starts, loads, maps) = (&self.starts, &self.loads, &self.maps);
+        let (starts, meets) = (&self.starts, &self.meets);
+        let (loads, maps) = (&self.loads, &self.maps);
         let map_sizes = |at: Option<usize>| map_sizes(loads, maps, at);
         let mut program = None;
         let frames = s.callers.iter_mut().map(|caller| &mut caller.stack);
@@ -2398,7 +2459,7 @@ impl Walk {
                     program
                         .get_or_insert_with(|| {
                             let effort = self.slot_effort;
-                            unread_slots::Program::with(insns, starts, &map_sizes, effort)
+                            unread_slots::Program::with(insns, starts, meets, &map_sizes, effort)
                         })
                         .read(key.0, key.1)
                 });
@@ -2419,6 +2480,7 @@ impl Walk {
     /// Keeps what the slots of the bytes from `least` to `end` of a frame
     /// hold, which the instruction is about to write.
     fn touch(&mut self, s: &State, frame: u8, least: i64, end: i64) {
+        self.touched.bytes.push((frame, least, end, true));
         for index in Stack::index(end - 1)..=Stack::index(least) {
             let slot = history::Slot {
                 frame,
@@ -2541,9 +2603,56 @@ impl Walk {
         Ok((self.maps.len() - 1) as u8)
     }
 
+    /// Goes through the paths once more, only to write what they do: what
+    /// the text shows of the values follows from what master forgets of
+    /// them, which must decide nothing. `went` is how the walk itself went,
+    /// from this same start. Where the two do not go alike there is no
+    /// trace. `given` is the program before [`constant::wire`].
+    fn trace(
+        mut self,
+        insns: &[Insn],
+        given: &[Insn],
+        options: Options,
+        sink: &mut dyn Sink,
+        went: (&Checked<()>, &Taken),
+    ) {
+        let (starts, meets) = (self.starts.clone(), self.meets.clone());
+        // What each lookup's instruction names, which the walk does not
+        // change.
+        let (loads, maps) = (self.loads.clone(), self.maps.clone());
+        let map_sizes = |at: Option<usize>| map_sizes(&loads, &maps, at);
+        let program = unread_slots::Program::new(insns, &starts, &meets, &map_sizes);
+        let mut trace = Some(Trace::new(insns, given, &meets, program, sink));
+        let quiet = Options {
+            explain: false,
+            ..options
+        };
+        let result = self.walk(insns, quiet, &mut trace);
+        let refused = |result: &Checked<()>| {
+            let refused = result.as_ref().err();
+            refused.map(|refused| (refused.errno, refused.line.clone()))
+        };
+        let (known, taken) = went;
+        let alike = refused(&result) == refused(known) && self.taken.processed == taken.processed;
+        if let Some(mut trace) = trace {
+            if alike && result.is_err() {
+                trace.end_line();
+            } else {
+                // What is refused after the walk has no trace either.
+                trace.back_to(Mark::default());
+            }
+        }
+    }
+
     /// `do_check`: every path from the first instruction, the fall-through
-    /// first and the jumps' targets after, last pushed first.
-    fn run(&mut self, insns: &[Insn], options: Options) -> Checked<()> {
+    /// first and the jumps' targets after, last pushed first, with their
+    /// trace.
+    fn walk(
+        &mut self,
+        insns: &[Insn],
+        options: Options,
+        trace: &mut Option<Trace<'_>>,
+    ) -> Checked<()> {
         let mut regs = [Reg::NotInit; REGS];
         regs[1] = Reg::Ptr(Ptr::Ctx(FIXED), 0);
         regs[FP] = Reg::Ptr(Ptr::Stack(0, FIXED), 0);
@@ -2556,15 +2665,20 @@ impl Walk {
             callers: Vec::new(),
             history: History::default(),
             forgotten: Forgotten::default(),
+            shown: Shown::default(),
             ids: 0,
         };
-        let mut pending: Vec<State> = Vec::new();
+        let mut pending: Vec<(State, Mark)> = Vec::new();
         let mut memo = Memo::new(insns);
-        let forgotten = unread::forgotten(insns, &self.starts);
+        let forgotten = unread::forgotten(insns, &self.meets);
         loop {
             // A state walked before from here: its paths are counted, and
             // left as a path's exit leaves them.
-            let done = match memo.reached(&state, &self.taken, pending.len()) {
+            let kept = match trace {
+                Some(trace) => trace.kept(state.insn, self.taken.processed + 1),
+                None => memo.kept(state.insn),
+            };
+            let done = match memo.reached(&state, &self.taken, pending.len(), kept) {
                 Some(count) => {
                     self.taken.processed += count.processed;
                     for (now, more) in std::iter::zip(&mut self.taken.functions, &count.functions) {
@@ -2576,9 +2690,17 @@ impl Walk {
                 None => false,
             };
             if done {
+                if let Some(trace) = trace {
+                    trace.stopped(&state);
+                }
                 memo.exit(&self.taken, pending.len());
                 match pending.pop() {
-                    Some(next) => state = next,
+                    Some((next, mark)) => {
+                        if let Some(trace) = trace {
+                            trace.back_to(mark);
+                        }
+                        state = next;
+                    }
                     None => return Ok(()),
                 }
                 continue;
@@ -2608,8 +2730,14 @@ impl Walk {
                 }
             }
             self.touched.clear();
-            state.ids = self.ids;
+            let returning = trace.as_mut().and_then(|trace| {
+                trace.arrive(&mut state, &self.maps, self.taken.processed);
+                let insn = insns[at];
+                let returns = insn.jumps() && insn.op() == jmp::EXIT && frame > 0;
+                returns.then(|| Trace::frame(&state, &self.maps))
+            });
             let before = state.regs;
+            state.ids = self.ids;
             let step = match self.step(insns, &mut state, options) {
                 Ok(step) => {
                     self.ids = self.ids.max(state.ids);
@@ -2621,6 +2749,7 @@ impl Walk {
                         let path = Path {
                             insns,
                             starts: &self.starts,
+                            meets: &self.meets,
                             map_sizes: &map_sizes,
                             at,
                             frame,
@@ -2652,14 +2781,31 @@ impl Walk {
                         state.forgotten = Forgotten::default();
                     }
                     state.insn = next;
+                    if let Some(trace) = trace {
+                        if state.frame() > frame {
+                            trace.entered(&mut state, &self.maps);
+                        } else if state.frame() < frame {
+                            trace.returned(&returning.unwrap_or_default(), &mut state, &self.maps);
+                        } else {
+                            trace.done(&mut state, insn, &before, &self.touched);
+                        }
+                    }
                 }
                 // It goes one way only, which master names as it names
                 // either way of a fork.
                 Step::Decided(next, taken) => {
                     state.history.push(at, Event::Branch { taken });
                     state.insn = next;
+                    if let Some(trace) = trace {
+                        // Copies past those a jump tells are none now, which
+                        // is not listed.
+                        let now = state.regs;
+                        trace.done(&mut state, insns[at], &now, &self.touched);
+                        trace.went_on(&mut state, &self.maps);
+                    }
                 }
                 Step::Branch(fall, target, learn) => {
+                    let fork = trace.is_some().then(|| state.clone());
                     let mut other = state.clone();
                     other.insn = target;
                     other.history.push(at, Event::Branch { taken: true });
@@ -2677,28 +2823,53 @@ impl Walk {
                         Learn::NotNull(r, on_target) => {
                             let s = if on_target { &mut other } else { &mut state };
                             let reg = &mut s.regs[usize::from(r)];
-                            if let Reg::Ptr(Ptr::MaybeNull(map, _), base) = *reg {
-                                *reg = Reg::Ptr(Ptr::not_null(map), base);
+                            if let Reg::Ptr(Ptr::MaybeNull(map, id), base) = *reg {
+                                *reg = Reg::Ptr(Ptr::not_null(map, id), base);
                             }
                         }
                     }
+                    // What it told of a lookup's result is not listed, but
+                    // in the registers compared.
+                    let forks = match (&fork, learn) {
+                        (Some(_), Learn::Null(..) | Learn::NotNull(..)) => {
+                            Some((other.clone(), state.clone()))
+                        }
+                        (Some(fork), _) => Some((fork.clone(), fork.clone())),
+                        _ => None,
+                    };
                     let jump = insns[state.insn];
                     other.sync(jump);
                     state.sync(jump);
-                    pending.push(other);
+                    if let Some((there, here)) = &forks {
+                        Trace::branched(&mut other, jump, there, true);
+                        Trace::branched(&mut state, jump, here, false);
+                    }
+                    pending.push((other, trace.as_ref().map(Trace::here).unwrap_or_default()));
                     memo.pushed(pending.len());
+                    // Before the jump's line tells anything of it.
                     if pending.len() > COMPLEXITY_LIMIT_JMP_SEQ {
                         return refuse(
                             E2BIG,
                             format!("The sequence of {} jumps is too complex.", pending.len()),
                         );
                     }
+                    if let Some(trace) = trace {
+                        trace.went_on(&mut state, &self.maps);
+                    }
                     state.insn = fall;
                 }
                 Step::Exit => {
                     memo.exit(&self.taken, pending.len());
+                    if let Some(trace) = trace {
+                        trace.end_line();
+                    }
                     match pending.pop() {
-                        Some(next) => state = next,
+                        Some((next, mark)) => {
+                            if let Some(trace) = trace {
+                                trace.back_to(mark);
+                            }
+                            state = next;
+                        }
                         None => return Ok(()),
                     }
                 }
@@ -2765,7 +2936,9 @@ impl Walk {
                 s.regs[usize::from(insn.dst)] = match self.loads.get(&i) {
                     None => value(high << 32 | low),
                     Some(&(map, None)) => Reg::Ptr(Ptr::Map(map), 0),
-                    Some(&(map, Some(off))) => Reg::Ptr(Ptr::Value(map, FIXED), off as i32),
+                    Some(&(map, Some(off))) => {
+                        Reg::Ptr(Ptr::Value(map, FIXED, Lookup::default()), off as i32)
+                    }
                 };
                 Ok(Step::Next(i + 2))
             }
@@ -2892,6 +3065,8 @@ impl Walk {
             write_ok(r)?;
         }
         match s.regs[usize::from(insn.dst)] {
+            // Lost already, as below.
+            _ if old == Some(insn.dst) => {}
             // A map's fields are read, then refused as written to, whatever
             // the read gives.
             Reg::Ptr(Ptr::Map(map), _) => {
@@ -2969,9 +3144,18 @@ impl Walk {
                 let (least, end) = var_stack_bounds(ptr, var, total, bytes, value.is_some())?;
                 if value.is_some() {
                     self.touched.somewhere = Some((frame, least, end));
+                    self.touched.bytes.push((frame, least, end, true));
                 }
                 let (stack, subprog) = s.stack_of(frame);
                 self.deepen(subprog, -least);
+                if value.is_none() {
+                    // It reads upwards as far as it finds 0.
+                    let zero = |&at: &i64| stack.slot(at).zero_bytes() & slot_byte(at) != 0;
+                    let zeros = (least..end - 1).take_while(zero).count() as i64;
+                    for index in Stack::index(least + zeros)..=Stack::index(least) {
+                        self.touched.loaded.push((frame, -8 * index as i64 - 1));
+                    }
+                }
                 match value {
                     Some(value) => {
                         stack_write_var(stack, least, end, value);
@@ -3019,6 +3203,7 @@ impl Walk {
                         frame,
                         index: Stack::index(total) as u8,
                     });
+                    self.touched.loaded.push((frame, total));
                 }
                 let (stack, subprog) = s.stack_of(frame);
                 self.deepen(subprog, -total);
@@ -3087,7 +3272,7 @@ impl Walk {
                     About::NullDeref { reg: ptr, ptr: p },
                 )
             }
-            Reg::Ptr(Ptr::Value(map, var), base) => {
+            Reg::Ptr(Ptr::Value(map, var, _), base) => {
                 let total = i64::from(base) + i64::from(off);
                 // check_generic_ptr_alignment: the known bits of the
                 // variable offset plus the fixed ones.
@@ -3299,7 +3484,7 @@ impl Walk {
                 self.deepen(subprog, -base);
                 Ok(())
             }
-            Reg::Ptr(Ptr::Value(map, var), base) => {
+            Reg::Ptr(Ptr::Value(map, var, _), base) => {
                 self.value_access(r, map, moved_by(var, base), 0, bytes, false)
             }
             Reg::Ptr(Ptr::Ctx(var), off) => context_memory(r, off, var),
@@ -3464,7 +3649,7 @@ impl Walk {
             }
             // An element of a key in range is there.
             if key.is_some_and(|key| (0..i64::from(shape.max_entries)).contains(&(key as i64))) {
-                return Ok(Reg::Ptr(Ptr::Value(map, FIXED), 0));
+                return Ok(Reg::Ptr(Ptr::Value(map, FIXED, Lookup::default()), 0));
             }
             self.ids += 1;
             Reg::Ptr(Ptr::MaybeNull(map, self.ids), 0)
@@ -3524,6 +3709,7 @@ impl Walk {
                 let (stack, subprog) = s.stack_of(frame);
                 self.deepen(subprog, -least);
                 stack_clobber(stack, least, end);
+                self.touched.bytes.push((frame, least, end, false));
                 Ok(None)
             }
             Reg::Ptr(Ptr::Stack(frame, var), base) => {
@@ -3543,7 +3729,7 @@ impl Walk {
                 }
                 Ok(Some((frame, base)))
             }
-            Reg::Ptr(Ptr::Value(map, var), base) => {
+            Reg::Ptr(Ptr::Value(map, var, _), base) => {
                 self.value_access(r, map, moved_by(var, base), 0, bytes, true)?;
                 Ok(None)
             }
@@ -4711,7 +4897,7 @@ fn moved_pointer(insn: Insn, ptr: Ptr, base: i32, by: Scalar, by_is_dst: bool) -
 fn not_null(reg: Reg) -> bool {
     match reg {
         Reg::Ptr(Ptr::Map(_), _) => true,
-        Reg::Ptr(Ptr::Value(_, var), off) => {
+        Reg::Ptr(Ptr::Value(_, var, _), off) => {
             let (smin, smax) = var.signed();
             let off = i64::from(off);
             off.saturating_add(smin) > -MAX_VAR_OFF && off.saturating_add(smax) < MAX_VAR_OFF
@@ -7877,7 +8063,8 @@ mod tests {
     fn a_known_value_is_in_decimal_where_it_is_small() {
         for (v, text) in [
             (0, "0"),
-            (0xffff, "65535"),
+            (0x7fff, "32767"),
+            (0x8000, "0x8000"),
             (0x1_0000, "0x10000"),
             (-1, "-1"),
             (-32768, "-32768"),
