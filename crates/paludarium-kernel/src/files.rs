@@ -189,6 +189,10 @@ pub struct Files {
     /// ([`crate::permissions::may_follow_links`]).
     pub(crate) protected_symlinks: Arc<std::sync::atomic::AtomicI32>,
     cwd: Arc<Mutex<Vec<u8>>>,
+    /// Held while a call sets the working directory or the root, each with
+    /// its mount, hold and task, or copies or reads them together, as
+    /// `fs->seq` is; shared with the cwd ([`Self::entering`]).
+    entering: Arc<Mutex<()>>,
     /// Whether the working directory is failfs's root ([`InFailfs`]);
     /// shared with the cwd.
     failfs: Arc<Mutex<InFailfs>>,
@@ -292,6 +296,25 @@ fn device_names(host: Option<&Arc<dyn paludarium_host::Host>>) -> paludarium_vfs
         let _ = fs.mkdir(format!("/{name}").as_bytes(), 0o755);
     }
     paludarium_vfs::GeneratedBacking(Arc::new(fs))
+}
+/// `/dev`'s `stat`, as `nodes` keeps its mode, owner and time, with the size
+/// and link count tmpfs gives a directory: `names`, the directories and
+/// root's own names ([`device_names`]), and the kernel's nodes and links,
+/// which are no directories.
+fn dev_stat(nodes: &crate::devices::Changes, names: &paludarium_vfs::GeneratedBacking) -> FileStat {
+    const NAME: u64 = 20;
+    let stat = nodes.stat(crate::devices::Entry::Directory);
+    let Ok(held) = names.0.metadata(b"/", true) else {
+        return stat;
+    };
+    // Without its `.` and `..`, which `held` counts.
+    let own = crate::devices::entries(0).len() as u64 - 2;
+    FileStat {
+        size: held.size + NAME * own,
+        blocks: held.blocks,
+        links: held.links,
+        ..stat
+    }
 }
 /// The first mount namespace's table on `lower`: its mounts, then the
 /// kernel's own `/dev` (a devtmpfs, which the lower filesystem need not
@@ -563,6 +586,7 @@ impl Default for Files {
             cwd: Arc::new(Mutex::new(b"/".to_vec())),
             failfs: Arc::default(),
             home: Arc::default(),
+            entering: Arc::default(),
             cwd_task: Arc::default(),
             root_task: Arc::default(),
             umask: Arc::new(AtomicU32::new(0o022)),
@@ -1228,6 +1252,7 @@ impl Files {
     /// `mntns_install` move `fs->root` and `fs->pwd`.
     pub(crate) fn set_mount_table(&self, table: Arc<paludarium_vfs::MountTable>) {
         let _setting = self.caches.setting_path();
+        let _entering = self.entering();
         // Each stays out of the copy of the mount it left.
         let left = self
             .left
@@ -1237,7 +1262,7 @@ impl Files {
         {
             let mut space = self.space.lock().unwrap_or_else(PoisonError::into_inner);
             let lower = Arc::clone(&space.lower);
-            *space = Space::new(lower, table, &self.caches);
+            *space = Space::new(lower, Arc::clone(&table), &self.caches);
         }
         let root = self.root();
         if self.root_in_failfs() {
@@ -1256,7 +1281,25 @@ impl Files {
             .clone();
         // One in failfs stays there: failfs is in no mount namespace.
         if !self.cwd_in_failfs() {
+            let on = self.on.lock().unwrap_or_else(PoisonError::into_inner).cwd;
+            let copy = on.and_then(|on| table.copy_of(on));
+            let held = self
+                .home
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .map(crate::page_cache::Hold::copy);
             self.change_directory(cwd);
+            // On the copy of the mount it was on, whatever covers that: the
+            // same file, which now keeps that copy in use.
+            if let Some(copy) = copy {
+                self.on.lock().unwrap_or_else(PoisonError::into_inner).cwd = Some(copy.unique());
+                let last = std::mem::replace(
+                    &mut *self.home.lock().unwrap_or_else(PoisonError::into_inner),
+                    held.map(|held| held.on_mount(copy)),
+                );
+                drop(last);
+            }
         }
         *self.left.lock().unwrap_or_else(PoisonError::into_inner) = left;
     }
@@ -1308,6 +1351,14 @@ impl Files {
     /// `None` when it is not under the root.
     pub(crate) fn seen_from_root(&self, path: &[u8]) -> Option<Vec<u8>> {
         seen_from(&self.root(), path)
+    }
+    /// Keeps the other tasks that share the working directory and the root
+    /// from setting or copying either: taken after
+    /// [`crate::page_cache::PageCaches::setting_path`], which keeps renames
+    /// from moving them, and with nothing looked up meanwhile that can wait
+    /// for the guest.
+    fn entering(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.entering.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// Makes the directory at the resolved `path` the root, for every task
     /// that shares it (`set_fs_root`); `EINVAL` where the filesystem cannot
@@ -1367,6 +1418,7 @@ impl Files {
         if self.fs().metadata(&path, true)?.mode & 0o170000 != 0o040000 {
             return Err(Errno::ENOTDIR);
         }
+        let _entering = self.entering();
         self.change_directory(path);
         Ok(())
     }
@@ -1411,10 +1463,23 @@ impl Files {
         );
         drop(last);
     }
+    /// [`Self::change_directory_out`] with the directory's task
+    /// ([`Self::set_cwd_task`]), as `chdir` and `fchdir` do.
+    fn enter_directory(
+        &self,
+        path: Vec<u8>,
+        out: Option<Option<Left>>,
+        task: Option<crate::proc::Held>,
+    ) {
+        let _entering = self.entering();
+        self.change_directory_out(path, out);
+        self.set_cwd_task(task);
+    }
     /// Makes failfs's root the working directory, for every task that
     /// shares it, as `fchdir(FD_FAILFS_ROOT)` does: the last one's file,
     /// task and mount are let go of ([`InFailfs`]).
     fn enter_failfs_cwd(&self) {
+        let _entering = self.entering();
         // Locked as [`Self::change_directory_out`] locks them.
         let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
         let cwd = self.cwd.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1463,6 +1528,23 @@ impl Files {
     fn reached_at(&self, cwd: Vec<u8>) -> Vec<u8> {
         self.through_generated(&cwd, false)
             .map_or(cwd, |(file, _)| file)
+    }
+    /// [`Self::cwd_path`] with the unique ID of the mount it is on
+    /// ([`OnMounts`]), of one moment: another thread that shares both may
+    /// change them.
+    pub(crate) fn cwd_place(&self) -> Result<(Vec<u8>, Option<u64>), Errno> {
+        // `pivot_root` sets one after the other.
+        let _setting = self.caches.setting_path();
+        let _entering = self.entering();
+        let cwd = self.cwd_path()?;
+        let on = self.on.lock().unwrap_or_else(PoisonError::into_inner).cwd;
+        Ok((cwd, on))
+    }
+    /// The file the working directory holds.
+    #[cfg(test)]
+    pub(crate) fn held_home(&self) -> Option<(u64, u64)> {
+        let home = self.home.lock().unwrap_or_else(PoisonError::into_inner);
+        home.as_ref().map(crate::page_cache::Hold::key)
     }
     /// What the mappings of the ELF interpreter at `path` keep: a hold on
     /// its file, as each of Linux's mappings holds its file (`vm_file`).
@@ -1965,22 +2047,12 @@ impl Files {
     /// for any other path.
     pub(crate) fn through_generated(&self, p: &[u8], follow: bool) -> Option<(Vec<u8>, Vec<u8>)> {
         let (namespaced, root) = (self.namespaced(), self.root());
-        let enter = |at: &paludarium_vfs::GeneratedAt| {
-            crate::proc_mounts::enter(crate::proc_mounts::View::of(at.instance, at.kept.as_ref()));
-        };
         let mut at = namespaced.generated_in(&root, p, follow)?;
-        // A name in `/dev` that is no node of the kernel's, on a mount whose
-        // file system holds them: the walk finds it there, as in any other.
-        if at.backed && dev_held(&at.file) {
-            return None;
-        }
-        // Nor has the kernel any of sysfs's names by their paths: the walk
-        // finds each in the mount it reached.
-        if at.file == b"/sys" || at.file.starts_with(b"/sys/") {
+        if held_by_mount(&at) {
             return None;
         }
         // A walk through a proc file system `mount` made shows its view.
-        enter(&at);
+        enter_view(&at);
         // What is mounted on an entry of the caller's own directory covers
         // it by way of `self` and `thread-self` too.
         if let Some(own) = own_place(&at.file, &at.place)
@@ -1988,18 +2060,9 @@ impl Files {
             && covering.mount != at.mount
         {
             at = covering;
-            enter(&at);
+            enter_view(&at);
         }
-        crate::proc_mounts::reach(
-            &at.file,
-            crate::proc_mounts::Through::Mount {
-                flags: at.flags,
-                read_only: at.read_only,
-                common: at.common,
-                kind: at.kind,
-                place: at.place.clone(),
-            },
-        );
+        reach_through(&at);
         Some((at.file, at.place))
     }
     /// The mount flags ([`paludarium_vfs::mount_flags`]) of the mount the
@@ -2442,6 +2505,7 @@ impl Files {
     /// Linux's `mntns_install` sets it.
     pub(crate) fn enter_root(&self) {
         let _setting = self.caches.setting_path();
+        let _entering = self.entering();
         *self.root.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.failfs
             .lock()
@@ -2505,6 +2569,8 @@ impl Files {
         }
         if !share_fs {
             let _setting = self.caches.setting_path();
+            let _entering = self.entering();
+            child.entering = Arc::default();
             child.cwd = Arc::new(Mutex::new(
                 self.cwd
                     .lock()
@@ -3568,6 +3634,32 @@ fn dev_mount_point(file: &[u8]) -> bool {
 /// kernel's: devtmpfs's file system holds it ([`Files::dev_names`]).
 fn dev_held(file: &[u8]) -> bool {
     dev_added(file) || dev_mount_point(file)
+}
+/// Whether the file system of the mount `at` is on holds the file there, so
+/// that a walk finds it in the mount, and the kernel has none by its path: a
+/// name in `/dev` that is no node of the kernel's, where the file system
+/// holds those, and each of a sysfs.
+fn held_by_mount(at: &paludarium_vfs::GeneratedAt) -> bool {
+    at.backed && dev_held(&at.file) || at.file == b"/sys" || at.file.starts_with(b"/sys/")
+}
+/// Takes the proc file system of the mount `at` is on, if it is one `mount`
+/// made, as the running call's.
+fn enter_view(at: &paludarium_vfs::GeneratedAt) {
+    crate::proc_mounts::enter(crate::proc_mounts::View::of(at.instance, at.kept.as_ref()));
+}
+/// Notes that the running call reached the kernel's file at `at` through the
+/// mount it is on.
+fn reach_through(at: &paludarium_vfs::GeneratedAt) {
+    crate::proc_mounts::reach(
+        &at.file,
+        crate::proc_mounts::Through::Mount {
+            flags: at.flags,
+            read_only: at.read_only,
+            common: at.common,
+            kind: at.kind,
+            place: at.place.clone(),
+        },
+    );
 }
 /// What a mount of devtmpfs away from the kernel's own `/dev` has behind
 /// it.
@@ -8162,6 +8254,51 @@ const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
 /// since its f9e450420da2, `STATX_ATTR_VERITY`, which no file here has) and
 /// `vfs_statx_path`'s `STATX_ATTR_MOUNT_ROOT`.
 const STATX_ATTR_KNOWN: u64 = 0x1000 | STATX_ATTR_MOUNT_ROOT | 0x0010_0000 | 0x0020_0000;
+/// The status and the device of the working directory `cwd` itself, on the
+/// mount `on` ([`Files::cwd_place`]), as an empty path names it: that of the kernel's own file where the mount it is
+/// on shows those, as such a mount may not have what the file has now, or
+/// not hold it at all (`/proc/sys`). The mount tells, and not the path: a
+/// tmpfs may have a `/dev` of its own, whose removal leaves none, and
+/// another mount may be on top of the one it is on.
+fn cwd_stat(c: &Context<'_>, cwd: &[u8], on: Option<u64>) -> Result<(FileStat, u64), Errno> {
+    let namespaced = c.files.namespaced();
+    let entered = on
+        .and_then(|on| namespaced.generated_on(on, cwd))
+        .filter(|at| !held_by_mount(at));
+    if let Some(at) = entered {
+        enter_view(&at);
+        reach_through(&at);
+        if let Some((stat, ..)) = generated_stat(c, &at.file, true)? {
+            return Ok((stat, at.device));
+        }
+    }
+    let stat = walked_cwd_stat(c, &namespaced, cwd)?;
+    Ok((stat, device(c, cwd)))
+}
+/// [`cwd_stat`]'s status as a walk of `cwd` finds it, for one whose mount
+/// is not known, or shows none of the kernel's files.
+fn walked_cwd_stat(
+    c: &Context<'_>,
+    namespaced: &paludarium_vfs::NamespacedFs,
+    cwd: &[u8],
+) -> Result<FileStat, Errno> {
+    let root = c.files.root();
+    let kernels = namespaced
+        .generated_mount_in(&root, cwd, true)
+        .is_some_and(|at| !held_by_mount(&at));
+    if !kernels {
+        let found = c.files.fs().metadata(cwd, true);
+        if found.is_ok() || generated_mount_at(namespaced, &root, cwd).is_none() {
+            return found;
+        }
+    }
+    let own = c.files.through_generated(cwd, true);
+    let file = own.as_ref().map_or(cwd, |(file, _)| file);
+    match generated_stat(c, file, true)? {
+        Some((stat, ..)) => Ok(stat),
+        None => c.files.fs().metadata(cwd, true),
+    }
+}
 /// `statx(dirfd, path, flags, mask, buffer)`, with the checks of Linux's
 /// do_statx and vfs_statx. As since Linux 6.11, a null path with
 /// AT_EMPTY_PATH names the descriptor like an empty one.
@@ -8189,8 +8326,8 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let (s, device, block_size, kept, at, place, on_tmpfs) =
         if raw.is_empty() && flags & AT_EMPTY_PATH != 0 {
             if dir as i32 == -100 {
-                let cwd = c.files.cwd_path()?;
-                let (stat, device, _) = named(c, &c.files.reached_at(cwd.clone()), true)?;
+                let (cwd, on) = c.files.cwd_place()?;
+                let (stat, device) = cwd_stat(c, &cwd, on)?;
                 (
                     stat,
                     device,
@@ -9551,8 +9688,8 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 // With AT_FDCWD, the working directory itself, as Linux's
                 // `vfs_fstatat` hands a dfd that is no descriptor to statx.
                 if raw.is_empty() && a[3] & 0x1000 != 0 && a[0] as i32 == -100 {
-                    let cwd = c.files.cwd_reached()?;
-                    let (s, device, _) = named(c, &cwd, true)?;
+                    let (cwd, on) = c.files.cwd_place()?;
+                    let (s, device) = cwd_stat(c, &cwd, on)?;
                     return stat(c, a[2], s, device, path_block_size(&cwd));
                 }
                 if raw.is_empty() && a[3] & 0x1000 != 0 {
@@ -9929,8 +10066,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 && let Some(inode) = end.inode(c)
             {
                 end.permission(c, &inode, crate::permissions::MAY_EXEC)?;
-                c.files.change_directory(end.path);
-                c.files.set_cwd_task(Some(end.task));
+                c.files.enter_directory(end.path, None, Some(end.task));
                 return Ok(0);
             }
             // The mount the descriptor `fchdir` takes left, if it did.
@@ -10012,8 +10148,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             } else {
                 held_task(c, &p)
             };
-            c.files.change_directory_out(p, out);
-            c.files.set_cwd_task(task);
+            c.files.enter_directory(p, out, task);
             Ok(0)
         }
         161 => {
@@ -10082,6 +10217,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         return Err(Errno::EPERM);
                     }
                 }
+                let _entering = c.files.entering();
                 c.files.enter_failfs_root()?;
                 return Ok(0);
             }
@@ -13179,10 +13315,11 @@ fn open_path(
                     )?;
                 }
                 let nodes = Arc::clone(&c.files.dev_nodes);
+                let names = c.files.dev_names.clone();
                 Arc::new(
-                    crate::proc::OwnDirectory::opened(flags, nodes.stat(entry))
+                    crate::proc::OwnDirectory::opened(flags, dev_stat(&nodes, &names))
                         .of_devices()
-                        .stat_from(Arc::new(move || nodes.stat(entry))),
+                        .stat_from(Arc::new(move || dev_stat(&nodes, &names))),
                 )
             }
             crate::devices::Entry::Device(_) if flags & O_DIRECTORY != 0 => {
@@ -15721,6 +15858,7 @@ fn enter_root(c: &mut Context<'_>, p: &[u8]) -> Result<u64, Errno> {
         }
     };
     let task = held_task(c, &root);
+    let _entering = c.files.entering();
     // The new root and its cleared mark are seen together, locked as
     // [`Renaming::apply`] locks them.
     let mut left = c.files.left.lock().unwrap_or_else(PoisonError::into_inner);
@@ -15925,6 +16063,11 @@ fn known_stat(
             c.files.dev_nodes.stat(entry),
             device(c, path),
             SMALL_BLOCK_SIZE,
+        ))),
+        Some(crate::devices::Entry::Directory) => Ok(Some((
+            dev_stat(&c.files.dev_nodes, &c.files.dev_names),
+            device(c, path),
+            BLOCK_SIZE,
         ))),
         Some(entry) => Ok(Some((
             c.files.dev_nodes.stat(entry),

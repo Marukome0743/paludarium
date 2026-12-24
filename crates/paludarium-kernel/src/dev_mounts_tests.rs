@@ -318,3 +318,418 @@ fn a_mount_point_of_dev_stays_by_its_other_mounts_too() {
     assert_eq!(e.on(MKDIR, "/dev/shm", [0o755, 0]), 0);
     assert_eq!(e.stat("/tmp/d/shm"), 0);
 }
+
+/// `/dev` has a tmpfs directory's size and link count, by each mount of it
+/// and each way to its `stat`.
+#[test]
+fn dev_counts_its_names_and_directories() {
+    const FSTAT: u64 = 5;
+    const LSTAT: u64 = 6;
+    const LINK: u64 = 86;
+    const STATX: u64 = 332;
+    const UNLINK: u64 = 87;
+    fn counted(e: &mut Env, fd: u64) -> (u64, u64) {
+        let [first, second] = ["/dev", "/tmp/d"].map(|path| {
+            assert_eq!(e.stat(path), 0);
+            let word = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+            let by_path = (word(48), word(16));
+            assert_eq!(e.call(FSTAT, [fd, OUT, 0, 0, 0]), 0);
+            let word = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+            assert_eq!((word(48), word(16)), by_path, "{path}");
+            assert_eq!(e.on(LSTAT, path, [OUT, 0]), 0);
+            let word = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+            assert_eq!((word(48), word(16)), by_path, "lstat {path}");
+            let at = e.put(0, path);
+            // AT_SYMLINK_NOFOLLOW; `stx_size` and `stx_nlink`.
+            assert_eq!(e.call(STATX, [FDCWD, at, 0x100, 0x7ff, OUT]), 0);
+            let word = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+            let by_statx = (word(40), u64::from(word(16) as u32));
+            assert_eq!(by_statx, by_path, "statx {path}");
+            by_path
+        });
+        assert_eq!(first, second);
+        first
+    }
+    let mut e = made();
+    assert_eq!(devtmpfs(&mut e, "/tmp/d"), 0);
+    let fd = e.on(OPEN, "/dev", [0o200_000, 0]) as u64;
+    // With `pts`, `shm` and `mqueue`.
+    let size = 40 + 20 * names(&mut e, "/dev").len() as u64;
+    assert_eq!(counted(&mut e, fd), (size, 5));
+    e.make("/dev/file");
+    assert_eq!(counted(&mut e, fd), (size + 20, 5));
+    assert_eq!(e.on(MKDIR, "/tmp/d/dir", [0o755, 0]), 0);
+    assert_eq!(counted(&mut e, fd), (size + 40, 6));
+    assert_eq!(e.two(LINK, "/dev/file", "/dev/link"), 0);
+    assert_eq!(e.two(RENAME, "/dev/link", "/dev/a-longer-name"), 0);
+    assert_eq!(counted(&mut e, fd), (size + 60, 6));
+    assert_eq!(e.two(RENAME, "/dev/a-longer-name", "/dev/dir/in"), 0);
+    assert_eq!(e.on(UNLINK, "/dev/file", [0, 0]), 0);
+    assert_eq!(counted(&mut e, fd), (size + 20, 6));
+}
+
+/// The names in `/dev`, and its links' targets, take no blocks
+/// (`st_blocks`), as a tmpfs's do not.
+#[test]
+fn dev_and_its_links_take_no_blocks() {
+    const FSTAT: u64 = 5;
+    const LSTAT: u64 = 6;
+    const STATX: u64 = 332;
+    let mut e = made();
+    let word = |e: &Env, at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+    let fd = e.on(OPEN, "/dev", [0o200_000, 0]) as u64;
+    assert_eq!(e.call(FSTAT, [fd, OUT, 0, 0, 0]), 0);
+    assert!(word(&e, 48) > 40);
+    assert_eq!(word(&e, 64), 0);
+    for path in ["/dev", "/dev/fd", "/dev/pts", "/dev/shm"] {
+        assert_eq!(e.on(LSTAT, path, [OUT, 0]), 0);
+        assert_eq!(word(&e, 64), 0, "{path}");
+        let at = e.put(0, path);
+        // AT_SYMLINK_NOFOLLOW; `stx_blocks`.
+        assert_eq!(e.call(STATX, [FDCWD, at, 0x100, 0x7ff, OUT]), 0);
+        assert_eq!(word(&e, 48), 0, "{path}");
+    }
+}
+
+/// The working directory by an empty path (`AT_EMPTY_PATH` with
+/// `AT_FDCWD`) has what `stat` of `.` gives, in each mount of `/dev`.
+#[test]
+fn an_empty_path_counts_the_names_of_dev_too() {
+    const CHDIR: u64 = 80;
+    const NEWFSTATAT: u64 = 262;
+    const STATX: u64 = 332;
+    const EMPTY_PATH: u64 = 0x1000;
+    let mut e = made();
+    assert_eq!(devtmpfs(&mut e, "/tmp/d"), 0);
+    for (at, dir) in [("/dev", "/dev/one"), ("/tmp/d", "/tmp/d/two")] {
+        assert_eq!(e.on(CHDIR, at, [0, 0]), 0);
+        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+        assert_eq!(e.stat("."), 0);
+        let word = |e: &Env, at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+        let (links, mode, size) = (word(&e, 16), word(&e, 24) as u32, word(&e, 48));
+        assert!(size >= 40 + 20 * 4, "{at}: {size}");
+        let empty = e.put(0, "");
+        assert_eq!(e.call(NEWFSTATAT, [FDCWD, empty, OUT, EMPTY_PATH, 0]), 0);
+        let by_fstatat = (word(&e, 16), word(&e, 24) as u32, word(&e, 48));
+        assert_eq!(by_fstatat, (links, mode, size), "{at}");
+        assert_eq!(e.call(STATX, [FDCWD, empty, EMPTY_PATH, 0x7ff, OUT]), 0);
+        // `stx_nlink`, `stx_mode` and `stx_size`.
+        let by_statx = (
+            u64::from(word(&e, 16) as u32),
+            u32::from((word(&e, 24) >> 32) as u16),
+            word(&e, 40),
+        );
+        assert_eq!(by_statx, (links, mode, size), "{at}");
+    }
+}
+
+/// A working directory that is an ordinary `/dev`, of a tmpfs that
+/// `pivot_root` made the root, has its own status by an empty path, and
+/// not that of the kernel's `/dev`.
+#[test]
+fn an_empty_path_keeps_to_an_ordinary_dev() {
+    const FORK: u64 = 57;
+    const CHDIR: u64 = 80;
+    const UNSHARE: u64 = 272;
+    const NEWNS: u64 = 0x2_0000;
+    const PIVOT_ROOT: u64 = 155;
+    const NEWFSTATAT: u64 = 262;
+    const STATX: u64 = 332;
+    const EMPTY_PATH: u64 = 0x1000;
+    let mut e = made();
+    let (none, at, kind) = (e.put(0, "none"), e.put(1, "/tmp/d"), e.put(2, "tmpfs"));
+    assert_eq!(e.call(MOUNT, [none, at, kind, 0, 0]), 0);
+    for dir in ["/tmp/d/dev", "/tmp/d/dev/one", "/tmp/d/old"] {
+        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0, "{dir}");
+    }
+    assert_eq!(e.on(CHDIR, "/tmp/d/dev", [0, 0]), 0);
+    // The device, inode, links and size, then those `statx` gives.
+    let counted = |e: &mut Env| {
+        let word = |e: &Env, at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+        let empty = e.put(0, "");
+        assert_eq!(e.call(NEWFSTATAT, [FDCWD, empty, OUT, EMPTY_PATH, 0]), 0);
+        let by_fstatat = [0, 8, 16, 48].map(|at| word(e, at));
+        assert_eq!(e.call(STATX, [FDCWD, empty, EMPTY_PATH, 0x7ff, OUT]), 0);
+        let by_statx = [word(e, 32), u64::from(word(e, 16) as u32), word(e, 40)];
+        assert_eq!(by_statx, by_fstatat[1..]);
+        by_fstatat
+    };
+    let before = counted(&mut e);
+    assert_eq!(before[2..], [3, 60]);
+    // In a mount namespace of the child's own, whose root the tmpfs becomes.
+    assert!(e.call(FORK, [0; 5]) > 0);
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let mut child = Env { k, t, m };
+    assert_eq!(child.call(UNSHARE, [NEWNS, 0, 0, 0, 0]), 0);
+    assert_eq!(child.two(PIVOT_ROOT, "/tmp/d", "/tmp/d/old"), 0);
+    assert_eq!(counted(&mut child), before);
+    // Removed by its other path, it is still not the kernel's own.
+    for dir in ["/tmp/d/dev/one", "/tmp/d/dev"] {
+        assert_eq!(e.on(RMDIR, dir, [0, 0]), 0, "{dir}");
+    }
+    let empty = child.put(0, "");
+    let by_fstatat = child.call(NEWFSTATAT, [FDCWD, empty, OUT, EMPTY_PATH, 0]);
+    let by_statx = child.call(STATX, [FDCWD, empty, EMPTY_PATH, 0x7ff, OUT]);
+    assert_eq!([by_fstatat, by_statx], [-2, -2]);
+}
+
+/// A working directory in `/proc` or `/sys` has by an empty path what `stat`
+/// of `.` gives, where no file system here holds the directory too.
+#[test]
+fn an_empty_path_finds_the_directories_of_proc() {
+    const CHDIR: u64 = 80;
+    const NEWFSTATAT: u64 = 262;
+    const STATX: u64 = 332;
+    const EMPTY_PATH: u64 = 0x1000;
+    let mut e = made();
+    for dir in [
+        "/proc",
+        "/proc/sys",
+        "/proc/sys/kernel",
+        "/proc/self",
+        "/proc/self/fd",
+        "/sys",
+        "/sys/kernel",
+    ] {
+        assert_eq!(e.on(CHDIR, dir, [0, 0]), 0, "{dir}");
+        assert_eq!(e.stat("."), 0, "{dir}");
+        // The device, inode, links and mode.
+        let word = |e: &Env, at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+        let by_name = [word(&e, 0), word(&e, 8), word(&e, 16), word(&e, 24)];
+        let empty = e.put(0, "");
+        assert_eq!(e.call(NEWFSTATAT, [FDCWD, empty, OUT, EMPTY_PATH, 0]), 0);
+        let by_fstatat = [word(&e, 0), word(&e, 8), word(&e, 16), word(&e, 24)];
+        assert_eq!(by_fstatat, by_name, "{dir}");
+        assert_eq!(e.call(STATX, [FDCWD, empty, EMPTY_PATH, 0x7ff, OUT]), 0);
+        let by_statx = [word(&e, 32), u64::from(word(&e, 16) as u32)];
+        assert_eq!(by_statx, by_name[1..3], "{dir}");
+    }
+}
+
+/// The same of a mount on such a `/dev`, of sysfs or another of devtmpfs:
+/// what it shows there, and not what the kernel's `/dev` has.
+#[test]
+fn an_empty_path_keeps_to_a_mount_on_dev() {
+    const CHDIR: u64 = 80;
+    const PIVOT_ROOT: u64 = 155;
+    const NEWFSTATAT: u64 = 262;
+    const STATX: u64 = 332;
+    const EMPTY_PATH: u64 = 0x1000;
+    for (kind, at) in [
+        ("sysfs", "/dev"),
+        ("devtmpfs", "/dev"),
+        ("devtmpfs", "/dev/pts"),
+        ("devtmpfs", "/dev/shm"),
+        ("devtmpfs", "/dev/mqueue"),
+    ] {
+        let mut e = made();
+        for (kind, at) in [("tmpfs", "/tmp/d"), (kind, "/tmp/d/dev")] {
+            let (none, at, kind) = (e.put(0, "none"), e.put(1, at), e.put(2, kind));
+            assert_eq!(e.call(MOUNT, [none, at, kind, 0, 0]), 0);
+            for dir in ["/tmp/d/dev", "/tmp/d/old"] {
+                e.on(MKDIR, dir, [0o755, 0]);
+            }
+        }
+        assert_eq!(e.on(CHDIR, &format!("/tmp/d{at}"), [0, 0]), 0);
+        // The device, inode and links, then what `statx` gives of them.
+        let status = |e: &mut Env| {
+            let word = |e: &Env, at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+            let empty = e.put(0, "");
+            assert_eq!(e.call(NEWFSTATAT, [FDCWD, empty, OUT, EMPTY_PATH, 0]), 0);
+            let by_fstatat = [0, 8, 16].map(|at| word(e, at));
+            assert_eq!(e.call(STATX, [FDCWD, empty, EMPTY_PATH, 0x7ff, OUT]), 0);
+            let by_statx = [word(e, 32), u64::from(word(e, 16) as u32)];
+            assert_eq!(by_statx, by_fstatat[1..]);
+            by_fstatat
+        };
+        let before = status(&mut e);
+        assert_eq!(e.two(PIVOT_ROOT, "/tmp/d", "/tmp/d/old"), 0);
+        assert_eq!(status(&mut e), before, "{kind} {at}");
+    }
+}
+
+/// `/dev` and what is in it, the kernel's own and another mount's, have as the
+/// working directory by an empty path what `.` gives, though the file system
+/// below has a directory of that name.
+#[test]
+fn an_empty_path_in_dev_is_what_the_mount_shows() {
+    const CHDIR: u64 = 80;
+    const NEWFSTATAT: u64 = 262;
+    const STATX: u64 = 332;
+    let mut e = made();
+    assert_eq!(devtmpfs(&mut e, "/tmp/d"), 0);
+    for top in ["/dev", "/tmp/d"] {
+        for name in ["", "/pts", "/shm", "/mqueue"] {
+            let at = format!("{top}{name}");
+            assert_eq!(e.on(CHDIR, &at, [0, 0]), 0, "{at}");
+            let [dot, empty] = [(".", 0), ("", 0x1000)].map(|(path, flags)| {
+                let path = e.put(0, path);
+                assert_eq!(e.call(NEWFSTATAT, [FDCWD, path, OUT, flags, 0]), 0);
+                // The device, inode, links, mode and size.
+                let stat = [0, 8, 16, 24, 48].map(|at| e.m.read_u64(GuestAddr(OUT + at)).unwrap());
+                assert_eq!(e.call(STATX, [FDCWD, path, flags, 0x7ff, OUT]), 0);
+                (stat, e.m.read_u64(GuestAddr(OUT + 32)).unwrap())
+            });
+            assert_eq!(empty, dot, "{at}");
+            assert_eq!(dot.1, dot.0[1], "{at}");
+        }
+    }
+}
+
+/// A working directory of the kernel's files keeps its status by an empty
+/// path when a mount is put on top of the one it is on, as it stays on that
+/// one.
+#[test]
+fn an_empty_path_keeps_to_the_mount_the_directory_is_on() {
+    const UNSHARE: u64 = 272;
+    const CHDIR: u64 = 80;
+    const NEWFSTATAT: u64 = 262;
+    const STATX: u64 = 332;
+    const EMPTY_PATH: u64 = 0x1000;
+    let mut failed = Vec::new();
+    for (top, dir) in [
+        ("/proc", "/proc"),
+        ("/proc", "/proc/sys"),
+        ("/proc", "/proc/sys/kernel"),
+        ("/proc", "/proc/self"),
+        ("/tmp/d", "/tmp/d"),
+        ("/tmp/p", "/tmp/p"),
+        ("/tmp/p", "/tmp/p/sys"),
+    ] {
+        for (kind, options) in [("tmpfs", ""), ("proc", "subset=pid"), ("devtmpfs", "")] {
+            // The kernel's own `/proc` takes no other kind, and a devtmpfs
+            // none of the same on it (EBUSY).
+            if top == "/proc" && kind != "proc" || top == "/tmp/d" && kind == "devtmpfs" {
+                continue;
+            }
+            let mut e = made();
+            assert_eq!(devtmpfs(&mut e, "/tmp/d"), 0);
+            assert_eq!(e.on(MKDIR, "/tmp/p", [0o755, 0]), 0);
+            let mount = |e: &mut Env, at: &str, kind: &str, options: &str| {
+                let (none, at) = (e.put(0, "none"), e.put(1, at));
+                let (kind, options) = (e.put(2, kind), e.put(3, options));
+                assert_eq!(e.call(MOUNT, [none, at, kind, 0, options]), 0);
+            };
+            mount(&mut e, "/tmp/p", "proc", "");
+            assert_eq!(e.on(CHDIR, dir, [0, 0]), 0, "{dir}");
+            // The device, inode, links and mode, then what `statx` gives.
+            let status = |e: &mut Env| {
+                let word = |e: &Env, at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+                let empty = e.put(0, "");
+                let one = e.call(NEWFSTATAT, [FDCWD, empty, OUT, EMPTY_PATH, 0]);
+                let by_fstatat = [0, 8, 16, 24].map(|at| word(e, at));
+                let two = e.call(STATX, [FDCWD, empty, EMPTY_PATH, 0x7ff, OUT]);
+                let by_statx = [16, 24, 32, 136].map(|at| word(e, at));
+                (one, by_fstatat, two, by_statx)
+            };
+            let before = status(&mut e);
+            assert_eq!((before.0, before.2), (0, 0), "{dir}");
+            mount(&mut e, top, kind, options);
+            for step in ["", " and in a copy of the namespace"] {
+                if !step.is_empty() {
+                    assert_eq!(e.call(UNSHARE, [0x2_0000, 0, 0, 0, 0]), 0);
+                }
+                let after = status(&mut e);
+                if after != before {
+                    failed.push(format!(
+                        "{dir} under {kind} on {top}{step}: {before:x?} {after:x?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+/// The working directory's own mount is the one in use, not one put on top
+/// of it: the top one is unmounted without `MNT_DETACH`, in a copy of the
+/// namespace too.
+#[test]
+fn a_mount_over_the_working_directory_is_not_in_use() {
+    const UNSHARE: u64 = 272;
+    const CHDIR: u64 = 80;
+    let mut failed = Vec::new();
+    for below in ["proc", "devtmpfs", "tmpfs"] {
+        for copied in [false, true] {
+            let mut e = made();
+            let mount = |e: &mut Env, kind: &str| {
+                let (none, at, kind) = (e.put(0, "none"), e.put(1, "/tmp/d"), e.put(2, kind));
+                assert_eq!(e.call(MOUNT, [none, at, kind, 0, 0]), 0);
+            };
+            mount(&mut e, below);
+            assert_eq!(e.on(CHDIR, "/tmp/d", [0, 0]), 0);
+            mount(&mut e, "tmpfs");
+            if copied {
+                assert_eq!(e.call(UNSHARE, [0x2_0000, 0, 0, 0, 0]), 0);
+            }
+            let top = e.on(UMOUNT2, "/tmp/d", [0, 0]);
+            let own = e.on(UMOUNT2, "/tmp/d", [0, 0]);
+            if (top, own) != (0, EBUSY) {
+                failed.push(format!("{below}, copied {copied}: {top} {own}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+/// The working directory and its mount are read together, while another
+/// thread that shares them changes directory.
+#[test]
+fn the_working_directory_is_read_with_its_mount() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const CHDIR: u64 = 80;
+    let mut e = made();
+    let mut place = |at: &str| {
+        assert_eq!(e.on(CHDIR, at, [0, 0]), 0);
+        e.k.files.cwd_place().unwrap()
+    };
+    let places = [place("/dev"), place("/dev/pts")];
+    assert_ne!(places[0].1, places[1].1);
+    let mut other = e.k.files.for_clone(true, true).unwrap();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                for (path, _) in &places {
+                    other.set_current_directory(path).unwrap();
+                }
+            }
+        });
+        let torn = (0..200_000)
+            .map(|_| e.k.files.cwd_place().unwrap())
+            .find(|place| !places.contains(place));
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(torn, None);
+    });
+}
+/// A copy of the file-system state has the working directory with the file
+/// it holds, while another thread that shares them changes directory.
+#[test]
+fn the_working_directory_is_copied_with_its_hold() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const CHDIR: u64 = 80;
+    let mut e = made();
+    assert_eq!(e.on(MKDIR, "/tmp/other", [0o755, 0]), 0);
+    let mut state = |at: &str| {
+        assert_eq!(e.on(CHDIR, at, [0, 0]), 0);
+        (e.k.files.cwd_path().unwrap(), e.k.files.held_home())
+    };
+    let states = [state("/tmp/d"), state("/tmp/other")];
+    assert_ne!(states[0].1, states[1].1);
+    let mut other = e.k.files.for_clone(true, true).unwrap();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                for (path, _) in &states {
+                    other.set_current_directory(path).unwrap();
+                }
+            }
+        });
+        let torn = (0..50_000)
+            .map(|_| e.k.files.for_clone(true, false).unwrap())
+            .map(|copy| (copy.cwd_path().unwrap(), copy.held_home()))
+            .find(|state| !states.contains(state));
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(torn, None);
+    });
+}
