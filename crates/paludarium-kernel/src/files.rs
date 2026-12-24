@@ -280,8 +280,9 @@ const DEV_MOUNT_POINTS: [&str; 3] = ["pts", "shm", "mqueue"];
 /// The file system that holds the names in `/dev` that are not the
 /// kernel's nodes, those root adds and, from the start,
 /// [`DEV_MOUNT_POINTS`]: its root is devtmpfs's (`0755`, root's), and its
-/// files' times are from `host`'s realtime clock.
-fn device_names(host: Option<&Arc<dyn paludarium_host::Host>>) -> paludarium_vfs::GeneratedBacking {
+/// files' times are from `host`'s realtime clock. The kernel's own nodes
+/// count among its inodes ([`crate::mounts::DevSuper`] has its limits).
+fn device_names(host: Option<&Arc<dyn paludarium_host::Host>>) -> Arc<MemFs> {
     let fs = match host {
         Some(host) => {
             let host = Arc::clone(host);
@@ -291,13 +292,21 @@ fn device_names(host: Option<&Arc<dyn paludarium_host::Host>>) -> paludarium_vfs
         }
         None => MemFs::new(),
     };
+    fs.mark_shmem();
     let _ = fs.set_mode(b"/", 0o755);
     // Past the inodes of the kernel's own names ([`crate::devices`]).
     fs.number_from(1024);
     for name in DEV_MOUNT_POINTS {
         let _ = fs.mkdir(format!("/{name}").as_bytes(), 0o755);
     }
-    paludarium_vfs::GeneratedBacking(Arc::new(fs))
+    fs.hold_inodes(own_nodes());
+    Arc::new(fs)
+}
+/// How many nodes and links the kernel has in `/dev` itself, without the
+/// directories ([`device_names`] has those).
+fn own_nodes() -> u64 {
+    // Without `.` and `..`.
+    crate::devices::entries(0).len() as u64 - 2
 }
 /// `/dev`'s `stat`, as `nodes` keeps its mode, owner and time, with the size
 /// and link count tmpfs gives a directory: `names`, the directories and
@@ -309,10 +318,8 @@ fn dev_stat(nodes: &crate::devices::Changes, names: &paludarium_vfs::GeneratedBa
     let Ok(held) = names.0.metadata(b"/", true) else {
         return stat;
     };
-    // Without its `.` and `..`, which `held` counts.
-    let own = crate::devices::entries(0).len() as u64 - 2;
     FileStat {
-        size: held.size + NAME * own,
+        size: held.size + NAME * own_nodes(),
         blocks: held.blocks,
         links: held.links,
         ..stat
@@ -328,7 +335,7 @@ fn dev_stat(nodes: &crate::devices::Changes, names: &paludarium_vfs::GeneratedBa
 fn first_table(
     lower: &Arc<dyn FileSystem>,
     host: Option<&Arc<dyn paludarium_host::Host>>,
-    dev_names: &paludarium_vfs::GeneratedBacking,
+    dev_names: &Arc<MemFs>,
     devpts: &Arc<crate::pty::Devpts>,
     proc_super: &Arc<crate::proc_mounts::Super>,
     shmem_charges: &paludarium_mmu::ShmemCharges,
@@ -361,6 +368,12 @@ fn first_table(
         kept: Some(crate::proc_mounts::Super::kept(proc_super)),
         backing: None,
     };
+    let namespaced = paludarium_vfs::NamespacedFs::new(Arc::clone(lower), Arc::clone(&table));
+    dev_names.set_account(crate::shmem_account::ShmemBlocks::new(shmem_charges));
+    let dev_super = Arc::new(crate::mounts::DevSuper::new(
+        namespaced.generated_super(false, paludarium_vfs::CommonFlags::default()),
+        Arc::clone(dev_names),
+    ));
     let devices = paludarium_vfs::GeneratedSource {
         kind: "devtmpfs",
         options: "",
@@ -372,8 +385,8 @@ fn first_table(
         shallow: true,
         mount_namespace: None,
         instance: 0,
-        kept: None,
-        backing: Some(dev_names.clone()),
+        kept: Some(crate::mounts::DevSuper::kept(&dev_super)),
+        backing: Some(paludarium_vfs::GeneratedBacking(Arc::clone(dev_names) as _)),
     };
     // devpts and mqueue, which the kernel answers for by their paths: the
     // stand-ins' roots are what a walk sees going through.
@@ -430,12 +443,10 @@ fn first_table(
         use paludarium_vfs::mount_flags as mnt;
         mnt::NOSUID | mnt::NODEV | mnt::NOEXEC | mnt::RELATIME
     };
-    let namespaced = paludarium_vfs::NamespacedFs::new(Arc::clone(lower), Arc::clone(&table));
-    let dev_super = namespaced.generated_super(false, paludarium_vfs::CommonFlags::default());
     // A new table has no mount yet that would refuse these.
     let _ = namespaced.mount_devices(
         proc,
-        (devices, &dev_super),
+        (devices, &dev_super.superblock),
         [pts, queues],
         crate::mounts::device_shm(clock, shmem_charges),
         |superblock| {
@@ -443,11 +454,7 @@ fn first_table(
             sys.root(&superblock, sys_flags, true)
         },
     );
-    (
-        table,
-        sys,
-        Arc::new(crate::mounts::DevSuper::new(dev_super)),
-    )
+    (table, sys, dev_super)
 }
 /// The machine's filesystem as a mount namespace's table shows it: the
 /// lower filesystem (its mounts from start-up), the table's view of it, and
@@ -567,7 +574,7 @@ impl Default for Files {
             devpts,
             dev_nodes: Arc::default(),
             proc_nodes: Arc::default(),
-            dev_names,
+            dev_names: paludarium_vfs::GeneratedBacking(dev_names),
             proc_super,
             dev_super,
             shmem_charges,
@@ -1184,12 +1191,12 @@ impl Files {
     /// filesystem would keep showing it.
     /// Its mounts are the first mount namespace's.
     pub(crate) fn set_file_system(&mut self, fs: Arc<dyn FileSystem>) {
-        self.dev_names = device_names(self.host.as_ref());
+        let dev_names = device_names(self.host.as_ref());
         self.proc_super = Arc::default();
         let (table, sys, dev_super) = first_table(
             &fs,
             self.host.as_ref(),
-            &self.dev_names,
+            &dev_names,
             &self.devpts,
             &self.proc_super,
             &self.shmem_charges,
@@ -1197,6 +1204,7 @@ impl Files {
         );
         self.sys = sys;
         self.dev_super = dev_super;
+        self.dev_names = paludarium_vfs::GeneratedBacking(dev_names);
         let old = std::mem::replace(&mut self.first_mounts, table);
         released_to_notifiers(&self.first_mounts, &self.caches, &self.readiness);
         // The first namespace goes on with the new table: the old one, as it
@@ -3759,6 +3767,7 @@ pub(crate) fn generated_source(
             Some(view) => Some(view.kept_again()),
             None if kind == "proc" => Some(crate::proc_mounts::Super::kept(&c.files.proc_super)),
             None if kind == "devpts" => Some(crate::pty::Devpts::kept(&c.files.devpts)),
+            None if kind == "devtmpfs" => Some(crate::mounts::DevSuper::kept(&c.files.dev_super)),
             None => None,
         },
         // The names in `/dev` that are not the kernel's nodes are there too.
@@ -3951,7 +3960,7 @@ pub(crate) fn devtmpfs_root(
         shallow: false,
         mount_namespace: None,
         instance: 0,
-        kept: None,
+        kept: Some(crate::mounts::DevSuper::kept(&c.files.dev_super)),
         // The one superblock, so the names root added are there too.
         backing: Some(dev_backing(c)),
     })
@@ -4623,6 +4632,21 @@ fn pseudo_fs(kind: u64) -> paludarium_host::FsStats {
         ..Default::default()
     }
 }
+/// What `statfs` reports for `entry` of `/dev`: devpts's for `/dev/pts` and
+/// what is in it, else that of `/dev`'s devtmpfs, a tmpfs, with its limits
+/// and what its files take of them.
+fn device_statfs(
+    c: &Context<'_>,
+    entry: crate::devices::Entry,
+) -> Result<paludarium_host::FsStats, Errno> {
+    use crate::devices::Entry;
+    match entry {
+        Entry::Pts | Entry::Slave(_) | Entry::Ptmx { devpts: true } => {
+            Ok(pseudo_fs(DEVPTS_SUPER_MAGIC))
+        }
+        _ => c.files.dev_names.0.statfs(b"/"),
+    }
+}
 /// What `fstatfs` reports for the file `d` holds: an empty pseudo
 /// filesystem for a namespace file (nsfs), a /proc file (procfs), a
 /// terminal (devpts), a pipe, a socket, a pidfd (pidfs) or another file of
@@ -4641,8 +4665,8 @@ fn descriptor_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host:
     if crate::mqueue::is_queue(&*d.file) || d.path == b"/dev/mqueue" {
         return Ok(pseudo_fs(MQUEUE_MAGIC));
     }
-    if crate::devices::entry(&d.path).is_some() {
-        return Ok(pseudo_fs(paludarium_vfs::TMPFS_MAGIC));
+    if let Some(entry) = crate::devices::entry(&d.path) {
+        return device_statfs(c, entry);
     }
     let memfd = d
         .file
@@ -4677,8 +4701,20 @@ fn descriptor_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host:
             .files
             .fs()
             .statfs(&d.path)
-            .or_else(|_| c.files.fs().statfs(b"/"))?,
+            .or_else(|_| removed_statfs(c, d))?,
     })
+}
+/// What `fstatfs` reports for the file `d` holds, whose path names nothing any
+/// more: the statistics of a mount of the file system it is on, or the root's
+/// where none is left.
+fn removed_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host::FsStats, Errno> {
+    let device = descriptor_device(c, d);
+    let fs = c.files.fs();
+    match fs.mounts().into_iter().find(|m| m.device == device) {
+        Some(mount) if mount.kind == "devtmpfs" => c.files.dev_names.0.statfs(b"/"),
+        Some(mount) => fs.statfs(&mount.path),
+        None => fs.statfs(b"/"),
+    }
 }
 /// Where the file system of a fifo `d` opened by its name is (`stat` its
 /// file's): its path while that still names it, else the mount of its
@@ -5619,8 +5655,7 @@ fn put_name(put: &impl Fn(u64, &[u8]) -> bool, at: u64, name: &[u8]) -> bool {
 /// The devices are the mounts' superblocks' (0:1 the root, as [`device`]
 /// numbers them), as `user_get_super` finds them, each with the counts
 /// `statfs` gives it. procfs, devpts and mqueue have none free
-/// (`simple_statfs`), and neither has the devtmpfs on `/dev`, a tmpfs of
-/// no limits as the kernel mounts it. The internal file systems'
+/// (`simple_statfs`). The internal file systems'
 /// ([`Internal`]) are devices too, with none free, as their
 /// `simple_statfs` and the `shmem_statfs` of a tmpfs of no limits give.
 ///
@@ -9233,13 +9268,7 @@ fn path_statfs(c: &Context<'_>, p: &[u8]) -> Result<paludarium_host::FsStats, Er
             return path_statfs(c, &target);
         }
         generated_stat(c, p, true)?.ok_or(Errno::ENOENT)?;
-        // `/dev` is a devtmpfs, which is a tmpfs, and `/dev/pts` devpts.
-        match entry {
-            crate::devices::Entry::Pts
-            | crate::devices::Entry::Slave(_)
-            | crate::devices::Entry::Ptmx { devpts: true } => pseudo_fs(DEVPTS_SUPER_MAGIC),
-            _ => pseudo_fs(paludarium_vfs::TMPFS_MAGIC),
-        }
+        device_statfs(c, entry)?
     } else {
         c.files.fs().statfs(p)?
     })
