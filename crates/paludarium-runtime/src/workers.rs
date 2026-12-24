@@ -161,6 +161,7 @@ impl Execution {
     ) -> Result<ExitStatus, Error> {
         let mut decode = DecodeCache::new();
         let mut timer = TimerStop::default();
+        let mut slept = None;
         loop {
             #[cfg(feature = "cost-profile")]
             paludarium_cpu::jit_cost::add(paludarium_cpu::jit_cost::Counter::Checkpoints, 1);
@@ -182,12 +183,13 @@ impl Execution {
                 Next::Exit(status) => return Ok(status),
                 Next::Stopped => {
                     self.stopped.store(true, Ordering::SeqCst);
-                    self.pause()?;
+                    kernel.sleep_stopped(&mut slept, || self.pause())?;
                     continue;
                 }
                 _ => self.stopped.store(false, Ordering::SeqCst),
             }
             timer.follow(&*self.host, kernel.run_timer(), || kernel.run_kicker());
+            slept = None;
             // Shorter while a sampling clock counts the thread.
             let budget = kernel.run_budget(self.budget);
             // A deadline task's run ends as its runtime runs out; the timer

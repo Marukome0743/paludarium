@@ -358,7 +358,7 @@ impl CpuAccount {
         if let Some(from) = self.call_from.take() {
             let span = call_clock(host).saturating_sub(from);
             self.call_time = self.call_time.saturating_add(span);
-            if !paludarium_host::switches::pending() {
+            if !paludarium_host::switches::pending() && !paludarium_host::switches::slept() {
                 self.call_estimate = match self.call_estimate {
                     0 => span,
                     was => (was.saturating_mul(3).saturating_add(span)) / 4,
@@ -2285,6 +2285,19 @@ impl Kernel {
         self.inbox.tif().run_stop()
     }
 
+    /// Runs `wait`, a part of the sleep of a thread that is stopped
+    /// ([`Next::Stopped`]). A stop is one sleep, however often the thread
+    /// looks whether it is over, and the next stop is another, though the
+    /// thread found itself continued at no look between. `slept` is the
+    /// stop the last part was of, `None` once the thread has gone on.
+    pub fn sleep_stopped<T>(&self, slept: &mut Option<u64>, wait: impl FnOnce() -> T) -> T {
+        let stop = Some(self.group.stops());
+        if std::mem::replace(slept, stop) != stop {
+            paludarium_host::switches::over();
+        }
+        paludarium_host::switches::part(wait)
+    }
+
     /// Delivers an unblocked pending signal at a CPU/Kernel boundary.
     pub fn checkpoint(&mut self, thread: &mut Thread, mem: &AddressSpace) -> Next {
         let next = self.checkpoint_once(thread, mem);
@@ -2780,6 +2793,8 @@ impl Kernel {
         if let Some(clock) = &self.processes.wake_clock {
             paludarium_host::WakeClock::enter(clock);
         }
+        // Its sleeps are none of those before it.
+        paludarium_host::switches::over();
         // A deadline task's waits bring its deadline up to date as it wakes.
         let _deadline = waits::Deadline::enter(
             &self.group,

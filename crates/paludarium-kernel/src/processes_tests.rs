@@ -13214,6 +13214,71 @@ mod proc_other {
         assert_eq!(hidden[1], seen[1]);
         assert_eq!(hidden[20], seen[20]);
     }
+    /// A thread that sees its group stopped sees the number of that stop,
+    /// not of the one before, while others start and end stops.
+    #[test]
+    fn a_stop_is_seen_with_its_number() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const STOPS: u64 = 200_000;
+        let (k, _t, _m) = setup();
+        let group = &k.group;
+        // The stops that have ended.
+        let ended = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 1..=STOPS {
+                    assert!(group.job_stop());
+                    group.job_continue();
+                    ended.store(n, Ordering::SeqCst);
+                }
+            });
+            loop {
+                let ended = ended.load(Ordering::SeqCst);
+                if ended == STOPS {
+                    break;
+                }
+                if group.is_stopped() {
+                    assert!(group.stops() > ended);
+                }
+            }
+        });
+        assert_eq!((group.is_stopped(), group.stops()), (false, STOPS));
+        assert!(group.job_stop() && !group.job_stop());
+        assert_eq!((group.is_stopped(), group.stops()), (true, STOPS + 1));
+    }
+    /// A stopped thread sleeps once for each stop, however often it looks,
+    /// also when a SIGCONT and the next SIGSTOP come between two looks.
+    #[test]
+    fn each_stop_of_a_thread_is_one_context_switch() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        let pid = u64::from(ct.tid);
+        let mut slept = None;
+        let mut look = |c: &mut Kernel, ct: &mut Thread| {
+            assert_eq!(c.checkpoint(ct, &cm), Next::Stopped);
+            let _ = paludarium_host::switches::take();
+            c.sleep_stopped(&mut slept, || {
+                paludarium_host::switches::sleep(&mut false);
+            });
+            paludarium_host::switches::take()
+        };
+        // Sent on another host thread, as the sender is one: a call on this
+        // one would end the sleep itself.
+        let mut send = |signals: &[u64]| {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for &signal in signals {
+                        let sent = syscall(&mut k, &mut t, &m, 62, [pid, signal, 0, 0, 0, 0]);
+                        assert_eq!(sent, 0);
+                    }
+                });
+            });
+        };
+        send(&[19]);
+        assert_eq!([look(&mut c, &mut ct), look(&mut c, &mut ct)], [1, 0]);
+        send(&[18, 19]);
+        assert_eq!([look(&mut c, &mut ct), look(&mut c, &mut ct)], [1, 0]);
+    }
     /// Another thread shows asleep only while it is blocked in a wait of
     /// the host, which a system call that does not wait never is; the
     /// stops a thread handles hand the host its flag.
