@@ -17,6 +17,7 @@ use crate::fasync::{FileOwner, Notice, O_ASYNC, Reason, Registration};
 use crate::interface::{Flow6, Route6};
 use crate::loopback::segments::{Ask, Push, SenderTimer};
 use crate::loopback::{Binding, Link, Ports};
+use crate::socket_memory::HeldBytes;
 use crate::sockets::{Timeout, Timestamps};
 use crate::syscalls::Context;
 use crate::tcp_info::{self, TcpInfo};
@@ -2097,15 +2098,11 @@ impl Network {
     /// it first.
     fn send_waiting_for(&self, neighbour: (i32, IpAddr)) {
         self.syns_go(neighbour);
-        let resolved: Vec<Unreached> = self
-            .unreached
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extract_if(.., |u| u.neighbour == neighbour)
-            .collect();
-        for u in resolved {
+        for u in self.no_longer_waits(|u| u.neighbour == neighbour) {
+            // It counts where it comes to from now on.
             if let Some(socket) = u.socket.upgrade() {
-                socket.send_resolved(u.out);
+                drop(u.held);
+                crate::socket_memory::for_nobody(|| socket.send_resolved(u.out));
                 continue;
             }
             // That of a socket closed meanwhile goes as well, unless its
@@ -2121,13 +2118,20 @@ impl Network {
                 );
                 // One whose neighbour is unresolved again waits again.
                 let draw = u32::from_le_bytes(random(&*u.host));
-                match self.unicast_out(u.out, reach, now, draw) {
-                    Some(Unsent::Waits(at, hop, out)) => self.wait_for_neighbour(Unreached {
-                        neighbour: (out.index, hop),
-                        at,
-                        out,
-                        ..u
-                    }),
+                let held_again = u.held.let_go();
+                let send = || self.unicast_out(u.out, reach, now, draw);
+                match crate::socket_memory::for_nobody(send) {
+                    Some(Unsent::Waits(at, hop, out)) => {
+                        if let Some(held) = held_again() {
+                            self.wait_for_neighbour(Unreached {
+                                neighbour: (out.index, hop),
+                                at,
+                                out,
+                                held,
+                                ..u
+                            });
+                        }
+                    }
                     // Its socket has gone.
                     Some(Unsent::Refused(out, _)) => self.mib.icmp_unheard(out.v6, 1),
                     None => {}
@@ -2183,6 +2187,14 @@ impl Network {
             waiting += size;
         }
         unreached.retain(|u| u.out.lost < u.sizes.len());
+        for u in unreached.iter_mut().filter(|u| u.neighbour == neighbour) {
+            u.held.shrink(u.sizes[u.out.lost..].iter().sum());
+            if u.out.lost > 0 {
+                u.out.bytes = Vec::new();
+            }
+        }
+        fit_list(&mut unreached);
+        self.settle_later(&unreached);
         drop(unreached);
         // A neighbour that resolved on another thread after `reach` found
         // it unresolved, and before this one waited, has told nothing of
@@ -2190,6 +2202,37 @@ impl Network {
         // have sent it.
         if self.addresses().neigh_valid(neighbour.0, neighbour.1) {
             self.send_waiting_for(neighbour);
+        }
+    }
+    /// How many bytes each datagram that waits without its first fragment
+    /// has storage for.
+    #[cfg(test)]
+    pub(crate) fn bytes_past_lost(&self) -> Vec<usize> {
+        let unreached = self.unreached.lock().unwrap();
+        let lost = unreached.iter().filter(|u| u.out.lost > 0);
+        lost.map(|u| u.out.bytes.capacity()).collect()
+    }
+    /// Takes out the datagrams that wait for a neighbour and `which` finds,
+    /// in the order they were sent.
+    fn no_longer_waits(&self, which: impl Fn(&Unreached) -> bool) -> Vec<Unreached> {
+        let mut unreached = self
+            .unreached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let taken = unreached.extract_if(.., |u| which(u)).collect();
+        fit_list(&mut unreached);
+        taken
+    }
+    /// Those of closed sockets among `unreached`, its list, which is locked,
+    /// are settled ([`Self::settle_unreached`]) as the first one's neighbour
+    /// gives up, though nothing asks for it then: they count against the
+    /// memory limit until they are.
+    fn settle_later(&self, unreached: &[Unreached]) {
+        let orphans = unreached.iter().filter(|u| u.socket.strong_count() == 0);
+        if let Some(first) = orphans.min_by_key(|u| u.at) {
+            let due = Weak::clone(&first.network) as Weak<dyn Due>;
+            let id = core::ptr::from_ref(self).addr();
+            first.hub.deadlines.set(id, (NEVER, first.at), &due);
         }
     }
     /// What becomes, at the host's monotonic `now`, of the unicast
@@ -2204,7 +2247,7 @@ impl Network {
         // One whose first fragments were dropped as it waited sends the
         // rest, which the destination never puts together.
         if out.lost > 0 {
-            let frames = frames::udp(out.v6, out.bytes.len(), out.mtu, frames::ETHERNET);
+            let frames = frames::udp(out.v6, out.len, out.mtu, frames::ETHERNET);
             let rest = &frames[out.lost.min(frames.len())..];
             match reach {
                 Reach::Unanswered(gives_up) => {
@@ -2222,7 +2265,7 @@ impl Network {
                 return gives_up.map(|(at, hop)| Unsent::Waits(at, hop, out));
             }
             Reach::Dropped => {
-                let frames = frames::udp(out.v6, out.bytes.len(), out.mtu, frames::ETHERNET);
+                let frames = frames::udp(out.v6, out.len, out.mtu, frames::ETHERNET);
                 self.send_out(out.index, &frames);
                 return None;
             }
@@ -2232,6 +2275,7 @@ impl Network {
             from,
             to,
             ref bytes,
+            len: _,
             ref flow,
             ref sent,
             own_mac,
@@ -2337,12 +2381,7 @@ impl Network {
     /// [`Self::settle_unreached`], with `draw` giving each error's random
     /// number.
     fn settle_unreached_drawing(&self, now: u64, mut draw: impl FnMut(&Unreached) -> u32) {
-        let mut gone: Vec<Unreached> = self
-            .unreached
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extract_if(.., |u| u.socket.strong_count() == 0 && u.at <= now)
-            .collect();
+        let mut gone = self.no_longer_waits(|u| u.socket.strong_count() == 0 && u.at <= now);
         gone.sort_by_key(|u| u.at);
         for u in &gone {
             self.unreached_errors(u, &mut draw);
@@ -2842,6 +2881,9 @@ struct Query {
     name: String,
     kind: u16,
     answer: Answer,
+    /// What it takes of the memory limit until it is answered, as the
+    /// datagram it came in.
+    held: HeldBytes,
 }
 enum Answer {
     Now(u8),
@@ -3107,6 +3149,8 @@ struct QueuedError {
     /// that payload was copied into, which its copy holds as the datagram's
     /// buffers do (`__skb_tstamp_tx`'s `skb_clone`).
     _page: Option<Arc<PageHold>>,
+    /// What it takes of the memory limit while it waits.
+    _held: HeldBytes,
 }
 /// The ICMP packet that brought an error, of which a receive from the error
 /// queue gives the control messages the socket asks for, as of a datagram
@@ -3212,6 +3256,8 @@ struct Datagram {
     /// The page fragment of its sender's thread that it holds, for one
     /// whose bytes were copied there ([`PageFragment`]).
     _page: Option<Arc<PageHold>>,
+    /// What it takes of the memory limit while it waits.
+    _held: HeldBytes,
 }
 /// Where a datagram came, which `IP_PKTINFO`, `IPV6_RECVPKTINFO` and the
 /// `ORIGDSTADDR` options give.
@@ -3432,7 +3478,10 @@ struct Out {
     index: i32,
     from: SocketAddr,
     to: SocketAddr,
+    /// None once its first fragment was dropped, as nobody reads the rest.
     bytes: Vec<u8>,
+    /// How many bytes it was sent with.
+    len: usize,
     flow: Flow,
     sent: arrival::Sent,
     own_mac: [u8; 6],
@@ -3454,7 +3503,18 @@ impl Out {
     /// holding its IP header, its part of the UDP header and bytes, and
     /// the room for the link header (and an IPv6 fragment header).
     fn truesizes(&self) -> Vec<usize> {
-        packet_truesizes(self.bytes.len(), self.v6, self.mtu)
+        packet_truesizes(self.len, self.v6, self.mtu)
+    }
+}
+/// What a UDP datagram of `len` bytes, of IPv4 if `v4`, takes of the
+/// receive buffer it comes to: `paged`, one sent with a segment size or a
+/// segment cut from it, a small head and its page fragments, as Linux master
+/// counts it, else what [`truesize`] gives.
+fn arrival_truesize(len: usize, v4: bool, paged: bool) -> usize {
+    if paged {
+        crate::skb::SKB + crate::skb::SMALL_HEAD + len
+    } else {
+        truesize(len, v4)
     }
 }
 /// What each packet of a UDP datagram of `len` bytes, of IPv6 if `v6`,
@@ -3489,14 +3549,24 @@ fn packet_truesizes(len: usize, v6: bool, mtu: usize) -> Vec<usize> {
     }
     sizes
 }
+/// Gives back the storage `list` has far more of than what it holds needs
+/// ([`paludarium_host::net::fit`]).
+fn fit_list<T>(list: &mut Vec<T>) {
+    let mut queue = VecDeque::from(core::mem::take(list));
+    paludarium_host::net::fit(&mut queue);
+    *list = queue.into();
+}
 /// A datagram that waits for its neighbour until `at`, when that gives up
 /// (`neigh_invalidate`), or goes once that resolves (`__neigh_update`).
 struct Unreached {
     /// The socket it came from: once that is closed, it still goes when
     /// its neighbour resolves, as Linux's waits in the neighbour's queue.
     socket: Weak<InetSocket>,
-    /// The host's clock, for when it has outlived its socket.
+    /// The host's clock, its times and its namespace, for when it has
+    /// outlived its socket.
     host: Arc<dyn paludarium_host::Host>,
+    hub: Arc<ReadinessHub>,
+    network: Weak<Network>,
     at: u64,
     /// The veth end and address of the neighbour it waits for.
     neighbour: (i32, IpAddr),
@@ -3504,6 +3574,8 @@ struct Unreached {
     /// What each of its packets takes of the neighbour's queue
     /// ([`Out::truesizes`]), set as it begins to wait.
     sizes: Vec<usize>,
+    /// What it takes of the memory limit meanwhile.
+    held: HeldBytes,
 }
 /// What a socket is left to tell of a unicast datagram that did not
 /// come anywhere ([`Network::unicast_out`]).
@@ -4373,6 +4445,7 @@ impl InetSocket {
         let mut s = self.lock();
         Self::collect_stamps(&mut s, &options);
         let error = s.errors.pop_front()?;
+        paludarium_host::net::fit(&mut s.errors);
         s.rmem -= error.size;
         match s.errors.front().filter(|next| next.icmp()) {
             Some(next) => s.error = Some(next.errno),
@@ -4423,8 +4496,9 @@ impl InetSocket {
                 size: crate::skb::truesize(bytes.len()),
                 bytes,
                 _page: made.page.filter(|_| !timestamps.stamps_only()),
+                _held: HeldBytes::default(),
             };
-            queue_error(s, options, error);
+            queue_held_error(s, options, error);
         }
     }
     /// What tells this socket of a transmit stamp its connection made.
@@ -4493,6 +4567,11 @@ impl InetSocket {
                 report,
             }) as Arc<dyn crate::loopback::segments::Stamper>
         });
+    }
+    /// How many queries to the DNS stub it has storage for.
+    #[cfg(test)]
+    pub(crate) fn query_room(&self) -> usize {
+        self.lock().queries.capacity()
     }
     /// Tells of an error (`sk_error_report`).
     fn report_error(&self) {
@@ -4589,6 +4668,7 @@ impl InetSocket {
             // The error is still the pending one where the queue has no
             // room for it.
             queue_error(
+                &self.hub,
                 &mut s,
                 &options,
                 QueuedError {
@@ -4613,6 +4693,7 @@ impl InetSocket {
                     }),
                     size: icmp_truesize(kept.len(), v4),
                     _page: None,
+                    _held: HeldBytes::default(),
                 },
             );
         } else if !to_peer || errno != ECONNREFUSED {
@@ -4668,13 +4749,25 @@ impl InetSocket {
     /// ([`Self::deliver_unreached`]), unless that resolves first
     /// ([`Network::wait_for_neighbour`]).
     fn wait_for_neighbour(&self, at: u64, neighbour: (i32, IpAddr), out: Out) {
+        // Those whose neighbour has given up leave their room first.
+        if let Some(now) = self.now() {
+            self.network.settle_unreached(now);
+        }
+        // One the memory limit has no room for is dropped, and the process
+        // that sent it ends.
+        let Ok(held) = self.hub.hold_sent(out.truesizes()[out.lost..].iter().sum()) else {
+            return;
+        };
         self.network.wait_for_neighbour(Unreached {
             socket: Weak::clone(&self.this),
             host: Arc::clone(&self.host),
+            hub: Arc::clone(&self.hub),
+            network: Arc::downgrade(&self.network),
             at,
             neighbour,
             out,
             sizes: Vec::new(),
+            held,
         });
         self.try_at(self.next_unreached().unwrap_or(at));
     }
@@ -4700,16 +4793,12 @@ impl InetSocket {
     /// times ([`Due`]), with no socket's state locked.
     fn deliver_unreached(&self) {
         let Some(now) = self.now() else { return };
-        let mut failed: Vec<Unreached> = self
-            .network
-            .unreached
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extract_if(.., |u| u.at <= now)
-            .collect();
+        let mut failed = self.network.no_longer_waits(|u| u.at <= now);
         failed.sort_by_key(|u| u.at);
         let back = self.network.is_up();
-        for u in failed {
+        for mut u in failed {
+            // Dropped, it leaves its room to the error that tells of it.
+            drop(core::mem::take(&mut u.held));
             let told = self
                 .network
                 .unreached_errors(&u, &mut |_| u32::from_le_bytes(self.random()));
@@ -4835,8 +4924,9 @@ impl InetSocket {
                 bytes: bytes.clone(),
                 size,
                 _page: page.filter(|_| !timestamps.stamps_only()).cloned(),
+                _held: HeldBytes::default(),
             };
-            let queued = queue_error(&mut self.lock(), &options, error);
+            let queued = queue_held_error(&mut self.lock(), &options, error);
             if queued {
                 self.report_error();
             }
@@ -4849,7 +4939,7 @@ impl InetSocket {
     /// connected peer's, 0 for none, and an IPv6 one's own. It is no
     /// pending error. Whether one was queued: not where the receive buffer
     /// has no room for it ([`queue_error`]).
-    fn too_long(s: &mut State, options: &Options, to: SocketAddr, mtu: usize) -> bool {
+    fn too_long(&self, s: &mut State, options: &Options, to: SocketAddr, mtu: usize) -> bool {
         let v4 = to.is_ipv4();
         if !(if v4 {
             options.receive_errors
@@ -4864,6 +4954,7 @@ impl InetSocket {
             to.port()
         };
         queue_error(
+            &self.hub,
             s,
             options,
             QueuedError {
@@ -4881,6 +4972,7 @@ impl InetSocket {
                 bytes: Vec::new(),
                 size: crate::skb::truesize(if v4 { 20 } else { 40 }),
                 _page: None,
+                _held: HeldBytes::default(),
             },
         )
     }
@@ -5851,7 +5943,7 @@ impl InetSocket {
         if cork.bytes.len() + bytes.len() > most {
             let (to, mtu) = (cork.to, cork.mtu);
             let to = SocketAddr::new(plain(to.ip()), to.port());
-            if Self::too_long(&mut s, &options, to, mtu) {
+            if self.too_long(&mut s, &options, to, mtu) {
                 drop(s);
                 self.report_error();
             }
@@ -6188,7 +6280,7 @@ impl InetSocket {
             let (own_mac, link_mtu) = self.network.veth_link(index);
             let mtu = carried(v6, link_mtu);
             if bytes.len() > if v6 { 65_527 } else { 65_507 } {
-                if Self::too_long(&mut s, &options, plain_to, mtu) {
+                if self.too_long(&mut s, &options, plain_to, mtu) {
                     drop(s);
                     self.report_error();
                 }
@@ -6340,6 +6432,7 @@ impl InetSocket {
                 from,
                 to: plain_to,
                 bytes: bytes.to_vec(),
+                len: bytes.len(),
                 flow,
                 sent,
                 own_mac,
@@ -6359,7 +6452,7 @@ impl InetSocket {
         if matches!(route, Dest::Rejected) {
             let mtu = carried(true, arrival::LO_MTU);
             if bytes.len() > 65_527 {
-                if Self::too_long(&mut s, &options, plain_to, mtu) {
+                if self.too_long(&mut s, &options, plain_to, mtu) {
                     drop(s);
                     self.report_error();
                 }
@@ -6410,7 +6503,7 @@ impl InetSocket {
             }
             let mtu = carried(dest.is_ipv6(), arrival::LO_MTU);
             if bytes.len() > most {
-                if Self::too_long(&mut s, &options, dest, mtu) {
+                if self.too_long(&mut s, &options, dest, mtu) {
                     drop(s);
                     self.report_error();
                 }
@@ -6517,10 +6610,23 @@ impl InetSocket {
         };
         let mut ready = 0;
         let mut queried = false;
+        // The segments before one the memory limit has no room for have
+        // gone, and wake who waits for their answers.
+        let mut refused = None;
         for piece in pieces {
             let Some(mut query) = parse_query(piece, to) else {
                 continue;
             };
+            match self
+                .hub
+                .hold_sent(arrival_truesize(piece.len(), !v6, segment != 0))
+            {
+                Ok(held) => query.held = held,
+                Err(error) => {
+                    refused = Some(error);
+                    break;
+                }
+            }
             query.seq = s.received;
             s.received += 1;
             start_lookup(&self.network, self.host.as_ref(), &mut query);
@@ -6550,7 +6656,7 @@ impl InetSocket {
         if queried {
             self.hub.changed();
         }
-        Ok(bytes.len())
+        refused.map_or(Ok(bytes.len()), Err)
     }
     /// Whether it takes a datagram from `from` to `to` that came in on the
     /// device `dif`: any but one to a group ([`crate::multicast::allows`],
@@ -6610,13 +6716,7 @@ impl InetSocket {
         let limit = usize::try_from(options.receive_buffer).unwrap_or(0);
         // A datagram from an IPv4 address goes as IPv4, to a dual-stack
         // socket too.
-        let size = if sent.paged {
-            // A small head and its page fragments, as Linux master counts a
-            // datagram sent with a segment size and each segment cut from it.
-            crate::skb::SKB + crate::skb::SMALL_HEAD + bytes.len()
-        } else {
-            truesize(bytes.len(), plain(from.ip()).is_ipv4())
-        };
+        let size = arrival_truesize(bytes.len(), plain(from.ip()).is_ipv4(), sent.paged);
         let answering = match (plain(from.ip()), sent.to.ip()) {
             (IpAddr::V4(source), IpAddr::V4(to)) if options.pktinfo || options.receive_pktinfo => {
                 Some(self.network.answering(source, to, self.now()))
@@ -6638,13 +6738,21 @@ impl InetSocket {
         // `SO_RCVBUF` stays under half of `INT_MAX` without
         // `SO_RCVBUFFORCE`, which is not taken here, so only the first
         // clause drops for now.
-        if s.rmem + size > limit && (s.rmem > 0 || limit > (i32::MAX >> 1) as usize) {
+        // One the memory limit has no room for goes the same way, and a
+        // process that sent it ends.
+        let full = s.rmem + size > limit && (s.rmem > 0 || limit > (i32::MAX >> 1) as usize);
+        let held = if full {
+            None
+        } else {
+            self.hub.hold_sent(size).ok()
+        };
+        let Some(held) = held else {
             s.drops = s.drops.wrapping_add(1);
             // `__udp_queue_rcv_skb`: `ENOMEM` counts twice.
             self.network.mib.udp(v6, crate::snmp::Udp::RcvbufErrors);
             self.network.mib.udp(v6, crate::snmp::Udp::InErrors);
             return;
-        }
+        };
         let seq = s.received;
         s.received += 1;
         s.rmem += size;
@@ -6665,6 +6773,7 @@ impl InetSocket {
             // A filter that keeps none of its bytes frees their pages
             // (`pskb_trim`).
             _page: page.filter(|_| kept > 0).cloned(),
+            _held: held,
         });
         drop(s);
         self.signals.waking(Reason::In);
@@ -6774,6 +6883,7 @@ impl InetSocket {
                     size: answer.len(),
                     segment: 0,
                     _page: None,
+                    _held: HeldBytes::default(),
                     bytes: answer,
                 };
                 Some((answer, true))
@@ -6830,6 +6940,7 @@ impl InetSocket {
         if !peek {
             if answer {
                 s.queries.pop_front();
+                paludarium_host::net::fit(&mut s.queries);
             } else {
                 take(&mut s, receive_buffer);
             }
@@ -8835,6 +8946,13 @@ impl Drop for InetSocket {
         self.network
             .drop4(&s.groups4, self.now().unwrap_or_default());
         self.network.drop6(&s.groups6);
+        self.network.settle_later(
+            &self
+                .network
+                .unreached
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         crate::netlink::tell_groups(&self.network);
         self.network
             .drop_anycast6(&s.anycast6, self.now().unwrap_or_default());
@@ -9513,6 +9631,28 @@ impl Network {
     }
 }
 
+impl Due for Network {
+    /// The datagrams of closed sockets whose neighbour gives up now are
+    /// settled ([`Self::settle_unreached`]), and the others later.
+    fn run(&self) {
+        let host = self
+            .unreached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|u| u.socket.strong_count() == 0)
+            .map(|u| Arc::clone(&u.host));
+        let now = host.and_then(|host| host.clock(paludarium_host::ClockId::Monotonic).ok());
+        let Some(now) = now else { return };
+        self.settle_unreached(now);
+        self.settle_later(
+            &self
+                .unreached
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+}
 impl Due for InetSocket {
     /// The tries that are due, after which its own goes at its next time:
     /// this may have come early, for one that had gone.
@@ -10331,16 +10471,31 @@ fn release(s: &mut State, size: usize, receive_buffer: i32) {
 fn take(s: &mut State, receive_buffer: i32) -> Option<Datagram> {
     refill(s);
     let datagram = s.inbox.pop_front()?;
+    paludarium_host::net::fit(&mut s.inbox);
     s.reader -= 1;
     release(s, datagram.size, receive_buffer);
     Some(datagram)
 }
 /// Queues `error` on the socket's error queue where the receive buffer has
 /// room for it, which it then takes (`sock_queue_err_skb`): not where it
-/// would fill `SO_RCVBUF`, nor reach it, however empty the buffer is.
-/// Whether it was queued; one that was not is dropped, and counted
-/// nowhere.
-fn queue_error(s: &mut State, options: &Options, error: QueuedError) -> bool {
+/// would fill `SO_RCVBUF`, nor reach it, however empty the buffer is, nor
+/// where the memory limit has none. Whether it was queued; one that was not
+/// is dropped, and counted nowhere.
+fn queue_error(
+    hub: &ReadinessHub,
+    s: &mut State,
+    options: &Options,
+    mut error: QueuedError,
+) -> bool {
+    let Some(held) = hub.hold(error.size) else {
+        return false;
+    };
+    error._held = held;
+    queue_held_error(s, options, error)
+}
+/// [`queue_error`] whatever the memory limit has room for: of a stamp, which
+/// does not count against it yet.
+fn queue_held_error(s: &mut State, options: &Options, error: QueuedError) -> bool {
     let limit = usize::try_from(options.receive_buffer).unwrap_or(0);
     if s.rmem + error.size >= limit {
         return false;
@@ -10355,7 +10510,7 @@ fn clear_errors(s: &mut State) {
     if let Some(made) = &s.transmitted {
         made.take();
     }
-    for error in s.errors.drain(..) {
+    for error in core::mem::take(&mut s.errors) {
         s.rmem -= error.size;
     }
 }
@@ -12617,6 +12772,7 @@ fn parse_query(bytes: &[u8], from: SocketAddr) -> Option<Query> {
         name: String::new(),
         kind: 0,
         answer: Answer::Now(1),
+        held: HeldBytes::default(),
     };
     if (flags >> 11) & 0xf != 0 {
         query.answer = Answer::Now(4);
@@ -12970,6 +13126,8 @@ mod tests {
         network.unreached.lock().unwrap().push(Unreached {
             socket: Weak::new(),
             host,
+            hub: Arc::default(),
+            network: Weak::new(),
             at: 5000 * MS,
             neighbour: (2, to.ip()),
             out: Out {
@@ -12977,6 +13135,7 @@ mod tests {
                 from,
                 to,
                 bytes: vec![0; 10],
+                len: 10,
                 flow: Flow {
                     src: None,
                     oif: 0,
@@ -13001,6 +13160,7 @@ mod tests {
                 page: None,
             },
             sizes: vec![768],
+            held: HeldBytes::default(),
         });
         // Before its neighbour gives up, it waits and takes nothing.
         network.settle_unreached_drawing(4999 * MS, |_| 2);
@@ -13034,6 +13194,7 @@ mod tests {
             packet: None,
             size: 960,
             _page: None,
+            _held: HeldBytes::default(),
         };
         let mut expected = vec![111, 0, 0, 0, 2, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         expected.extend([2, 0, 0, 0, 127, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -13518,17 +13679,53 @@ mod tests {
             packet: None,
             size,
             _page: None,
+            _held: HeldBytes::default(),
         };
         let mut s = State::default();
-        assert!(queue_error(&mut s, &options, error(2304)));
+        assert!(queue_error(
+            &ReadinessHub::default(),
+            &mut s,
+            &options,
+            error(2304)
+        ));
         // Reaching `SO_RCVBUF` is no room either.
-        assert!(!queue_error(&mut s, &options, error(2304)));
-        assert!(queue_error(&mut s, &options, error(2303)));
+        assert!(!queue_error(
+            &ReadinessHub::default(),
+            &mut s,
+            &options,
+            error(2304)
+        ));
+        assert!(queue_error(
+            &ReadinessHub::default(),
+            &mut s,
+            &options,
+            error(2303)
+        ));
         assert_eq!((s.errors.len(), s.rmem), (2, 4607));
         clear_errors(&mut s);
         assert_eq!((s.errors.len(), s.rmem), (0, 0));
+        // Nor do they leave their storage.
+        assert_eq!(s.errors.capacity(), 0);
         // An empty buffer takes none that fills it.
-        assert!(!queue_error(&mut s, &options, error(4608)));
+        assert!(!queue_error(
+            &ReadinessHub::default(),
+            &mut s,
+            &options,
+            error(4608)
+        ));
+    }
+
+    #[test]
+    fn a_list_leaves_no_storage_it_has_far_more_of_than_it_needs() {
+        let mut list: Vec<[u8; 256]> = vec![[1; 256]; 1000];
+        list.truncate(3);
+        fit_list(&mut list);
+        assert!(list.capacity() < 100, "{}", list.capacity());
+        assert_eq!(list, [[1; 256]; 3]);
+        list.clear();
+        list.reserve(1000);
+        fit_list(&mut list);
+        assert_eq!(list.capacity(), 0);
     }
 
     #[test]
@@ -13596,6 +13793,7 @@ mod tests {
                     size: 2304,
                     segment: 0,
                     _page: None,
+                    _held: HeldBytes::default(),
                 });
             }
         }
