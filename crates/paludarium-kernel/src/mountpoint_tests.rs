@@ -3,7 +3,7 @@
 //! expected results are Linux 7.4's.
 #![allow(clippy::unwrap_used)]
 use crate::nosymfollow_tests::Env;
-use paludarium_types::GuestAddr;
+use paludarium_types::{Errno, GuestAddr};
 
 const OUT: u64 = 0x60_4000;
 const READ: u64 = 0;
@@ -15,15 +15,19 @@ const GETCWD: u64 = 79;
 const CHDIR: u64 = 80;
 const RENAME: u64 = 82;
 const READLINK: u64 = 89;
+const PIVOT_ROOT: u64 = 155;
 const UMOUNT2: u64 = 166;
 const MKDIR: u64 = 83;
 const RMDIR: u64 = 84;
 const LINK: u64 = 86;
 const UNLINK: u64 = 87;
+const MMAP: u64 = 9;
 const FCHDIR: u64 = 81;
 const MOUNT: u64 = 165;
 const UNSHARE: u64 = 272;
+const SETNS: u64 = 308;
 const OPEN_TREE: u64 = 428;
+const MOVE_MOUNT: u64 = 429;
 const FDCWD: u64 = (-100i64) as u64;
 const NEWNS: u64 = 0x2_0000;
 const ENOENT: i64 = -2;
@@ -73,12 +77,23 @@ fn still_works(child: &mut Env, fd: u64) {
     assert_eq!(text(child, length), b"(unreachable)/\0");
     assert_eq!(child.stat("held"), 0);
     child.make("new");
+    // A file opened there since is named from the mount's root too.
+    let new = child.on(OPEN, "new", [2, 0]) as u64;
+    assert_eq!(named(child, new), b"/new");
+    assert!(child.call6(MMAP, [0, 4096, 1, 1, new, 0]) > 0);
+    let maps = child.on(OPEN, "/proc/self/maps", [0, 0]) as u64;
+    let length = child.call(READ, [maps, OUT, 0x800, 0, 0]);
+    let maps = String::from_utf8(text(child, length)).unwrap();
+    assert!(maps.contains(" /new\n"), "{maps}");
     assert_eq!(child.on(MKDIR, "in", [0o755, 0]), 0);
     assert_eq!(child.two(RENAME, "new", "in/new"), 0);
     assert_eq!(child.stat("in/new"), 0);
     // Its mount is in no namespace, and has no path.
     assert_eq!(named(child, fd), b"/held");
     assert_eq!(child.on(UMOUNT2, ".", [2, 0]), EINVAL);
+    let (from, to) = (child.put(0, "."), child.put(1, "/tmp/m/d"));
+    let moved = child.call(MOVE_MOUNT, [FDCWD, from, FDCWD, to, 0]);
+    assert_eq!(moved, EINVAL);
     assert_eq!(child.mount("in", 0), ENOENT);
     assert_eq!(child.two(RENAME, "held", "in/held"), 0);
     assert_eq!(named(child, fd), b"/in/held");
@@ -140,7 +155,7 @@ fn what_is_held_on_a_mount_stays_once_it_is_detached() {
 #[test]
 fn a_mount_elsewhere_stays_on_a_file_that_is_not_removed() {
     let mut e = Env::new();
-    let (mut child, _) = holding(&mut e);
+    let (mut child, fd) = holding(&mut e);
     e.make("/tmp/f");
     assert_eq!(e.two(LINK, "/tmp/f", "/tmp/l"), 0);
     assert_eq!(child.bind("/tmp/d/held", "/tmp/f"), 0);
@@ -149,6 +164,7 @@ fn a_mount_elsewhere_stays_on_a_file_that_is_not_removed() {
     assert_eq!(child.on(UNLINK, "/tmp/f", [0, 0]), EBUSY);
     assert_eq!(e.two(RENAME, "/tmp/d", "/tmp/moved"), 0);
     assert_eq!(child.stat("/tmp/moved/held"), 0);
+    assert_eq!(named(&mut child, fd), b"/tmp/moved/held");
     let length = child.call(GETCWD, [OUT, 256, 0, 0, 0]);
     assert_eq!(text(&child, length), b"/tmp/moved\0");
     assert_eq!(e.on(RMDIR, "/tmp/moved", [0, 0]), 0);
@@ -188,6 +204,86 @@ fn a_working_directory_stays_on_a_mount_of_a_copied_tree() {
     assert_eq!(e.stat("f"), 0);
     let fd = e.on(OPEN, "f", [2, 0]) as u64;
     assert_eq!(named(&mut e, fd), b"/f");
+}
+/// The name of the file open as `fd` as Linux's `d_path` gives it, which no
+/// `/proc` is left to show.
+fn named_by_place(e: &Env, fd: u64) -> Vec<u8> {
+    let open = e.k.files.descriptor(fd).unwrap();
+    open.file.dentry_path().unwrap().0
+}
+/// `MNT_DETACH` of the namespace's root names what is open from the root of
+/// the mount each file is on.
+#[test]
+fn a_detached_root_names_its_files_from_their_mounts() {
+    let mut e = Env::new();
+    let at = e.put(0, "/tmp/m");
+    // OPEN_TREE_NAMESPACE | AT_RECURSIVE
+    let made = e.call(OPEN_TREE, [FDCWD, at, 0x8002, 0, 0]);
+    assert!(made >= 0, "{made}");
+    assert_eq!(e.call(SETNS, [made as u64, NEWNS, 0, 0, 0]), 0);
+    let top = e.on(OPEN, "/f", [2, 0]) as u64;
+    let below = e.on(OPEN, "/in/f", [2, 0]) as u64;
+    assert_eq!(named_by_place(&e, below), b"/in/f");
+    assert_eq!(e.on(UMOUNT2, "/", [2, 0]), 0);
+    assert_eq!(named_by_place(&e, top), b"/f");
+    assert_eq!(named_by_place(&e, below), b"/f");
+}
+/// The mount `umount2` found at the root goes, and what is on it is named
+/// so, though a `pivot_root` put another there before it was taken away.
+#[test]
+fn a_root_that_pivot_root_moved_is_the_one_detached() {
+    let mut e = Env::new();
+    let at = e.put(0, "/tmp/m");
+    // OPEN_TREE_NAMESPACE | AT_RECURSIVE
+    let made = e.call(OPEN_TREE, [FDCWD, at, 0x8002, 0, 0]);
+    assert!(made >= 0, "{made}");
+    assert_eq!(e.call(SETNS, [made as u64, NEWNS, 0, 0, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/n", [0o755, 0]), 0);
+    assert_eq!(e.mount("/n", 0), 0);
+    assert_eq!(e.on(MKDIR, "/n/old", [0o755, 0]), 0);
+    e.make("/n/g");
+    let at = |e: &Env, path: &[u8]| e.k.files.namespaced().umount_target(path).unwrap();
+    let (found, other) = (at(&e, b"/"), at(&e, b"/n"));
+    assert!(found.namespace_root);
+    assert_eq!(e.two(PIVOT_ROOT, "/n", "/n/old"), 0);
+    let new = e.on(OPEN, "/g", [2, 0]) as u64;
+    let below = e.on(OPEN, "/old/in/f", [2, 0]) as u64;
+    // Without MNT_DETACH it is busy, as any mount that is in use.
+    assert_eq!(e.k.files.take_away(found.id, false), Err(Errno(16)));
+    assert_eq!(named_by_place(&e, below), b"/old/in/f");
+    let taken = e.k.files.take_away(found.id, true);
+    assert!(taken.is_ok(), "{taken:?}");
+    let root = at(&e, b"/");
+    assert!(root.namespace_root && root.id == other.id);
+    assert_eq!(e.stat("/g"), 0);
+    assert_eq!(e.stat("/old/in/f"), ENOENT);
+    assert_eq!(named_by_place(&e, below), b"/f");
+    assert_eq!(named_by_place(&e, new), b"/g");
+}
+/// The other way round: the mount `umount2` found is the root by the time it
+/// is taken away. It goes as the root does, which leaves the nullfs.
+#[test]
+fn a_mount_that_pivot_root_made_the_root_is_detached_as_the_root() {
+    let mut e = Env::new();
+    let at = e.put(0, "/tmp/m");
+    // OPEN_TREE_NAMESPACE | AT_RECURSIVE
+    let made = e.call(OPEN_TREE, [FDCWD, at, 0x8002, 0, 0]);
+    assert!(made >= 0, "{made}");
+    assert_eq!(e.call(SETNS, [made as u64, NEWNS, 0, 0, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/n", [0o755, 0]), 0);
+    assert_eq!(e.mount("/n", 0), 0);
+    assert_eq!(e.on(MKDIR, "/n/old", [0o755, 0]), 0);
+    let at = |e: &Env, path: &[u8]| e.k.files.namespaced().umount_target(path).unwrap();
+    let found = at(&e, b"/n");
+    assert!(!found.namespace_root);
+    assert_eq!(e.two(PIVOT_ROOT, "/n", "/n/old"), 0);
+    let taken = e.k.files.take_away(found.id, true);
+    assert!(taken.is_ok(), "{taken:?}");
+    let root = at(&e, b"/");
+    assert!(root.namespace_root && root.id != found.id);
+    assert_eq!(root.kind, "nullfs");
+    // It is gone, so a second time finds nothing.
+    assert_eq!(e.k.files.take_away(found.id, true), Err(Errno::EINVAL));
 }
 /// A program that runs from a file under a mount made since keeps its name
 /// once that mount is detached.
@@ -360,4 +456,92 @@ fn a_failed_open_again_does_not_keep_the_mount() {
         assert_eq!(e.call(CLOSE, [fd as u64, 0, 0, 0, 0]), 0);
         assert_eq!(e.on(UMOUNT2, "/tmp/d", [0, 0]), 0, "{name} {again:o}");
     }
+}
+/// A file opened before a mount covered its directory keeps its name when
+/// a rename or a removal elsewhere changes the file the covering mount
+/// shows at that path, with a mount there or not; one on the covering mount
+/// or on a mount at the renamed directory has the new name.
+#[test]
+fn a_file_under_a_covering_mount_keeps_its_name() {
+    let mut failed = Vec::new();
+    for mounted in [false, true] {
+        let mut e = Env::new();
+        for dir in ["/tmp/view", "/tmp/view/old", "/tmp/src", "/tmp/src/old"] {
+            assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+        }
+        e.make("/tmp/src/old/f");
+        e.make("/tmp/src/g");
+        let mut child = elsewhere(&mut e);
+        let mut made = |path: &str| {
+            let fd = child.on(OPEN, path, [0o102, 0o644]);
+            assert!(fd >= 0, "{path}: {fd}");
+            fd as u64
+        };
+        let under = [made("/tmp/view/old/f"), made("/tmp/view/g")];
+        assert_eq!(child.bind("/tmp/src", "/tmp/view"), 0);
+        if mounted {
+            assert_eq!(child.mount("/tmp/view/old", 0), 0);
+        }
+        let over = child.on(OPEN, "/tmp/view/old/f", [0o102, 0o644]) as u64;
+        assert_eq!(e.two(RENAME, "/tmp/src/old", "/tmp/src/new"), 0);
+        assert_eq!(e.on(UNLINK, "/tmp/src/g", [0, 0]), 0);
+        for (fd, name) in [
+            (under[0], "/tmp/view/old/f"),
+            (under[1], "/tmp/view/g"),
+            (over, "/tmp/view/new/f"),
+        ] {
+            // As `/proc/self/maps` has it.
+            let open = child.k.files.descriptor(fd).unwrap();
+            let (found, unlinked) = open.file.dentry_path().unwrap();
+            let found = String::from_utf8(found).unwrap();
+            if found != name || unlinked {
+                failed.push(format!(
+                    "mounted {mounted}: {name} is {found}, unlinked {unlinked}"
+                ));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+/// Nor does a file opened with only the mounts from start-up take the name
+/// of one on a mount since put over it, once `pivot_root` made those from
+/// start-up movable.
+#[test]
+fn a_file_from_start_up_keeps_its_name_after_a_pivot() {
+    let mut failed = Vec::new();
+    for pivots in [false, true] {
+        let mut e = Env::new();
+        for dir in ["/tmp/d", "/tmp/n"] {
+            assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+        }
+        let mut child = elsewhere(&mut e);
+        let under = child.on(OPEN, "/tmp/d/f", [0o102, 0o644]) as u64;
+        assert_eq!(child.mount("/tmp/d", 0), 0);
+        child.make("/tmp/d/f");
+        child.make("/tmp/d/g");
+        let on = child.on(OPEN, "/tmp/d/g", [0, 0]) as u64;
+        let mut other = elsewhere(&mut child);
+        // Which hides the first from its own namespace's paths.
+        assert_eq!(child.mount("/tmp/d", 0), 0);
+        // There and back, as an open file keeps the path it was opened at.
+        if pivots {
+            assert_eq!(child.mount("/tmp/n", 0), 0);
+            assert_eq!(child.on(MKDIR, "/tmp/n/old", [0o755, 0]), 0);
+            assert_eq!(child.two(PIVOT_ROOT, "/tmp/n", "/tmp/n/old"), 0);
+            assert_eq!(child.two(PIVOT_ROOT, "/old", "/old/tmp/n"), 0);
+        }
+        assert_eq!(other.on(UNLINK, "/tmp/d/f", [0, 0]), 0);
+        assert_eq!(other.on(UNLINK, "/tmp/d/g", [0, 0]), 0);
+        for (fd, name, gone) in [(under, "f", false), (on, "g", true)] {
+            let open = child.k.files.descriptor(fd).unwrap();
+            let (found, unlinked) = open.file.dentry_path().unwrap();
+            let found = String::from_utf8(found).unwrap();
+            if found != format!("/tmp/d/{name}") || unlinked != gone {
+                failed.push(format!(
+                    "pivots {pivots}: {name} is {found}, unlinked {unlinked}"
+                ));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

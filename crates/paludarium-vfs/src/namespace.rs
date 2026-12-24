@@ -577,6 +577,11 @@ struct Entry {
     /// of a mount from start-up leave (Linux's rootfs): the lower
     /// filesystem from its root, which no list shows and no walk enters.
     hidden: bool,
+    /// One the first namespace had from start-up, or its copy in another,
+    /// whose files are opened with no [`MountPin`] while no other mount is
+    /// on their way; still so once [`NamespacedFs::materialize`] makes it
+    /// movable.
+    start_up: bool,
 }
 impl Entry {
     fn id(&self) -> u64 {
@@ -658,6 +663,7 @@ impl Entry {
             root,
             group,
             master,
+            start_up: false,
             ..self.clone()
         }
     }
@@ -774,6 +780,40 @@ pub enum Shown {
     /// `d_move` moves the dentry, and `d_path` names it `/` until a rename
     /// brings it back.
     Out(Escape),
+}
+
+/// A mount that shows a place ([`NamespacedFs::showings`]).
+#[derive(Clone, Debug)]
+pub struct Showing {
+    /// The path at which it shows it, where a mount on top may show
+    /// another file.
+    pub path: Vec<u8>,
+    /// What it shows of the place a rename moves that to.
+    pub shown: Shown,
+    /// Which mounts go along.
+    pub mounts: Along,
+}
+/// The mount that shows a place, and those on that place or below it, which
+/// a rename of the place takes along.
+#[derive(Clone, Debug)]
+pub struct Along {
+    mount: u64,
+    start_up: bool,
+    on_it: Vec<u64>,
+}
+impl Along {
+    /// Whether the mount that shows the place is the one of unique ID `on`,
+    /// or one from start-up for none, as [`FileSystem::mount_pin`] gives
+    /// none there.
+    #[must_use]
+    pub fn shown_on(&self, on: Option<u64>) -> bool {
+        on.map_or(self.start_up, |on| on == self.mount)
+    }
+    /// [`Self::shown_on`], or whether `on` is one of those that go along.
+    #[must_use]
+    pub fn takes(&self, on: Option<u64>) -> bool {
+        self.shown_on(on) || on.is_some_and(|on| self.on_it.contains(&on))
+    }
 }
 
 /// A file a rename moved out of the root of the mount that showed it.
@@ -944,6 +984,7 @@ impl MountTable {
                     master: 0,
                     unbindable: false,
                     hidden: false,
+                    start_up: true,
                 }
             })
             .collect();
@@ -1126,6 +1167,7 @@ impl MountTable {
             master: 0,
             unbindable: false,
             hidden: false,
+            start_up: false,
         };
         Self::registered(Self {
             entries: RwLock::new(Arc::new(vec![root])),
@@ -2176,6 +2218,7 @@ impl NamespacedFs {
                 master: 0,
                 unbindable: false,
                 hidden: true,
+                start_up: false,
             },
         );
     }
@@ -2267,6 +2310,15 @@ impl NamespacedFs {
     /// another file, as through a mount another covers.
     #[must_use]
     pub fn paths_showing(&self, old: &Place, new: &Place) -> Vec<(Vec<u8>, Shown)> {
+        self.showings(old, new)
+            .into_iter()
+            .map(|showing| (showing.path, showing.shown))
+            .collect()
+    }
+    /// [`Self::paths_showing`], each with the mount that shows it and those
+    /// that go along.
+    #[must_use]
+    pub fn showings(&self, old: &Place, new: &Place) -> Vec<Showing> {
         let entries = self.table.snapshot();
         let entries: Vec<&Entry> = entries.iter().filter(|e| !e.hidden).collect();
         let through = |e: &Entry, at: &Place| {
@@ -2275,12 +2327,38 @@ impl NamespacedFs {
                 && within(&at.path, &e.root))
             .then(|| joined(&e.point, &relative(&e.root, &at.path)))
         };
+        // The mounts at `at` on `e` or below it, and those on them.
+        let along = |e: &Entry, at: &[u8]| {
+            let mut on_it: Vec<&Entry> = Vec::new();
+            let mut parents = vec![e.id()];
+            while let Some(parent) = parents.pop() {
+                for child in &entries {
+                    if child.parent == parent
+                        && child.id() != parent
+                        && (parent != e.id() || within(&child.point, at))
+                    {
+                        parents.push(child.id());
+                        on_it.push(child);
+                    }
+                }
+            }
+            Along {
+                mount: e.token.unique,
+                start_up: e.start_up,
+                on_it: on_it.iter().map(|e| e.token.unique).collect(),
+            }
+        };
         entries
             .iter()
             .filter_map(|e| {
                 let from = through(e, old)?;
+                let mounts = along(e, &from);
                 if old.path == e.root {
-                    return Some((from.clone(), Shown::At(from)));
+                    return Some(Showing {
+                        path: from.clone(),
+                        shown: Shown::At(from),
+                        mounts,
+                    });
                 }
                 let shown = through(e, new).map_or_else(
                     || {
@@ -2300,7 +2378,11 @@ impl NamespacedFs {
                     },
                     Shown::At,
                 );
-                Some((from, shown))
+                Some(Showing {
+                    path: from,
+                    shown,
+                    mounts,
+                })
             })
             .collect()
     }
@@ -2463,6 +2545,7 @@ impl NamespacedFs {
             master: 0,
             unbindable: false,
             hidden: false,
+            start_up: false,
         }
     }
     /// The copies `__do_loopback` makes of the mount at `from` to go at `at`
@@ -2733,6 +2816,7 @@ impl NamespacedFs {
             master: 0,
             unbindable: false,
             hidden: true,
+            start_up: false,
         };
         new.insert(0, hidden);
         let table = MountTable::registered(MountTable {
@@ -3006,7 +3090,11 @@ impl NamespacedFs {
         };
         if detached(&old.point) {
             let tree = old.point.split(|b| *b == b'/').nth(1).unwrap_or_default();
-            if old.parent != old.id() || dest.point.split(|b| *b == b'/').nth(1) == Some(tree) {
+            // One an unmount left alone is in no namespace to move from.
+            if old.token.unmounted.load(Ordering::SeqCst)
+                || old.parent != old.id()
+                || dest.point.split(|b| *b == b'/').nth(1) == Some(tree)
+            {
                 return Err(Errno::EINVAL);
             }
         } else {
@@ -3243,7 +3331,7 @@ impl NamespacedFs {
         self.table.tell(&told);
         Ok(placed)
     }
-    /// `umount2` of the root of a namespace that sits on a nullfs, as one
+    /// `umount2` of the root `id` of a namespace that sits on a nullfs, as one
     /// [`Self::new_namespace`] made does: the root and every mount on it
     /// leave the namespace, each made private and taken off the mount it
     /// was on (`umount_mnt`), and the nullfs below, uncovered, is the root
@@ -3251,13 +3339,15 @@ impl NamespacedFs {
     /// other one that a path of `paths` is on, stays as a tree of its own
     /// that no list shows, as [`Self::clone_tree`]'s does, kept while it is
     /// held; the rest go. Without `detach` a root in use or with others on
-    /// it is `EBUSY`; a namespace on no nullfs is `EINVAL`. `paths` are
+    /// it is `EBUSY`; a namespace on no nullfs, or with another root by now,
+    /// is `EINVAL`. `paths` are
     /// each process's root and working directory, from the machine's root,
     /// and `on` the unique IDs of the mounts they are on ([`Self::held_on`]);
     /// this gives where they are now, and pins that keep the mounts they
     /// are on while they move.
     pub fn detach_root(
         &self,
+        id: u64,
         detach: bool,
         paths: &[Vec<u8>],
         on: &[Option<u64>],
@@ -3266,10 +3356,12 @@ impl NamespacedFs {
         let (placed, pins, left, told) = self.table.update(|entries| {
             let below = entries.iter().position(|e| e.hidden).ok_or(Errno::EINVAL)?;
             let i = Self::root_index(entries);
-            if entries[i].hidden || entries[i].parent != entries[below].id() {
+            if entries[i].hidden
+                || entries[i].id() != id
+                || entries[i].parent != entries[below].id()
+            {
                 return Err(Errno::EINVAL);
             }
-            let id = entries[i].id();
             let tree = Self::subtree(entries, id);
             if !detach && (tree.len() > 1 || entries[i].token.pins.load(Ordering::SeqCst) != 0) {
                 return Err(EBUSY);
