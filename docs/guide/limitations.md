@@ -1844,13 +1844,12 @@ still follow 7.0 and are moving to master
   (`copy_file_range` into a switch) is taken as without `CAP_SYS_TIME`.
 - **Some system calls**: unimplemented system calls return `ENOSYS`, so some
   programs can carry on without the feature.
-  - An `IORING_OP_WRITEV` to `loginuid`, `oom_score_adj` or `clear_refs` of
-    `/proc` joins its buffers into one write, where Linux gives the file each
-    as a write of its own. An io_uring write to a file with a write of its
-    own that is read as a seq file, such as `comm` and `setgroups`, is
-    `ESPIPE`, where Linux writes it. One at the file's position (an offset of
-    -1) that a fault cuts short moves the position of a regular file, which
-    Linux leaves.
+  - An io_uring write to a file of `/proc` runs as a thread of its own, but
+    there is no such task as Linux's worker: the perf events of a thread get
+    no `PERF_RECORD_FORK` and no name (`iou-wrk-<tid>`) of the one its first
+    write starts, those that threads inherit (`inherit`) do not hear of a new
+    `comm` it writes, and those of a CPU, which do, name the writer as thread
+    0.
   - `pwritev2`'s `RWF_NOAPPEND` cannot turn an `O_APPEND` file's append off
     on a Windows host, which gives `EOPNOTSUPP` for such a file there.
     A regular file's `RWF_NOWAIT` read never finds its pages uncached

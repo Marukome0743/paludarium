@@ -5647,6 +5647,19 @@ pub(crate) fn output_struct(c: &Context<'_>, addr: u64, b: &[u8]) -> Result<(), 
 }
 /// Linux's largest single read or write (`MAX_RW_COUNT`).
 pub(crate) const MAX_RW_COUNT: usize = 0x7fff_f000;
+/// `vfs_write` asks that all `count` bytes at `at` are in the user half
+/// (`EFAULT`) before the count is cut to [`MAX_RW_COUNT`], but after whether
+/// the file has a write at all. Asked here for a plain `write`
+/// ([`has_write_iter`]), which may read less than it is given
+/// ([`proc_write_reads`]) and so not meet the end, or nothing at all.
+fn plain_write_range(file: &Arc<dyn FileHandle>, at: u64, count: u64) -> Result<(), Errno> {
+    crate::sockets::access_ok_u64(at, count).or_else(|error| {
+        if has_write_iter(&**file) || cannot_write(file) {
+            return Ok(());
+        }
+        Err(error)
+    })
+}
 /// The file a positioned read or write uses, checked in the order of Linux's
 /// `ksys_pread64` and `ksys_pwrite64` since its 697f252a941c: the descriptor
 /// (EBADF), a position past `i64::MAX`, a negative one, for a file other than
@@ -5707,8 +5720,8 @@ pub(crate) fn has_write_iter(file: &dyn FileHandle) -> bool {
     })
 }
 /// Writes `buffers`, at least one byte in all, to a file without a
-/// `write_iter` ([`has_write_iter`]), from `at` or, with none, from the
-/// file's position: each buffer is a write of its own, as Linux's
+/// `write_iter` ([`has_write_iter`]), from `at`, which it moves, or, with none,
+/// from the file's position: each buffer is a write of its own, as Linux's
 /// `do_loop_readv_writev` makes them. A write not taken whole ends it, and
 /// so does one that fails, whose error counts only with nothing written. An
 /// empty buffer is a write of no bytes when it is the first, and none after
@@ -5718,21 +5731,28 @@ fn write_buffers(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     buffers: &[(u64, usize)],
-    mut at: Option<u64>,
+    mut at: Option<&mut u64>,
 ) -> Result<u64, Errno> {
     let mut done = 0;
     for (index, buffer) in buffers.iter().enumerate() {
         if index > 0 && buffer.1 == 0 {
             continue;
         }
-        let bytes = written_from(c, file, std::slice::from_ref(buffer), buffer.1, at, 0);
+        let bytes = written_from(
+            c,
+            file,
+            std::slice::from_ref(buffer),
+            buffer.1,
+            at.as_deref().copied(),
+            0,
+        );
         let written = bytes.and_then(|bytes| {
             bytes.write(c, |c, _, b| {
                 let Some(offset) = &mut at else {
                     return write_io_with(c, file, b, false, false);
                 };
-                let (count, next) = write_from(file, *offset, b)?;
-                *offset = next;
+                let (count, next) = write_from(file, **offset, b)?;
+                **offset = next;
                 Ok(count as u64)
             })
         });
@@ -5854,7 +5874,14 @@ fn request(
         _ => Ok(len),
     }
 }
+#[cfg(test)]
+thread_local! {
+    /// The most bytes [`buffer`] was asked for, for the tests.
+    pub(crate) static MOST_ROOM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 fn buffer(len: usize) -> Result<Vec<u8>, Errno> {
+    #[cfg(test)]
+    MOST_ROOM.set(MOST_ROOM.get().max(len));
     let mut b = Vec::new();
     b.try_reserve(len).map_err(|_| Errno::ENOMEM)?;
     b.resize(len, 0);
@@ -6741,6 +6768,23 @@ pub(crate) fn scatter(
     }
     Ok(())
 }
+/// How many of the `count` bytes of a write at `position` the plain `write`
+/// of a file of `/proc` reads, or its error before it reads any; none for
+/// any other file, `/proc/<pid>/mem` too, which reads them all.
+fn proc_write_reads(
+    file: &Arc<dyn FileHandle>,
+    count: usize,
+    position: u64,
+) -> Option<Result<usize, Errno>> {
+    let any = file.as_any()?;
+    if any.is::<crate::proc::GeneratedFile>() {
+        return Some(Ok(0));
+    }
+    if any.is::<crate::proc::ClearRefsFile>() {
+        return Some(Ok(count.min(12)));
+    }
+    crate::seq::reads(any, count, position)
+}
 /// Whether a read of `file`, of `stat`, copies out up to the page that
 /// faults, as `filemap_read` and `seq_read_iter` do for a regular file and
 /// most of `/proc`'s, `cmdline` too: not `/proc`'s `mem`, `pagemap` and
@@ -7095,6 +7139,26 @@ fn written_from<'s>(
                 return Err(error);
             }
         } else {
+            // One of `/proc` reads what its operation needs of it, or fails.
+            let position = at.or_else(|| file.seek(0, 1).ok()).unwrap_or(0);
+            if let Some(needed) = proc_write_reads(file, len, position) {
+                for &(base, length) in segments {
+                    crate::sockets::access_ok_u64(base, length as u64)?;
+                }
+                let needed = needed?;
+                if readable < needed {
+                    return Err(faulted(c));
+                }
+                // One byte more tells the write there are more, whatever
+                // they are, without room for them all.
+                let mut bytes = buffer(len.min(needed + 1))?;
+                gather_from(c, segments, 0, &mut bytes[..needed])?;
+                return Ok(Written {
+                    from: Source::Read(bytes),
+                    len,
+                    lock: None,
+                });
+            }
             let stat = file.stat()?;
             if !copies_in_part(file, &stat) {
                 return Err(faulted(c));
@@ -7161,6 +7225,9 @@ enum Source<'s> {
     Zeros,
     /// io_uring's registered buffers, whose pages are pinned.
     Pinned(Memory<'s>),
+    /// The bytes their file reads, read already, and a zero for those it
+    /// does not, if there are any: a write that takes these takes all.
+    Read(Vec<u8>),
 }
 impl<'s> Written<'s> {
     fn zeros(len: usize) -> Self {
@@ -7222,6 +7289,12 @@ impl<'s> Written<'s> {
                 let mut bytes = buffer(self.len)?;
                 memory.load(c.mem, 0, &mut bytes);
                 return write(c, 0, &bytes);
+            }
+            Source::Read(bytes) => {
+                let bytes = &bytes[..bytes.len().min(self.len)];
+                let count = write(c, 0, bytes)?;
+                let whole = count == bytes.len() as u64;
+                return Ok(if whole { self.len as u64 } else { count });
             }
             Source::Guest(segments) => Some(Memory::Guest(segments)),
             Source::Pinned(memory) => Some(*memory),
@@ -7567,7 +7640,7 @@ pub(crate) fn aio_transfer(
     result.map_or_else(|e| -i64::from(e.0), |count| count as i64)
 }
 
-/// An io_uring read or write of `segments` with the `RWF_*` `flags` that
+/// An io_uring read or write of `memory` with the `RWF_*` `flags` that
 /// `kiocb_set_rw_flags` took, as Linux's `__io_read` and `io_write` go on
 /// from there. The outer error is one from before the file's `read_iter`
 /// or `write_iter`, the inner result what that gives.
@@ -7577,11 +7650,16 @@ pub(crate) fn aio_transfer(
 ///   may not wait).
 /// - An `offset` of -1 is the file's position, which moves past what was
 ///   moved (an appending write's starts at the end), as
-///   `io_kiocb_update_pos` and `kiocb_done` do. A stream has none.
+///   `io_kiocb_update_pos` and `kiocb_done` do, but stays for a regular
+///   file's write cut short, which ends as a request that failed
+///   (`need_complete_io`). A stream has none.
 /// - `rw_verify_area`: `EINVAL` for a negative offset, or an end past the
 ///   largest. Then a read's `FAN_ACCESS_PERM`, for no bytes too.
 /// - The operation: a directory reads `EISDIR` (`generic_read_dir`), and a
 ///   file with no read or write `EINVAL`.
+/// - A plain `write` ([`has_write_iter`]) of registered buffers takes the
+///   request's own `address` and length (`loop_rw_iter`), which for a
+///   vector are the entries' own address and how many they are.
 /// - A file that would wait (a pipe, a socket, an eventfd) gives `EAGAIN`,
 ///   as Linux's issue with `IO_URING_F_NONBLOCK` does; the ring then waits
 ///   for the file (`crate::io_uring`'s `arm`).
@@ -7589,7 +7667,7 @@ pub(crate) fn ring_transfer(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     write: bool,
-    memory: Memory<'_>,
+    (memory, address): (Memory<'_>, (u64, usize)),
     offset: u64,
     flags: u32,
 ) -> Result<Result<u64, Errno>, Errno> {
@@ -7613,6 +7691,36 @@ pub(crate) fn ring_transfer(
         access_permission(c, file)?;
     }
     ring_operation(file, write)?;
+    // Linux hands these to a worker: such a file cannot say whether it
+    // would wait.
+    if write && !has_write_iter(&**file) {
+        if total == 0 {
+            return Ok(Ok(0));
+        }
+        let start = at.unwrap_or(0);
+        let mut next = start;
+        // A registered buffer's bytes are what the guest has at the
+        // request's address by now, not its pinned pages.
+        let given = [address];
+        let buffers = match memory {
+            Memory::Guest(segments) => segments,
+            Memory::Pinned { .. } => &given,
+        };
+        let credentials = c.process.credentials.clone();
+        let result = crate::proc::as_worker(credentials, || {
+            write_buffers(c, file, buffers, Some(&mut next))
+        });
+        if current
+            && result == Ok(total)
+            && next != start
+            && !file
+                .as_any()
+                .is_some_and(|any| crate::seq::move_to(any, next))
+        {
+            file.seek(next as i64, 0)?;
+        }
+        return Ok(result);
+    }
     let transfer = |c: &mut Context<'_>, at: u64, flags: u32| {
         if write {
             aio_write(c, file, memory, at, flags)
@@ -7628,7 +7736,10 @@ pub(crate) fn ring_transfer(
                 && metadata.mode & S_IFMT == S_IFREG;
             let start = if write && appends { metadata.size } else { at };
             let result = transfer(c, start, flags);
-            if let Ok(count) = result {
+            let regular = metadata.mode & S_IFMT == S_IFREG;
+            if let Ok(count) = result
+                && (count == total || !write || !regular)
+            {
                 file.seek((start + count) as i64, 0)?;
             }
             result
@@ -8102,13 +8213,13 @@ fn positioned_vector(
         return Ok(0);
     }
     if write && !has_write_iter(&*file) {
-        if total == 0 {
-            return Ok(0);
-        }
         if flags & !RWF_HIPRI != 0 {
             return Err(Errno::EOPNOTSUPP);
         }
-        return write_buffers(c, &file, &segments, Some(a[3]));
+        if total == 0 {
+            return Ok(0);
+        }
+        return write_buffers(c, &file, &segments, Some(&mut { a[3] }));
     }
     let flags = rw_flags(&file, flags, write)?;
     if !write {
@@ -9569,6 +9680,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         }
         18 => {
             let file = positioned(c, a[0], a[3], true)?;
+            plain_write_range(&file, a[1], a[2])?;
             let len = request(&file, a[2], a[3], false)?;
             let lock = hold_writes(&file);
             let _whole = hold(lock.as_deref());
@@ -9658,6 +9770,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 }
                 if cannot_read_or_write(&d.file) || n == 1 && cannot_write(&d.file) {
                     return Err(Errno::EINVAL);
+                }
+                if n == 1 {
+                    plain_write_range(&d.file, a[1], a[2])?;
                 }
             }
             // A write holds its file's write lock from before it finds where
@@ -9919,11 +10034,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 descriptor_block_size(c, &d),
             )
         }
-        8 => c
-            .files
-            .descriptor(a[0])?
-            .file
-            .seek(a[1] as i64, a[2] as u32),
+        8 => {
+            let file = c.files.descriptor(a[0])?.file;
+            let (offset, whence) = (a[1] as i64, a[2] as u32);
+            file.as_any()
+                .and_then(|any| crate::seq::lseek(any, offset, whence))
+                .unwrap_or_else(|| file.seek(offset, whence))
+        }
         32 => {
             let d = Descriptor {
                 cloexec: false,
@@ -13759,13 +13876,7 @@ fn open_path(
             // The thread that writes, whose credentials Linux's
             // `new_idmap_permitted` asks too, beside the opener's.
             let processes = Arc::downgrade(c.processes);
-            let writer = Box::new(move || {
-                let (pid, tid) = crate::proc::caller();
-                let processes = processes.upgrade()?;
-                let process = processes.view(pid)?;
-                let thread = process.group.public(tid)?;
-                Some(thread.credentials.clone())
-            });
+            let writer = Box::new(move || crate::proc::caller_credentials(&*processes.upgrade()?));
             let file = crate::users::map_file(task.user(), ids, creds.clone(), writer, at_read);
             return Ok((Arc::new(file), p.to_vec()));
         }
