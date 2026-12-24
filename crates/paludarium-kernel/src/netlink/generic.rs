@@ -152,7 +152,7 @@ impl NetlinkSocket {
                 }
                 found?;
                 let reply = family(header.seq, port, 0);
-                self.deliver(s, 0, 0, reply);
+                self.answer(s, reply);
                 Ok(false)
             }
             // `__netlink_dump_start` finds a dump running before
@@ -162,9 +162,8 @@ impl NetlinkSocket {
             // part of the dump ends with its `NLMSG_DONE`.
             (CTRL_CMD_GETFAMILY, true) => {
                 parse(attributes, FAMILY_POLICY, true)?;
-                let mut messages = family(header.seq, port, NLM_F_MULTI);
-                messages.extend(done(header.seq, port));
-                self.deliver(s, 0, 0, messages);
+                let messages = vec![family(header.seq, port, NLM_F_MULTI)];
+                self.start_dump_as(s, messages, done(header.seq, port), true);
                 Ok(true)
             }
             // `ctrl_dumppolicy` stops with what it has put, so its
@@ -172,8 +171,7 @@ impl NetlinkSocket {
             (CTRL_CMD_GETPOLICY, true) => {
                 let tb = parse(attributes, POLICY_POLICY, true)?;
                 let messages = policies(&tb, header.seq, port)?;
-                self.deliver(s, 0, 0, messages);
-                s.done = Some(done(header.seq, port));
+                self.start_dump(s, vec![messages], done(header.seq, port));
                 Ok(true)
             }
             _ => Err(EOPNOTSUPP),

@@ -3091,12 +3091,38 @@ still follow 7.0 and are moving to master
   7.4. The same goes for an `AF_UNIX` or UDP send that does not fit: in Linux
   7.4, with one process holding pages asleep and another filling `AF_UNIX`
   sockets in a cgroup, both were ended; in which order was not measured. The
-  bytes `AF_MCTP` sockets hold count here, though Linux does not count them:
-  at the limit a send fails with `ENOMEM`, as at a full receive buffer, and no
-  process is ended. What TCP and `AF_NETLINK` sockets hold is not counted yet,
-  nor the transmit timestamps that wait in a socket's error queue
-  (`SO_TIMESTAMPING`), nor what a UDP socket gathers with `UDP_CORK` or
+  bytes `AF_MCTP` and `AF_NETLINK` sockets hold count here, though Linux
+  counts neither. At the limit a send to an `AF_MCTP` or another
+  `AF_NETLINK` socket fails with `ENOMEM`; what the kernel sends a netlink
+  socket is lost, and no process is ended. The next receive tells of it with
+  `ENOBUFS`: for a notification that of the socket it was for, unless that
+  has `NETLINK_NO_ENOBUFS`; for an answer that of the socket that asked, even
+  with it. A dump goes on with the next receive
+  while something of it is queued, and else ends with `ENOBUFS`, even with
+  `NETLINK_NO_ENOBUFS`, for the program to ask again. What TCP sockets hold is not counted yet, nor the
+  messages of a netlink dump still to come, those `mq_notify` queues on a
+  netlink socket, the transmit timestamps that wait in a socket's error queue
+  (`SO_TIMESTAMPING`), or what a UDP socket gathers with `UDP_CORK` or
   `MSG_MORE`; this is being implemented.
+- **Netlink dumps beside other data**: as in Linux master, the next part of
+  a dump goes whenever the receive buffer is not full, however large the
+  part is. The CI runners' older kernel gives `ENOBUFS` for a part that does
+  not fit beside what the buffer holds, so the differential tests compare
+  this only on the latest kernel's job (`netlink-dump-full-latest`), and a
+  unit test checks it.
+- **What fits in a netlink receive buffer**: an answer, a notification or
+  another socket's message is taken here whenever the receive buffer is not
+  full, and counts with its length. In Linux 7.4 an answer that does not fit
+  beside what `mq_notify` has reserved gives `ENOBUFS` though the buffer is
+  not full, as the `EBUSY` of a second dump does beside two reservations in
+  the least buffer. This is being implemented, and the differential test
+  leaves that row out.
+- **A netlink answer to another namespace's socket that is full**: an
+  `RTM_GETADDR` of one IPv6 address with `IFA_TARGET_NETNSID` is answered to
+  the socket of the same port in the namespace it names. Where that socket's
+  receive buffer is full, Linux 7.4 acknowledges the request with `EAGAIN`;
+  here the acknowledgement is 0. This is being implemented, and the
+  differential test leaves that row out.
 - **An `execve` that closes a socket with `SO_LINGER`**: while the close waits
   for what the socket still has to send, for at most the time `SO_LINGER`
   gives, the memory of the program before goes on counting against the memory
@@ -3127,9 +3153,9 @@ still follow 7.0 and are moving to master
   raise (`/proc/sys/kernel/threads-max`, `/proc/sys/fs/nr_open`). An embedder
   that runs an untrusted program has to set them, or it could use up the
   host's memory. The memory limit counts the guest's pages and the
-  bytes waiting in its `AF_UNIX`, UDP and `AF_MCTP` sockets, not file
-  contents, the buffers of pipes and of other sockets or the emulator's own
-  memory
+  bytes waiting in its `AF_UNIX`, UDP, `AF_MCTP` and `AF_NETLINK` sockets,
+  not file contents, the buffers of pipes and of other sockets or the
+  emulator's own memory
   ([command line](./cli), [Rust](./rust),
   [JavaScript](./javascript#run-options)).
 - Automated Safari tests on CI sometimes fail to start a session: safaridriver
