@@ -24,12 +24,14 @@
 #include <fcntl.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -628,6 +630,16 @@ static int pktinfo_rows(void) {
     return 0;
 }
 
+/* After a poll that an error ended, waits until the kernel is done with that
+   error. __udp4_lib_err, for a socket with IP_RECVERR, queues it, which wakes
+   the poll, and only then makes it the pending error, so that SO_ERROR read at
+   once on another CPU could still be 0. Both are in one softirq, and
+   MEMBARRIER_CMD_GLOBAL waits for the softirqs that run to end
+   (synchronize_rcu). */
+static void settle(void) {
+    long r = result(syscall(SYS_membarrier, 1, 0, 0));
+    if (r) printf("membarrier=%ld\n", r);
+}
 /* veth-recverr: ICMP's port unreachable across a veth pair, from the
    namespace whose address the datagram was to, comes back to a socket that
    asked for IP_RECVERR and is queued, named by that destination, with
@@ -638,6 +650,7 @@ static int pktinfo_rows(void) {
 static void errq(int s, const char *label) {
     struct pollfd p = {s, POLLIN, 0};
     int polled = poll(&p, 1, 1000);
+    settle();
     char data[64], control[128];
     struct sockaddr_in name;
     memset(&name, 0, sizeof name);
@@ -739,6 +752,7 @@ static void waited(int s, const char *label) {
     struct pollfd p = {s, POLLIN, 0};
     int polled = poll(&p, 1, 5000);
     printf("  %s: poll=%d revents=%#x after %lds\n", label, polled, p.revents, since(&t) / 1000);
+    settle();
 }
 static void pending_error(int s) {
     int e = 0;
@@ -942,6 +956,7 @@ static int unreachable_rows(void) {
     struct pollfd all[3] = {{quiet, POLLIN, 0}, {c, POLLIN, 0}, {s, POLLIN, 0}};
     printf("  then: poll=%d revents=%#x %#x %#x\n", poll(all, 3, 4000), all[0].revents, all[1].revents,
            all[2].revents);
+    settle();
     pending_error(quiet);
     pending_error(c);
     printf("send again=%ld\n", result(send(c, "c", 1, 0)));
@@ -1043,6 +1058,20 @@ static void address6(int fd, int index, const char *ip, const char *label) {
     put32(&b, IFA_FLAGS, IFA_F_NODAD);
     request(fd, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, &b, label);
 }
+/* SO_ERROR of a connecting TCP socket that a poll found ended. tcp_v4_err
+   queues the error, which wakes the poll, and only then makes it the pending
+   one, all under the socket's lock, which TCP_INFO takes too: once that is
+   read, the error is in place. It waits for nothing else, so that what is to
+   be done at a time is not late. */
+static int connect_error(int fd) {
+    struct tcp_info info;
+    socklen_t size = sizeof info;
+    int error = 0;
+    getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &size);
+    size = sizeof error;
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size);
+    return error;
+}
 /* Connections to addresses nobody answers ARP or neighbour discovery for:
    when each fails, and with what. Those made while the neighbour is
    resolving fail with it, whatever began that; one made after begins it
@@ -1129,9 +1158,8 @@ static int together_rows(void) {
         if (poll(polls, (nfds_t)next, (int)until) <= 0) continue;
         for (int i = 0; i < next; i++) {
             if (polls[i].fd < 0 || !polls[i].revents) continue;
-            socklen_t size = sizeof error[i];
             ended[i] = since(&start);
-            getsockopt(polls[i].fd, SOL_SOCKET, SO_ERROR, &error[i], &size);
+            error[i] = connect_error(polls[i].fd);
             polls[i].fd = -1;
         }
     }
@@ -1400,9 +1428,8 @@ static int syn_waits_rows(void) {
         if (poll(polls, 2 * KINDS, (int)(until > 0 ? until : 0)) <= 0) continue;
         for (int i = 0; i < 2 * KINDS; i++) {
             if (polls[i].fd < 0 || !polls[i].revents) continue;
-            socklen_t size = sizeof error[i];
             ended[i] = since(&start);
-            getsockopt(polls[i].fd, SOL_SOCKET, SO_ERROR, &error[i], &size);
+            error[i] = connect_error(polls[i].fd);
             polls[i].fd = -1;
         }
     }
