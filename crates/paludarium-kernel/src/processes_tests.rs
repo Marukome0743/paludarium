@@ -4417,6 +4417,277 @@ mod exec {
         assert_eq!(t.state.signal_actions[&12].handler, 1);
     }
 }
+/// `RLIMIT_SIGPENDING`, by the rows of the measuring program named in each.
+mod user_signals {
+    use super::*;
+    use crate::nproc::Counts;
+    const EAGAIN: u64 = Errno::EAGAIN.0.wrapping_neg() as i64 as u64;
+    const USER: u32 = 65534;
+    const USER_KEY: (u32, u32) = (0xEFFF_FFFD, USER);
+    const RT: u64 = 40;
+
+    /// A child of user `USER`, with every signal blocked and `limit`.
+    fn child(limit: u64) -> (Box<Kernel>, Thread, Arc<AddressSpace>, Arc<Counts>, Kernel) {
+        let (mut k, mut t, m) = setup();
+        let all = k.processes.counted(&t.state).unwrap().counts();
+        let (mut r, mut rt, rm) = fork(&mut k, &mut t, &m);
+        let id = u64::from(USER);
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 117, [id, id, id, 0, 0, 0]), 0);
+        set_limit(&mut r, &mut rt, &rm, limit);
+        rm.write_u64(GuestAddr(DATA + 0x800), !0).unwrap();
+        let mask = [0, DATA + 0x800, 0, 8, 0, 0];
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 14, mask), 0);
+        (r, rt, rm, all, k)
+    }
+    fn set_limit(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, soft: u64) {
+        m.write_u64(GuestAddr(DATA + 0x800), soft).unwrap();
+        m.write_u64(GuestAddr(DATA + 0x808), 100).unwrap();
+        let set = [11, DATA + 0x800, 0, 0, 0, 0];
+        assert_eq!(syscall(k, t, m, 160, set), 0);
+    }
+    /// `rt_sigqueueinfo` of `number` with `SI_QUEUE` to the process itself.
+    fn sigqueue(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, number: u64) -> u64 {
+        let mut info = [0u8; 128];
+        info[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        m.write(GuestAddr(DATA + 0x900), &info).unwrap();
+        let pid = u64::from(k.process.pid);
+        syscall(k, t, m, 129, [pid, number, DATA + 0x900, 0, 0, 0])
+    }
+    fn timer(k: &mut Kernel, t: &mut Thread, m: &AddressSpace) -> u64 {
+        syscall(k, t, m, 222, [1, 0, DATA + 0xa00, 0, 0, 0])
+    }
+
+    /// `at_limit`, `lowered`, `kill_standard`, `tgkill_both`.
+    #[test]
+    fn a_user_queues_no_signal_past_its_limit() {
+        let (mut r, mut rt, rm, all, _k) = child(2);
+        for expected in [0, 0, EAGAIN] {
+            assert_eq!(sigqueue(&mut r, &mut rt, &rm, RT), expected);
+        }
+        assert_eq!(all.signals_of(USER_KEY), 2);
+        let pid = u64::from(rt.tid);
+        let tgkill = [pid, pid, RT, 0, 0, 0];
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 234, tgkill), EAGAIN);
+        assert_eq!(timer(&mut r, &mut rt, &rm), EAGAIN);
+        for number in [RT + 1, 10] {
+            let kill = [pid, number, 0, 0, 0, 0];
+            assert_eq!(syscall(&mut r, &mut rt, &rm, 62, kill), 0);
+        }
+        assert_eq!(all.signals_of(USER_KEY), 3);
+        set_limit(&mut r, &mut rt, &rm, 4);
+        for expected in [0, EAGAIN] {
+            assert_eq!(sigqueue(&mut r, &mut rt, &rm, RT), expected);
+        }
+        // `ignoring_drops`: ignoring it takes the queued ones away.
+        rm.write(GuestAddr(DATA + 0x900), &[0; 32]).unwrap();
+        rm.write_u64(GuestAddr(DATA + 0x900), signals::SIG_IGN)
+            .unwrap();
+        let ignore = [RT, DATA + 0x900, 0, 8, 0, 0];
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 13, ignore), 0);
+        assert_eq!(all.signals_of(USER_KEY), 1);
+    }
+
+    /// `timers`: a timer counts until it is deleted, and exit ends it.
+    #[test]
+    fn a_timer_counts_until_it_is_deleted() {
+        let (mut r, mut rt, rm, all, _k) = child(1);
+        assert_eq!(timer(&mut r, &mut rt, &rm), 0);
+        assert_eq!(timer(&mut r, &mut rt, &rm), EAGAIN);
+        assert_eq!(sigqueue(&mut r, &mut rt, &rm, RT), EAGAIN);
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 226, [0; 6]), 0);
+        assert_eq!(all.signals_of(USER_KEY), 0);
+        // A bad clock's timer is not there to count.
+        let bad = [99, 0, DATA + 0xa00, 0, 0, 0];
+        let failed = syscall(&mut r, &mut rt, &rm, 222, bad);
+        assert_eq!(failed as i64, -i64::from(Errno::EINVAL.0));
+        assert_eq!(all.signals_of(USER_KEY), 0);
+        assert_eq!(timer(&mut r, &mut rt, &rm), 0);
+        finish(&mut r, &mut rt, &rm, ExitStatus::Exited(0));
+        assert_eq!(all.signals_of(USER_KEY), 0);
+    }
+
+    /// `itimer`: the alarm's signal is the kernel's, which counts past the
+    /// limit, though it is the process's timer that queues it.
+    #[test]
+    fn an_alarm_counts_past_the_limit() {
+        let (mut r, mut rt, rm, all, _k) = child(1);
+        assert_eq!(sigqueue(&mut r, &mut rt, &rm, RT), 0);
+        for (at, word) in [0, 0, 0, 1000].into_iter().enumerate() {
+            let at = GuestAddr(DATA + 0x900 + 8 * at as u64);
+            rm.write_u64(at, word).unwrap();
+        }
+        let set = [0, DATA + 0x900, 0, 0, 0, 0];
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 38, set), 0);
+        assert_eq!(all.signals_of(USER_KEY), 1);
+        r.group.expire_timer(&mut rt.state, u64::MAX / 2);
+        assert_eq!(all.signals_of(USER_KEY), 2);
+    }
+
+    /// `exits`, `thread_pending_exits`, `child`: a zombie's signals count
+    /// until it is reaped, and a child of `fork` has none of them.
+    #[test]
+    fn a_zombies_signals_count_until_it_is_reaped() {
+        let (mut r, mut rt, rm, all, _k) = child(9);
+        let (mut c, mut ct, cm) = fork(&mut r, &mut rt, &rm);
+        let pid = u64::from(ct.tid);
+        assert_eq!(sigqueue(&mut c, &mut ct, &cm, RT), 0);
+        let tgkill = [pid, pid, RT, 0, 0, 0];
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 234, tgkill), 0);
+        let (mut g, mut gt, gm) = fork(&mut c, &mut ct, &cm);
+        assert_eq!(all.signals_of(USER_KEY), 2);
+        finish(&mut g, &mut gt, &gm, ExitStatus::Exited(0));
+        drop((g, gt));
+        // The grandchild's SIGCHLD counts too.
+        assert_eq!(all.signals_of(USER_KEY), 3);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+        drop((c, ct));
+        // And now the child's own, whose signal by tgkill went as it ended.
+        assert_eq!(all.signals_of(USER_KEY), 3);
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 234, tgkill), 0);
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 200, [pid, RT, 0, 0, 0, 0]), 0);
+        // `si_code` is SI_QUEUE.
+        rm.write(GuestAddr(DATA + 0x908), &(-1i32).to_le_bytes())
+            .unwrap();
+        let queue = [pid, pid, RT, DATA + 0x900, 0, 0];
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 297, queue), 0);
+        assert_eq!(all.signals_of(USER_KEY), 3);
+        let reaped = syscall(&mut r, &mut rt, &rm, 61, [pid, 0, 0, 0, 0, 0]);
+        assert_eq!(reaped, pid);
+        assert_eq!(all.signals_of(USER_KEY), 1);
+    }
+
+    /// `leader_ended`: a leader's own signals go as it ends, though its
+    /// process goes on, and it is sent no more.
+    #[test]
+    fn a_leader_that_ended_takes_no_signal() {
+        let (mut r, mut rt, rm, all, _k) = child(9);
+        let pid = u64::from(rt.tid);
+        let tgkill = [pid, pid, RT, 0, 0, 0];
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 234, tgkill), 0);
+        assert_eq!(sigqueue(&mut r, &mut rt, &rm, RT), 0);
+        let made = syscall(&mut r, &mut rt, &rm, 56, [0x10900, 0, 0, 0, 0, 0]);
+        assert!(made < 1 << 22);
+        let (mut o, mut ot) = r.take_child().unwrap();
+        r.finish_thread(&mut rt, &rm);
+        assert_eq!(all.signals_of(USER_KEY), 1);
+        assert_eq!(syscall(&mut o, &mut ot, &rm, 234, tgkill), 0);
+        assert_eq!(syscall(&mut o, &mut ot, &rm, 200, [pid, RT, 0, 0, 0, 0]), 0);
+        let queue = [pid, pid, RT, DATA + 0x900, 0, 0];
+        assert_eq!(syscall(&mut o, &mut ot, &rm, 297, queue), 0);
+        assert_eq!(all.signals_of(USER_KEY), 1);
+        assert_eq!(sigqueue(&mut o, &mut ot, &rm, RT), 0);
+        assert_eq!(all.signals_of(USER_KEY), 2);
+    }
+
+    /// `pipe_thread_exits`: SIGPIPE is the writing thread's own.
+    #[test]
+    fn a_broken_pipes_signal_goes_with_its_thread() {
+        let (mut r, mut rt, rm, all, _k) = child(9);
+        let made = syscall(&mut r, &mut rt, &rm, 56, [0x10900, 0, 0, 0, 0, 0]);
+        assert!(made < 1 << 22);
+        let (mut o, mut ot) = r.take_child().unwrap();
+        let ends = DATA + 0x900;
+        assert_eq!(syscall(&mut o, &mut ot, &rm, 22, [ends, 0, 0, 0, 0, 0]), 0);
+        let both = rm.read_u64(GuestAddr(ends)).unwrap();
+        let (read, write) = (both & 0xffff_ffff, both >> 32);
+        assert_eq!(syscall(&mut o, &mut ot, &rm, 3, [read, 0, 0, 0, 0, 0]), 0);
+        let wrote = syscall(&mut o, &mut ot, &rm, 1, [write, ends, 1, 0, 0, 0]);
+        assert_eq!(wrote, Errno::EPIPE.to_syscall_return());
+        assert_eq!(all.signals_of(USER_KEY), 1);
+        o.finish_thread(&mut ot, &rm);
+        assert_eq!(all.signals_of(USER_KEY), 0);
+    }
+
+    /// `cpu_timer_runner`, `child_of_thread`: what the kernel sends the
+    /// process through a thread counts for that thread's user.
+    #[test]
+    fn a_signal_sent_through_a_thread_counts_for_its_user() {
+        let (mut k, mut t, m) = setup();
+        let all = k.processes.counted(&t.state).unwrap().counts();
+        let (mut r, mut rt, rm) = fork(&mut k, &mut t, &m);
+        rm.write_u64(GuestAddr(DATA + 0x800), !0).unwrap();
+        let mask = [0, DATA + 0x800, 0, 8, 0, 0];
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 14, mask), 0);
+        let made = syscall(&mut r, &mut rt, &rm, 56, [0x10900, 0, 0, 0, 0, 0]);
+        assert!(made < 1 << 22);
+        let (mut o, mut ot) = r.take_child().unwrap();
+        let id = u64::from(USER);
+        assert_eq!(syscall(&mut o, &mut ot, &rm, 117, [id, 0, 0, 0, 0, 0]), 0);
+        let (mut c, mut ct, cm) = fork(&mut o, &mut ot, &rm);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+        assert_eq!(all.signals_of(USER_KEY), 1, "SIGCHLD");
+        for (at, word) in [0, 0, 0, 1].into_iter().enumerate() {
+            let at = GuestAddr(DATA + 0x900 + 8 * at as u64);
+            rm.write_u64(at, word).unwrap();
+        }
+        let set = [2, DATA + 0x900, 0, 0, 0, 0];
+        assert_eq!(syscall(&mut o, &mut ot, &rm, 38, set), 0);
+        let used = Arc::new(crate::Usage::default());
+        used.ran(1_000_000_000);
+        o.group.register_cpu(ot.tid, used);
+        o.group.expire_cpu_timers(Some(ot.tid), 0);
+        assert_eq!(all.signals_of(USER_KEY), 2, "SIGPROF");
+    }
+
+    /// `timer_after_bare`: a timer that expires while `kill`'s signal of the
+    /// same number waits without its siginfo leaves its own alone.
+    #[test]
+    fn a_timers_signal_takes_a_bare_ones_place() {
+        let (mut k, mut t, m, all, _k) = child(1);
+        let event = [0, RT].into_iter().chain([0, 0, 0, 1000]);
+        for (at, word) in event.enumerate() {
+            m.write_u64(GuestAddr(DATA + 0x940 + 8 * at as u64), word)
+                .unwrap();
+        }
+        let make = [1, DATA + 0x940, DATA + 0xa00, 0, 0, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 222, make), 0);
+        // The timer fills the limit, so this has only its number.
+        let pid = u64::from(t.tid);
+        assert_eq!(syscall(&mut k, &mut t, &m, 62, [pid, RT, 0, 0, 0, 0]), 0);
+        assert_eq!(all.signals_of(USER_KEY), 1);
+        let set = [0, 0, DATA + 0x950, 0, 0, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 223, set), 0);
+        k.group.expire_timer(&mut t.state, u64::MAX / 2);
+        let taken = || k.group.take_process_signal(!0).map(|signal| signal.code);
+        assert_eq!([taken(), taken()], [Some(crate::signals::SI_TIMER), None]);
+    }
+
+    /// `timer_exec_pending`: exec takes a timer's signal with the timer, and
+    /// leaves the others.
+    #[test]
+    fn exec_takes_the_timers_signals() {
+        let (mut first, mut thread, memory) = exec_setup();
+        let (mut k, mut t, m) = fork(&mut first, &mut thread, &memory);
+        let all = k.processes.counted(&t.state).unwrap().counts();
+        let root = (USER_KEY.0, 0);
+        m.write_u64(GuestAddr(DATA + 0x800), !0).unwrap();
+        let mask = [0, DATA + 0x800, 0, 8, 0, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 14, mask), 0);
+        assert_eq!(sigqueue(&mut k, &mut t, &m, RT), 0);
+        // One for the process and one for the thread (SIGEV_THREAD_ID).
+        assert_eq!(timer(&mut k, &mut t, &m), 0);
+        let event = [0, RT | 4 << 32, u64::from(t.tid)];
+        for (at, word) in event.into_iter().enumerate() {
+            m.write_u64(GuestAddr(DATA + 0x940 + 8 * at as u64), word)
+                .unwrap();
+        }
+        let make = [1, DATA + 0x940, DATA + 0xa04, 0, 0, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 222, make), 0);
+        for (at, word) in [0, 0, 0, 1000].into_iter().enumerate() {
+            m.write_u64(GuestAddr(DATA + 0x900 + 8 * at as u64), word)
+                .unwrap();
+        }
+        for id in 0..2 {
+            let set = [id, 0, DATA + 0x900, 0, 0, 0];
+            assert_eq!(syscall(&mut k, &mut t, &m, 223, set), 0);
+        }
+        k.group.expire_timer(&mut t.state, u64::MAX / 2);
+        assert_eq!(all.signals_of(root), 3);
+        assert_eq!(syscall(&mut k, &mut t, &m, 59, [DATA, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(all.signals_of(root), 1);
+    }
+}
+
 /// `RLIMIT_NPROC`, as the rows named here measured it on Linux 7.4.
 mod user_tasks {
     use super::*;

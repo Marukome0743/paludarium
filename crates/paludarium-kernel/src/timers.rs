@@ -13,6 +13,7 @@ use paludarium_types::Errno;
 
 use crate::ThreadState;
 use crate::signals::{PendingSignal, SI_TIMER, TimerSignal};
+use crate::sigpending::Share;
 
 /// The clock a timer runs on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,9 +103,10 @@ pub(crate) struct Timers {
     /// turns it off.
     restore_ids: bool,
     /// How many timers have been made, and when each was, which
-    /// [`Self::listed`] orders them by.
+    /// [`Self::listed`] orders them by, with its part in its maker's queued
+    /// signals, which its signal shares while one is pending.
     made: u64,
-    born: BTreeMap<i32, u64>,
+    born: BTreeMap<i32, (u64, Share)>,
     table: BTreeMap<i32, PosixTimer>,
 }
 
@@ -113,7 +115,12 @@ impl Timers {
     /// after which the search for a free ID goes on; or, with none
     /// requested, the first free ID from there, which comes round to 0
     /// past `INT_MAX` (`EAGAIN` once every ID is in use).
-    pub(crate) fn add(&mut self, timer: PosixTimer, requested: Option<i32>) -> Result<i32, Errno> {
+    pub(crate) fn add(
+        &mut self,
+        timer: PosixTimer,
+        requested: Option<i32>,
+        share: Share,
+    ) -> Result<i32, Errno> {
         let id = match requested {
             Some(id) if self.table.contains_key(&id) => return Err(Errno(16)), // EBUSY
             Some(id) => {
@@ -130,14 +137,14 @@ impl Timers {
                 .ok_or(Errno::EAGAIN)?,
         };
         self.table.insert(id, timer);
-        self.born.insert(id, self.made);
+        self.born.insert(id, (self.made, share));
         self.made += 1;
         Ok(id)
     }
     /// A new timer with the first free ID ([`Self::add`]).
     #[cfg(test)]
     pub(crate) fn create(&mut self, timer: PosixTimer) -> Result<i32, Errno> {
-        self.add(timer, None)
+        self.add(timer, None, Share::Unasked)
     }
     pub(crate) fn restore_ids(&self) -> bool {
         self.restore_ids
@@ -184,7 +191,7 @@ impl Timers {
     pub(crate) fn listed(&self) -> Vec<(i32, PosixTimer)> {
         let mut listed: Vec<(i32, PosixTimer)> =
             self.table.iter().map(|(&id, timer)| (id, *timer)).collect();
-        listed.sort_by_key(|(id, _)| std::cmp::Reverse(self.born.get(id)));
+        listed.sort_by_key(|(id, _)| std::cmp::Reverse(self.born.get(id).map(|(made, _)| *made)));
         listed
     }
     pub(crate) fn get(&self, id: i32) -> Result<&PosixTimer, Errno> {
@@ -194,9 +201,17 @@ impl Timers {
     /// delivered as it is taken: not one queued before `timer_settime` set
     /// it again, nor one of a deleted timer.
     pub(crate) fn is_current(&self, signal: &TimerSignal) -> bool {
-        self.table
-            .get(&signal.id)
-            .is_some_and(|timer| timer.seq == signal.seq)
+        self.sent(signal)
+            && self
+                .table
+                .get(&signal.id)
+                .is_some_and(|timer| timer.seq == signal.seq)
+    }
+    /// Whether the timer that sent `signal` is still there, not deleted, nor
+    /// another in its place with its ID.
+    fn sent(&self, signal: &TimerSignal) -> bool {
+        let made = self.born.get(&signal.id).map(|(made, _)| *made);
+        made == Some(signal.made)
     }
     /// The next deadline on the monotonic clock, the boot-time clock being
     /// `suspended` ahead of it and the realtime clock `real` (which may be
@@ -334,6 +349,8 @@ impl Timers {
         queues: impl Fn(i32, Option<u32>) -> bool,
     ) -> Vec<Directed> {
         let mut directed = Vec::new();
+        let born = &self.born;
+        let of = |id| born.get(&id).cloned().unwrap_or_default();
         for (&id, timer) in &mut self.table {
             let Some(now) = now(timer) else {
                 continue;
@@ -358,6 +375,7 @@ impl Timers {
             let Some(number) = timer.signal else {
                 continue;
             };
+            let (made, share) = of(id);
             let mut missed = i32::try_from(expirations - 1).unwrap_or(i32::MAX);
             let thread = timer.thread.map(|thread| thread.id);
             let queued = queues(number, thread);
@@ -383,24 +401,33 @@ impl Timers {
                     signal: PendingSignal {
                         timer: Some(TimerSignal {
                             id,
+                            made,
                             overrun: missed,
                             value: timer.value,
                             seq: timer.seq,
                             periodic: timer.interval != 0,
                         }),
+                        share,
                         ..PendingSignal::thread(number, SI_TIMER)
                     },
                     queued,
                 });
                 continue;
             }
+            let signal = TimerSignal {
+                id,
+                made,
+                overrun: missed,
+                value: timer.value,
+                seq: timer.seq,
+                periodic: timer.interval != 0,
+            };
             if let Some(queued) = pending
                 .pending
                 .iter_mut()
-                .find_map(|s| s.timer.as_mut().filter(|t| t.id == id))
+                .find_map(|s| s.timer.as_mut().filter(|t| t.same_timer(&signal)))
             {
-                queued.overrun = queued.overrun.saturating_add(missed).saturating_add(1);
-                queued.seq = timer.seq;
+                queued.expire_again(&signal);
                 timer.overrun = queued.overrun;
                 continue;
             }
@@ -414,13 +441,8 @@ impl Timers {
             }
             timer.overrun = missed;
             pending.pending.push(PendingSignal {
-                timer: Some(TimerSignal {
-                    id,
-                    overrun: missed,
-                    value: timer.value,
-                    seq: timer.seq,
-                    periodic: timer.interval != 0,
-                }),
+                timer: Some(signal),
+                share,
                 ..PendingSignal::user(number, SI_TIMER)
             });
         }
@@ -437,7 +459,8 @@ impl Timers {
     /// to send that signal and was periodic as it sent it
     /// (`posixtimer_sig_ignore`); it is dropped if not.
     pub(crate) fn set_aside(&mut self, signal: TimerSignal, number: i32) {
-        if let Some(timer) = self.table.get_mut(&signal.id)
+        if self.sent(&signal)
+            && let Some(timer) = self.table.get_mut(&signal.id)
             && timer.signal == Some(number)
             && signal.periodic
         {
@@ -451,6 +474,8 @@ impl Timers {
     /// (`posixtimer_sig_unignore`).
     pub(crate) fn take_aside(&mut self, number: i32) -> Vec<(Option<u32>, PendingSignal)> {
         let mut taken = Vec::new();
+        let born = &self.born;
+        let of = |id| born.get(&id).cloned().unwrap_or_default();
         for (&id, timer) in &mut self.table {
             if timer.signal != Some(number) {
                 continue;
@@ -458,8 +483,10 @@ impl Timers {
             let Some(overrun) = timer.aside.take() else {
                 continue;
             };
+            let (made, share) = of(id);
             let signal = TimerSignal {
                 id,
+                made,
                 overrun,
                 value: timer.value,
                 seq: timer.aside_seq,
@@ -474,6 +501,7 @@ impl Timers {
                 timer.thread.map(|thread| thread.id),
                 PendingSignal {
                     timer: Some(signal),
+                    share,
                     ..base
                 },
             ));

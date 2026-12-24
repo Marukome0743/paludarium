@@ -691,6 +691,58 @@ fn tkill_transport_preserves_code_and_thread_target() {
     }
 }
 
+/// A runtime runs its next program with the inbox of the last, whose thread
+/// ended.
+#[test]
+fn an_inbox_serves_the_next_thread_after_one_ended() {
+    let inbox = Arc::new(SignalInbox::default());
+    for _ in 0..2 {
+        let k = kernel().with_signal_inbox(inbox.clone());
+        k.group.register(1, inbox.clone());
+        let mut state = ThreadState::default();
+        inbox.send_thread(36, 0).unwrap();
+        inbox.drain(&mut state);
+        assert_eq!(state.pending.len(), 1);
+        k.group.exit_signals(1, &mut state);
+        inbox.send_thread(36, 0).unwrap();
+        let mut next = ThreadState::default();
+        inbox.drain(&mut next);
+        assert!(next.pending.is_empty());
+    }
+}
+
+/// A timer that finds its thread's inbox as the thread exits leaves no signal
+/// there, which would count for as long as the inbox is kept.
+#[test]
+fn a_timer_sends_a_thread_that_exits_nothing() {
+    let inbox = SignalInbox::default();
+    let signal = || signals::PendingSignal {
+        timer: Some(signals::TimerSignal {
+            id: 3,
+            made: 0,
+            overrun: 0,
+            value: 0,
+            seq: 0,
+            periodic: false,
+        }),
+        ..signals::PendingSignal::thread(36, signals::SI_TIMER)
+    };
+    assert!(inbox.send_timer(signal(), true).is_some());
+    inbox.leave();
+    assert_eq!(inbox.send_timer(signal(), true), None);
+    let mut state = ThreadState::default();
+    inbox.drain(&mut state);
+    assert!(state.pending.is_empty());
+}
+
+/// A kernel no runtime gave an inbox has one for its first thread and the
+/// process, as it does with one.
+#[test]
+fn the_first_threads_inbox_is_the_processs() {
+    let k = kernel();
+    assert!(Arc::ptr_eq(&k.inbox, &k.group.inbox_of_process()));
+}
+
 #[test]
 fn process_dispatch_does_not_steal_initial_thread_signal() {
     let inbox = Arc::new(SignalInbox::default());
@@ -1681,6 +1733,75 @@ fn a_signal_wakes_the_thread_complete_signal_chooses() {
     send(9);
     assert!(threads.iter().all(|(inbox, _)| inbox.tif().looks()));
 }
+/// A standard signal sent while the process has one of its number is one with
+/// it, so whichever thread takes that one never finds another.
+#[test]
+fn a_signal_sent_beside_a_waiting_one_is_not_queued() {
+    let (group, _threads) = sleepers(&[1, 2]);
+    let inbox = group.inbox_of_process();
+    let queues = |number| {
+        let before = inbox.notices();
+        group.send_process_from(number, 9, 0).unwrap();
+        inbox.notices() != before
+    };
+    assert!(queues(10));
+    // Drained, it waits for the process.
+    assert_eq!(group.process_pending_signals().len(), 1);
+    assert!(!queues(10));
+    // A real-time one is always one more.
+    assert!(queues(40));
+    assert_eq!(group.process_pending_signals().len(), 2);
+    assert!(queues(40));
+    assert!(group.take_process_signal(signals::bit(10)).is_some());
+    assert!(group.take_process_signal(signals::bit(10)).is_none());
+    assert!(queues(10));
+}
+/// So with the stop signals and SIGCONT, but one the other took away is no
+/// longer waiting, to the process or to a thread that has not seen it.
+#[test]
+fn a_second_stop_signal_is_not_queued_until_sigcont_takes_the_first() {
+    let (group, mut threads) = sleepers(&[1]);
+    let (inbox, state) = &mut threads[0];
+    state.signal_mask = u64::MAX;
+    group.settle_mask(state);
+    let queues = |number, to_thread| {
+        let notices = || inbox.notices() + group.inbox_of_process().notices();
+        let before = notices();
+        if to_thread {
+            let signal = signals::PendingSignal::thread(number, 0);
+            group.send_thread_signal(1, signal).unwrap();
+        } else {
+            group.send_process_from(number, 9, 0).unwrap();
+        }
+        notices() != before
+    };
+    for to_thread in [false, true] {
+        for (first, other) in [(20, 18), (18, 20)] {
+            assert!(queues(first, to_thread), "{first}");
+            // The thread has it, or the process.
+            inbox.drain(state);
+            assert_eq!(
+                group.process_pending_signals().len(),
+                usize::from(!to_thread)
+            );
+            assert!(!queues(first, to_thread), "{first}");
+            assert!(queues(other, to_thread), "{first}");
+            // The thread has not looked since; what it tells as it takes
+            // another signal is no more than what it still has.
+            inbox.tif().set_own(signals::own_set(state));
+            assert!(queues(first, to_thread), "{first}");
+            inbox.drain(state);
+            let own = state.pending.iter().map(|s| s.number);
+            let process = group.process_pending_signals();
+            let left: Vec<i32> = own.chain(process.iter().map(|s| s.number)).collect();
+            assert_eq!(left, [first], "{first}");
+            state.pending.clear();
+            inbox.tif().set_own(std::iter::empty());
+            let set = signals::bit(first);
+            assert_eq!(group.take_process_signal(set).is_some(), !to_thread);
+        }
+    }
+}
 #[test]
 fn a_thread_that_exits_or_blocks_a_signal_leaves_it_to_another() {
     let (group, mut threads) = sleepers(&[1, 2]);
@@ -1688,7 +1809,7 @@ fn a_thread_that_exits_or_blocks_a_signal_leaves_it_to_another() {
     group.send_process_from(10, 9, 0).unwrap();
     group.drain_process(&mut threads[0].1);
     assert_eq!(threads[0].1.pending.len(), 1);
-    group.exit_signals(1, &threads[0].1);
+    group.exit_signals(1, &mut threads[0].1);
     assert_eq!(takers(&group, &mut threads[1..]), [0]);
     // Or it blocks it, as a handler's mask does.
     let (group, mut threads) = sleepers(&[1, 2]);
@@ -1810,6 +1931,58 @@ fn a_cpu_timer_s_signal_the_runner_blocks_goes_to_another_thread() {
     group.expire_timer_running(&mut running, now);
     assert!(leader.tif().looks());
     assert_eq!(group.process_pending_set().0, 1 << 26);
+}
+/// One that runs out again while its signal waits, taken in from the inbox,
+/// queues no second, which its user would have counted until the next drain.
+#[test]
+fn a_cpu_timer_that_runs_out_again_counts_its_signal_once() {
+    let (host, group, [(_, _), (runner, mut running)]) = two_threads();
+    let counts = Arc::new(crate::nproc::Counts::default());
+    let user = (1, 1000);
+    let task = Arc::new(counts.first(crate::nproc::Place {
+        user,
+        owners: Vec::new(),
+    }));
+    let limit = Arc::new(crate::sigpending::Limit::new(9));
+    runner.count_in(crate::sigpending::Account::new(
+        crate::nproc::Counted::new(&task),
+        &limit,
+    ));
+    running.signal_mask = 1 << 26;
+    runner.tif().set_blocked(1 << 26);
+    group.swap_cpu_timer(1, Some((10_000_000, 10_000_000)));
+    for round in 1..3 {
+        let now = 1_000 + round * 40_000_000;
+        host.set_clock(paludarium_host::ClockId::Monotonic, now);
+        crate::account_cpu(&host, &group, &mut running, 2);
+        group.expire_cpu_timers(Some(2), 0);
+        assert_eq!(counts.signals_of(user), 1, "{round}");
+        group.drain_process(&mut running);
+        assert_eq!(group.process_pending_set().0, 1 << 26);
+    }
+}
+/// A CPU timer's signal is queued before another thread can set the timer
+/// anew, so none of its last setting comes after that.
+#[test]
+fn a_cpu_timer_s_signal_comes_before_the_timer_is_set_again() {
+    let (host, group, [(_, _), (runner, mut running)]) = two_threads();
+    running.signal_mask = 1 << 26;
+    runner.tif().set_blocked(1 << 26);
+    for round in 0..3_000 {
+        group.swap_cpu_timer(1, Some((10_000_000, 0)));
+        let now = 1_000 + (round + 1) * 40_000_000;
+        host.set_clock(paludarium_host::ClockId::Monotonic, now);
+        crate::account_cpu(&host, &group, &mut running, 2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| group.expire_cpu_timers(Some(2), 0));
+            // Its time has run out: one tick is left until it expires.
+            while group.swap_cpu_timer(1, None).1 != 0 {
+                std::hint::spin_loop();
+            }
+            assert_eq!(group.process_pending_set().0, 1 << 26, "round {round}");
+        });
+        assert!(group.take_process_signal(1 << 26).is_some());
+    }
 }
 /// A thread in `rt_sigtimedwait` chosen for a signal it waits for, which
 /// its mask blocks, keeps that choice when a drain in its wait takes the
@@ -2248,6 +2421,7 @@ fn a_handed_over_timer_signal_taken_back_is_kept() {
     let discards = signals::Discards::default();
     let timer = |id| signals::TimerSignal {
         id,
+        made: 0,
         overrun: 0,
         value: 0,
         seq: 0,

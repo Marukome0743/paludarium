@@ -1,4 +1,5 @@
 //! Checked Linux x86-64 signal frame codec. Offsets are observed by signals-14.
+use crate::sigpending::Share;
 use crate::{AltStack, SS_DISABLE, SignalAction, ThreadState};
 use paludarium_cpu::segments::{self, SegmentFault};
 use paludarium_cpu::{CpuState, FX_WRITTEN, INITIAL_MXCSR, X87, flag, reg};
@@ -63,7 +64,7 @@ pub(crate) enum PendingTarget {
     Process,
     Thread,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingSignal {
     pub target: PendingTarget,
     pub number: i32,
@@ -91,6 +92,8 @@ pub(crate) struct PendingSignal {
     /// ([`crate::SignalInbox::send_to`]), so [`queue`] does not count it
     /// again.
     pub counted: bool,
+    /// Its part in the signals queued for its receiver's user.
+    pub share: Share,
 }
 /// The signal a refused segment-register load gives, as Linux's
 /// `exc_general_protection` (SIGSEGV) and `exc_segment_not_present` and
@@ -99,6 +102,7 @@ pub(crate) struct PendingSignal {
 pub(crate) fn segment_fault(trap: u8, error: u16) -> PendingSignal {
     PendingSignal {
         counted: false,
+        share: Share::Unasked,
         target: PendingTarget::Thread,
         number: if trap == 13 {
             paludarium_types::signal::SIGSEGV
@@ -241,7 +245,7 @@ impl Discards {
                         signal.born = generation();
                         return true;
                     }
-                    handed.push((owner, *signal));
+                    handed.push((owner, signal.clone()));
                     false
                 }
                 _ => kept,
@@ -292,7 +296,7 @@ impl Discards {
             if taken {
                 back.push(PendingSignal {
                     born: generation(),
-                    ..*signal
+                    ..signal.clone()
                 });
             }
             !taken
@@ -358,6 +362,9 @@ pub(crate) const CLD_CONTINUED: i32 = 6;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TimerSignal {
     pub id: i32,
+    /// Which timer the process made it is, as another may get the ID once
+    /// it is deleted.
+    pub made: u64,
     pub overrun: i32,
     pub value: u64,
     /// The timer's [`crate::timers::PosixTimer::seq`] as it expired: a
@@ -366,6 +373,24 @@ pub(crate) struct TimerSignal {
     /// Whether the timer was periodic as it sent it (Linux's
     /// `it_sig_periodic`): only such a signal is kept aside while ignored.
     pub periodic: bool,
+}
+impl TimerSignal {
+    /// Whether both are of one timer, not of two that had one ID in turn.
+    pub(crate) fn same_timer(&self, other: &Self) -> bool {
+        self.id == other.id && self.made == other.made
+    }
+    /// Its timer expired once more, as `later` says, while it waits: a timer
+    /// has one signal, which counts that as an overrun, or has the later
+    /// setting's alone if the timer was set again since.
+    pub(crate) fn expire_again(&mut self, later: &Self) {
+        self.overrun = if self.seq == later.seq {
+            self.overrun.saturating_add(later.overrun).saturating_add(1)
+        } else {
+            later.overrun
+        };
+        self.seq = later.seq;
+        self.periodic = later.periodic;
+    }
 }
 /// `si_code` of a signal from a POSIX timer.
 pub(crate) const SI_TIMER: i32 = -2;
@@ -455,6 +480,7 @@ impl PendingSignal {
     pub fn user(number: i32, code: i32) -> Self {
         Self {
             counted: false,
+            share: Share::Unasked,
             target: PendingTarget::Process,
             number,
             code,
@@ -514,38 +540,58 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
         process.pending.retain(|s| s.number != 18);
         refresh_own(process);
     }
-    // Standard signals coalesce; each real-time number retains FIFO order.
-    if signal.number < 32
-        && process
-            .pending
-            .iter()
-            .any(|p| p.number == signal.number && p.target == signal.target)
-    {
+    // Standard signals coalesce; each real-time number retains FIFO order. A
+    // timer's is one with no signal but its own.
+    let joined = match &signal.timer {
+        Some(timer) => crate::sigpending::joins_own(&mut process.pending, timer),
+        None => crate::sigpending::joins(&mut process.pending, &signal),
+    };
+    if joined {
         return;
     }
-    process.pending.push(signal);
+    let mut signal = signal;
+    // One the thread sends itself, as a fault or SIGPIPE, which counts
+    // whatever the limit; one from an inbox was counted there.
+    if matches!(signal.share, Share::Unasked)
+        && signal.number != 9
+        && let Some(task) = process.counted.get()
+        && let Some(charge) = task.queue_signal(None)
+    {
+        signal.share = Share::Held(charge, crate::sigpending::Beside::Maybe);
+    }
     if !signal.counted && wakes(process, &signal) {
         process.arrivals = process.arrivals.wrapping_add(1);
     }
+    let from = process.pending.len();
+    process.pending.push(signal);
+    crate::sigpending::replace_bare(&mut process.pending, from);
 }
-/// The standard signals pending for `process`'s thread alone, as
+/// Sends `process`'s own thread, whose inbox is `inbox`, SIGPIPE, as
+/// `send_sig` to `current` does: none beside one sent it during the call,
+/// which waits there.
+pub(crate) fn broken_pipe(process: &mut ThreadState, inbox: &crate::SignalInbox) {
+    inbox.send_own(process, PendingSignal::thread(13, 0));
+}
+/// The standard signals pending for `process`'s thread alone, each with
+/// the generation it was sent in, as
 /// [`crate::targets::Tif::queues`] reads them: not one Linux would have
 /// dropped as ignored, which waits here until delivery drops it.
-pub(crate) fn own_set(process: &ThreadState) -> u64 {
+pub(crate) fn own_set(process: &ThreadState) -> impl Iterator<Item = (i32, u64)> {
     process
         .pending
         .iter()
         .filter(|s| {
             s.target == PendingTarget::Thread && (1..32).contains(&s.number) && wakes(process, s)
         })
-        .fold(0, |set, s| set | 1 << (s.number - 1))
+        .map(|s| (s.number, s.born))
 }
 /// Removes `process`'s pending signal at `index`, as its thread takes it,
 /// and tells its [`crate::targets::Tif`] that it is no longer pending, so
 /// that one sent next is counted as it is sent, not only at the thread's
-/// next drain.
+/// next drain. It counts as queued no more, whatever is done with it.
 pub(crate) fn take_pending(process: &mut ThreadState, index: usize) -> PendingSignal {
-    let signal = process.pending.remove(index);
+    let mut signal = process.pending.remove(index);
+    signal.share = Share::Unasked;
     refresh_own(process);
     signal
 }

@@ -675,6 +675,10 @@ impl Processes {
             user,
         })
     }
+    /// The first task, for the state no clone made.
+    pub(crate) fn first_task(&self) -> crate::nproc::Counted {
+        self.first_task.clone()
+    }
     /// What the thread of `state` counts as in its user's tasks, which every
     /// running thread has.
     pub(crate) fn counted(&self, state: &crate::ThreadState) -> Option<Arc<crate::nproc::Charge>> {
@@ -711,6 +715,7 @@ impl Processes {
             } else {
                 soft(crate::nproc::RLIMIT_NPROC)
             },
+            signals: soft(crate::sigpending::RLIMIT_SIGPENDING),
         }
     }
     /// Caps RLIMIT_NOFILE at `max`, as a container started with that limit
@@ -1243,7 +1248,7 @@ impl Processes {
             .map(|(&pid, _)| pid)
             .collect();
         for member in members {
-            let _ = Self::deliver(entries, member, None, signal);
+            let _ = Self::deliver(entries, member, None, signal.clone());
         }
     }
     /// Whether group `pgid` is orphaned (Linux's `will_become_orphaned_pgrp`
@@ -1855,7 +1860,7 @@ impl Processes {
             session: entry.sid,
             children_cpu: entry.children_cpu,
             rss_limit: entry.limits[5].0,
-            queue_limit: entry.limits[11].0,
+            queue_limit: entry.limits[crate::sigpending::RLIMIT_SIGPENDING].0,
             limits: entry.limits(),
             dumpable: entry.dumpable,
             exec_user: entry.exec_user.clone(),
@@ -2152,6 +2157,7 @@ impl Processes {
         let Some(entry) = entries.remove(&pid) else {
             return;
         };
+        entry.group.release_signals();
         entry.group.add_cpu_times(
             &mut self
                 .reaped_times
@@ -3019,7 +3025,7 @@ impl Processes {
         let (mut last, mut delivered) = (Ok(()), false);
         for (pid, named) in pids {
             let result = Self::check_kill(&entries, caller, &sender, pid, named, number)
-                .and_then(|()| self.send_named(&mut entries, (pid, named), None, signal));
+                .and_then(|()| self.send_named(&mut entries, (pid, named), None, signal.clone()));
             delivered |= result.is_ok();
             // -1 does not report a process it may not signal, so with only
             // those it succeeds, as Linux's `kill_something_info`.
@@ -3117,8 +3123,14 @@ impl Processes {
                 let target = entry.group.task_ids(pid, thread.unwrap_or(pid));
                 owner.setter.reaches(self.task_ref(pid), &target)
             });
-            if reached {
-                let _ = self.send(&mut entries, pid, thread, signal);
+            // At the limit the kernel's own SIGIO comes in place of the
+            // signal `F_SETSIG` asked for.
+            if reached
+                && self
+                    .send(&mut entries, pid, thread, signal.clone())
+                    .is_err_and(|e| e == Errno::EAGAIN)
+            {
+                let _ = self.send(&mut entries, pid, thread, Self::from_kernel(29));
             }
         }
     }
@@ -3206,7 +3218,7 @@ impl Processes {
     /// the receiver's (`from_kuid_munged`, the overflow ID for one it does
     /// not map).
     fn queued_uid(
-        signal: signals::PendingSignal,
+        signal: &signals::PendingSignal,
         sender: &crate::users::UserNs,
         receiver: &crate::users::UserNs,
     ) -> Option<[u8; 48]> {
@@ -3241,13 +3253,14 @@ impl Processes {
         // The sender only decides whether the receiver sees it (`deliver`).
         let signal = signals::PendingSignal {
             sender: Some(caller),
-            queued: Self::queued_uid(signal, &sender.user, &receiver),
+            queued: Self::queued_uid(&signal, &sender.user, &receiver),
             ..signal
         };
         self.send_named(&mut entries, (found, pid), None, signal)
     }
     /// `rt_tgsigqueueinfo` of `signal` to thread `tid` of process `tgid`,
-    /// as `tkill` and `tgkill` of another process's thread send theirs.
+    /// as `tkill` and `tgkill` of another process's thread send theirs. A
+    /// leader is there until its process is reaped.
     pub(crate) fn queue_thread(
         &self,
         caller: u32,
@@ -3259,7 +3272,7 @@ impl Processes {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if !entries
             .get(&tgid)
-            .is_some_and(|entry| entry.group.has_member(tid))
+            .is_some_and(|entry| tid == tgid || entry.group.has_member(tid))
         {
             return Err(Errno(3));
         }
@@ -3267,7 +3280,7 @@ impl Processes {
         let receiver = Self::user_of(&entries, tgid, tid);
         let signal = signals::PendingSignal {
             sender: Some(caller),
-            queued: Self::queued_uid(signal, &sender.user, &receiver),
+            queued: Self::queued_uid(&signal, &sender.user, &receiver),
             ..signal
         };
         self.send(&mut entries, tgid, Some(tid), signal)
@@ -3298,8 +3311,8 @@ impl Processes {
                     let receiver = Self::user_of(&entries, pid, pid);
                     let signal = signals::PendingSignal {
                         sender: Some(caller),
-                        queued: Self::queued_uid(signal, &sender.user, &receiver),
-                        ..signal
+                        queued: Self::queued_uid(&signal, &sender.user, &receiver),
+                        ..signal.clone()
                     };
                     self.send(&mut entries, pid, None, signal)
                 });
@@ -3421,6 +3434,16 @@ impl Processes {
         let number = signal.number;
         let entry = entries.get_mut(&pid).ok_or(Errno(3))?;
         if number == 0 {
+            return Ok(());
+        }
+        // A thread past its last signal takes none, though it is there to be
+        // sent one until it is reaped, as a leader is.
+        if let Some(tid) = thread
+            && entry
+                .group
+                .member(tid)
+                .map_or(tid == pid, |inbox| inbox.left())
+        {
             return Ok(());
         }
         // `si_pid` is the sender as the receiver's PID namespace numbers it,
@@ -5520,6 +5543,8 @@ impl Kernel {
         // The child's registers are a copy of the parent's in this call,
         // as Linux's `copy_thread` copies `pt_regs` (`/proc/<pid>/syscall`).
         inbox.enter_kernel(self.inbox.entry());
+        inbox.count_in(group.account(task.counted()));
+        group.count_pending(task.counted());
         group.set_process_inbox(inbox.clone());
         if let Some(value) = self.group.nice(parent.tid) {
             group.set_nice(pid, if reset_nice { 0 } else { value });
@@ -7424,11 +7449,16 @@ impl Kernel {
         // The thread is now the leader, which the process entry counts; the
         // one it replaces counts no more.
         if let Some(task) = self.task.take() {
+            self.group.count_leader(task.counted());
             self.processes.count_leader(self.process.pid, task);
         }
         // exec deletes the POSIX timers (the interval timer stays).
         self.group
             .with_timers(&mut thread.state, |timers| timers.clear());
+        // Those of their signals that wait for the thread or the process go
+        // with them (`flush_itimer_signals`).
+        self.group
+            .flush_timer_signals(&mut thread.state, &self.inbox);
         // exec keeps the session keyring (`prepare_exec_creds`).
         let before = self.group.keyrings(thread.tid);
         let keyrings = before.after_exec();
