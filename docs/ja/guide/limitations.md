@@ -1390,6 +1390,13 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   cpuset もないので、`IORING_REGISTER_IOWQ_AFF` はマスクのどの CPU も断りません。Linux は、
   スレッドの cpuset が許さない CPU を断ります（`EINVAL`）。ルートの cpuset はオフラインの CPU も
   許すので、そこでは Linux もオフラインの CPU を断りません。オフラインの CPU と cpuset は実装中です。
+- **`/proc/<pid>/status` の `Mems_allowed`**：Linux の master（c4f392a35c4f）と同じく、マシンが
+  持ちうるメモリーノード 4 個ごとに 16 進の 1 桁なので、`1` です。CI のランナーの Linux 7.0 は、
+  カーネルのビルドで決まるノードの数だけ桁を出します。単体テストと、最新のカーネルでだけ動く
+  差分テスト（[最新のカーネル](../design/quality#the-latest-kernel)）で確かめています。
+- **`status` の投機の項目（実装中）**：`/proc/<pid>/status` には `Speculation_Store_Bypass` と
+  `SpeculationIndirectBranch` の行がありません。Linux では、CPU の投機的な実行をそのタスクで
+  どう抑えているかを示します。
 - **sysfs（実装中）**：`/sys` には補助の時計のスイッチ、どの CPU があるか
   （`/sys/devices/system/cpu`。[機能](./features.md)を参照）と、そこまでのディレクトリーしか
   ありません。ほかの名前は `ENOENT` です。Linux には sysfs のすべてがあります。CPU の
