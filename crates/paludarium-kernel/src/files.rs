@@ -10984,6 +10984,12 @@ impl FileHandle for PathOnly {
             Shown::Stat(_) => None,
         }
     }
+    fn mount_held(&self) -> Option<u64> {
+        match &self.file {
+            Shown::File(file) => file.mount_held(),
+            Shown::Stat(_) => None,
+        }
+    }
     fn out_of_mount(&self) -> bool {
         match &self.file {
             Shown::File(file) => file.out_of_mount(),

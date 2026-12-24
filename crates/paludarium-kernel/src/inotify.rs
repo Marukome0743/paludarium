@@ -134,6 +134,10 @@ pub(crate) fn unnoticed<T>(f: impl FnOnce() -> T) -> T {
     value
 }
 
+/// `FAN_ACCESS_PERM` as [`Closing`] tells it of a file by the descriptor that
+/// holds it: whether that descriptor's own reads ask it does not count.
+pub(crate) const EXEC_ACCESS_PERM: u32 = crate::fanotify::ACCESS_PERM | 1 << 31;
+
 /// An open file the kernel does not otherwise keep as one: a FIFO opened
 /// by its path, which Linux's `fifo_open` makes an ordinary open file, or a
 /// file exec opens (`do_open_execat`), a program, a script or an ELF
@@ -147,22 +151,23 @@ pub(crate) struct Closing {
     caches: Arc<PageCaches>,
     fs: Arc<dyn FileSystem>,
     place: Arc<Mutex<Place>>,
-    /// For a file exec runs from a descriptor (a memfd, a removed file):
-    /// its handle, which tells its events where its own dentry is, or with
-    /// no place when it has none.
+    /// For a file exec runs from a descriptor (a memfd, a removed file), or
+    /// by a path that may lead elsewhere by the time an event is read: its
+    /// handle, which tells its events where its own dentry is, or with no
+    /// place when it has none.
     file: Option<Arc<dyn FileHandle>>,
     device: u64,
     node: FileStat,
     writing: bool,
-    /// Exec's open waits for fanotify's answers to its permission events
-    /// ([`Self::release_through`]): its `IN_OPEN` is held back, and a
-    /// denied one tells no close.
+    /// Exec's open waits for its leases' holders and for fanotify's answers
+    /// to its permission events ([`Self::release_through`]): its `IN_OPEN`
+    /// is held back, and one never made or denied tells no close.
     held: AtomicBool,
     /// Its reads ask `FAN_ACCESS_PERM`, as a group's mark wanted it when
     /// exec opened the file (`FMODE_FSNOTIFY_ACCESS_PERM`).
     access_perm: bool,
     /// How many of exec's permission events had been asked once its open's
-    /// were ([`Self::release_through`]).
+    /// were ([`Self::release_through`]): 0 if it asked none.
     opened_at: usize,
     /// The reads that wait for those answers, each as how many had been
     /// asked once its own was, and whether it read any byte (`IN_ACCESS`).
@@ -223,15 +228,16 @@ impl Closing {
     /// Tells the watches of exec's open of `file`, which only a descriptor
     /// holds, on `device` with the status `node` (`do_open_execat` of the
     /// descriptor's dentry), and gives what tells them of its close: none
-    /// for an open the kernel makes on its own account.
+    /// when the open is not the guest's (`report`).
     pub(crate) fn of_handle(
         caches: &Arc<PageCaches>,
         fs: &Arc<dyn FileSystem>,
         file: &Arc<dyn FileHandle>,
         device: u64,
         node: &FileStat,
+        report: bool,
     ) -> Option<Self> {
-        if !reported_open() {
+        if !report {
             return None;
         }
         let mut closing = Self::unopened(caches, fs, Arc::default(), device, node, 0);
@@ -257,6 +263,10 @@ impl Closing {
         // Never opened, so it tells no close.
         asking.held = AtomicBool::new(true);
     }
+    /// Where the file of an open by its path is.
+    pub(crate) fn place(&self) -> &Arc<Mutex<Place>> {
+        &self.place
+    }
     /// The device of the file's node.
     pub(crate) fn device(&self) -> u64 {
         self.device
@@ -264,35 +274,42 @@ impl Closing {
     /// [`open`](Self::open) of a program exec runs or its interpreter
     /// (`do_open_execat`, `__FMODE_EXEC`): `fsnotify_open` adds
     /// `FS_OPEN_EXEC` to its `IN_OPEN`, which fanotify hears as
-    /// `FAN_OPEN_EXEC` and inotify does not.
+    /// `FAN_OPEN_EXEC` and inotify does not. With `file`, the file itself, its
+    /// events open that whatever has its name by then.
     pub(crate) fn exec(
         caches: &Arc<PageCaches>,
         fs: &Arc<dyn FileSystem>,
         whole: &Arc<paludarium_vfs::NamespacedFs>,
         path: &[u8],
-        device: u64,
-        node: &FileStat,
+        (device, node): (u64, &FileStat),
+        file: Option<Arc<dyn FileHandle>>,
     ) -> Self {
         let place = caches.keep_place(fs, whole, (device, node.inode), path);
         let mut closing = Self::unopened(caches, fs, place, device, node, 0);
+        closing.file = file;
         closing.ask_exec();
         closing
     }
     /// `fsnotify_open_perm_and_set_mode` of exec's open (`__FMODE_EXEC`):
     /// `FAN_OPEN_EXEC_PERM`, then `FAN_OPEN_PERM`, and whether its reads ask
-    /// `FAN_ACCESS_PERM`; then its `IN_OPEN` with `FS_OPEN_EXEC`, held back
-    /// while any is asked, until [`Self::release`].
+    /// `FAN_ACCESS_PERM`. Its `IN_OPEN` with `FS_OPEN_EXEC` is held back
+    /// until [`Self::exec_opened`].
     fn ask_exec(&mut self) {
         let asked = crate::fanotify::asked();
         self.tell(crate::fanotify::OPEN_EXEC_PERM);
         self.tell(crate::fanotify::OPEN_PERM);
-        self.opened_at = crate::fanotify::asked();
-        self.access_perm = crate::fanotify::probing(|| self.tell(crate::fanotify::ACCESS_PERM));
         if crate::fanotify::asked() > asked {
-            self.held = AtomicBool::new(true);
-        } else {
-            self.tell(OPEN | crate::fanotify::OPEN_EXEC);
+            self.opened_at = crate::fanotify::asked();
         }
+        self.access_perm = crate::fanotify::probing(|| self.tell(crate::fanotify::ACCESS_PERM));
+        self.held = AtomicBool::new(true);
+    }
+    /// Exec's open is made, its leases broken: tells its `IN_OPEN`, unless it
+    /// waits for the answers to what the open asked, which are not in yet
+    /// when not `answered` ([`Self::release_through`]). One dropped before
+    /// this was never opened, and tells no close.
+    pub(crate) fn exec_opened(&self, answered: bool) {
+        self.release_through(if answered { usize::MAX } else { 0 });
     }
     /// Tells what an open held back, once `through` of exec's permission
     /// events were let through: its `IN_OPEN` when its open's were, even
@@ -381,7 +398,11 @@ impl Closing {
             return;
         }
         if let Some(file) = &self.file {
-            if !file.notify_event(mask) {
+            let told = match mask {
+                crate::fanotify::ACCESS_PERM => EXEC_ACCESS_PERM,
+                _ => mask,
+            };
+            if !file.notify_event(told) {
                 notify.file_event(None, self.device, &self.node, mask, &|| {
                     Arc::new(|_| Err(Errno::ENOENT)) as crate::fanotify::Opener
                 });

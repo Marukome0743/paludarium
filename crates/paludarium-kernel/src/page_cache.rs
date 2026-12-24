@@ -23,6 +23,7 @@ pub(crate) type Key = (u64, u64);
 
 const REGULAR: u32 = 0o100000;
 const O_TRUNC: u32 = 0o1000;
+const O_NONBLOCK: u32 = 0o4000;
 const O_APPEND: u32 = 0o2000;
 const O_PATH: u32 = 0o10000000;
 const EROFS: Errno = Errno(30);
@@ -625,6 +626,10 @@ impl PageCaches {
         kept.push((key, Arc::downgrade(&place), Some(Arc::downgrade(whole)), on));
         drop(kept);
         place
+    }
+    /// Whether any fanotify mark exists.
+    pub(crate) fn fanotify_marks(&self) -> bool {
+        self.notify.fan.active()
     }
     /// Whether a last close has something to end: a removed file inotify
     /// waits on, or a write hint of a file with no name.
@@ -1690,6 +1695,36 @@ fn quiet_now() -> Option<AtomicU32> {
 }
 /// The flags `F_SETFL` changes.
 const SETTABLE: u32 = 0o2000 | 0o4000 | 0o20000 | 0o40000 | 0o1000000;
+/// [`reopen_unchecked`], or for a file of a host that cannot open one again
+/// by its handle (`ENXIO`), an open of its name while that still leads to it.
+fn reopened(
+    inner: &Arc<dyn FileHandle>,
+    device: &Device,
+    flags: u32,
+) -> Result<Arc<dyn FileHandle>, Errno> {
+    let result = reopen_unchecked(inner, flags);
+    let Device::Mount(fs, number, place, ..) = device else {
+        return result;
+    };
+    let Err(error @ Errno(6)) = result else {
+        return result;
+    };
+    let stat = inner.stat()?;
+    let (path, unlinked) = Place::at(place);
+    let named = !unlinked
+        && matches!(stat.mode & 0o170000, REGULAR | 0o040000)
+        && fs.device(&path) == *number
+        && fs
+            .metadata(&path, false)
+            .is_ok_and(|now| now.inode == stat.inode);
+    if !named {
+        return Err(error);
+    }
+    // Another file may have the name by now: a FIFO's open would wait.
+    let file = fs.open(&path, flags | O_NONBLOCK, 0)?;
+    let same = fs.device(&path) == *number && file.stat()?.inode == stat.inode;
+    same.then_some(file).ok_or(error)
+}
 /// `inner.reopen(flags)`, or for a directory opened for writing by fanotify
 /// (`dentry_open`, which does not refuse it) the same opened for reading.
 fn reopen_unchecked(inner: &Arc<dyn FileHandle>, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
@@ -1925,7 +1960,7 @@ impl CoherentFile {
                 }
             }
             let file = CoherentFile {
-                inner: reopen_unchecked(&inner, flags)?,
+                inner: reopened(&inner, &device, flags)?,
                 caches: Arc::clone(&caches),
                 device: device.copy(),
                 key: key.map_or_else(OnceLock::new, OnceLock::from),
@@ -2012,6 +2047,11 @@ impl FileHandle for CoherentFile {
             self.event(mask);
             return true;
         }
+        // A read of exec's, whose own open of the file asks it.
+        if mask == crate::inotify::EXEC_ACCESS_PERM {
+            self.event(crate::fanotify::ACCESS_PERM);
+            return true;
+        }
         // A read's `FAN_ACCESS_PERM`, of a description opened to ask it.
         if mask == crate::fanotify::ACCESS_PERM {
             if self.access_perm {
@@ -2035,6 +2075,18 @@ impl FileHandle for CoherentFile {
         match &self.device {
             Device::Mount(_, _, place, ..) => Some(Place::at(place).0),
             Device::Fixed(_) => self.inner.guest_path_hint(),
+        }
+    }
+    fn mount_from_start(&self) -> Option<u64> {
+        match &self.device {
+            Device::Mount(fs, device, _, None, _) => fs.mount_from_start(*device),
+            Device::Mount(..) | Device::Fixed(_) => None,
+        }
+    }
+    fn mount_held(&self) -> Option<u64> {
+        match &self.device {
+            Device::Mount(_, _, _, pin, _) => pin.as_ref().map(paludarium_vfs::MountPin::id),
+            Device::Fixed(_) => None,
         }
     }
     fn mount_device(&self) -> Option<u64> {
@@ -2826,6 +2878,57 @@ mod tests {
         }
         fn set_flags(&self, _: u32) -> Result<(), Errno> {
             Ok(())
+        }
+    }
+
+    /// The file at `/f` of the file system, opened on a host whose files open
+    /// no second time by their handle.
+    struct OpensOnce(Arc<dyn FileSystem>);
+    impl FileHandle for OpensOnce {
+        fn read(&self, _: &mut [u8]) -> Result<usize, Errno> {
+            Ok(0)
+        }
+        fn write(&self, b: &[u8]) -> Result<usize, Errno> {
+            Ok(b.len())
+        }
+        fn seek(&self, _: i64, _: u32) -> Result<u64, Errno> {
+            Ok(0)
+        }
+        fn stat(&self) -> Result<FileStat, Errno> {
+            self.0.metadata(b"/f", false)
+        }
+        fn truncate(&self, _: u64) -> Result<(), Errno> {
+            Ok(())
+        }
+        fn flock(&self, _: u32) -> Result<(), Errno> {
+            Ok(())
+        }
+        fn flags(&self) -> u32 {
+            0
+        }
+        fn set_flags(&self, _: u32) -> Result<(), Errno> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn an_event_opens_a_file_by_its_name_where_the_host_has_no_other_way() {
+        let fs: Arc<dyn FileSystem> = Arc::new(paludarium_vfs::MemFs::new());
+        for name in [&b"/f"[..], b"/g"] {
+            drop(fs.open(name, 0o102, 0o600).unwrap());
+        }
+        let once: Arc<dyn FileHandle> = Arc::new(OpensOnce(Arc::clone(&fs)));
+        let inode = once.stat().unwrap().inode;
+        for (at, found) in [(&b"/f"[..], Ok(inode)), (b"/g", Err(Errno(6)))] {
+            let device = Device::Mount(
+                Arc::clone(&fs),
+                fs.device(at),
+                Arc::new(Mutex::new(Place::opened_at(&fs, at))),
+                None,
+                Arc::clone(&fs),
+            );
+            let opened = reopened(&once, &device, 0);
+            let opened = opened.map(|file| file.stat().unwrap().inode);
+            assert_eq!(opened, found);
         }
     }
 

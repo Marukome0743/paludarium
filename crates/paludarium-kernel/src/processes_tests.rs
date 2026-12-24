@@ -3447,6 +3447,342 @@ mod exec {
             assert_eq!(syscall(&mut k, &mut t, &m, 3, [fd, 0, 0, 0, 0, 0]), 0);
         }
     }
+    /// The name and identity of a mapping of a file.
+    type Mapped = (Option<Vec<u8>>, (u64, u64));
+    /// What runs after an exec: what `/proc/self/exe` reads, the effective
+    /// user, and the name and identity of each mapping of a file.
+    #[derive(Debug)]
+    struct Ran {
+        exe: Vec<u8>,
+        user: u32,
+        files: Vec<Mapped>,
+    }
+    /// Execs `runs` in a child, with a write lease of `leased` that its open
+    /// waits for, and lets it go once `meanwhile` ran in the parent: what the
+    /// call gave the child, its program's name, and what runs ([`Ran`]).
+    fn exec_waiting(
+        (k, t, m): &mut (Kernel, Thread, AddressSpace),
+        leased: &[u8],
+        runs: &[u8],
+        meanwhile: impl FnOnce(&mut Kernel, &mut Thread, &AddressSpace),
+    ) -> (Next, u64, [u8; 16], Ran) {
+        // The break's SIGIO stays pending, and the wait has no end.
+        t.state.signal_mask |= 1 << (29 - 1);
+        assert_eq!(sysctl(k, t, m, "fs/lease-break-time", b"0"), 1);
+        let fd = open(k, t, m, leased, 0);
+        assert!(fd < 1024, "{fd:#x}");
+        assert_eq!(syscall(k, t, m, 72, [fd, 1024, 1, 0, 0, 0]), 0);
+        let (mut c, mut ct, cm) = fork(k, t, m);
+        cm.write(GuestAddr(DATA), &[runs, b"\0"].concat()).unwrap();
+        let child = std::thread::spawn(move || {
+            ct.cpu.gpr[reg::RAX] = 59;
+            ct.cpu.gpr[reg::RDI] = DATA;
+            ct.cpu.gpr[reg::RSI] = 0;
+            ct.cpu.gpr[reg::RDX] = 0;
+            let rip = ct.cpu.rip;
+            let next = c.handle(&mut ct, &cm, ExitReason::Syscall { rip });
+            let result = ct.cpu.gpr[reg::RAX];
+            let name = ct.state.name;
+            let ran = Ran {
+                exe: c.group.executable(),
+                user: ct.state.credentials.euid,
+                files: c.take_exec_memory().map_or_else(Vec::new, |memory| {
+                    let view = memory.view();
+                    let mut at = 0;
+                    let mapped = std::iter::from_fn(|| {
+                        let vma = view.vma_from(at)?;
+                        at = vma.end;
+                        Some(vma)
+                    });
+                    let files = mapped.filter(|vma| vma.identity.1 != 0);
+                    let named = files.map(|vma| {
+                        let name = vma
+                            .file
+                            .and_then(|file| file.name.as_deref().map(<[u8]>::to_vec));
+                        (name, vma.identity)
+                    });
+                    named.collect()
+                }),
+            };
+            finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+            (next, result, name, ran)
+        });
+        // F_GETLEASE: F_RDLCK once the lease breaks.
+        while syscall(k, t, m, 72, [fd, 1025, 0, 0, 0, 0]) == 1 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        meanwhile(k, t, m);
+        assert_eq!(syscall(k, t, m, 72, [fd, 1024, 2, 0, 0, 0]), 0);
+        let told = child.join().unwrap();
+        assert_eq!(syscall(k, t, m, 3, [fd, 0, 0, 0, 0, 0]), 0);
+        told
+    }
+    /// Writes `text` to `/proc/sys/<name>`.
+    fn sysctl(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, name: &str, text: &[u8]) -> u64 {
+        let fd = open(k, t, m, format!("/proc/sys/{name}").as_bytes(), 1);
+        assert!(fd < 1024, "{fd:#x}");
+        m.write(GuestAddr(DATA + 0x300), text).unwrap();
+        let wrote = syscall(k, t, m, 1, [fd, DATA + 0x300, text.len() as u64, 0, 0, 0]);
+        assert_eq!(syscall(k, t, m, 3, [fd, 0, 0, 0, 0, 0]), 0);
+        wrote
+    }
+    /// An exec looks each name up once: the file it opened, and asked for,
+    /// runs, though its name goes to another file while the open waits.
+    #[test]
+    fn an_exec_runs_the_file_it_opened_whatever_takes_its_name() {
+        let mut linker = paludarium_loader::testing::tiny_exec(&[0x90], b"");
+        linker[16] = 3;
+        let via_ld = asks_for(b"/ld\0");
+        for (leased, runs) in [
+            (&b"/child"[..], &b"/child"[..]),
+            (b"/child", b"/script"),
+            (b"/script", b"/script"),
+            (b"/ok", b"/ok"),
+            (b"/ld", b"/ok"),
+        ] {
+            for how in ["replaced", "moved", "removed"] {
+                let mut parent = with_scripts(&[
+                    ("/ok", &via_ld),
+                    ("/ld", &linker),
+                    ("/script", b"#!/child\n"),
+                    ("/bad", b"no program"),
+                ]);
+                let what = format!("{} {how}", leased.escape_ascii());
+                let (_, result, name, _) = exec_waiting(&mut parent, leased, runs, |k, t, m| {
+                    let (old, new) = (DATA + 0x400, DATA + 0x500);
+                    m.write(GuestAddr(old), &[leased, b"\0"].concat()).unwrap();
+                    let gone = match how {
+                        "replaced" => {
+                            m.write(GuestAddr(new), b"/bad\0").unwrap();
+                            syscall(k, t, m, 82, [new, old, 0, 0, 0, 0])
+                        }
+                        "moved" => {
+                            m.write(GuestAddr(new), b"/moved\0").unwrap();
+                            syscall(k, t, m, 82, [old, new, 0, 0, 0, 0])
+                        }
+                        _ => syscall(k, t, m, 87, [old, 0, 0, 0, 0, 0]),
+                    };
+                    assert_eq!(gone, 0, "{what}");
+                });
+                assert_eq!(result, 0, "{what}");
+                let end = name.iter().position(|&b| b == 0).unwrap();
+                assert_eq!(name[..end], runs[1..], "{what}");
+            }
+        }
+    }
+    /// A program or an interpreter whose name goes while exec's open of it
+    /// waits keeps the rights its mount leaves it, the name it lost and its
+    /// identity, though another link has that name by the time it runs. The
+    /// event of its open opens that file.
+    #[test]
+    fn an_exec_keeps_what_the_file_it_opened_was() {
+        const NOSUID: u64 = 2;
+        for (quiet, user) in [(0, 5), (NOSUID, 0)] {
+            for (runs, how) in [
+                ("self", "removed"),
+                ("self", "relinked"),
+                ("script", "removed"),
+            ] {
+                let what = format!("{quiet} {runs} {how}");
+                let script = b"#!/m/self\n";
+                let mut parent = with_scripts(&[("/script", script)]);
+                let (k, t, m) = &mut parent;
+                let at = |i: u64, name: &str| {
+                    let to = DATA + 0x600 + 0x20 * i;
+                    m.write(GuestAddr(to), format!("{name}\0").as_bytes())
+                        .unwrap();
+                    to
+                };
+                let (dir, own, other) = (at(0, "/m"), at(1, "/m/self"), at(2, "/m/other"));
+                assert_eq!(syscall(k, t, m, 83, [dir, 0o755, 0, 0, 0, 0]), 0);
+                let mounted = [dir, dir, at(3, "tmpfs"), quiet, 0, 0];
+                assert_eq!(syscall(k, t, m, 165, mounted), 0, "{what}");
+                let fd = open(k, t, m, b"/m/self", 0o102);
+                let image = paludarium_loader::testing::tiny_exec(&[0x90], b"");
+                for part in image.chunks(256) {
+                    m.write(GuestAddr(DATA + 0x100), part).unwrap();
+                    let len = part.len() as u64;
+                    assert_eq!(syscall(k, t, m, 1, [fd, DATA + 0x100, len, 0, 0, 0]), len);
+                }
+                // The owner first, as a change of it takes the set-ID bit away.
+                assert_eq!(syscall(k, t, m, 93, [fd, 5, 5, 0, 0, 0]), 0);
+                assert_eq!(syscall(k, t, m, 91, [fd, 0o4755, 0, 0, 0, 0]), 0);
+                assert_eq!(syscall(k, t, m, 3, [fd, 0, 0, 0, 0, 0]), 0);
+                // FAN_NONBLOCK; FAN_OPEN_EXEC.
+                let fan = syscall(k, t, m, 300, [2, 0, 0, 0, 0, 0]);
+                let mark = [fan, 1, 0x1000, -100i64 as u64, own, 0];
+                assert_eq!(syscall(k, t, m, 301, mark), 0, "{what}");
+                let inode = |k: &mut Kernel, t: &mut Thread, m: &AddressSpace, fd: u64| {
+                    let status = syscall(k, t, m, 5, [fd, DATA + 0x700, 0, 0, 0, 0]);
+                    assert_eq!(status, 0, "{what}");
+                    let word = |at: u64| m.read_u64(GuestAddr(DATA + 0x700 + at)).unwrap();
+                    (word(0), word(8))
+                };
+                let fd = open(k, t, m, b"/m/self", 0);
+                let key = inode(k, t, m, fd);
+                assert_eq!(syscall(k, t, m, 3, [fd, 0, 0, 0, 0, 0]), 0);
+                let name = if runs == "self" { "/m/self" } else { "/script" };
+                let (_, result, _, ran) =
+                    exec_waiting(&mut parent, b"/m/self", name.as_bytes(), |k, t, m| {
+                        if how == "relinked" {
+                            assert_eq!(syscall(k, t, m, 86, [own, other, 0, 0, 0, 0]), 0);
+                        }
+                        assert_eq!(syscall(k, t, m, 87, [own, 0, 0, 0, 0, 0]), 0);
+                        if how == "relinked" {
+                            assert_eq!(syscall(k, t, m, 86, [other, own, 0, 0, 0, 0]), 0);
+                        }
+                    });
+                assert_eq!(result, 0, "{what}");
+                assert_eq!(ran.user, user, "{what}");
+                let lost = b"/m/self (deleted)";
+                assert_eq!(ran.exe, lost, "{what}");
+                assert!(!ran.files.is_empty(), "{what}");
+                for (name, identity) in &ran.files {
+                    assert_eq!(name.as_deref(), Some(&lost[..]), "{what}");
+                    assert_eq!(*identity, key, "{what}");
+                }
+                let (k, t, m) = &mut parent;
+                let got = syscall(k, t, m, 0, [fan, DATA + 0x700, 24, 0, 0, 0]);
+                assert_eq!(got, 24, "{what}");
+                let mut number = [0; 4];
+                m.read(GuestAddr(DATA + 0x710), &mut number).unwrap();
+                let opened = u64::from(u32::from_le_bytes(number));
+                assert_eq!(inode(k, t, m, opened), key, "{what}");
+            }
+        }
+    }
+    /// A removed program run by its descriptor has the rights and the device of
+    /// the mount it was opened on, here one from start-up, whatever is mounted
+    /// over its folder since. A caller in another mount namespace, which has a
+    /// copy of that mount, gets no rights.
+    #[test]
+    fn a_removed_program_keeps_to_its_mount_below_another() {
+        const NOSUID: u64 = 2;
+        const NEWNS: u64 = 0x2_0000;
+        for (covered, user) in [(true, 5), (false, 0)] {
+            let mut parent = with_scripts(&[]);
+            let (k, t, m) = &mut parent;
+            for (at, text) in [
+                (0, "/d"),
+                (0x20, "/d/self"),
+                (0x40, "tmpfs"),
+                (0x60, "/child"),
+            ] {
+                m.write(GuestAddr(DATA + 0x600 + at), format!("{text}\0").as_bytes())
+                    .unwrap();
+            }
+            let (dir, own, tmpfs, child) = (DATA + 0x600, DATA + 0x620, DATA + 0x640, DATA + 0x660);
+            assert_eq!(syscall(k, t, m, 83, [dir, 0o755, 0, 0, 0, 0]), 0);
+            assert_eq!(syscall(k, t, m, 86, [child, own, 0, 0, 0, 0]), 0);
+            assert_eq!(syscall(k, t, m, 92, [own, 5, 5, 0, 0, 0]), 0);
+            assert_eq!(syscall(k, t, m, 90, [own, 0o4755, 0, 0, 0, 0]), 0);
+            let fd = open(k, t, m, b"/d/self", 0);
+            assert_eq!(syscall(k, t, m, 5, [fd, DATA + 0x700, 0, 0, 0, 0]), 0);
+            let word =
+                |m: &AddressSpace, at: u64| m.read_u64(GuestAddr(DATA + 0x700 + at)).unwrap();
+            let key = (word(m, 0), word(m, 8));
+            assert_eq!(syscall(k, t, m, 87, [own, 0, 0, 0, 0, 0]), 0);
+            assert_eq!(syscall(k, t, m, 87, [child, 0, 0, 0, 0, 0]), 0);
+            let done = if covered {
+                syscall(k, t, m, 165, [dir, dir, tmpfs, NOSUID, 0, 0])
+            } else {
+                syscall(k, t, m, 272, [NEWNS, 0, 0, 0, 0, 0])
+            };
+            assert_eq!(done, 0);
+            let empty = put_empty(m);
+            assert_eq!(syscall(k, t, m, 322, [fd, empty, 0, 0, 0x1000, 0]), 0);
+            assert_eq!(t.state.credentials.euid, user, "{covered}");
+            let memory = k.take_exec_memory().expect("an image");
+            let (view, mut at, mut mapped) = (memory.view(), 0, 0);
+            while let Some(vma) = view.vma_from(at) {
+                at = vma.end;
+                if vma.identity.1 != 0 {
+                    assert_eq!(vma.identity, key);
+                    mapped += 1;
+                }
+            }
+            assert_ne!(mapped, 0);
+        }
+    }
+    /// An empty path.
+    fn put_empty(m: &AddressSpace) -> u64 {
+        m.write(GuestAddr(DATA + 0x5f0), b"\0").unwrap();
+        DATA + 0x5f0
+    }
+    /// The first page of a new image's stack is weighed once, before the
+    /// arguments are read: memory gone while an interpreter's open waits is
+    /// missed past the point of no return, by SIGSEGV.
+    #[test]
+    fn an_exec_weighs_its_first_stack_page_once() {
+        let mut parent = with_scripts(&[("/script", b"#!/child\n")]);
+        let (next, ..) = exec_waiting(&mut parent, b"/child", b"/script", |k, t, m| {
+            for (name, value) in [("overcommit_kbytes", "4"), ("overcommit_memory", "2")] {
+                let name = format!("vm/{name}");
+                assert_eq!(sysctl(k, t, m, &name, value.as_bytes()), 1);
+            }
+        });
+        assert_eq!(
+            next,
+            Next::Exit(ExitStatus::Signaled(crate::signal::SIGSEGV))
+        );
+    }
+    #[test]
+    fn exec_asks_a_files_open_before_it_breaks_its_lease() {
+        const WRITE_LEASE: u64 = 1;
+        let mut linker = paludarium_loader::testing::tiny_exec(&[0x90], b"");
+        linker[16] = 3;
+        let via_ld = asks_for(b"/ld\0");
+        let (mut k, mut t, m) = with_scripts(&[
+            ("/ok", &via_ld),
+            ("/ld", &linker),
+            ("/script", b"#!/child\n"),
+        ]);
+        // The breaks' SIGIO stays pending.
+        t.state.signal_mask |= 1 << (29 - 1);
+        let name = DATA + 0x200;
+        for (leased, runs) in [
+            (&b"/child"[..], &b"/child"[..]),
+            (b"/child", b"/script"),
+            (b"/script", b"/script"),
+            (b"/ok", b"/ok"),
+            (b"/ld", b"/ok"),
+        ] {
+            // FAN_OPEN_EXEC_PERM, then FAN_OPEN_PERM.
+            for event in [0x4_0000, 0x1_0000] {
+                let what = format!("{} {event:#x}", leased.escape_ascii());
+                let fd = open(&mut k, &mut t, &m, leased, 0);
+                assert!(fd < 1024, "{fd:#x}");
+                let lease = [fd, 1024, WRITE_LEASE, 0, 0, 0];
+                assert_eq!(syscall(&mut k, &mut t, &m, 72, lease), 0);
+                // FAN_CLASS_CONTENT | FAN_NONBLOCK, and inotify's IN_NONBLOCK.
+                let fan = syscall(&mut k, &mut t, &m, 300, [0x6, 0, 0, 0, 0, 0]);
+                let mark = [fan, 1, event, -100i64 as u64, name, 0];
+                assert_eq!(syscall(&mut k, &mut t, &m, 301, mark), 0, "{what}");
+                let watch = syscall(&mut k, &mut t, &m, 294, [0o4000, 0, 0, 0, 0, 0]);
+                // IN_OPEN | IN_CLOSE_NOWRITE.
+                let all = [watch, name, 0x30, 0, 0, 0];
+                assert!(syscall(&mut k, &mut t, &m, 254, all) < 1024);
+                // A child already killed waits for no answer.
+                let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+                let kill = [u64::from(ct.tid), 9, 0, 0, 0, 0];
+                assert_eq!(syscall(&mut c, &mut ct, &cm, 62, kill), 0);
+                assert_eq!(
+                    run(&mut c, &mut ct, &cm, runs),
+                    Errno(4).to_syscall_return(),
+                    "{what}"
+                );
+                let kept = syscall(&mut k, &mut t, &m, 72, [fd, 1025, 0, 0, 0, 0]);
+                assert_eq!(kept, WRITE_LEASE, "{what}");
+                // The open never made tells neither itself nor a close.
+                let told = syscall(&mut k, &mut t, &m, 0, [watch, DATA, 4096, 0, 0, 0]);
+                assert_eq!(told, Errno::EAGAIN.to_syscall_return(), "{what}");
+                finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+                for fd in [watch, fan, fd] {
+                    assert_eq!(syscall(&mut k, &mut t, &m, 3, [fd, 0, 0, 0, 0, 0]), 0);
+                }
+            }
+        }
+    }
     #[test]
     fn a_memfds_own_descriptor_is_no_writer_but_one_opened_again_is() {
         let (mut k, mut t, m) = exec_setup();
@@ -9394,6 +9730,27 @@ mod shm {
             syscall(&mut k, &mut t, &m, 59, [DATA, 0, 0, 0, 0, 0]),
             e(Errno::ENOMEM)
         );
+        // It is refused before the arguments and the environment are read,
+        // of a check too, but once the file is found.
+        for [name, argv, envp, flags, error] in [
+            [DATA, 8, 0, 0, 12],
+            [DATA, 0, 8, 0, 12],
+            [DATA, 8, 0, 0x1_0000, 12],
+            [DATA, 0, 0, 0x1_0000, 12],
+            [DATA + 2, 8, 0, 0, 2],
+        ] {
+            assert_eq!(
+                syscall(
+                    &mut k,
+                    &mut t,
+                    &m,
+                    322,
+                    [-100i64 as u64, name, argv, envp, flags, 0]
+                ),
+                e(Errno(error as i32)),
+                "{name:#x} {argv} {envp} {flags:#x}"
+            );
+        }
         // Room for one: the second page of the strings is refused.
         room(&mut k, &mut t, 2);
         assert_eq!(
