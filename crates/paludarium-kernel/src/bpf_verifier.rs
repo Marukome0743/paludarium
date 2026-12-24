@@ -65,7 +65,6 @@
 pub(crate) use crate::bpf_explain::Report;
 use history::{About, Event, Forgotten, History, NoSize, Past, Path, TAKEN_TYPES, Touched};
 use paludarium_types::Errno;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 mod constant;
@@ -1883,13 +1882,19 @@ impl Slot {
     /// of a spill of a scalar the verifier knows is 0, which master takes
     /// as bytes of 0 too (69fdbe63e169). Linux 7.0 takes only the former.
     fn zero_bytes(self) -> u8 {
-        let spilled_zero = match self {
-            Slot::Spill(Reg::Scalar(value, _)) | Slot::Narrow { value, .. } => {
-                value.known() == Some(0)
-            }
-            _ => false,
-        };
-        self.zeros() | if spilled_zero { self.spilled() } else { 0 }
+        self.zeros() | if self.holds_zero() { self.spilled() } else { 0 }
+    }
+    /// Whether it is a spill of a scalar.
+    fn holds_a_number(&self) -> bool {
+        matches!(self, Slot::Spill(Reg::Scalar(..)) | Slot::Narrow { .. })
+    }
+    /// Whether it is a spill of a scalar known to be 0.
+    fn holds_zero(self) -> bool {
+        matches!(
+            self,
+            Slot::Spill(Reg::Scalar(value, _)) | Slot::Narrow { value, .. }
+                if value.known() == Some(0)
+        )
     }
 }
 
@@ -2067,17 +2072,6 @@ impl State {
                 }
             });
         }
-    }
-    /// How many copies [`State::cap_copies`] would count.
-    fn copies_told(&mut self, insn: Insn) -> usize {
-        let regs = [Some(insn.dst), insn.x().then_some(insn.src)];
-        let ids = regs.map(|r| match r.map(|r| self.regs[usize::from(r)]) {
-            Some(Reg::Scalar(_, link)) if link.id != 0 => Some(link.id),
-            _ => None,
-        });
-        let mut count = 0;
-        self.each_link(|link, _| count += ids.iter().filter(|&&id| id == Some(link.id)).count());
-        count
     }
     /// What a jump told of the registers it compares, told to their
     /// copies too, in every frame: the source's first, then the
@@ -2427,55 +2421,92 @@ struct Walk {
     lookups: std::collections::BTreeMap<usize, Option<u8>>,
     /// What the instruction being walked did to the stacks so far.
     touched: Touched,
-    /// Where each slot asked about is read, by its frame and place, and how
-    /// much more may be looked at for all of them together: past that, a
-    /// slot is taken as read, so no more is accepted for it.
-    slot_reads: HashMap<(u8, i64), Option<unread_slots::Read>>,
+    /// Where each slot asked about is read, and how much more may be
+    /// looked at for all of them together: past that, a slot is taken as
+    /// read, and keeps what it holds.
+    slot_reads: unread_slots::Reads,
     slot_effort: usize,
+    /// What is known of the program, once a slot is asked about.
+    known: Option<unread_slots::Known>,
     /// Where paths may meet ([`unread::meets`]).
     meets: Vec<bool>,
 }
 
 impl Walk {
-    /// Slots no way on from a conditional jump reads hold no copies: master
-    /// has forgotten them, and so does not count them among those it tells.
-    fn drop_unread(&mut self, insns: &[Insn], s: &mut State) {
-        let at = s.insn;
-        let calls: Vec<usize> = s.callers.iter().map(|caller| caller.ret - 1).collect();
+    /// What master forgets of a number a slot holds, where paths may meet
+    /// (found by the half-slot trials of 2026-12-24, run on 7.4): all of it
+    /// where no way on reads its low 4 bytes, unless it is known to be 0 and
+    /// the high ones are read, when it is one of its copies still; and of a
+    /// number spilled whole the high 4 bytes, where only those are not
+    /// read. A slot whose reads take too long to tell stays as it is.
+    // Apart from the walk's loop, whose every step it would slow.
+    #[inline(never)]
+    fn forget_slots(&mut self, insns: &[Insn], s: &mut State) {
+        /// How many slots a block has.
+        const SLOTS: usize = unread_slots::BLOCK / 2;
+        let (at, last) = (s.insn, s.frame());
         let (starts, meets) = (&self.starts, &self.meets);
         let (loads, maps) = (&self.loads, &self.maps);
         let map_sizes = |at: Option<usize>| map_sizes(loads, maps, at);
-        let mut program = None;
-        let frames = s.callers.iter_mut().map(|caller| &mut caller.stack);
-        for (frame, stack) in frames.chain([&mut s.stack]).enumerate() {
-            for (index, slot) in stack.slots_if(Slot::linked).iter_mut().enumerate() {
-                let link = match slot {
-                    Slot::Spill(Reg::Scalar(_, link)) | Slot::Narrow { link, .. } => link,
-                    _ => continue,
+        let calls = s.callers.iter().map(|caller| caller.ret - 1);
+        self.slot_reads.within(calls);
+        for frame in 0..=last {
+            let stack = s.stack_of(frame).0;
+            for (n, first) in (0..stack.0.len()).step_by(SLOTS).enumerate() {
+                let slots = &stack.0[first..stack.0.len().min(first + SLOTS)];
+                let block = (frame, n);
+                let read = match self.slot_reads.known(block, at) {
+                    Some(read) => read,
+                    None if !slots.iter().any(Slot::holds_a_number) => continue,
+                    None => {
+                        let ask = || {
+                            let known = self.known.take();
+                            let known =
+                                known.unwrap_or_else(|| unread_slots::Known::new(insns, starts));
+                            let mut program = unread_slots::Program::with(
+                                insns,
+                                starts,
+                                meets,
+                                &map_sizes,
+                                known,
+                                self.slot_effort,
+                            );
+                            let read = program.read(block);
+                            self.slot_effort = program.effort;
+                            self.known = Some(program.known);
+                            read
+                        };
+                        self.slot_reads.read(block, at, ask)
+                    }
                 };
-                if link.id == 0 {
-                    continue;
-                }
-                let key = (frame as u8, -8 * (index as i64 + 1));
-                let read = self.slot_reads.entry(key).or_insert_with(|| {
-                    program
-                        .get_or_insert_with(|| {
-                            let effort = self.slot_effort;
-                            unread_slots::Program::with(insns, starts, meets, &map_sizes, effort)
-                        })
-                        .read(key.0, key.1)
-                });
-                let calls = calls.iter().copied();
-                if read
-                    .as_ref()
-                    .is_some_and(|read| !read.from(frame, calls, at))
-                {
-                    *link = Link::NONE;
+                // Of each slot some of which is not read, two bits: its
+                // high half's, then its low one's.
+                let mut unread = !read;
+                while unread != 0 {
+                    let nth = unread.trailing_zeros() as usize / 2;
+                    let halves = unread >> (2 * nth) & 3;
+                    unread &= !(3 << (2 * nth));
+                    let Some(&slot) = stack.0.get(first + nth) else {
+                        break;
+                    };
+                    let (low_read, high_read) = (halves & 2 == 0, halves & 1 == 0);
+                    let left = match slot {
+                        _ if !slot.holds_a_number() => continue,
+                        _ if !low_read && !(high_read && slot.holds_zero()) => {
+                            Slot::Bytes(slot.zeros() & !spill_bytes(4))
+                        }
+                        // Its copies' link goes with it.
+                        Slot::Spill(Reg::Scalar(value, link)) if !high_read => Slot::Narrow {
+                            value,
+                            size: 4,
+                            zeros: 0,
+                            link,
+                        },
+                        _ => continue,
+                    };
+                    *stack.slot_mut(-8 * ((first + nth) as i64 + 1)) = left;
                 }
             }
-        }
-        if let Some(program) = program {
-            self.slot_effort = program.effort;
         }
     }
 
@@ -2730,6 +2761,9 @@ impl Walk {
                 {
                     *link = Link::NONE;
                 }
+            }
+            if self.meets[at] {
+                self.forget_slots(insns, &mut state);
             }
             self.touched.clear();
             let returning = trace.as_mut().and_then(|trace| {
@@ -3947,9 +3981,6 @@ impl Walk {
         }
         if insn.op() == jmp::EXIT && !s.callers.is_empty() {
             return func_exit(s, insn);
-        }
-        if insn.op() != jmp::JA && s.copies_told(insn) > LINKED_REGS {
-            self.drop_unread(insns, s);
         }
         jmp_op(s, insn, i)
     }
@@ -8826,6 +8857,404 @@ mod tests {
             i(0x85, 0, 1, 0, -5),
             exit(),
         ]);
+    }
+
+    /// Where ways may meet, a number in a slot is forgotten if nothing reads
+    /// its low 4 bytes, unless it is known to be 0, and is one of 4 bytes if
+    /// nothing reads the high ones. What each gives is master's.
+    #[test]
+    fn a_half_of_a_slot_nothing_reads_is_forgotten() {
+        const ARRAY: i32 = 3;
+        let rows: [(&str, Option<&str>, Vec<Insn>); 18] = [
+            (
+                "all of a 0, a key in its low half",
+                Some("R0 invalid mem access 'map_value_or_null'"),
+                vec![
+                    mov(6, 0),
+                    i(0x7b, 10, 6, -8, 0),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0x00, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -8),
+                    call(1),
+                    i(0x61, 0, 0, 0, 0),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "the same, once ways meet",
+                None,
+                vec![
+                    mov(6, 0),
+                    i(0x7b, 10, 6, -8, 0),
+                    call(7),
+                    i(0x15, 0, 0, 1, 1),
+                    mov(3, 1),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0x00, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -8),
+                    call(1),
+                    i(0x61, 0, 0, 0, 0),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "the same of an immediate",
+                None,
+                vec![
+                    i(0x7a, 10, 0, -8, 0),
+                    call(7),
+                    i(0x15, 0, 0, 1, 1),
+                    mov(3, 1),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0x00, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -8),
+                    call(1),
+                    i(0x61, 0, 0, 0, 0),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "all of a 0, a key in its high half, once ways meet",
+                None,
+                vec![
+                    mov(6, 0),
+                    i(0x7b, 10, 6, -8, 0),
+                    call(7),
+                    i(0x15, 0, 0, 1, 1),
+                    mov(3, 1),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0x00, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -4),
+                    call(1),
+                    i(0x61, 0, 0, 0, 0),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "all of 1 << 32, a key in its low half, once ways meet",
+                Some("R0 invalid mem access 'map_value_or_null'"),
+                vec![
+                    mov(6, 1),
+                    i(0x67, 6, 0, 0, 32),
+                    i(0x7b, 10, 6, -8, 0),
+                    call(7),
+                    i(0x15, 0, 0, 1, 1),
+                    mov(3, 1),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0x00, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -8),
+                    call(1),
+                    i(0x61, 0, 0, 0, 0),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "all of a number told to be 0, a key in its low half",
+                None,
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    i(0x7b, 10, 6, -8, 0),
+                    i(0x55, 6, 0, 6, 0),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0x00, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -8),
+                    call(1),
+                    i(0x61, 0, 0, 0, 0),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "the same, a key in its high half",
+                Some("R0 invalid mem access 'map_value_or_null'"),
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    i(0x7b, 10, 6, -8, 0),
+                    i(0x55, 6, 0, 6, 0),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0x00, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -4),
+                    call(1),
+                    i(0x61, 0, 0, 0, 0),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "the same, its high half read",
+                Some("R9 !read_ok"),
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    i(0x7b, 10, 6, -8, 0),
+                    i(0x55, 6, 0, 3, 0),
+                    i(0x61, 1, 10, -4, 0),
+                    i(0x15, 1, 0, 1, 0),
+                    mov_reg(3, 9),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "all of a number of 64 bits told to be 0, a key in its low half",
+                None,
+                vec![
+                    call(5),
+                    mov_reg(6, 0),
+                    i(0x7b, 10, 6, -8, 0),
+                    i(0x55, 6, 0, 6, 0),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0x00, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -8),
+                    call(1),
+                    i(0x61, 0, 0, 0, 0),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "the same, its high half read",
+                Some("R9 !read_ok"),
+                vec![
+                    call(5),
+                    mov_reg(6, 0),
+                    i(0x7b, 10, 6, -8, 0),
+                    i(0x55, 6, 0, 3, 0),
+                    i(0x61, 1, 10, -4, 0),
+                    i(0x15, 1, 0, 1, 0),
+                    mov_reg(3, 9),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "the high half of a pointer read, once ways meet",
+                Some("invalid size of register fill"),
+                vec![
+                    i(0x7b, 10, 10, -8, 0),
+                    call(7),
+                    i(0x15, 0, 0, 1, 1),
+                    mov(3, 1),
+                    i(0x61, 3, 10, -4, 0),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "a key in a caller's low half, where ways meet",
+                None,
+                vec![
+                    mov(6, 0),
+                    i(0x7b, 10, 6, -8, 0),
+                    mov_reg(1, 10),
+                    i(0x07, 1, 0, 0, -8),
+                    i(0x85, 0, 1, 0, 2),
+                    mov(0, 0),
+                    exit(),
+                    mov_reg(6, 1),
+                    call(7),
+                    i(0x15, 0, 0, 1, 1),
+                    mov(3, 1),
+                    mov_reg(2, 6),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0x00, 0, 0, 0, 0),
+                    call(1),
+                    i(0x61, 0, 0, 0, 0),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "the same, its high half read after the return",
+                Some("R0 invalid mem access 'map_value_or_null'"),
+                vec![
+                    mov(6, 0),
+                    i(0x7b, 10, 6, -8, 0),
+                    mov_reg(1, 10),
+                    i(0x07, 1, 0, 0, -8),
+                    i(0x85, 0, 1, 0, 3),
+                    i(0x61, 3, 10, -4, 0),
+                    mov(0, 0),
+                    exit(),
+                    mov_reg(6, 1),
+                    call(7),
+                    i(0x15, 0, 0, 1, 1),
+                    mov(3, 1),
+                    mov_reg(2, 6),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0x00, 0, 0, 0, 0),
+                    call(1),
+                    i(0x61, 0, 0, 0, 0),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "a number of 64 bits, its low half read back",
+                Some("R9 !read_ok"),
+                vec![
+                    call(5),
+                    mov_reg(6, 0),
+                    i(0x7b, 10, 6, -8, 0),
+                    call(7),
+                    i(0x15, 0, 0, 1, 1),
+                    mov(3, 1),
+                    i(0x61, 1, 10, -8, 0),
+                    i(0x55, 1, 0, 2, 0),
+                    i(0x15, 6, 0, 1, 0),
+                    mov_reg(3, 9),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "four copies told to be 0 and read, not read again, then two numbers told alike",
+                None,
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    i(0x7b, 10, 6, -8, 0),
+                    i(0x7b, 10, 6, -16, 0),
+                    i(0x7b, 10, 6, -24, 0),
+                    i(0x7b, 10, 6, -32, 0),
+                    i(0x15, 6, 0, 2, 0),
+                    mov(0, 0),
+                    exit(),
+                    i(0x61, 5, 10, -8, 0),
+                    i(0x61, 5, 10, -16, 0),
+                    i(0x61, 5, 10, -24, 0),
+                    i(0x61, 5, 10, -32, 0),
+                    call(7),
+                    i(0xbc, 7, 0, 0, 0),
+                    mov_reg(8, 7),
+                    i(0x1d, 7, 6, 2, 0),
+                    mov(0, 0),
+                    exit(),
+                    i(0x15, 8, 0, 1, 0),
+                    mov_reg(3, 9),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "the same, their high halves read after",
+                Some("R9 !read_ok"),
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    i(0x7b, 10, 6, -8, 0),
+                    i(0x7b, 10, 6, -16, 0),
+                    i(0x7b, 10, 6, -24, 0),
+                    i(0x7b, 10, 6, -32, 0),
+                    i(0x15, 6, 0, 2, 0),
+                    mov(0, 0),
+                    exit(),
+                    i(0x61, 5, 10, -8, 0),
+                    i(0x61, 5, 10, -16, 0),
+                    i(0x61, 5, 10, -24, 0),
+                    i(0x61, 5, 10, -32, 0),
+                    call(7),
+                    i(0xbc, 7, 0, 0, 0),
+                    mov_reg(8, 7),
+                    i(0x1d, 7, 6, 2, 0),
+                    mov(0, 0),
+                    exit(),
+                    i(0x15, 8, 0, 1, 0),
+                    mov_reg(3, 9),
+                    i(0x61, 5, 10, -4, 0),
+                    i(0x61, 5, 10, -12, 0),
+                    i(0x61, 5, 10, -20, 0),
+                    i(0x61, 5, 10, -28, 0),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "the same, of 4 bytes each",
+                Some("R9 !read_ok"),
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    i(0x63, 10, 6, -8, 0),
+                    i(0x63, 10, 6, -16, 0),
+                    i(0x63, 10, 6, -24, 0),
+                    i(0x63, 10, 6, -32, 0),
+                    i(0x15, 6, 0, 2, 0),
+                    mov(0, 0),
+                    exit(),
+                    i(0x61, 5, 10, -8, 0),
+                    i(0x61, 5, 10, -16, 0),
+                    i(0x61, 5, 10, -24, 0),
+                    i(0x61, 5, 10, -32, 0),
+                    call(7),
+                    i(0xbc, 7, 0, 0, 0),
+                    mov_reg(8, 7),
+                    i(0x1d, 7, 6, 2, 0),
+                    mov(0, 0),
+                    exit(),
+                    i(0x15, 8, 0, 1, 0),
+                    mov_reg(3, 9),
+                    i(0x61, 5, 10, -4, 0),
+                    i(0x61, 5, 10, -12, 0),
+                    i(0x61, 5, 10, -20, 0),
+                    i(0x61, 5, 10, -28, 0),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "the same of 5, 8 bytes each",
+                None,
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    i(0x7b, 10, 6, -8, 0),
+                    i(0x7b, 10, 6, -16, 0),
+                    i(0x7b, 10, 6, -24, 0),
+                    i(0x7b, 10, 6, -32, 0),
+                    i(0x15, 6, 0, 2, 5),
+                    mov(0, 0),
+                    exit(),
+                    i(0x61, 5, 10, -8, 0),
+                    i(0x61, 5, 10, -16, 0),
+                    i(0x61, 5, 10, -24, 0),
+                    i(0x61, 5, 10, -32, 0),
+                    call(7),
+                    i(0xbc, 7, 0, 0, 0),
+                    mov_reg(8, 7),
+                    i(0x1d, 7, 6, 2, 0),
+                    mov(0, 0),
+                    exit(),
+                    i(0x15, 8, 0, 1, 5),
+                    mov_reg(3, 9),
+                    i(0x61, 5, 10, -4, 0),
+                    i(0x61, 5, 10, -12, 0),
+                    i(0x61, 5, 10, -20, 0),
+                    i(0x61, 5, 10, -28, 0),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+        ];
+        for (name, line, program) in rows {
+            let refused = verify(&program, Options::default()).err();
+            assert_eq!(refused.map(|r| r.line).as_deref(), line, "{name}");
+        }
     }
 
     /// What a map's helper is to read of the stack is read: such a slot
