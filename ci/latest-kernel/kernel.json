@@ -1,14 +1,14 @@
 {
-  "tag": "v7.4",
-  "release": "7.4.0-070400-generic",
+  "tag": "daily-2026-12-25",
+  "release": "7.4.0-070400daily20261225-generic",
   "debs": [
     {
-      "url": "https://kernel.ubuntu.com/mainline/v7.4/amd64/linux-image-unsigned-7.4.0-070400-generic_7.4.0-070400.202612202132_amd64.deb",
-      "sha256": "a1a2830f406fec766c0bd1dc5c90926b35a8b2cd4b3b695df97513d6b8313c0e"
+      "url": "https://kernel.ubuntu.com/mainline/daily/2026-12-25/amd64/linux-image-unsigned-7.4.0-070400daily20261225-generic_7.4.0-070400daily20261225.202612250203_amd64.deb",
+      "sha256": "2939a052fe298bcf8d07e20c7ed342f592144b8409399a69d09883dc91b9656c"
     },
     {
-      "url": "https://kernel.ubuntu.com/mainline/v7.4/amd64/linux-modules-7.4.0-070400-generic_7.4.0-070400.202612202132_amd64.deb",
-      "sha256": "1812f0cf1f50c5dc07be712b5910b21df1011cf3661de03302be5b91e85d68ab"
+      "url": "https://kernel.ubuntu.com/mainline/daily/2026-12-25/amd64/linux-modules-7.4.0-070400daily20261225-generic_7.4.0-070400daily20261225.202612250203_amd64.deb",
+      "sha256": "32a058c1e9b8007db3d3e8b1acacbd72cb25af5d30086d7db5dc6a65b21a72b4"
     }
   ]
 }
