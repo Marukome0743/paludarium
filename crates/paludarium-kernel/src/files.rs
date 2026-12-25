@@ -1109,7 +1109,7 @@ impl Files {
                     from,
                     to,
                     key(&*machine, from),
-                    ours.place_of(from).ok().zip(ours.place_of(to).ok()),
+                    ours.places_of_rename(from, to),
                 )
             })
             .collect();

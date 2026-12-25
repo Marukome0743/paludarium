@@ -941,3 +941,4 @@ pub use namespace::{
 mod open_file;
 use open_file::MemFile;
 mod operations;
+mod spellings;
