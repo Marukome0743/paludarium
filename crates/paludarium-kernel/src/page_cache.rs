@@ -2049,6 +2049,11 @@ impl CoherentFile {
             }
             _access = Some(self.caches.write_access(key)?);
         }
+        // Nobody is asked, and no lease broken, for an open the host cannot
+        // make: the caller goes by the path instead, which does both.
+        if !self.inner.reopens() {
+            return Err(Errno(6)); // ENXIO
+        }
         // `do_dentry_open`'s `break_lease`.
         if !read_only
             && crate::leases::any(&self.caches)
@@ -2063,8 +2068,17 @@ impl CoherentFile {
                 }
             })?;
         }
+        // Emptied under its write lock, as an open by path does it: never
+        // between two pieces of a write.
+        let emptied = key.filter(|_| flags & O_TRUNC != 0);
+        let truncation = emptied.map(|key| self.caches.write_lock(key));
+        let truncating = truncation
+            .as_deref()
+            .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
+        let inner = self.inner.reopen(flags)?;
+        drop(truncating);
         let file = CoherentFile {
-            inner: self.inner.reopen(flags)?,
+            inner,
             caches: Arc::clone(&self.caches),
             device,
             key: self
@@ -2084,6 +2098,10 @@ impl CoherentFile {
         .writing(flags)?
         .opened(flags)
         .truncated(flags);
+        // `handle_truncate`, after the open.
+        if emptied.is_some() {
+            file.changed(crate::inotify::MODIFY);
+        }
         Ok(Arc::new(file))
     }
     /// This handle, whose open with `flags` emptied the file if they have
@@ -2213,6 +2231,9 @@ impl FileHandle for CoherentFile {
     fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
         self.inner.watch_wakes(waiter)
     }
+    fn reopens(&self) -> bool {
+        self.inner.reopens()
+    }
     /// The file opened again, in step with the same page cache, which
     /// `O_TRUNC` empties as an open by path does.
     fn mount_copy(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
@@ -2283,6 +2304,9 @@ impl FileHandle for CoherentFile {
     }
     fn mount_held(&self) -> Option<u64> {
         self.held_mount().map(paludarium_vfs::HeldMount::id)
+    }
+    fn mount_superblock(&self) -> Option<usize> {
+        self.held_mount().map(paludarium_vfs::HeldMount::superblock)
     }
     fn mount_flags(&self) -> Option<u32> {
         self.held_mount().map(paludarium_vfs::HeldMount::flags)
@@ -2592,6 +2616,9 @@ impl FileSystem for CoherentFs {
     }
     fn held_mount(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::HeldMount> {
         self.inner.held_mount(path, follow)
+    }
+    fn held_there(&self, path: &[u8]) -> Option<paludarium_vfs::HeldMount> {
+        self.inner.held_there(path)
     }
     fn mount_writer(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::MountPin> {
         self.inner.mount_writer(path, follow)

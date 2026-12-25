@@ -4961,7 +4961,7 @@ fn set_times_at(
     }
     let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
     let (p, found) = looked_up_linked(c, a[0], a[1], follow)?;
-    match reached(c, &p, follow)? {
+    match reached_to_change(c, &p, follow, false)? {
         Some(Followed::Path { path, follow }) => {
             let change = Change::Times { touch, set, mtime };
             if let Some(changed) = change_generated(c, &path, follow, change) {
@@ -5182,7 +5182,7 @@ fn chown_path(
     uid: u64,
     gid: u64,
 ) -> Result<u64, Errno> {
-    match reached_inode(c, path, follow)? {
+    match reached_to_change(c, path, follow, true)? {
         Some(Followed::Path { path, follow }) => return chown_path(c, &path, follow, uid, gid),
         Some(Followed::File(d)) => return chown_file(c, &d.file, &d.path, uid, gid),
         None => {}
@@ -5237,7 +5237,7 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     } else {
         let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
         let (p, _) = lookup_linked(c, a[0], raw, follow)?;
-        if let Some(target) = reached_inode(c, &p, follow)? {
+        if let Some(target) = reached_to_change(c, &p, follow, true)? {
             return chmod_followed(c, target, a[2] as u32);
         }
         if let Some(changed) = change_generated(c, &p, follow, Change::Mode(a[2] as u32)) {
@@ -10934,7 +10934,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 (looked_up_linked(c, a[0], a[1], true)?, a[2])
             };
             let (p, found) = p;
-            if let Some(target) = reached_inode(c, &p, true)? {
+            if let Some(target) = reached_to_change(c, &p, true, true)? {
                 return chmod_followed(c, target, mode as u32);
             }
             if let Some(changed) = change_generated(c, &p, true, Change::Mode(mode as u32)) {
@@ -11480,6 +11480,9 @@ impl FileHandle for LinkPath {
     fn mount_held(&self) -> Option<u64> {
         self.itself.as_ref()?.mount_held()
     }
+    fn mount_superblock(&self) -> Option<usize> {
+        self.itself.as_ref()?.mount_superblock()
+    }
     fn mount_flags(&self) -> Option<u32> {
         self.itself.as_ref()?.mount_flags()
     }
@@ -11648,6 +11651,12 @@ impl FileHandle for PathOnly {
             Shown::Stat(_) => None,
         }
     }
+    fn mount_superblock(&self) -> Option<usize> {
+        match &self.file {
+            Shown::File(file) => file.mount_superblock(),
+            Shown::Stat(_) => None,
+        }
+    }
     fn mount_flags(&self) -> Option<u32> {
         match &self.file {
             Shown::File(file) => file.mount_flags(),
@@ -11782,6 +11791,9 @@ impl FileHandle for DetachedRoot {
     fn mount_held(&self) -> Option<u64> {
         self.mount().map(paludarium_vfs::HeldMount::id)
     }
+    fn mount_superblock(&self) -> Option<usize> {
+        self.mount().map(paludarium_vfs::HeldMount::superblock)
+    }
     fn mount_flags(&self) -> Option<u32> {
         self.mount().map(paludarium_vfs::HeldMount::flags)
     }
@@ -11886,6 +11898,9 @@ impl FileHandle for DetachedRoot {
     }
     fn fault(&self, offset: u64, order: u8, advised: Option<bool>) -> Result<(), Errno> {
         self.file.fault(offset, order, advised)
+    }
+    fn reopens(&self) -> bool {
+        self.source.reopens()
     }
     fn reopen(&self, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         let file = match &self.mount {
@@ -12211,6 +12226,9 @@ pub(crate) fn standard(file: &Arc<dyn FileHandle>) -> Option<&StandardFile> {
     file.as_any()?.downcast_ref::<StandardFile>()
 }
 impl FileHandle for StandardFile {
+    fn reopens(&self) -> bool {
+        true
+    }
     /// The same stream as a new open file description: its own status
     /// flags, from this open's `O_NONBLOCK`, and no `O_ASYNC` yet.
     /// Only the access the stream has opens it (`ENXIO`).
@@ -14592,17 +14610,56 @@ fn reopen_descriptor(
         // process's root or mount namespace) is not this one's to open:
         // the link leads to the file itself.
         _ if !std::ptr::addr_eq(Arc::as_ptr(&h.fs), Arc::as_ptr(&c.files.fs())) => {
-            let file = crate::leases::breaking(c, flags, |_| d.file.reopen(flags))?;
-            Ok((file, d.path.clone()))
+            Ok((open_itself(c, &d, &stat, flags)?, d.path.clone()))
         }
-        _ => match current_path_in(&*h.fs, &d, stat.inode) {
-            Some(path) => open_path(c, &path, flags, mode),
-            None => {
-                let file = crate::leases::breaking(c, flags, |_| d.file.reopen(flags))?;
-                Ok((file, d.path.clone()))
+        _ => match own_path_in(&*h.fs, &d, stat.inode) {
+            // Another mount shows the file at its path now: the open is on the
+            // descriptor's own, unless the host opens no file again (`ENXIO`).
+            // An open of a FIFO or a socket asks nothing of its mount.
+            Some((path, now)) => {
+                let own = d.file.mount_held();
+                if (flags & O_PATH != 0 || matches!(stat.mode & 0o170000, 0o100000 | 0o040000))
+                    && now.is_some_and(|now| own.is_some_and(|own| own != now.id()))
+                {
+                    match open_itself(c, &d, &stat, flags) {
+                        Err(ENXIO) => {}
+                        file => return Ok((file?, d.path.clone())),
+                    }
+                }
+                open_path(c, &path, flags, mode)
             }
+            None => Ok((open_itself(c, &d, &stat, flags)?, d.path.clone())),
         },
     }
+}
+/// Opens the file of the descriptor `d`, with the status `stat`, by the
+/// descriptor alone, as no path names it or another mount shows it there: all
+/// that [`open_path`] does with a file it has found, once
+/// [`may_open_linked`] let it.
+fn open_itself(
+    c: &mut Context<'_>,
+    d: &Descriptor,
+    stat: &FileStat,
+    flags: u32,
+) -> Result<Arc<dyn FileHandle>, Errno> {
+    const ENXIO: Errno = Errno(6);
+    const O_CREAT: u32 = 0o100;
+    const O_TRUNC: u32 = 0o1000;
+    if flags & O_PATH != 0 {
+        return d.file.reopen(flags);
+    }
+    match stat.mode & 0o170000 {
+        0o040000 if flags & O_CREAT != 0 => return Err(Errno::EISDIR),
+        0o120000 if flags & 0o200000 != 0 => return Err(Errno::ENOTDIR),
+        0o120000 => return Err(Errno(40)), // ELOOP
+        0o140000 => return Err(ENXIO),
+        _ => {}
+    }
+    let file = crate::leases::breaking(c, flags, |_| d.file.reopen(flags))?;
+    if flags & O_TRUNC != 0 {
+        crate::permissions::remove_set_ids(&c.process.credentials, &*file);
+    }
+    Ok(file)
 }
 /// Whether `path` is one of the generated files, which no filesystem holds.
 /// The resolved path an open of `p` reaches: its last component followed
@@ -14856,6 +14913,15 @@ pub(crate) fn looked_up_at(files: &Files, path: &[u8]) -> Option<Vec<u8>> {
 }
 /// [`resolved`] of a file a call has `reached`, or [`looked_up_at`].
 fn resolved_with(fs: &dyn HostFs, path: &[u8], reached: bool) -> Option<Vec<u8>> {
+    resolved_stat(fs, path, reached).map(|(path, _)| path)
+}
+/// [`resolved_with`], and the status of the file there if the walk ended by
+/// looking at it.
+fn resolved_stat(
+    fs: &dyn HostFs,
+    path: &[u8],
+    reached: bool,
+) -> Option<(Vec<u8>, Option<FileStat>)> {
     const SYMLINK: u32 = 0o120000;
     // A `..` at the root stays, and an absolute link starts there.
     let root: Vec<Vec<u8>> = fs
@@ -14871,6 +14937,7 @@ fn resolved_with(fs: &dyn HostFs, path: &[u8], reached: bool) -> Option<Vec<u8>>
         .collect();
     let mut parts: Vec<Vec<u8>> = Vec::new();
     let mut links = 0;
+    let mut last = None;
     let join = |parts: &[Vec<u8>]| -> Vec<u8> {
         let joined = parts
             .iter()
@@ -14888,6 +14955,7 @@ fn resolved_with(fs: &dyn HostFs, path: &[u8], reached: bool) -> Option<Vec<u8>>
             b".." => {
                 if parts != root {
                     parts.pop();
+                    last = None;
                 }
                 continue;
             }
@@ -14895,7 +14963,9 @@ fn resolved_with(fs: &dyn HostFs, path: &[u8], reached: bool) -> Option<Vec<u8>>
         }
         parts.push(part);
         let candidate = join(&parts);
-        if fs.metadata(&candidate, false).ok()?.mode & 0o170000 == SYMLINK {
+        last = Some(fs.metadata(&candidate, false).ok()?);
+        if last.is_some_and(|stat| stat.mode & 0o170000 == SYMLINK) {
+            last = None;
             links += 1;
             if links > 40 {
                 return None;
@@ -14912,7 +14982,7 @@ fn resolved_with(fs: &dyn HostFs, path: &[u8], reached: bool) -> Option<Vec<u8>>
             pending.extend(target.split(|&b| b == b'/').rev().map(<[u8]>::to_vec));
         }
     }
-    Some(join(&parts))
+    Some((join(&parts), last))
 }
 /// The `stat` of the generated file a symbolic link on the way of `p` leads
 /// to ([`into_generated`]) when the file system's own lookup of `p` failed
@@ -15146,15 +15216,35 @@ fn current_path(files: &Files, d: &Descriptor, inode: u64) -> Option<Vec<u8>> {
 /// [`current_path`] in the file system `fs`.
 fn current_path_in(fs: &dyn FileSystem, d: &Descriptor, inode: u64) -> Option<Vec<u8>> {
     let names = |path: &[u8]| {
-        let path = resolved_in(fs, path)?;
-        fs.metadata(&path, false)
-            .is_ok_and(|s| s.inode == inode)
-            .then_some(path)
+        let (path, last) = resolved_stat(fs, path, true)?;
+        let now = match last {
+            Some(stat) => stat,
+            None => fs.metadata(&path, false).ok()?,
+        };
+        (now.inode == inode).then_some(path)
     };
     d.file
         .guest_path_hint()
         .and_then(|p| names(&p))
         .or_else(|| names(&d.path))
+}
+/// [`current_path_in`] where that name leads to the descriptor's own file,
+/// not to one with its inode number in another file system mounted over it,
+/// and the mount it is on now: in the file system of the mount it was opened
+/// on, or on its device for a file that does not know its mount.
+fn own_path_in(
+    fs: &dyn FileSystem,
+    d: &Descriptor,
+    inode: u64,
+) -> Option<(Vec<u8>, Option<paludarium_vfs::HeldMount>)> {
+    let path = current_path_in(fs, d, inode)?;
+    let own = d.file.mount_superblock();
+    let now = own.and_then(|_| fs.held_there(&path));
+    let same = match own.zip(now.as_ref()) {
+        Some((own, now)) => own == now.superblock(),
+        None => (d.file.mount_device()).is_none_or(|device| device == fs.device(&path)),
+    };
+    same.then_some((path, now))
 }
 /// Where a call that follows a link in `/proc/self/fd` (or one of `/dev`'s
 /// links to it) gets to: Linux's link is a "magic link", which leads to the
@@ -15321,29 +15411,51 @@ fn enter_own(d: &Descriptor) {
 /// Where the file descriptor `d` holds is reached: by the path that still
 /// names it, or through the descriptor itself.
 fn descriptor_followed(files: &Files, d: Descriptor) -> Result<Followed, Errno> {
+    descriptor_named(files, d).map(|(target, _)| target)
+}
+/// [`descriptor_followed`] for a call that changes mounts: the path that
+/// names the file, also where another mount shows a file with its inode
+/// number there by now, as such a call goes by the place and the mount
+/// namespace a descriptor was opened in. None for a file no path names.
+fn descriptor_place(files: &Files, d: Descriptor) -> Result<Option<Vec<u8>>, Errno> {
+    let d = match descriptor_followed(files, d)? {
+        Followed::Path { path, .. } => return Ok(Some(path)),
+        Followed::File(d) => d,
+    };
+    let any = d.file.as_any();
+    if d.path.is_empty() || any.is_some_and(|v| v.is::<crate::memfd::Memfd>()) {
+        return Ok(None);
+    }
+    Ok(current_path(files, &d, d.file.stat()?.inode))
+}
+/// [`descriptor_followed`], and the mount that the path which still names the
+/// file is on now.
+fn descriptor_named(
+    files: &Files,
+    d: Descriptor,
+) -> Result<(Followed, Option<paludarium_vfs::HeldMount>), Errno> {
     let any = d.file.as_any();
     if any.is_some_and(|v| v.is::<LinkPath>()) {
-        return Ok(Followed::Path {
-            path: opened_path(&d),
-            follow: false,
-        });
+        let path = opened_path(&d);
+        let now = files.fs().held_mount(&path, false);
+        let follow = false;
+        return Ok((Followed::Path { path, follow }, now));
     }
     if d.path.is_empty() || any.is_some_and(|v| v.is::<crate::memfd::Memfd>()) {
-        return Ok(Followed::File(d));
+        return Ok((Followed::File(d), None));
     }
     if generated(&d.path) {
-        return Ok(Followed::Path {
-            path: d.path.clone(),
-            follow: true,
-        });
+        let path = d.path.clone();
+        let follow = true;
+        return Ok((Followed::Path { path, follow }, None));
     }
     let inode = d.file.stat()?.inode;
-    Ok(match current_path(files, &d, inode) {
-        Some(path) => Followed::Path {
-            path,
-            follow: false,
-        },
-        None => Followed::File(d),
+    Ok(match own_path_in(&*files.fs(), &d, inode) {
+        Some((path, now)) => {
+            let follow = false;
+            (Followed::Path { path, follow }, now)
+        }
+        None => (Followed::File(d), None),
     })
 }
 /// The path `execveat(dir, raw, ..)` runs when a link on the way leads into
@@ -15841,6 +15953,63 @@ pub(crate) fn new_socket_name(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>,
         None => Ok((raw, p)),
     }
 }
+/// [`reached`] for a call that changes the file's mode, owner or times. The
+/// link of a descriptor leads to its file, whose name another mount may show:
+/// `EROFS` when its own mount is read-only, and the file through the
+/// descriptor when only the other one is. An open file of `/proc/net` is
+/// reached through its descriptor for a new mode or owner (`inode`), as its
+/// path may name that of another network namespace by now. A symbolic link
+/// itself whose name is gone, or another file's, is reached through its
+/// descriptor too. The link of the descriptor is looked up once: the proc file
+/// system its file is in may have no `self` for the caller.
+fn reached_to_change(
+    c: &Context<'_>,
+    p: &[u8],
+    follow: bool,
+    inode: bool,
+) -> Result<Option<Followed>, Errno> {
+    let d = if follow {
+        linked_descriptor(c, p)?
+    } else {
+        None
+    };
+    let Some(d) = d else {
+        return reached(c, p, false);
+    };
+    if inode && crate::seq::keeps(&*d.file) {
+        return Ok(Some(Followed::File(d)));
+    }
+    enter_own(&d);
+    let (target, named) = descriptor_named(c.files, d.clone())?;
+    let Followed::Path { path, .. } = &target else {
+        return Ok(Some(target));
+    };
+    let elsewhere = |own: usize| {
+        named.as_ref().map(paludarium_vfs::HeldMount::superblock) != Some(own)
+            || d.file.stat().ok().map(|stat| stat.inode)
+                != c.files
+                    .fs()
+                    .metadata(path, false)
+                    .ok()
+                    .map(|stat| stat.inode)
+    };
+    let gone = d.file.as_any().is_some_and(|v| v.is::<LinkPath>())
+        && d.file.mount_superblock().is_some_and(elsewhere);
+    Ok(Some(
+        match crate::permissions::held_read_only(&*d.file, &d.path) {
+            Some(true) => return Err(Errno(30)),
+            Some(false)
+                if gone
+                    || named.is_some_and(|on| {
+                        on.flags() & paludarium_vfs::mount_flags::READONLY != 0
+                    }) =>
+            {
+                Followed::File(d)
+            }
+            _ => target,
+        },
+    ))
+}
 /// What a call that changes the file path `p` names reaches ([`followed`]),
 /// or the file of the queue a path in `/dev/mqueue` names, which no
 /// filesystem here holds ([`crate::mqueue::mounted_file`]).
@@ -15880,24 +16049,6 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
         listed: Arc::default(),
         landlock: crate::landlock::FS,
     })))
-}
-/// [`reached`] for a new mode or owner: an open file of `/proc/net` is
-/// reached through its descriptor, as its path may name that of another
-/// network namespace by now. The link is looked up once: the proc file
-/// system its file is in may have no `self` for the caller.
-fn reached_inode(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, Errno> {
-    let Some(d) = follow
-        .then(|| linked_descriptor(c, p))
-        .transpose()?
-        .flatten()
-    else {
-        return reached(c, p, follow);
-    };
-    if crate::seq::keeps(&*d.file) {
-        return Ok(Some(Followed::File(d)));
-    }
-    enter_own(&d);
-    descriptor_followed(c.files, d).map(Some)
 }
 /// What a link in `/proc/self/fd` reads: the path of a file on a mount
 /// (marked ` (deleted)` once removed), `pipe:[<inode>]`, `socket:[<inode>]`,

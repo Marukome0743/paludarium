@@ -1117,6 +1117,9 @@ impl FileHandle for PipeEnd {
     fn mount_held(&self) -> Option<u64> {
         Some(self.closing()?.mount()?.id())
     }
+    fn mount_superblock(&self) -> Option<usize> {
+        Some(self.closing()?.mount()?.superblock())
+    }
     fn mount_flags(&self) -> Option<u32> {
         Some(self.closing()?.mount()?.flags())
     }
@@ -1205,6 +1208,9 @@ impl FileHandle for PipeEnd {
             .store(flags & NONBLOCK != 0, Ordering::SeqCst);
         self.direct.store(flags & O_DIRECT != 0, Ordering::SeqCst);
         Ok(())
+    }
+    fn reopens(&self) -> bool {
+        true
     }
     /// A new open file description of the pipe, as Linux's `fifo_open`
     /// makes for the link of a pipe: a reader for `O_RDONLY`, a writer for

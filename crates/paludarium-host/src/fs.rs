@@ -450,6 +450,12 @@ pub trait FileHandle: Send + Sync {
     fn mount_held(&self) -> Option<u64> {
         None
     }
+    /// A number that the mounts of that mount's file system have in common,
+    /// and no others while the file is open; none if it does not know its
+    /// mount.
+    fn mount_superblock(&self) -> Option<usize> {
+        None
+    }
     /// The flags that mount has now, as `mount` takes them, `MS_RDONLY` for a
     /// read-only superblock too: those it was detached with, for one that is
     /// in no namespace. None if it does not know its mount.
@@ -643,6 +649,12 @@ pub trait FileHandle: Send + Sync {
     /// path names any more. Kinds without it give `ENXIO`.
     fn reopen(&self, _flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         Err(Errno(6))
+    }
+    /// Whether [`Self::reopen`] can open the file again, for a caller that
+    /// must know before it tries: `true` for each kind that has its own,
+    /// where the host lets it.
+    fn reopens(&self) -> bool {
+        false
     }
     /// [`Self::reopen`] through `_mount` ([`Self::mount_copy`]) instead of
     /// the mount this one was opened through.

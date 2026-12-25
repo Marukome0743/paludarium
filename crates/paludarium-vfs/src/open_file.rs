@@ -15,24 +15,19 @@ impl FileHandle for MemFile {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+    fn reopens(&self) -> bool {
+        true
+    }
     /// A new handle on the same node, checked as [`HostFs::open`] checks an
     /// existing file.
     fn reopen(&self, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         let mut t = lock(&self.tree);
         let mut n = lock(&self.node);
-        let directory = matches!(n.kind, Kind::Dir(_));
-        if flags & 65536 != 0 && !directory {
-            return Err(Errno::ENOTDIR);
-        }
-        if directory && (flags & 3 != 0 || flags & 512 != 0) {
-            return Err(Errno::EISDIR);
-        }
-        if flags & 512 != 0 {
-            let modified = (n.clock)()?;
-            if let Kind::File(contents) = &mut n.kind {
-                contents.set_len(0);
-                n.mtime_ns = i128::from(modified);
-            }
+        // The kernel does not open the pipe of a FIFO held by `O_PATH` alone
+        // (as being implemented in docs/guide/limitations.md): it gets a
+        // handle of the node, once it is known to be no directory.
+        if n.mode & 0o170000 != 0o010000 || flags & 65536 != 0 {
+            n.opened(flags)?;
         }
         drop(n);
         let owner = t.owner;
