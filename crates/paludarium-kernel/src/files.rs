@@ -9717,9 +9717,14 @@ pub(crate) fn blocks(s: &FileStat) -> u64 {
     s.blocks.unwrap_or(s.size.div_ceil(512))
 }
 /// A file's status with its owner and group as the caller's user
-/// namespace shows them (`from_kuid_munged`).
+/// namespace shows them (`from_kuid_munged`), and the links the root of a
+/// proc file system has now.
 fn shown(c: &Context<'_>, s: FileStat) -> FileStat {
     FileStat {
+        links: match s.links {
+            crate::proc::ROOT_LINKS => tasks::root_links(c.processes),
+            links => links,
+        },
         uid: c.shown_uid(s.uid),
         gid: c.shown_gid(s.gid),
         ..s

@@ -2511,6 +2511,14 @@ const ROOT_NAMES: [(&[u8], u8); 25] = [
     (b"sysvipc", DT_DIR),
 ];
 
+/// How many links the root of a proc file system has now: `.`, `..`, one for
+/// each directory the kernel makes in it and one for each process of the whole
+/// machine, zombies too, whichever PID namespace the mount shows.
+pub(super) fn root_links(processes: &crate::processes::Processes) -> u64 {
+    let made = ROOT_NAMES.iter().filter(|(_, kind)| *kind == DT_DIR);
+    (2 + made.count() + processes.count()) as u64
+}
+
 /// The entries of /proc: what the filesystem has there that is not a
 /// process (a mounted host's own processes are not the guest's), the files
 /// paludarium generates, and then a directory for every process, zombies
