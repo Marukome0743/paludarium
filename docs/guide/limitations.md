@@ -642,18 +642,23 @@ still follow 7.0 and are moving to master
   `EMFILE` before it looks any path up. By such a link `O_CREAT |
   O_DIRECTORY` also tells the link's error, where Linux gives `EINVAL` (both
   in progress).
-- **`O_CREAT` of `.` in a mount of `/dev`**: from a descriptor of `/dev/shm`,
-  an `open` of `.`, `./` or `..` with `O_CREAT` also asks for the search of
-  `/dev`, so it is `EACCES` to a user who may not search `/dev`. So is one
-  of a link to `/proc/self/fd/<n>/name` that ends there. Linux, which does
-  not go through `/dev`, gives `EISDIR`, or `EEXIST` with `O_EXCL`. To a
-  user who may read `/dev`, `..` opens it here (in progress).
+- **Permissions past a symbolic link that leads through `/proc`**: a user's
+  `open` without `O_CREAT`, or `truncate`, of a symbolic link to a name past a
+  link in `/proc`, such as `/proc/self/fd/3/name`, `/proc/self/cwd/name` or
+  `/proc/self/root/name`, asks neither for the search of the directories after
+  the link nor for the permissions of the file: it opens, writes and empties a
+  file of the guest's that only root may, where Linux gives `EACCES`. And
+  `execve` of a name past such a link, by a symbolic link or not, runs a file in
+  a directory the user may not search. A path with a `.` or `..` in a directory
+  that paludarium makes, such as `/dev/./shm/name` or `/dev/../tmp/name`, asks
+  no permission of what comes after the dot either (in progress).
 - **Search permission past a link in `/proc`**: an `open` with `O_CREAT` by a
   relative path through a link in `/proc/self/fd`, such as
   `proc/self/fd/3/dir/name` from `/`, does not ask for the search of the
   directories after the link: it finds a name in a directory the user may not
-  search, where Linux gives `EACCES`. The path from `/` on asks for it (in
-  progress).
+  search, where Linux gives `EACCES`. With `O_EXCL` too, a symbolic link with a
+  slash after it is `EEXIST` there, where Linux gives `EISDIR`. The path from
+  `/` on does both as Linux does (in progress).
 - **`O_TMPFILE` in a host directory**: on a Windows host an `open` with
   `O_TMPFILE` in a directory mounted from the host is `EOPNOTSUPP`, as no
   unnamed file is made there; Linux makes one on most disk file systems. A

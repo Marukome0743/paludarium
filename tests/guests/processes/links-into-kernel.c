@@ -162,6 +162,115 @@ static void inside(void) {
     close(shm);
 }
 
+/* From a descriptor of a mount's root and of what is in one: `.` and `..`,
+   the same after a name that is not there and, in /dev/shm, after a file, then
+   links through /proc to the descriptor's `.` and to a new file in /dev/shm. */
+static void dots(void) {
+    static const char *const from[] = {"/dev/shm", "/dev/pts", "/dev/mqueue", "/dev", "/proc", "/proc/self"};
+    static const char *const names[] = {".", "./", "..", "../", "none/.", "none/..", "by-dot"};
+    int here = open(".", O_RDONLY | O_DIRECTORY);
+    for (size_t at = 0; at < sizeof from / sizeof *from; at++) {
+        char to[64];
+        int root = open(from[at], O_RDONLY | O_DIRECTORY);
+        sprintf(to, "/proc/self/fd/%d/.", root);
+        symlink(to, "by-dot");
+        for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+            printf("  %s from %s:", names[i], from[at]);
+            for (size_t how = 0; how < sizeof hows / sizeof *hows; how++) {
+                int fd = openat(strcmp(names[i], "by-dot") ? root : here, names[i], hows[how], 0600);
+                printf(" %d", error(fd));
+                if (fd >= 0) close(fd);
+            }
+            printf("\n");
+        }
+        unlink("by-dot");
+        close(root);
+    }
+    char file[] = "/dev/shm/file-XXXXXX", path[64];
+    int fd = mkstemp(file);
+    for (int up = 0; up < 2; up++) {
+        sprintf(path, "%s/%s", file, up ? ".." : ".");
+        printf("  a file's %s:", up ? ".." : ".");
+        for (size_t how = 0; how < sizeof hows / sizeof *hows; how++) {
+            int got = open(path, hows[how], 0600);
+            printf(" %d", error(got));
+            if (got >= 0) close(got);
+        }
+        printf("\n");
+    }
+    close(fd);
+    unlink(file);
+    int shm = open("/dev/shm", O_RDONLY | O_DIRECTORY);
+    sprintf(path, "/proc/self/fd/%d%s", shm, file + 8);
+    printf("  by-new:");
+    printf(" %d", error(symlink(path, "by-new")));
+    fd = open("by-new", O_RDWR | O_CREAT | O_EXCL, 0600);
+    printf(" %d", error(fd));
+    if (fd >= 0) close(fd);
+    fd = openat(here, "by-new", O_RDWR | O_CREAT, 0600);
+    printf(" %d", error(fd));
+    printf(" %d\n", error(unlink(file)));
+    close(fd);
+    unlink("by-new");
+    close(shm);
+    int root = open("/", O_RDONLY | O_DIRECTORY);
+    static const char *const to[] = {"/dev/pts", "/tmp", "/tmp/none"};
+    for (size_t i = 0; i < sizeof to / sizeof *to; i++) {
+        sprintf(path, "/proc/self/fd/%d%s/.", root, to[i]);
+        symlink(path, "to-dot");
+        printf("  %s/. by the root:", to[i]);
+        for (size_t how = 0; how <= sizeof hows / sizeof *hows; how++) {
+            int got = open("to-dot", how < sizeof hows / sizeof *hows ? hows[how] : O_RDONLY, 0600);
+            printf(" %d", error(got));
+            if (got >= 0) close(got);
+        }
+        printf("\n");
+        unlink("to-dot");
+    }
+    close(root);
+    close(here);
+}
+
+/* Links whose names before a `.` or `..` are there, are not there, or are no
+   directory, with links of /proc after them. N is a descriptor of the working
+   directory. A + is a file that was made. */
+static void behind(void) {
+    static const char *const ways[][2] = {
+        {"/proc/none/../self/fd/", "/."},    {"/proc/none/../self/fd//", "/."},
+        {"/proc/none/../self/fd/", "//."},   {"/proc/none/../self/fd/", "/new"},
+        {"/proc/none/./self/fd/", "/."},     {"/proc/self/none/../fd/", "/."},
+        {"/proc/self/none/../fd/", "/new"},  {"/proc/self/comm/../fd/", "/."},
+        {"/proc/self/comm/../fd/", "/new"},  {"/proc/self/comm/./../fd/", "/new"},
+        {"/proc/self/fd/999/../", "/."},     {"/proc/self/fd/", "/none/../."},
+        {"/proc/self/fd/", "/none/../new"},  {"/proc/self/fd/", "/."},
+        {"/proc/self/fd/", "//."},           {"/proc/self/fd//", "/."},
+        {"/proc/self/fd/", "/.."},           {"/proc/self/fd/", "/closed/../."},
+        {"/proc/self/../self/fd/", "/."},    {"/proc/self/fd/../fd/", "/."},
+        {"/proc/self/./fd/", "/./."},        {"/proc/self/../self/fd/", "/new"},
+        {"/proc/self/fd/../fd/", "/new"},    {"/proc/self/fd/", "/closed/../new"},
+        {"/proc/self/fd/", "/./new"},        {"/proc/self/./fd/", "/."},
+        {"/proc/thread-self/./fd/", "/closed/."},
+    };
+    int here = open(".", O_RDONLY | O_DIRECTORY);
+    mkdir("closed", 0700);
+    for (size_t i = 0; i < sizeof ways / sizeof *ways; i++) {
+        char path[64];
+        sprintf(path, "%s%d%s", ways[i][0], here, ways[i][1]);
+        symlink(path, "to");
+        printf("  %sN%s:", ways[i][0], ways[i][1]);
+        for (size_t how = 0; how < sizeof hows / sizeof *hows; how++) {
+            int fd = open("to", hows[how], 0600);
+            printf(" %d", error(fd));
+            if (fd >= 0) close(fd);
+            printf("%s", unlink("new") ? "" : "+");
+        }
+        printf("\n");
+        unlink("to");
+    }
+    rmdir("closed");
+    close(here);
+}
+
 int main(void) {
     static const char *const mounts[] = {"/dev/pts", "/dev", "/proc"};
     char directory[] = "/tmp/links-XXXXXX";
@@ -184,6 +293,10 @@ int main(void) {
     contexts();
     printf("in /dev/shm\n");
     inside();
+    printf("dots\n");
+    dots();
+    printf("behind dots\n");
+    behind();
     printf("read-only\n");
     symlink("/dev/pts", "link");
     printf("  link: %d\n", error(mount(NULL, "link", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL)));

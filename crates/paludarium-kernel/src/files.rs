@@ -148,6 +148,8 @@ pub struct Files {
     pub(crate) devpts: Arc<crate::pty::Devpts>,
     /// What was changed of the machine's `/dev` nodes.
     pub(crate) dev_nodes: Arc<crate::devices::Changes>,
+    /// The queues `/dev/mqueue` shows, whose root a walk there searches.
+    pub(crate) mqueue_root: crate::mqueue::Queues,
     /// The modes and owners root gave `/proc`'s system-wide files, shared as
     /// `dev_nodes` is.
     pub(crate) proc_nodes: Arc<crate::proc_nodes::Nodes>,
@@ -573,6 +575,7 @@ impl Default for Files {
             unix: Arc::default(),
             devpts,
             dev_nodes: Arc::default(),
+            mqueue_root: crate::mqueue::Queues::default(),
             proc_nodes: Arc::default(),
             dev_names: paludarium_vfs::GeneratedBacking(dev_names),
             proc_super,
@@ -3195,6 +3198,66 @@ pub(crate) fn string(c: &Context<'_>, addr: u64) -> Result<Vec<u8>, Errno> {
     }
     Err(Errno::ENAMETOOLONG)
 }
+/// `p` taken through the magic links ([`through_magic_links`]) before its
+/// first `.` or `..`. A name before a `..` is still to be looked up, so a link
+/// after one is left as it is.
+fn through_links_before_dots(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
+    let mut at = 0;
+    let dot = p.split(|&b| b == b'/').find_map(|name| {
+        let start = at;
+        at += name.len() + 1;
+        matches!(name, b"." | b"..").then_some(start)
+    });
+    let Some(dot) = dot.filter(|&dot| dot > 0) else {
+        return through_magic_links(c, p);
+    };
+    let mut through = through_magic_links(c, p[..dot].to_vec())?;
+    let landed = c.files.jumped(&through);
+    let links = c.files.links_used(&through);
+    through.extend_from_slice(&p[dot..]);
+    c.files.jumps.borrow_mut().push((through.clone(), landed));
+    c.files.used_links(&through, links);
+    Ok(through)
+}
+/// `p`, a path into `/proc` or `/dev`, taken through its magic links and its
+/// dots from left to right, as the walk comes to them, with how many links it
+/// followed. The mounts in `/dev` are searched with `credentials` for each dot.
+fn through_links_and_dots(
+    c: &Context<'_>,
+    credentials: &crate::credentials::Credentials,
+    mut p: Vec<u8>,
+) -> Result<(Vec<u8>, usize), Errno> {
+    let mut links = 0;
+    loop {
+        p = through_links_before_dots(c, p)?;
+        links += c.files.links_used(&p);
+        let mut at = 0;
+        let dot = p.split(|&b| b == b'/').find_map(|name| {
+            at += name.len() + 1;
+            matches!(name, b"." | b"..").then_some(at - 1)
+        });
+        let Some(end) = dot.filter(|_| c.files.jumped(&p).is_none()) else {
+            break;
+        };
+        // One dot, whose directory may come to another link.
+        let mut next = generated_dots_as(c, &p[..end], Some(credentials))?;
+        if next == p[..end] {
+            break;
+        }
+        if next.ends_with(b"/") && end < p.len() {
+            next.pop();
+        }
+        next.extend_from_slice(&p[end..]);
+        p = next;
+    }
+    // What a link led to may be `/dev`, or hold dots that go back there.
+    let dotted = generated_dots_as(c, &p, Some(credentials))?;
+    if dotted != p {
+        p = through_magic_links(c, dotted)?;
+        links += c.files.links_used(&p);
+    }
+    Ok((p, links))
+}
 /// `p`, the path the relative `raw` names, taken through the magic links
 /// on the way ([`through_magic_links`]) when it goes up and into `/proc` or
 /// `/dev` (`../proc/self/cwd/f`), or starts there from a directory
@@ -4640,7 +4703,7 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
             Some((stat, ..)) => (stat, p),
             None => match c.files.fs().metadata(&p, follow) {
                 Err(e) => {
-                    let (stat, _, _, target) = linked_generated(c, &p, follow, e)?;
+                    let (stat, _, _, target) = linked_generated(c, &creds, &p, follow, e)?;
                     (stat, target)
                 }
                 Ok(stat) => (stat, p),
@@ -9017,7 +9080,8 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                 }
                 None => match c.files.fs().metadata(&p, follow) {
                     Err(e) => {
-                        let (stat, device, block_size, _) = linked_generated(c, &p, follow, e)?;
+                        let (stat, device, block_size, _) =
+                            linked_generated(c, &c.process.credentials, &p, follow, e)?;
                         (stat, device, block_size, false, Vec::new(), p, on_tmpfs)
                     }
                     Ok(s) => (
@@ -10369,7 +10433,8 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             }
             match c.files.fs().metadata(&p, follow) {
                 Err(e) => {
-                    let (generated, device, block_size, _) = linked_generated(c, &p, follow, e)?;
+                    let (generated, device, block_size, _) =
+                        linked_generated(c, &c.process.credentials, &p, follow, e)?;
                     stat(c, out, generated, device, block_size)
                 }
                 Ok(s) => stat(c, out, s, device(c, &p), path_block_size(&p)),
@@ -13517,7 +13582,7 @@ fn creating_through_link(
         Some((end, there)) if !Generated::of(&end).mounted() => {
             return Ok((None, !there && !slash));
         }
-        _ => through_generated_links(c, name, follow),
+        _ => through_generated_links(c, &c.process.credentials, name, follow),
     };
     if matches!(reached, Ok(None)) {
         return Ok((None, false));
@@ -13529,6 +13594,18 @@ fn creating_through_link(
     crate::permissions::may_follow_links(c.files, credentials, dir, raw, follow)?;
     crate::permissions::search(c.files, credentials, dir, raw, follow)?;
     let mut reached = reached?;
+    // The end by a link's `.` is searched from where a link of `/proc` before
+    // the `.` led, which the end's own path does not tell.
+    if let Some(end) = &reached
+        && generated_names::mounted_directory(end)
+        && c.files.jumped(end).is_none()
+        && let Some((target, _)) = into_generated_counted(&*fs, name, follow)
+    {
+        let at = through_magic_links(c, target)?;
+        if paludarium_vfs::normalize_path(&at).is_ok_and(|at| at == *end) {
+            reached = Some(at);
+        }
+    }
     if slash && let Some(path) = &mut reached {
         path.push(b'/');
     }
@@ -15873,11 +15950,12 @@ fn resolved_stat(
 /// with `error`; else that error.
 fn linked_generated(
     c: &Context<'_>,
+    credentials: &crate::credentials::Credentials,
     p: &[u8],
     follow: bool,
     error: Errno,
 ) -> Result<(FileStat, u64, u32, Vec<u8>), Errno> {
-    let target = generated_target(c, p, follow, error)?;
+    let target = generated_target_as(c, credentials, p, follow, error)?;
     if let Some((stat, device, block_size)) = generated_stat(c, &target, follow)? {
         return Ok((stat, device, block_size, target));
     }
@@ -15895,10 +15973,20 @@ fn generated_target(
     follow: bool,
     error: Errno,
 ) -> Result<Vec<u8>, Errno> {
+    generated_target_as(c, &c.process.credentials, p, follow, error)
+}
+/// [`generated_target`], searching with `credentials`.
+fn generated_target_as(
+    c: &Context<'_>,
+    credentials: &crate::credentials::Credentials,
+    p: &[u8],
+    follow: bool,
+    error: Errno,
+) -> Result<Vec<u8>, Errno> {
     if error != Errno::ENOENT && error != Errno::ENOTDIR {
         return Err(error);
     }
-    let target = through_generated_links(c, p, follow)?.ok_or(error)?;
+    let target = through_generated_links(c, credentials, p, follow)?.ok_or(error)?;
     // The jump leaves the trailing slash behind; it still asks for a
     // directory, wherever the walk ends.
     if p.ends_with(b"/") {
@@ -15927,6 +16015,7 @@ fn generated_target(
 /// leads into them.
 fn through_generated_links(
     c: &Context<'_>,
+    credentials: &crate::credentials::Credentials,
     p: &[u8],
     follow: bool,
 ) -> Result<Option<Vec<u8>>, Errno> {
@@ -15939,8 +16028,8 @@ fn through_generated_links(
         let Some((target, followed)) = into_generated_counted(&*c.files.fs(), &p, follow) else {
             return Ok(reached);
         };
-        let jumped = through_magic_links(c, generated_dots(c, &target)?)?;
-        links += followed + c.files.links_used(&jumped);
+        let (jumped, used) = through_links_and_dots(c, credentials, target)?;
+        links += followed + used;
         if links > 40 {
             return Err(Errno(40)); // ELOOP
         }
@@ -17397,6 +17486,16 @@ fn proc_device(fs: &dyn FileSystem, device: u64) -> u64 {
 /// for the file system's walk, and so is a path that never reaches
 /// `/proc` or `/dev`.
 fn generated_dots(c: &Context<'_>, path: &[u8]) -> Result<Vec<u8>, Errno> {
+    generated_dots_as(c, path, None)
+}
+/// [`generated_dots`], asking with `searched` for the search of each directory
+/// of a mount in `/dev` that a dot comes after: the path given back has no
+/// dots, so no walk of it would.
+fn generated_dots_as(
+    c: &Context<'_>,
+    path: &[u8],
+    searched: Option<&crate::credentials::Credentials>,
+) -> Result<Vec<u8>, Errno> {
     const DIRECTORY: u32 = 0o040000;
     let dot = |name: &[u8]| name == b"." || name == b"..";
     let names: Vec<&[u8]> = path
@@ -17427,6 +17526,12 @@ fn generated_dots(c: &Context<'_>, path: &[u8]) -> Result<Vec<u8>, Errno> {
         {
             // A link or what is not there: the file system's walk.
             return Ok(path.to_vec());
+        }
+        if let Some(credentials) = searched
+            && matches!(Generated::of(&at), Generated::Dev | Generated::Shm)
+        {
+            let (stat, ..) = named(c, &at, true)?;
+            crate::permissions::permission(credentials, &stat, 1)?;
         }
         if *name == b".." && at != root && at != b"/" {
             let parent = at.iter().rposition(|&b| b == b'/').unwrap_or(0);

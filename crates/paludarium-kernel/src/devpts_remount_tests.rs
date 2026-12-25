@@ -20,6 +20,7 @@ const IOCTL: u64 = 16;
 const ACCESS: u64 = 21;
 const CHDIR: u64 = 80;
 const MKDIR: u64 = 83;
+const UNLINK: u64 = 87;
 const SYMLINK: u64 = 88;
 const CHMOD: u64 = 90;
 const CHOWN: u64 = 92;
@@ -617,30 +618,44 @@ fn a_walk_in_dev_shm_does_not_search_dev() {
 /// An `O_CREAT` open that ends at `/dev/shm` searches `/dev` only when its walk
 /// goes through it, whichever way it comes: `EACCES` then to a user who may not
 /// search `/dev`, else `EISDIR`, or `EEXIST` with `O_EXCL`, which follows no
-/// last link. The ways that still differ from Linux, by a relative path or a
-/// link through `/proc` and by `.` or `..`, are in
-/// `docs/guide/limitations.md`.
+/// last link.
+/// The ways that still differ from Linux, by a relative path through a link in
+/// `/proc`, are in `docs/guide/limitations.md`.
 #[test]
 fn dev_is_searched_only_by_a_walk_through_it() {
     const OPENAT: u64 = 257;
     let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/closed", [0o755, 0]), 0);
     for (to, at) in [
         ("/dev/shm", "/tmp/shm"),
         (".", "/dev/shm/here"),
         ("..", "/dev/shm/up"),
+        (".", "/tmp/closed/here"),
     ] {
         let (to, at) = (e.put(1, to), e.put(2, at));
         assert_eq!(e.call(SYMLINK, [to, at, 0, 0, 0]), 0);
     }
-    let [root, tmp, dev, shm] = ["/", "/tmp", "/dev", "/dev/shm"].map(|at| {
+    let [root, tmp, dev, shm, pts] = ["/", "/tmp", "/dev", "/dev/shm", "/dev/pts"].map(|at| {
         let fd = e.on(OPEN, at, [0o200_000, 0]);
         assert!(fd >= 0, "{at}");
         fd as u64
     });
-    let to = format!("/proc/self/fd/{root}/tmp/shm");
-    let (to, at) = (e.put(1, &to), e.put(2, "/tmp/by-root"));
-    assert_eq!(e.call(SYMLINK, [to, at, 0, 0, 0]), 0);
-    assert_eq!(e.on(CHMOD, "/dev", [0o700, 0]), 0);
+    for (to, at) in [
+        (format!("/proc/self/fd/{pts}/."), "/tmp/by-pts"),
+        (format!("/proc/self/fd/{root}/dev/pts/."), "/tmp/to-pts"),
+        (format!("/proc/self/fd/{root}/tmp/."), "/tmp/to-tmp"),
+        (format!("/proc/self/fd/{root}/tmp/shm"), "/tmp/by-root"),
+        (format!("/proc/self/fd/{shm}/here"), "/tmp/by-shm"),
+        (format!("/proc/self/fd/{shm}/new"), "/tmp/by-new"),
+        (format!("/proc/self/fd/{shm}/."), "/tmp/by-dot"),
+        (format!("/proc/self/fd/{root}/dev/shm"), "/tmp/by-dev"),
+    ] {
+        let (to, at) = (e.put(1, &to), e.put(2, at));
+        assert_eq!(e.call(SYMLINK, [to, at, 0, 0, 0]), 0);
+    }
+    for closed in ["/dev", "/tmp/closed"] {
+        assert_eq!(e.on(CHMOD, closed, [0o700, 0]), 0);
+    }
     e.t.state.credentials.fsuid = 1000;
     e.t.state.credentials.fsgid = 1000;
     e.t.state.credentials.effective = 0;
@@ -672,11 +687,27 @@ fn dev_is_searched_only_by_a_walk_through_it() {
         (root, format!("proc/self/fd/{shm}/here"), EISDIR, EEXIST),
         (FDCWD, format!("/proc/self/fd/{shm}"), EISDIR, EEXIST),
         (root, format!("proc/self/fd/{shm}"), EISDIR, EEXIST),
+        (FDCWD, "/tmp/by-shm".into(), EISDIR, EEXIST),
+        (tmp, "by-shm".into(), EISDIR, EEXIST),
+        (tmp, "by-dev".into(), EACCES, EEXIST),
+        (FDCWD, "/tmp/by-dot".into(), EISDIR, EEXIST),
+        (tmp, "by-dot".into(), EISDIR, EEXIST),
+        (tmp, "by-pts".into(), EISDIR, EEXIST),
+        (tmp, "to-pts".into(), EACCES, EEXIST),
+        (tmp, "to-tmp".into(), EISDIR, EEXIST),
         // Out of it and back.
         (shm, "../shm".into(), EACCES, EACCES),
         (shm, "up/shm".into(), EACCES, EACCES),
+        (shm, "..".into(), EISDIR, EEXIST),
+        (shm, "../".into(), EISDIR, EEXIST),
+        (shm, ".".into(), EISDIR, EEXIST),
+        (shm, "./".into(), EISDIR, EEXIST),
+        (pts, ".".into(), EISDIR, EEXIST),
+        (pts, "..".into(), EISDIR, EEXIST),
         (shm, "up".into(), EISDIR, EEXIST),
         (root, format!("proc/self/fd/{shm}/../shm"), EACCES, EACCES),
+        // A closed directory elsewhere.
+        (root, "tmp/closed/here".into(), EACCES, EACCES),
     ];
     let mut wrong = Vec::new();
     for (dir, name, plain, exclusive) in &rows {
@@ -689,6 +720,302 @@ fn dev_is_searched_only_by_a_walk_through_it() {
                 ));
             }
         }
+    }
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+    // A new file is made there too.
+    let path = e.put(1, "by-new");
+    assert!(e.call(OPENAT, [tmp, path, 0o102, 0o600, 0]) >= 0);
+}
+/// `.` and `..` that end at a mount's root in `/dev`, or at `/dev` or `/proc`,
+/// are a directory to an open with `O_CREAT`, whoever asks.
+#[test]
+fn dots_with_o_creat_end_at_a_directory() {
+    const OPENAT: u64 = 257;
+    let mut e = Env::new();
+    let at = [
+        "/dev",
+        "/dev/shm",
+        "/dev/pts",
+        "/dev/mqueue",
+        "/proc",
+        "/proc/self",
+    ];
+    let at = at.map(|at| (at, e.on(OPEN, at, [0o200_000, 0])));
+    for user in [0, 1000] {
+        e.t.state.credentials.fsuid = user;
+        for (from, fd) in at {
+            assert!(fd >= 0, "{from}");
+            for name in [".", "./", "..", "../"] {
+                for (flags, expected) in [(0o100, EISDIR), (0o102, EISDIR), (0o302, EEXIST)] {
+                    let path = e.put(1, name);
+                    let got = e.call(OPENAT, [fd as u64, path, flags, 0o600, 0]);
+                    assert_eq!(got, expected, "{name} from {from} {flags:o} by {user}");
+                }
+            }
+        }
+    }
+    // A `..` is looked up only in a directory that is there.
+    e.t.state.credentials.fsuid = 0;
+    assert!(e.on(OPEN, "/dev/shm/file", [0o101, 0o600]) >= 0);
+    let mut wrong = Vec::new();
+    for from in ["/dev/shm", "/dev/pts", "/dev", "/proc"] {
+        for (name, expected) in [("none/..", ENOENT), ("none/.", ENOENT)] {
+            for flags in [0o100, 0o300] {
+                let path = format!("{from}/{name}");
+                let got = e.on(OPEN, &path, [flags, 0o600]);
+                if got != expected {
+                    wrong.push(format!("{path} {flags:o}: {got}"));
+                }
+            }
+        }
+    }
+    for flags in [0o100, 0o300] {
+        let got = e.on(OPEN, "/dev/shm/file/..", [flags, 0o600]);
+        if got != ENOTDIR {
+            wrong.push(format!("file/.. {flags:o}: {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+/// `.` and `..` are looked up in the directory they come after: a user who
+/// may not search it gets `EACCES`, whatever the open asks, by a path, from a
+/// descriptor of it and by a link.
+#[test]
+fn dots_search_the_directory_they_come_after() {
+    const OPENAT: u64 = 257;
+    let mut e = Env::new();
+    let mut wrong = Vec::new();
+    let mounts = ["/dev/shm", "/dev/pts", "/dev/mqueue"].map(|at| {
+        let fd = e.on(OPEN, at, [0o200_000, 0]);
+        assert!(fd >= 0, "{at}");
+        for dots in [".", ".."] {
+            let links = [
+                (format!("{at}/{dots}"), format!("/tmp/path{fd}{dots}")),
+                (
+                    format!("/proc/self/fd/{fd}/{dots}"),
+                    format!("/tmp/fd{fd}{dots}"),
+                ),
+            ];
+            for (to, link) in links {
+                let (to, link) = (e.put(1, &to), e.put(2, &link));
+                assert_eq!(e.call(SYMLINK, [to, link, 0, 0, 0]), 0);
+            }
+        }
+        (at, fd)
+    });
+    let credentials = |e: &mut Env, user: u32| {
+        e.t.state.credentials.fsuid = user;
+        e.t.state.credentials.fsgid = user;
+        e.t.state.credentials.effective = if user == 0 { u64::MAX } else { 0 };
+    };
+    for (at, fd) in mounts {
+        for mode in [0o700, 0o744, 0o711, 0o755] {
+            credentials(&mut e, 0);
+            assert_eq!(e.on(CHMOD, at, [mode, 0]), 0);
+            credentials(&mut e, 1000);
+            for dots in [".", ".."] {
+                let ways = [
+                    (FDCWD, format!("{at}/{dots}"), false),
+                    (FDCWD, format!("{at}/{dots}/"), false),
+                    (fd as u64, dots.to_string(), false),
+                    (fd as u64, format!("{dots}/"), false),
+                    (FDCWD, format!("/tmp/path{fd}{dots}"), true),
+                    (FDCWD, format!("/tmp/fd{fd}{dots}"), true),
+                ];
+                for (dir, name, link) in ways {
+                    for flags in [0o100, 0o102, 0o300, 0, 0o10_000_000] {
+                        let read = dots == ".." || mode & 0o4 != 0;
+                        // An open by a link that leads through `/proc` does
+                        // not ask for the permissions of what it finds yet
+                        // (`docs/guide/limitations.md`).
+                        if at == "/dev/shm" && flags == 0 && !read && name.starts_with("/tmp/fd") {
+                            continue;
+                        }
+                        let expected = match flags {
+                            0o300 if link => EEXIST,
+                            _ if mode & 1 == 0 => EACCES,
+                            0o300 => EEXIST,
+                            0o100 | 0o102 => EISDIR,
+                            0 if !read => EACCES,
+                            _ => 0,
+                        };
+                        let path = e.put(1, &name);
+                        let got = e.call(OPENAT, [dir, path, flags, 0o600, 0]).min(0);
+                        if got != expected {
+                            wrong.push(format!(
+                                "{at} {mode:o} {name} {flags:o}: {got}, not {expected}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // A name below `/dev/shm`, and the directories themselves to read.
+    credentials(&mut e, 0);
+    for (at, _) in mounts {
+        assert_eq!(e.on(CHMOD, at, [0o711, 0]), 0);
+    }
+    assert_eq!(e.on(MKDIR, "/dev/shm/closed", [0o700, 0]), 0);
+    assert!(e.on(OPEN, "/dev/shm/closed/file", [0o101, 0o644]) >= 0);
+    assert_eq!(e.on(MKDIR, "/dev/shm/open", [0o755, 0]), 0);
+    assert!(e.on(OPEN, "/dev/shm/open/file", [0o101, 0o644]) >= 0);
+    credentials(&mut e, 1000);
+    for (name, flags, expected) in [
+        ("/dev/shm", 0, EACCES),
+        ("/dev/pts", 0, EACCES),
+        ("/dev/mqueue", 0, EACCES),
+        ("/dev/shm", 0o10_000_000, 0),
+        ("/dev/pts", 0o10_000_000, 0),
+        ("/dev/mqueue", 0o10_000_000, 0),
+        ("/dev/shm/closed", 0, EACCES),
+        ("/dev/shm/closed/.", 0o10_000_000, EACCES),
+        ("/dev/shm/closed/..", 0o100, EACCES),
+        ("/dev/shm/closed/file", 0, EACCES),
+        ("/dev/shm/closed/file", 0o100, EACCES),
+        ("/dev/shm/closed/none", 0o100, EACCES),
+        ("/dev/shm/closed/none/", 0o100, EACCES),
+        ("/dev/shm/open/file", 0, 0),
+        ("/dev/shm/open/file", 1, EACCES),
+        ("/dev/shm/open/file/.", 0o100, ENOTDIR),
+        ("/dev/shm/open/none", 0, ENOENT),
+        ("/dev/shm/open/none", 0o100, EACCES),
+        ("/dev/shm/none", 0o100, EACCES),
+        ("/dev/shm/open/../open/file", 0, 0),
+        ("/dev/shm/closed/../open/file", 0, EACCES),
+    ] {
+        let got = e.on(OPEN, name, [flags, 0o600]).min(0);
+        if got != expected {
+            wrong.push(format!("{name} {flags:o}: {got}, not {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+}
+/// A link into `/proc` is followed where the walk comes to it, whatever dots
+/// are before and after it: the directories above the one it leads to are not
+/// searched. A mount in `/dev` is searched as the user the call asks for, and
+/// a full descriptor table is told first.
+#[test]
+fn dots_around_a_descriptors_link_are_walked_in_their_order() {
+    const OPENAT: u64 = 257;
+    const SETRLIMIT: u64 = 160;
+    const EMFILE: i64 = -24;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/shut", [0o755, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/tmp/shut/d", [0o755, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/tmp/shut/d/sub", [0o755, 0]), 0);
+    let fd = e.on(OPEN, "/tmp/shut/d", [0o200_000, 0]);
+    let shm = e.on(OPEN, "/dev/shm", [0o200_000, 0]);
+    assert!(fd >= 0 && shm >= 0);
+    assert_eq!(e.on(CHMOD, "/tmp/shut", [0o700, 0]), 0);
+    let ways = [
+        format!("/proc/self/fd/{fd}/."),
+        format!("/proc/self/./fd/{fd}/."),
+        format!("/proc/thread-self/./fd/{fd}/."),
+        format!("/proc/thread-self/./fd/{fd}/sub/."),
+        format!("/proc/self/../self/fd/{fd}/./sub/./."),
+        format!("/proc/self/fd/../fd/{fd}/sub/.."),
+    ];
+    for (n, way) in ways.iter().enumerate() {
+        let (to, link) = (e.put(1, way), e.put(2, &format!("/tmp/way{n}")));
+        assert_eq!(e.call(SYMLINK, [to, link, 0, 0, 0]), 0);
+    }
+    let (to, link) = (
+        e.put(1, &format!("/proc/self/fd/{shm}/.")),
+        e.put(2, "/tmp/shm"),
+    );
+    assert_eq!(e.call(SYMLINK, [to, link, 0, 0, 0]), 0);
+    assert_eq!(e.on(CHOWN, "/dev/shm", [1000, 1000]), 0);
+    assert_eq!(e.on(CHMOD, "/dev/shm", [0o700, 0]), 0);
+    let user = |e: &mut Env, real: u32, effective: u32| {
+        let credentials = &mut e.t.state.credentials;
+        (credentials.uid, credentials.gid) = (real, real);
+        (credentials.fsuid, credentials.fsgid) = (effective, effective);
+        credentials.effective = 0;
+        credentials.permitted = 0;
+    };
+    user(&mut e, 2000, 2000);
+    for (n, way) in ways.iter().enumerate() {
+        let name = format!("/tmp/way{n}");
+        assert_eq!(e.on(OPEN, &name, [0o100, 0o600]), EISDIR, "{way}");
+        assert_eq!(e.on(OPEN, &name, [0o300, 0o600]), EEXIST, "{way}");
+    }
+    for name in ["/dev/shm/.", "/tmp/shm"] {
+        user(&mut e, 1000, 2000);
+        assert_eq!(e.on(ACCESS, name, [0, 0]), 0, "{name}");
+        assert_eq!(e.on(OPEN, name, [0o100, 0o600]), EACCES, "{name}");
+        user(&mut e, 2000, 1000);
+        assert_eq!(e.on(ACCESS, name, [0, 0]), EACCES, "{name}");
+        assert_eq!(e.on(OPEN, name, [0o100, 0o600]), EISDIR, "{name}");
+    }
+    user(&mut e, 2000, 2000);
+    let none = e.put(3, &"\0".repeat(16));
+    assert_eq!(e.call(SETRLIMIT, [7, none, 0, 0, 0]), 0);
+    for (dir, name) in [(shm as u64, "."), (shm as u64, ".."), (FDCWD, "/dev/shm/.")] {
+        let name_at = e.put(1, name);
+        let got = e.call(OPENAT, [dir, name_at, 0o100, 0o600, 0]);
+        assert_eq!(got, EMFILE, "{name}");
+    }
+}
+/// A link into `/proc` whose names before a `..` are not there, or no
+/// directory, leads nowhere, whatever comes after the `..`.
+#[test]
+fn what_a_dot_comes_after_is_looked_up_before_a_link_behind_it() {
+    let mut e = Env::new();
+    let fd = e.on(OPEN, "/tmp", [0o200_000, 0]);
+    assert!(fd >= 0);
+    let pid = e.call(39, [0; 5]);
+    let mut wrong = Vec::new();
+    let ways = [
+        ("/proc/none/../self/fd/N/.", ENOENT),
+        ("/proc/none/../self/fd//N/.", ENOENT),
+        ("/proc/none/../self/fd/N//.", ENOENT),
+        ("/proc/none/../self/fd/N/new", ENOENT),
+        ("/proc/none/../self/cwd/new", ENOENT),
+        ("/proc/none/./self/fd/N/.", ENOENT),
+        ("/proc/self/none/../fd/N/.", ENOENT),
+        ("/proc/none/../PID/fd/N/.", ENOENT),
+        ("/proc/none/../PID/fd//N/.", ENOENT),
+        ("/proc/none/../PID/fd/N/new", ENOENT),
+        ("/proc/none/../PID/cwd/new", ENOENT),
+        ("/proc/PID/none/../fd/N/.", ENOENT),
+        ("/proc/PID/comm/../fd/N/new", ENOTDIR),
+        ("/proc/PID/task/PID/none/../fd/N/.", ENOENT),
+        ("/proc/no-such-entry/../self/fd//N/.", ENOENT),
+        ("/proc/PID/fd/N/.", EISDIR),
+        ("/proc/PID/../PID/fd/N/new", 0),
+        ("/proc/self/none/../fd/N/new", ENOENT),
+        ("/proc/self/comm/../fd/N/.", ENOTDIR),
+        ("/proc/self/comm/../fd/N/new", ENOTDIR),
+        ("/proc/self/comm/./../fd/N/new", ENOTDIR),
+        ("/proc/self/fd/99/../N/.", ENOENT),
+        ("/proc/self/fd/N/none/../.", ENOENT),
+        ("/proc/self/fd/N/none/../new", ENOENT),
+        ("/proc/self/fd/N/.", EISDIR),
+        ("/proc/self/fd/N//.", EISDIR),
+        ("/proc/self/fd//N/.", EISDIR),
+        ("/proc/self/fd/N/..", EISDIR),
+        ("/proc/self/fd/N/../tmp/.", EISDIR),
+        ("/proc/self/../self/fd/N/.", EISDIR),
+        ("/proc/self/fd/../fd/N/.", EISDIR),
+        ("/proc/self/./fd/N/./.", EISDIR),
+        ("/proc/self/../self/fd/N/new", 0),
+        ("/proc/self/fd/../fd/N/new", 0),
+        ("/proc/self/fd/N/../tmp/new", 0),
+        ("/proc/self/fd/N/./new", 0),
+    ];
+    for (way, expected) in ways {
+        let to = way
+            .replace("PID", &pid.to_string())
+            .replace('N', &fd.to_string());
+        let (to, link) = (e.put(1, &to), e.put(2, "/tmp/link"));
+        assert_eq!(e.call(SYMLINK, [to, link, 0, 0, 0]), 0);
+        let got = e.on(OPEN, "/tmp/link", [0o102, 0o600]).min(0);
+        if got != expected {
+            wrong.push(format!("{way}: {got}, not {expected}"));
+        }
+        assert_eq!(e.on(UNLINK, "/tmp/link", [0, 0]), 0);
+        e.on(UNLINK, "/tmp/new", [0, 0]);
     }
     assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
 }
