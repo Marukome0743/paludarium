@@ -21,15 +21,16 @@
 //!   lets one with `CAP_BPF` alone, or anyone when
 //!   `kernel.unprivileged_bpf_disabled` is 0, load a socket filter, and
 //!   checks it more strictly);
-//! - a BTF object (`prog_btf_fd` with func or line info, or CO-RE
-//!   relocations) and a signature are refused: the emulator has no BTF
-//!   objects or keys, so an `fd_array` holds maps alone;
+//! - a BTF (`prog_btf_fd` with func or line info, or CO-RE relocations)
+//!   and a signature are refused: no program takes a BTF yet, and the
+//!   emulator has no keys, so an `fd_array` holds maps alone;
 //! - what the verifier does not check yet ([`crate::bpf_verifier`]).
 //!
 //! The log gets the line of the check that refuses a program and the
 //! `processed ... insns` line, and at log level 1 master's trace of the
 //! refused path before them. The trace of each state (level 2) is not
 //! written yet.
+use crate::bpf_ids::Ids;
 use crate::bpf_info::Asked;
 use crate::bpf_log::Log;
 use crate::bpf_verifier::{self, Insn, Options, Sink};
@@ -37,10 +38,9 @@ use crate::syscalls::Context;
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr, PAGE_SIZE};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const E2BIG: Errno = Errno(7);
-const ENOSPC: Errno = Errno(28);
 const CAP_NET_ADMIN: u64 = 1 << 12;
 const CAP_SYS_ADMIN: u64 = 1 << 21;
 const CAP_PERFMON: u64 = 1 << 38;
@@ -307,8 +307,8 @@ fn may_load(c: &Context<'_>, attr: &[u8]) -> Result<(), Errno> {
     };
     let unprivileged = matches!(kind, kind::SOCKET_FILTER | kind::CGROUP_SKB);
     let attached = [
-        // What it would attach to: a program, or else BTF, of which there
-        // is none here.
+        // What it would attach to: a program, or else a type of the
+        // kernel's BTF, which there is none of here.
         half(attr, 112) != 0,
         half(attr, 108) != 0,
         TRACING_MULTI.contains(&half(attr, 68)),
@@ -470,8 +470,8 @@ fn verify(
         // The most a chain of calls takes (`max_stack_depth`), and a line
         // for each function, as master writes them (c2e6c7de8830); the
         // test machines' 7.0 has each function's stack on this line, before
-        // the most. A function's name comes from BTF, which there is none
-        // of, and with no BTF none is global.
+        // the most. A function's name comes from its program's BTF, which
+        // none has yet, and with no BTF none is global.
         lines.push(format!("stack depth max {max}"));
         for (i, f) in functions.iter().enumerate() {
             let kind = if i == 0 { "main" } else { "static" };
@@ -516,8 +516,8 @@ fn verify(
 }
 
 /// The checks `bpf_check` makes after `process_fd_array` and before the
-/// instructions: the signature (master's place) and BTF. The emulator has
-/// no BTF objects and no keys.
+/// instructions: the signature (master's place) and BTF. No program takes a
+/// BTF yet, and the emulator has no keys.
 fn late(c: &Context<'_>, attr: &[u8]) -> Result<(), (Errno, String)> {
     let refuse = |errno: Errno, line: &str| Err((errno, line.to_owned()));
     let signature = word(attr, 152);
@@ -612,7 +612,7 @@ pub(crate) struct Program {
     /// Each `BPF_LD_IMM64` of a map, as the verifier resolved it: the map's
     /// index in `maps`, and the offset of a `BPF_PSEUDO_MAP_VALUE`.
     loads: BTreeMap<usize, (u8, Option<u32>)>,
-    ids: Arc<Ids>,
+    ids: Arc<Ids<Program>>,
 }
 
 impl Program {
@@ -908,67 +908,9 @@ pub(crate) fn program(c: &Context<'_>, fd: u32) -> Result<Arc<Program>, Errno> {
         .ok_or(Errno::EINVAL)
 }
 
-/// The machine's programs by ID: Linux's `prog_idr`, which shares nothing
-/// with the maps' IDs.
-#[derive(Default)]
-pub(crate) struct Ids {
-    table: Mutex<IdTable>,
-}
-
-#[derive(Default)]
-struct IdTable {
-    /// Where the next search starts (`idr_next`).
-    next: u32,
-    programs: BTreeMap<u32, Weak<Program>>,
-}
-
-/// The IDs `bpf_prog_alloc_id` hands out: 1 up to `INT_MAX`, less 1.
-const LAST_ID: u32 = i32::MAX as u32 - 1;
-
-impl Ids {
-    /// `bpf_prog_alloc_id`: `idr_alloc_cyclic` from 1 to `INT_MAX`, the
-    /// first free ID from where the last search ended, around to 1
-    /// (`ENOSPC` with none free).
-    fn publish(&self, make: impl FnOnce(u32) -> Program) -> Result<Arc<Program>, Errno> {
-        let mut table = lock(&self.table);
-        let start = table.next.max(1);
-        let id = (start..=LAST_ID)
-            .chain(1..start)
-            .find(|id| !table.programs.contains_key(id))
-            .ok_or(ENOSPC)?;
-        let program = Arc::new(make(id));
-        table.programs.insert(id, Arc::downgrade(&program));
-        table.next = id + 1;
-        Ok(program)
-    }
-
-    /// `idr_get_next`: the first ID from `id` on.
-    pub(crate) fn next_from(&self, id: u32) -> Option<u32> {
-        lock(&self.table)
-            .programs
-            .range(id..)
-            .next()
-            .map(|(&id, _)| id)
-    }
-
-    /// `idr_find` and `bpf_prog_inc_not_zero`: the program of `id`, while
-    /// it is there.
-    fn find(&self, id: u32) -> Option<Arc<Program>> {
-        lock(&self.table).programs.get(&id).and_then(Weak::upgrade)
-    }
-}
-
 impl Drop for Program {
-    /// `bpf_prog_free_id`, as the last reference goes.
     fn drop(&mut self) {
-        let mut table = lock(&self.ids.table);
-        if table
-            .programs
-            .get(&self.id)
-            .is_some_and(|p| p.strong_count() == 0)
-        {
-            table.programs.remove(&self.id);
-        }
+        self.ids.free(self.id);
     }
 }
 
