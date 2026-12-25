@@ -204,6 +204,12 @@ impl Discards {
             .and_then(|i| self.generations.get(i))
             .is_some_and(|slot| slot.load(Ordering::SeqCst) > born)
     }
+    /// Whether [`Self::apply`] takes signal `number`, sent in generation
+    /// `born`, away for good: a periodic timer's comes back as the ignore is
+    /// lifted.
+    pub(crate) fn gone(&self, number: i32, born: u64, periodic: bool) -> bool {
+        self.discarded_since(number, born) && !(periodic && self.lifted(1 << (number - 1)) != 0)
+    }
     /// Records that a `sigaction` lifted signal `number`'s `SIG_IGN`, after
     /// which Linux's `posixtimer_sig_unignore` has queued again what was
     /// kept aside.
@@ -233,12 +239,15 @@ impl Discards {
     /// may take back what it handed over.
     pub(crate) fn apply_by(&self, state: &mut ThreadState, owner: usize) -> u64 {
         use std::sync::atomic::Ordering;
+        let discarded = |signal: &PendingSignal| self.discarded_since(signal.number, signal.born);
+        // Most looks find none, though the list may be long.
+        if !state.pending.iter().any(discarded) {
+            refresh_own(state);
+            return 0;
+        }
         let mut handed = Vec::new();
         state.pending.retain_mut(|signal| {
-            let kept = usize::try_from(signal.number - 1)
-                .ok()
-                .and_then(|i| self.generations.get(i))
-                .is_none_or(|slot| slot.load(Ordering::SeqCst) <= signal.born);
+            let kept = !discarded(signal);
             match signal.timer {
                 Some(timer) if !kept && timer.periodic => {
                     if self.lifted(1 << (signal.number - 1)) != 0 {
@@ -543,8 +552,16 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
     // Standard signals coalesce; each real-time number retains FIFO order. A
     // timer's is one with no signal but its own.
     let joined = match &signal.timer {
-        Some(timer) => crate::sigpending::joins_own(&mut process.pending, timer),
-        None => crate::sigpending::joins(&mut process.pending, &signal),
+        Some(timer) => process.pending.expire_own(timer).is_some(),
+        None => {
+            let (joined, replaces) = crate::sigpending::meets(&process.pending, &signal);
+            if replaces {
+                process
+                    .pending
+                    .retain(|old| !crate::sigpending::replaced(old, &signal));
+            }
+            joined
+        }
     };
     if joined {
         return;
@@ -562,9 +579,17 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
     if !signal.counted && wakes(process, &signal) {
         process.arrivals = process.arrivals.wrapping_add(1);
     }
-    let from = process.pending.len();
+    if signal.timer.is_some()
+        && process
+            .pending
+            .iter()
+            .any(|old| crate::sigpending::replaced(old, &signal))
+    {
+        process
+            .pending
+            .retain(|old| !crate::sigpending::replaced(old, &signal));
+    }
     process.pending.push(signal);
-    crate::sigpending::replace_bare(&mut process.pending, from);
 }
 /// Sends `process`'s own thread, whose inbox is `inbox`, SIGPIPE, as
 /// `send_sig` to `current` does: none beside one sent it during the call,

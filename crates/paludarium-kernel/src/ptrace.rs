@@ -1832,7 +1832,10 @@ impl Kernel {
                 .map_or(0, |view| u64::from(view.space.number(old)));
             self.ptrace_event(thread, PTRACE_EVENT_EXEC, message);
         } else if !seized {
-            signals::queue(&mut thread.state, signals::PendingSignal::user(SIGTRAP, 0));
+            signals::queue(
+                &mut thread.state,
+                signals::PendingSignal::thread(SIGTRAP, 0),
+            );
         }
     }
 

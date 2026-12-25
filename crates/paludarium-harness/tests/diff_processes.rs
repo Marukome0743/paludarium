@@ -1144,6 +1144,9 @@ mod linux {
         // Mounts in mount namespaces of its own, which needs CAP_SYS_ADMIN.
         own_mount => ("own-mount", "own-mount", root),
         own_mount_calls => ("own-mount-calls", "own-mount-calls", root),
+        // What a process that exited still has pending is Linux master's; the CI
+        // runner's kernel was not asked.
+        pending_table => ("pending-table", "pending-table", latest),
         // Its events of the kernel and of CPUs need CAP_PERFMON.
         perf_calls => ("perf-calls", "perf", root),
         // Its events of the kernel and of CPUs need CAP_PERFMON.
@@ -2025,6 +2028,7 @@ mod linux {
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         socket_send_order => ("socket-send-order", "socket-send-order", root),
         stale_code => ("stale-code", "stale-code"),
+        status_pending => ("status-pending", "status-pending"),
         // Mounts tmpfs, proc, sysfs and bpf (CAP_SYS_ADMIN).
         superblock_flags => ("superblock-flags", "superblock-flags", root),
         // Who may use a file of /proc/sys, and writes past RLIMIT_FSIZE; makes a

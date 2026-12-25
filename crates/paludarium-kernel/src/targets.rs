@@ -51,6 +51,9 @@ pub(crate) struct Tif {
     /// The generation each of `own` was sent in: a discard since then took
     /// it away, though the thread may still have it ([`Self::holds`]).
     born: [AtomicU64; 31],
+    /// The signals it took in and has not delivered yet, its own and the
+    /// process's.
+    pub(crate) hands: crate::sigpending::Hands,
     /// Its process is the init of a nested PID namespace, as its
     /// [`Targets`] say.
     unkillable: AtomicBool,
@@ -513,12 +516,15 @@ impl Seat {
             Self::Copy => false,
         }
     }
-    /// The state is `tif`'s thread's, which blocks `mask`.
-    pub(crate) fn take(&mut self, tif: &Arc<Tif>, mask: u64) {
-        if self.tif().is_none_or(|own| !Arc::ptr_eq(own, tif)) {
+    /// The state is `tif`'s thread's, which blocks `mask`; whether it was not
+    /// before ([`crate::ThreadState::take_seat`]).
+    pub(crate) fn take(&mut self, tif: &Arc<Tif>, mask: u64) -> bool {
+        let new = self.tif().is_none_or(|own| !Arc::ptr_eq(own, tif));
+        if new {
             tif.set_blocked(mask);
             *self = Self::Thread(Arc::clone(tif));
         }
+        new
     }
 }
 impl Clone for Seat {

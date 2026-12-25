@@ -1396,7 +1396,7 @@ pub struct ThreadState {
     pub alt_stack: AltStack,
     pub clear_child_tid: u64,
     pub exit_status: Option<ExitStatus>,
-    pub(crate) pending: Vec<signals::PendingSignal>,
+    pub(crate) pending: sigpending::Pending,
     /// How it takes the process's signals in.
     pub(crate) seat: targets::Seat,
     /// The signals [`signals::queue`] has made pending here that Linux would
@@ -1484,6 +1484,12 @@ pub struct ThreadState {
 }
 
 impl ThreadState {
+    /// It is `tif`'s thread's, which blocks `mask` ([`targets::Seat::take`]).
+    pub(crate) fn take_seat(&mut self, tif: &Arc<targets::Tif>, mask: u64) {
+        if self.seat.take(tif, mask) {
+            self.pending.show_in(&tif.hands);
+        }
+    }
     /// Names the thread after the last component of `path`, cut to 15
     /// bytes, as Linux's exec does.
     pub fn name_after(&mut self, path: &[u8]) {
@@ -1548,7 +1554,7 @@ pub struct Kernel {
 struct Published {
     tid: u32,
     name: [u8; 16],
-    signals: (u64, u64),
+    blocked: u64,
     memory: usize,
     files: [usize; 3],
     credentials: credentials::Credentials,
@@ -2170,18 +2176,12 @@ impl Kernel {
     /// Publishes what other processes read of this thread in `/proc`, when
     /// it has changed since the last time.
     pub(crate) fn publish(&mut self, tid: u32, state: &ThreadState, mem: &AddressSpace) {
-        let pending = state
-            .pending
-            .iter()
-            .filter(|s| (1..=64).contains(&s.number))
-            .fold(0u64, |mask, s| mask | 1 << (s.number - 1));
-        let signals = (state.signal_mask, pending);
         let memory = std::ptr::from_ref(mem).addr();
         let files = self.files.identity();
         if self.published.as_ref().is_some_and(|p| {
             p.tid == tid
                 && p.name == state.name
-                && p.signals == signals
+                && p.blocked == state.signal_mask
                 && p.memory == memory
                 && p.files == files
                 && p.credentials == state.credentials
@@ -2195,8 +2195,7 @@ impl Kernel {
             tid,
             threads::PublicThread {
                 name: state.name,
-                blocked: signals.0,
-                pending,
+                blocked: state.signal_mask,
                 credentials: state.credentials.clone(),
                 memory: Some(mem.view()),
                 files: self.files.view(),
@@ -2208,7 +2207,7 @@ impl Kernel {
         self.published = Some(Published {
             tid,
             name: state.name,
-            signals,
+            blocked: state.signal_mask,
             memory,
             files,
             credentials: state.credentials.clone(),
@@ -2450,8 +2449,7 @@ impl Kernel {
         self.group.register(thread.tid, Arc::clone(&self.inbox));
         thread
             .state
-            .seat
-            .take(self.inbox.tif(), thread.state.signal_mask);
+            .take_seat(self.inbox.tif(), thread.state.signal_mask);
         if let Some(status) = self.group.status() {
             self.fixup_robust_unlock(thread, mem);
             return Next::Exit(status);
@@ -2942,8 +2940,7 @@ impl Kernel {
         self.group.register(thread.tid, Arc::clone(&self.inbox));
         thread
             .state
-            .seat
-            .take(self.inbox.tif(), thread.state.signal_mask);
+            .take_seat(self.inbox.tif(), thread.state.signal_mask);
         // Running the `vsyscall` page, which Linux emulates before it looks
         // for a VMA (`do_user_addr_fault`).
         if let Some(address) = vsyscall::entered(&reason) {

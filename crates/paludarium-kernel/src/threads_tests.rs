@@ -1086,6 +1086,7 @@ fn futex_signal_frame_restarts_only_untimed_sa_restart() {
 #[test]
 fn a_waiting_thread_sees_a_handler_set_after_it_began_waiting() {
     let group = ThreadGroup::default();
+    group.register(1, Arc::new(SignalInbox::default()));
     // The waiter's copy of the actions predates the handler.
     let mut waiter = ThreadState::default();
     group.set_action(
@@ -1147,7 +1148,7 @@ fn the_init_of_a_nested_pid_namespace_keeps_a_traced_threads_signals_for_its_tra
     group.set_process_inbox(Arc::clone(&inbox));
     group.register(1, Arc::clone(&inbox));
     let mut state = ThreadState::default();
-    state.seat.take(inbox.tif(), 0);
+    state.take_seat(inbox.tif(), 0);
     inbox.drain(&mut state);
     // Untraced, SIGUSR1 from inside the namespace goes as it is sent.
     assert!(group.drops_as_init(10, false, 1, 0));
@@ -1217,7 +1218,7 @@ fn a_signal_moved_before_its_thread_looks_still_wakes_it() {
         group.register(3, Arc::clone(&following));
         let [mut leader, mut other] = [&leading, &following].map(|inbox| {
             let mut state = ThreadState::default();
-            state.seat.take(inbox.tif(), 0);
+            state.take_seat(inbox.tif(), 0);
             group.drain_process(&mut state);
             inbox.drain(&mut state);
             state
@@ -1683,7 +1684,7 @@ fn sleepers(tids: &[u32]) -> (Arc<ThreadGroup>, Vec<(Arc<SignalInbox>, ThreadSta
             group.register(tid, Arc::clone(&inbox));
             inbox.blocked_flag().store(true, Ordering::SeqCst);
             let mut state = ThreadState::default();
-            state.seat.take(inbox.tif(), 0);
+            state.take_seat(inbox.tif(), 0);
             group.drain_process(&mut state);
             (inbox, state)
         })
@@ -1696,7 +1697,7 @@ fn takers(group: &ThreadGroup, threads: &mut [(Arc<SignalInbox>, ThreadState)]) 
         .filter(|&at| {
             let state = &mut threads[at].1;
             group.drain_process(state);
-            !std::mem::take(&mut state.pending).is_empty()
+            !state.pending.change(std::mem::take).is_empty()
         })
         .collect()
 }
@@ -1802,6 +1803,168 @@ fn a_second_stop_signal_is_not_queued_until_sigcont_takes_the_first() {
         }
     }
 }
+/// `ShdPnd` and `SigPnd` have a signal as it waits and once a thread took it
+/// in, though that thread looks no more, and not once it is delivered,
+/// discarded or another thread's.
+#[test]
+fn the_pending_sets_follow_each_signal_to_its_end() {
+    let (group, mut threads) = sleepers(&[1, 2]);
+    let take = |state: &mut ThreadState| signals::take_pending(state, 0).number;
+    // One for the process, delivered.
+    group.send_process_from(10, 9, 0).unwrap();
+    assert_eq!(group.shared_pending(), signals::bit(10));
+    group.drain_process(&mut threads[0].1);
+    assert!(group.process_pending_signals().is_empty());
+    assert_eq!(group.shared_pending(), signals::bit(10));
+    assert_eq!(group.own_pending(1), 0);
+    assert_eq!(take(&mut threads[0].1), 10);
+    assert_eq!(group.shared_pending(), 0);
+    // A real-time one for a thread.
+    let (inbox, state) = &mut threads[0];
+    inbox.send_thread(34, 0).unwrap();
+    assert_eq!(group.own_pending(1), signals::bit(34));
+    inbox.drain(state);
+    assert_eq!(group.own_pending(1), signals::bit(34));
+    assert_eq!(group.shared_pending() | group.own_pending(2), 0);
+    assert_eq!(take(state), 34);
+    assert_eq!(group.own_pending(1), 0);
+    // One ignored waits for a tracer to see it, and then for its thread.
+    inbox.tif().set_traced(true);
+    inbox.send_thread(28, 0).unwrap();
+    inbox.drain(state);
+    assert_eq!(group.own_pending(1), signals::bit(28));
+    inbox.tif().set_traced(false);
+    assert_eq!(group.own_pending(1), signals::bit(28));
+    assert_eq!(take(state), 28);
+    assert_eq!(group.own_pending(1), 0);
+    // One a sleeping thread blocks goes as another ignores it.
+    state.signal_mask = signals::bit(10);
+    group.settle_mask(state);
+    inbox.send_thread(10, 0).unwrap();
+    inbox.drain(state);
+    assert_eq!(group.own_pending(1), signals::bit(10));
+    group.discard_pending(10, &mut threads[1].1);
+    assert_eq!(group.own_pending(1), 0);
+    // One the thread that took it in blocks then is another's to take.
+    group.send_process_from(12, 9, 0).unwrap();
+    group.drain_process(&mut threads[0].1);
+    threads[0].1.signal_mask |= signals::bit(12);
+    group.settle_mask(&mut threads[0].1);
+    assert_eq!(group.shared_pending(), signals::bit(12));
+    group.take_process(&mut threads[1].1);
+    assert_eq!(take(&mut threads[1].1), 12);
+    assert_eq!(group.shared_pending(), 0);
+    // One ignored waits as both threads block it, until one that does no
+    // more takes it in to drop it.
+    for (_, state) in &mut threads {
+        state.signal_mask = signals::bit(28);
+        group.settle_mask(state);
+    }
+    let named = crate::targets::Sent::Thread(2);
+    group
+        .send_process_signal_to(signals::PendingSignal::user(28, 0), named)
+        .unwrap();
+    assert_eq!(group.shared_pending(), signals::bit(28));
+    threads[0].1.signal_mask = 0;
+    group.take_process(&mut threads[0].1);
+    assert!(group.process_pending_signals().is_empty());
+    assert_eq!(take(&mut threads[0].1), 28);
+    assert_eq!(group.shared_pending(), 0);
+}
+/// A pending signal stays as its action comes to ignore it without a
+/// `sigaction`, as `SA_RESETHAND` does, and a periodic timer's as the ignore
+/// that discarded it is lifted, though its thread has not looked since.
+#[test]
+fn the_pending_sets_keep_what_a_thread_has_yet_to_look_at() {
+    let (group, mut threads) = sleepers(&[1, 2]);
+    let handler = crate::SignalAction {
+        handler: 0x1000,
+        ..crate::SignalAction::default()
+    };
+    group.set_action(28, handler);
+    let (inbox, state) = &mut threads[0];
+    inbox.send_thread(28, 0).unwrap();
+    inbox.drain(state);
+    group.set_action(28, crate::SignalAction::default());
+    assert_eq!(group.own_pending(1), signals::bit(28));
+    assert_eq!(signals::take_pending(state, 0).number, 28);
+    let timer = |id, periodic| signals::PendingSignal {
+        timer: Some(signals::TimerSignal {
+            id,
+            periodic,
+            made: Default::default(),
+            overrun: 0,
+            value: 0,
+            seq: 0,
+        }),
+        ..signals::PendingSignal::thread(10, -2)
+    };
+    for (periodic, left) in [(true, signals::bit(10)), (false, 0)] {
+        let (inbox, state) = &mut threads[0];
+        inbox.send_timer(timer(1, periodic), true);
+        inbox.drain(state);
+        group.discard_pending(10, &mut threads[1].1);
+        assert_eq!(group.own_pending(1), 0, "{periodic}");
+        group.unignore_timers(10, None);
+        assert_eq!(group.own_pending(1), left, "{periodic}");
+        threads[0].1.pending.clear();
+    }
+}
+/// A process's signal that a `sigaction` discarded in one thread's hands shows
+/// no more once that thread gives it back, as it blocks it or exits.
+#[test]
+fn a_discarded_signal_given_back_is_not_shown() {
+    for exits in [false, true] {
+        let (group, mut threads) = sleepers(&[1, 2]);
+        group
+            .send_process_signal(signals::PendingSignal::user(10, 0))
+            .unwrap();
+        group.take_process(&mut threads[0].1);
+        assert_eq!(threads[0].1.pending.len(), 1);
+        assert_eq!(group.shared_pending(), signals::bit(10));
+        group.discard_pending(10, &mut threads[1].1);
+        assert_eq!(group.shared_pending(), 0);
+        let state = &mut threads[0].1;
+        if exits {
+            group.exit_signals(1, state);
+        } else {
+            state.signal_mask = signals::bit(10);
+            group.settle_mask(state);
+        }
+        assert_eq!(group.shared_pending(), 0, "{exits}");
+    }
+}
+/// A timer's signal its thread took in goes by the setting it expired with
+/// last: a periodic one stays as the ignore that discarded it is lifted.
+#[test]
+fn the_pending_sets_follow_a_timer_set_again() {
+    let timer = |seq, periodic| signals::PendingSignal {
+        timer: Some(signals::TimerSignal {
+            id: 1,
+            periodic,
+            made: Default::default(),
+            overrun: 0,
+            value: 0,
+            seq,
+        }),
+        ..signals::PendingSignal::thread(10, -2)
+    };
+    for (periodic, left) in [(true, signals::bit(10)), (false, 0)] {
+        let (group, mut threads) = sleepers(&[1, 2]);
+        let (inbox, state) = &mut threads[0];
+        state.signal_mask = signals::bit(10);
+        group.settle_mask(state);
+        for (seq, periodic) in [(0, !periodic), (1, periodic)] {
+            signals::queue(state, timer(seq, periodic));
+        }
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(inbox.own_pending(), signals::bit(10));
+        group.discard_pending(10, &mut threads[1].1);
+        assert_eq!(group.own_pending(1), 0);
+        group.unignore_timers(10, None);
+        assert_eq!(group.own_pending(1), left, "{periodic}");
+    }
+}
 #[test]
 fn a_thread_that_exits_or_blocks_a_signal_leaves_it_to_another() {
     let (group, mut threads) = sleepers(&[1, 2]);
@@ -1843,9 +2006,11 @@ fn an_ignored_signal_is_dropped_as_it_is_sent() {
     assert_eq!(pending(), signals::bit(20));
     group.send_process_from(18, 9, 0).unwrap();
     assert_eq!(pending(), 0);
-    // Kept if the leader blocks it, or is traced.
-    threads[0].1.signal_mask = signals::bit(28);
-    group.drain_process(&mut threads[0].1);
+    // Kept if both block it, or the leader is traced.
+    for (_, state) in &mut threads {
+        state.signal_mask = signals::bit(28);
+        group.drain_process(state);
+    }
     group.send_process_from(28, 9, 0).unwrap();
     assert_eq!(pending(), signals::bit(28));
     group.send_process_from(23, 9, 0).unwrap();
@@ -1883,7 +2048,7 @@ fn two_threads() -> (
         let inbox = Arc::new(SignalInbox::default());
         group.register(tid, Arc::clone(&inbox));
         let mut state = ThreadState::default();
-        state.seat.take(inbox.tif(), 0);
+        state.take_seat(inbox.tif(), 0);
         crate::account_cpu(&host, &group, &mut state, tid);
         // Neither has a look to take from its start.
         inbox.tif().take_look();
@@ -2442,7 +2607,7 @@ fn a_handed_over_timer_signal_taken_back_is_kept() {
     let back = discards.take_back(1, 1 << 9);
     assert_eq!(back.len(), 1);
     assert_eq!(back[0].timer.map(|t| t.id), Some(0));
-    one.pending.extend(back);
+    one.pending.change(|list| list.extend(back));
     assert_eq!(discards.apply_by(&mut one, 1), 0);
     assert_eq!(one.pending.len(), 1);
     let left = discards.take_handed();
