@@ -5774,18 +5774,111 @@ pub(crate) fn output_struct(c: &Context<'_>, addr: u64, b: &[u8]) -> Result<(), 
 }
 /// Linux's largest single read or write (`MAX_RW_COUNT`).
 pub(crate) const MAX_RW_COUNT: usize = 0x7fff_f000;
-/// `vfs_write` asks that all `count` bytes at `at` are in the user half
-/// (`EFAULT`) before the count is cut to [`MAX_RW_COUNT`], but after whether
-/// the file has a write at all. Asked here for a plain `write`
-/// ([`has_write_iter`]), which may read less than it is given
-/// ([`proc_write_reads`]) and so not meet the end, or nothing at all.
-fn plain_write_range(file: &Arc<dyn FileHandle>, at: u64, count: u64) -> Result<(), Errno> {
-    crate::sockets::access_ok_u64(at, count).or_else(|error| {
-        if has_write_iter(&**file) || cannot_write(file) {
-            return Ok(());
-        }
-        Err(error)
-    })
+/// What Linux asks of a `read`, `write`, `pread64` or `pwrite64` of `count`
+/// bytes at `at` between the access mode and the file's own operation: whether
+/// `file` has the operation at all (`EINVAL`), whether all the bytes are in the
+/// user half (`EFAULT`), before the count is cut to [`MAX_RW_COUNT`], then
+/// `position`, for a file that has one ([`area`]). From here on the call has
+/// reached the file ([`crate::io_accounting::reached`]).
+fn verified(
+    file: &Arc<dyn FileHandle>,
+    write: bool,
+    at: u64,
+    count: u64,
+    position: Option<u64>,
+) -> Result<(), Errno> {
+    let operations = file.operations();
+    if !operations.has(write) {
+        return Err(Errno::EINVAL);
+    }
+    crate::sockets::access_ok_u64(at, count)?;
+    if let Some(position) = position {
+        area(file, count, position)?;
+    }
+    crate::io_accounting::reached();
+    if operations == paludarium_host::Operations::Refusing {
+        return Err(Errno::EINVAL);
+    }
+    Ok(())
+}
+/// [`verified`] for a write at the file's position.
+pub(crate) fn verified_write(
+    c: &Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    at: u64,
+    count: u64,
+) -> Result<(), Errno> {
+    verified(file, true, at, count, position_asked(c, file, count, 0))
+}
+/// Whether the kernel asks for the position of a write of `count` bytes with
+/// `flags` before all else. A file that does not look for itself
+/// ([`FileHandle::refuses_past_end`]) is always asked. For one that does, a
+/// write that it refuses did nothing yet, so that it is asked for only where
+/// something would come first: a part of the write, or a wait or an effect of
+/// `flags`, of `RLIMIT_FSIZE` or of memory a `userfaultfd` fills. Memory that
+/// cannot be read asks for it then ([`unsought`]).
+///
+/// Nothing remembers where the position is: a seek, an append, a read or
+/// write and another process of the host all move it.
+fn asks_position(c: &Context<'_>, file: &Arc<dyn FileHandle>, count: u64, flags: u32) -> bool {
+    !file.refuses_past_end()
+        || flags != 0
+        || count > crate::syscalls::WRITE_CHUNK as u64
+        || c.group.fsize() != u64::MAX
+        || paludarium_mmu::userfault_ever_registered()
+}
+/// The file's position, if it has one and it is asked for
+/// ([`asks_position`]).
+fn position_asked(
+    c: &Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    count: u64,
+    flags: u32,
+) -> Option<u64> {
+    if asks_position(c, file, count, flags) {
+        file.seek(0, 1).ok()
+    } else {
+        None
+    }
+}
+/// The error of a write of `count` bytes that failed with `error` in its file:
+/// `EINVAL`, uncounted, where that is for a position the kernel did not ask
+/// for ([`unsought`]), as a host refuses one with this or `EFBIG`.
+pub(crate) fn write_error(file: &Arc<dyn FileHandle>, count: u64, error: Errno) -> Errno {
+    if !matches!(error, Errno::EINVAL | Errno(27)) {
+        return error;
+    }
+    unsought(file, count).err().unwrap_or(error)
+}
+/// The [`area`] of a write that failed, or whose memory cannot be read, for a
+/// file whose position was not asked for before ([`asks_position`]).
+pub(crate) fn unsought(file: &Arc<dyn FileHandle>, count: u64) -> Result<(), Errno> {
+    let Ok(position) = file.seek(0, 1) else {
+        return Ok(());
+    };
+    // Refused before the file, so not counted.
+    area(file, count, position).inspect_err(|_| crate::io_accounting::not_reached())
+}
+/// Whether `count` bytes from `offset` are positions `file` can have, as
+/// Linux's `rw_verify_area` asks before every read and write: an end past the
+/// largest is `EINVAL`. A file of unsigned offsets takes a negative position,
+/// and an end past `i64::MAX`, unless the count would carry it past the last
+/// byte (`EOVERFLOW`).
+fn area(file: &Arc<dyn FileHandle>, count: u64, offset: u64) -> Result<(), Errno> {
+    if (count as i64) < 0 {
+        return Err(Errno::EINVAL);
+    }
+    // Neither is negative, so the sum does not wrap.
+    if (offset as i64) >= 0 && offset + count <= i64::MAX as u64 {
+        return Ok(());
+    }
+    if !unsigned_offsets(file) {
+        return Err(Errno::EINVAL);
+    }
+    if (offset as i64) < 0 && count >= offset.wrapping_neg() {
+        return Err(Errno::EOVERFLOW);
+    }
+    Ok(())
 }
 /// The file a positioned read or write uses, checked in the order of Linux's
 /// `ksys_pread64` and `ksys_pwrite64` since its 697f252a941c: the descriptor
@@ -5803,11 +5896,23 @@ fn positioned(
     if (offset as i64) < 0 && !unsigned_offsets(&file) {
         return Err(Errno::EINVAL);
     }
-    file.seek(0, 1).map_err(|_| Errno::ESPIPE)?;
-    // A signalfd and an inotify instance seek (Linux's `noop_llseek`) but
-    // are not opened with FMODE_PREAD or FMODE_PWRITE.
+    // A pidfd and a namespace file do not seek, but are opened with
+    // FMODE_PREAD and FMODE_PWRITE.
+    let positioned = file.as_any().is_some_and(|any| {
+        any.is::<crate::processes::PidFd>() || any.is::<crate::namespaces::NamespaceFile>()
+    });
+    if !positioned {
+        file.seek(0, 1).map_err(|_| Errno::ESPIPE)?;
+    }
+    // These seek (Linux's `noop_llseek`, or nowhere at all) but are not
+    // opened with FMODE_PREAD or FMODE_PWRITE.
     if file.as_any().is_some_and(|any| {
-        any.is::<crate::signalfd::SignalFile>() || any.is::<crate::inotify::Instance>()
+        any.is::<crate::signalfd::SignalFile>()
+            || any.is::<crate::inotify::Instance>()
+            || any.is::<crate::fanotify::Group>()
+            || any.is::<crate::userfaultfd::UserfaultFile>()
+            || any.is::<crate::bpf::MapFile>()
+            || any.is::<crate::bpf_prog::ProgFile>()
     }) {
         return Err(Errno::ESPIPE);
     }
@@ -5820,6 +5925,10 @@ fn positioned(
         file.opened_to_read()
     }) {
         return Err(Errno::EBADF);
+    }
+    // Neither has a read or a write.
+    if positioned {
+        return Err(Errno::EINVAL);
     }
     Ok(file)
 }
@@ -5971,26 +6080,13 @@ fn request(
     offset: u64,
     read: bool,
 ) -> Result<usize, Errno> {
-    // As Linux's `rw_verify_area`: a file of unsigned offsets takes a
-    // negative position, and an end past `i64::MAX`, unless the count
-    // would carry it past the last byte (`EOVERFLOW`).
-    let unsigned = unsigned_offsets(file);
-    if (count as i64) < 0 {
-        return Err(Errno::EINVAL);
-    }
-    if (offset as i64) < 0 {
-        if !unsigned {
-            return Err(Errno::EINVAL);
-        }
-        if count >= offset.wrapping_neg() {
-            return Err(Errno::EOVERFLOW);
-        }
-    } else if offset.saturating_add(count) > i64::MAX as u64 && !unsigned {
-        return Err(Errno::EINVAL);
-    }
-    let len = usize::try_from(count)
-        .map_err(|_| Errno::EINVAL)?
-        .min(MAX_RW_COUNT);
+    area(file, count, offset)?;
+    amount(file, count, offset, read)
+}
+/// [`request`] once [`area`] has passed.
+fn amount(file: &Arc<dyn FileHandle>, count: u64, offset: u64, read: bool) -> Result<usize, Errno> {
+    // Cut first, as the count may not fit a `usize` (wasm32).
+    let len = usize::try_from(count.min(MAX_RW_COUNT as u64)).map_err(|_| Errno::EINVAL)?;
     if !read {
         return Ok(len);
     }
@@ -7214,7 +7310,7 @@ fn store_in_part(c: &Context<'_>, memory: Memory<'_>, at: usize, bytes: &[u8]) -
 /// ([`crate::inet::sent_before_fault`]). Any other file's write is
 /// `EFAULT` when a byte of `segments` cannot be read.
 fn written_from<'s>(
-    c: &Context<'_>,
+    c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     segments: &'s [(u64, usize)],
     len: usize,
@@ -7227,11 +7323,31 @@ fn written_from<'s>(
         socket.check_datagram_send(len)?;
     }
     crate::netlink::check_write(c, file, len)?;
+    let appends =
+        flags & RWF_APPEND != 0 || (file.flags() & O_APPEND != 0 && flags & RWF_NOAPPEND == 0);
+    let asked = asks_position(c, file, len as u64, flags);
+    let mut len = len;
+    if appends && len > 0 && asked {
+        len = below_the_end(c, file, len)?;
+    }
     let mut take = len;
-    if !segments
-        .iter()
-        .all(|&(base, length)| c.mem.check_read(GuestAddr(base), length).is_ok())
-    {
+    let mut left = len;
+    // Only what is taken: even a check of the rest may wait (`userfaultfd`).
+    if !segments.iter().all(|&(base, length)| {
+        let here = length.min(left);
+        left -= here;
+        c.mem.check_read(GuestAddr(base), here).is_ok()
+    }) {
+        // What an ordinary write leaves to its file comes before the memory.
+        if !asked {
+            if at.is_none() {
+                unsought(file, len as u64)?;
+            }
+            if appends && len > 0 {
+                len = below_the_end(c, file, len)?;
+                take = len;
+            }
+        }
         let faulted = |c: &Context<'_>| {
             segments
                 .iter()
@@ -7296,8 +7412,6 @@ fn written_from<'s>(
             if !copies_in_part(file, &stat) {
                 return Err(faulted(c));
             }
-            let appends = flags & RWF_APPEND != 0
-                || (file.flags() & O_APPEND != 0 && flags & RWF_NOAPPEND == 0);
             let start = if appends {
                 None
             } else {
@@ -7336,6 +7450,24 @@ fn written_from<'s>(
         len: take,
         lock: file.write_lock(),
     })
+}
+/// How much of a `len`-byte append to a regular file fits below the limit of
+/// `RLIMIT_FSIZE`, which raises `SIGXFSZ`, and then the largest size, `EFBIG`
+/// when nothing does; all of it for any other file.
+fn below_the_end(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    len: usize,
+) -> Result<usize, Errno> {
+    let stat = file.stat()?;
+    if stat.mode & S_IFMT != S_IFREG || made_by_kernel(file) {
+        return Ok(len);
+    }
+    let len = size_limited_from(c, file, stat.size, len)?;
+    match (i64::MAX as u64).saturating_sub(stat.size) {
+        0 => Err(Errno(27)), // EFBIG
+        room => Ok(len.min(usize::try_from(room).unwrap_or(usize::MAX))),
+    }
 }
 /// The most bytes of a write gathered at once where the file takes them a
 /// piece at a time, as Linux copies a page or a folio at a time: a write
@@ -7379,9 +7511,6 @@ impl<'s> Written<'s> {
             from: Source::Pinned(memory),
             lock: file.write_lock(),
         }
-    }
-    fn len(&self) -> usize {
-        self.len
     }
     fn is_empty(&self) -> bool {
         self.len == 0
@@ -7461,6 +7590,23 @@ fn hold(lock: Option<&Mutex<()>>) -> Option<std::sync::MutexGuard<'_, ()>> {
 /// [`hold`]'s.
 fn hold_writes(file: &Arc<dyn FileHandle>) -> Option<Arc<Mutex<()>>> {
     file.write_lock()
+}
+/// [`hold`] for a write with the `RWF_*` `flags`: one with `RWF_NOWAIT` does
+/// not wait for another write to end (`EAGAIN`).
+fn hold_unless_nowait(
+    lock: Option<&Mutex<()>>,
+    flags: u32,
+) -> Result<Option<std::sync::MutexGuard<'_, ()>>, Errno> {
+    use std::sync::TryLockError;
+    if flags & RWF_NOWAIT == 0 {
+        return Ok(hold(lock));
+    }
+    lock.map(|lock| match lock.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => Err(Errno::EAGAIN),
+    })
+    .transpose()
 }
 /// A write of `len` bytes a [`PIECE`] at a time, holding `lock` throughout:
 /// `fill` puts the bytes from `done` in, and `write` writes them. A short
@@ -7973,19 +8119,20 @@ fn aio_write(
     }
     // A guest buffer is taken as `write` takes it, up to the page that
     // faults where the file copies in part.
-    let bytes = match memory {
-        Memory::Guest(segments) => {
-            let at = aio_positioned(file).then_some(offset);
-            written_from(c, file, segments, memory.total(), at, flags)?
-        }
-        Memory::Pinned { .. } => Written::pinned(file, memory),
+    let taken = |c: &mut Context<'_>, len, at| match memory {
+        Memory::Guest(segments) => written_from(c, file, segments, len, at, flags),
+        Memory::Pinned { .. } => Ok(Written::pinned(file, memory).cut(len)),
     };
-    if bytes.is_empty() {
-        return Ok(0);
-    }
     if !aio_positioned(file) {
+        let bytes = taken(c, memory.total(), None)?;
+        if bytes.is_empty() {
+            return Ok(0);
+        }
         let written = bytes.write(c, |c, _, b| write_io_with(c, file, b, nosignal, nowait))?;
         return sync_written(file, flags, written);
+    }
+    if memory.total() == 0 {
+        return Ok(0);
     }
     // A buffered write the file system cannot do without waiting
     // (ext4_buffered_write_iter's EOPNOTSUPP) is the event's result.
@@ -7993,15 +8140,15 @@ fn aio_write(
         return Err(Errno::EOPNOTSUPP);
     }
     let lock = hold_writes(file);
-    let _whole = hold(lock.as_deref());
+    let _whole = hold_unless_nowait(lock.as_deref(), flags)?;
     let start = appending(file, flags)?.unwrap_or(offset);
     let unappended = unappended(file, flags);
     let len = if unappended {
-        size_limited_from(c, file, start, bytes.len())?
+        size_limited_from(c, file, start, memory.total())?
     } else {
-        size_limited(c, file, Some(start), bytes.len())?
+        size_limited(c, file, Some(start), memory.total())?
     };
-    let written = bytes.cut(len).write_held(c, |c, done, b| {
+    let written = taken(c, len, Some(offset))?.write_held(c, |c, done, b| {
         let at = start + done as u64;
         let writer = Some(&c.process.credentials);
         Ok(if unappended {
@@ -8067,7 +8214,7 @@ fn readv(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     if !file.opened_to_read() {
         return Err(Errno::EBADF);
     }
-    if cannot_read_or_write(&file) {
+    if !file.operations().has(false) {
         return Err(Errno::EINVAL);
     }
     if let Some(instance) = crate::inotify::of(&file) {
@@ -8122,6 +8269,10 @@ fn readv(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     let partial = !pipe && !writable(c, &segments);
     let faulting = partial && !copies_in_part(&file, &file.stat()?);
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
+    // No bytes are nothing to ask, of a directory too.
+    if total == 0 {
+        return Ok(0);
+    }
     let position = file.seek(0, 1).ok();
     let len = match position {
         Some(position) => request(&file, total as u64, position, true)?,
@@ -8132,14 +8283,8 @@ fn readv(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     } else {
         len
     };
-    if total == 0 && flags != 0 {
-        return Ok(0);
-    }
     let flags = rw_flags(&file, flags, false)?;
-    // `vfs_readv` asks only for some bytes.
-    if total > 0 {
-        access_permission(c, &file)?;
-    }
+    access_permission(c, &file)?;
     if faulting {
         let from = At::Position(flags & RWF_NOWAIT != 0);
         return read_faulting(c, &file, &segments, from, true);
@@ -8204,7 +8349,7 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     if !file.opened_to_write() {
         return Err(Errno::EBADF);
     }
-    if cannot_write(&file) {
+    if !file.operations().has(true) {
         return Err(Errno::EINVAL);
     }
     if crate::sockets::pipe(&file).is_some() {
@@ -8258,20 +8403,23 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     }
     let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
+    if total == 0 {
+        return Ok(0);
+    }
+    if let Some(position) = position_asked(c, &file, total as u64, flags) {
+        area(&file, total as u64, position)?;
+    }
     if !has_write_iter(&*file) {
-        if total == 0 {
-            return Ok(0);
-        }
         if flags & !RWF_HIPRI != 0 {
             return Err(Errno::EOPNOTSUPP);
         }
         return write_buffers(c, &file, &segments, None);
     }
-    let bytes = written_from(c, &file, &segments, total, None, flags)?;
-    if bytes.is_empty() && flags != 0 {
-        return Ok(0);
-    }
     let flags = rw_flags(&file, flags, true)?;
+    // As in `write`: held from before the end and the limit cut the write,
+    // which looks only at the memory of what is left.
+    let lock = hold_writes(&file);
+    let _whole = hold_unless_nowait(lock.as_deref(), flags)?;
     // An RWF_APPEND write starts at the end and leaves the position after
     // what it wrote, as the kiocb's position goes back to the file's. As in
     // Linux's `do_writev`, a write that fails (`EFBIG`, `EINTR`, or a sync
@@ -8286,8 +8434,9 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
         // then moves past what was written.
         if unappended(&file, flags) && file.stat()?.mode & S_IFMT == S_IFREG {
             let position = file.seek(0, 1)?;
-            let len = size_limited_from(c, &file, position, bytes.len())?;
-            let written = bytes.cut(len).write(c, |c, done, b| {
+            let len = size_limited_from(c, &file, position, total)?;
+            let bytes = written_from(c, &file, &segments, len, None, flags)?;
+            let written = bytes.write_held(c, |c, done, b| {
                 let at = position + done as u64;
                 Ok(write_at_unappended(&file, at, b, Some(&c.process.credentials))? as u64)
             })?;
@@ -8297,13 +8446,17 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
             }
             return sync_written(&file, flags, written);
         }
-        let lock = hold_writes(&file);
-        let _whole = hold(lock.as_deref());
-        if let Some(end) = appending(&file, flags)? {
+        let end = appending(&file, flags)?;
+        let len = match end {
+            Some(end) => size_limited_from(c, &file, end, total)?,
+            None => size_limited(c, &file, None, total)?,
+        };
+        let bytes = written_from(c, &file, &segments, len, None, flags)?;
+        // Only once the memory is there: `fdinfo` shows the position.
+        if let Some(end) = end {
             file.seek(end as i64, 0)?;
         }
-        let len = size_limited(c, &file, None, bytes.len())?;
-        let written = bytes.cut(len).write_held(c, |c, _, b| {
+        let written = bytes.write_held(c, |c, _, b| {
             write_io_with(
                 c,
                 &file,
@@ -8321,7 +8474,7 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     {
         let _ = file.seek(before as i64, 0);
     }
-    result
+    result.map_err(|e| write_error(&file, total as u64, e))
 }
 
 /// `preadv` and `pwritev`, and `preadv2` and `pwritev2` at an offset, as
@@ -8333,7 +8486,7 @@ fn positioned_vector(
     flags: u32,
 ) -> Result<u64, Errno> {
     let file = positioned(c, a[0], a[3], write)?;
-    if write && cannot_write(&file) {
+    if !file.operations().has(write) {
         return Err(Errno::EINVAL);
     }
     let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
@@ -8341,24 +8494,19 @@ fn positioned_vector(
     let partial = !write && !writable(c, &segments);
     let faulting = partial && !copies_in_part(&file, &file.stat()?);
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
-    let len = request(&file, total as u64, a[3], !write)?;
-    if total == 0 && flags != 0 {
+    if total == 0 {
         return Ok(0);
     }
+    let len = request(&file, total as u64, a[3], !write)?;
     if write && !has_write_iter(&*file) {
         if flags & !RWF_HIPRI != 0 {
             return Err(Errno::EOPNOTSUPP);
-        }
-        if total == 0 {
-            return Ok(0);
         }
         return write_buffers(c, &file, &segments, Some(&mut { a[3] }));
     }
     let flags = rw_flags(&file, flags, write)?;
     if !write {
-        if total > 0 {
-            access_permission(c, &file)?;
-        }
+        access_permission(c, &file)?;
         if faulting {
             return read_faulting(c, &file, &segments, At::Offset(a[3]), true);
         }
@@ -8375,7 +8523,7 @@ fn positioned_vector(
         return copy_out_read(c, &file, &segments, &b[..count], false);
     }
     let lock = hold_writes(&file);
-    let _whole = hold(lock.as_deref());
+    let _whole = hold_unless_nowait(lock.as_deref(), flags)?;
     let offset = appending(&file, flags)?.unwrap_or(a[3]);
     let len = if unappended(&file, flags) {
         size_limited_from(c, &file, offset, len)?
@@ -9670,7 +9818,7 @@ mod mtime_tests {
 }
 pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let n = c.number;
-    crate::io_accounting::forget_lookup();
+    crate::io_accounting::not_reached();
     let result = run(c, n, a);
     if c.files.caches.notify.watching() {
         accessed(c, n, a, &result);
@@ -9782,16 +9930,15 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         // position. On x86-64 the offset of preadv and pwritev is a[3] alone.
         17 => {
             let file = positioned(c, a[0], a[3], false)?;
-            let len = request(&file, a[2], a[3], true)?;
+            verified(&file, false, a[1], a[2], Some(a[3]))?;
+            let len = amount(&file, a[2], a[3], true)?;
             // A regular file's read copies out up to the page that faults.
             let partial = c.mem.check_write(GuestAddr(a[1]), len).is_err();
             let len = if !partial {
                 len
             } else if copies_in_part(&file, &file.stat()?) {
-                crate::sockets::access_ok_u64(a[1], a[2].min(MAX_RW_COUNT as u64))?;
                 partial_read_len(c, &file, &[(a[1], len)], len)?
             } else {
-                crate::sockets::access_ok_u64(a[1], a[2].min(MAX_RW_COUNT as u64))?;
                 access_permission(c, &file)?;
                 return read_faulting(c, &file, &[(a[1], len)], At::Offset(a[3]), false);
             };
@@ -9806,8 +9953,8 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         }
         18 => {
             let file = positioned(c, a[0], a[3], true)?;
-            plain_write_range(&file, a[1], a[2])?;
-            let len = request(&file, a[2], a[3], false)?;
+            verified(&file, true, a[1], a[2], Some(a[3]))?;
+            let len = amount(&file, a[2], a[3], false)?;
             let lock = hold_writes(&file);
             let _whole = hold(lock.as_deref());
             let len = size_limited(c, &file, Some(a[3]), len)?;
@@ -9886,9 +10033,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         0 | 1 => {
             let requested = usize::try_from(a[2].min(0x7fff_f000)).map_err(|_| Errno::EINVAL)?;
             let d = Some(c.files.descriptor(a[0])?);
-            if let Some(d) = &d {
-                crate::io_accounting::looked_up(&d.file);
-            }
+            let mut position = None;
             if let Some(d) = &d {
                 // As in `vfs_read` and `vfs_write`, the access mode is first.
                 let opened = if n == 1 {
@@ -9899,11 +10044,15 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 if !opened {
                     return Err(Errno::EBADF);
                 }
-                if cannot_read_or_write(&d.file) || n == 1 && cannot_write(&d.file) {
-                    return Err(Errno::EINVAL);
+                if n == 0 {
+                    position = d.file.seek(0, 1).ok();
+                    verified(&d.file, false, a[1], a[2], position)?;
+                } else {
+                    verified_write(c, &d.file, a[1], a[2])?;
                 }
-                if n == 1 {
-                    plain_write_range(&d.file, a[1], a[2])?;
+                // No bytes are nothing to receive (Linux's `sock_read_iter`).
+                if n == 0 && requested == 0 && crate::sockets::is_socket(&d.file) {
+                    return Ok(0);
                 }
             }
             // A write holds its file's write lock from before it finds where
@@ -9924,7 +10073,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         requested
                     } else {
                         let size = read_limit(&d.file, &metadata);
-                        let pos = d.file.seek(0, 1)?;
+                        let pos = position.ok_or(Errno::ESPIPE)?;
                         requested
                             .min(usize::try_from(size.saturating_sub(pos)).unwrap_or(usize::MAX))
                     }
@@ -9941,21 +10090,18 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 && let Some(d) = &d
                 && let Some(instance) = crate::inotify::of(&d.file)
             {
-                crate::sockets::access_ok_u64(a[1], a[2])?;
                 return crate::inotify::read_guest(c, instance, a[1], len).map(|n| n as u64);
             }
             if n == 0
                 && let Some(d) = &d
                 && let Some(group) = crate::fanotify::of(&d.file)
             {
-                crate::sockets::access_ok_u64(a[1], a[2])?;
                 return crate::fanotify::read_guest(c, group, a[1], len).map(|n| n as u64);
             }
             if n == 0
                 && let Some(d) = &d
                 && let Some(uffd) = crate::userfaultfd::of(&d.file)
             {
-                crate::sockets::access_ok_u64(a[1], a[2])?;
                 return crate::userfaultfd::read_guest(c, uffd, a[1], len).map(|n| n as u64);
             }
             // A perf event copies its values out as Linux's `perf_read` does.
@@ -9963,7 +10109,6 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 && let Some(d) = &d
                 && let Some(event) = crate::perf::event_file(&d.file)
             {
-                crate::sockets::access_ok_u64(a[1], a[2])?;
                 return crate::perf::read_guest(c, event, a[1], len).map(|n| n as u64);
             }
             // A signal file, an eventfd and a timerfd take what they read
@@ -9972,7 +10117,6 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 && let Some(d) = &d
                 && let Some(kind) = taken_first(&d.file)
             {
-                crate::sockets::access_ok_u64(a[1], a[2])?;
                 return read_taken(c, &d.file, kind, &[(a[1], len)], false);
             }
             // A fanotify group takes responses to its permission events.
@@ -9989,7 +10133,6 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 if access == u32::from(n == 0) {
                     return Err(Errno::EBADF);
                 }
-                crate::sockets::access_ok_u64(a[1], a[2])?;
                 let segments = [(a[1], len)];
                 let memory = Memory::Guest(&segments);
                 if n == 0 {
@@ -10011,7 +10154,6 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 if !d.file.opened_to_read() {
                     return Err(Errno::EBADF);
                 }
-                crate::sockets::access_ok_u64(a[1], a[2])?;
                 access_permission(c, &d.file)?;
                 return crate::sockets::read_guest(c, &d.file, &[(a[1], len)], false);
             }
@@ -10021,7 +10163,6 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 && let Some(d) = &d
                 && crate::sockets::endpoint(&d.file).is_some_and(|s| s.sends_in_parts())
             {
-                crate::sockets::access_ok_u64(a[1], a[2])?;
                 return crate::sockets::write_guest(c, &d.file, &[(a[1], len)], false, false);
             }
             // A UDP socket's write reads no more of its datagram than its
@@ -10036,13 +10177,14 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 let file = &d.ok_or(Errno::EBADF)?.file;
                 let segments = [(a[1], len)];
                 let written = written_from(c, file, &segments, len, None, 0)?;
-                return written.write_held(c, |c, _, b| write_io(c, file, b, false));
+                return written
+                    .write_held(c, |c, _, b| write_io(c, file, b, false))
+                    .map_err(|e| write_error(file, a[2], e));
             }
             let len = if c.mem.check_write(GuestAddr(a[1]), len).is_ok() {
                 partial = false;
                 len
             } else if partial {
-                crate::sockets::access_ok_u64(a[1], requested as u64)?;
                 let file = &d.as_ref().ok_or(Errno::EBADF)?.file;
                 partial_read_len(c, file, &[(a[1], len)], len)?
             } else {
@@ -10050,7 +10192,6 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 if !file.opened_to_read() {
                     return Err(Errno::EBADF);
                 }
-                crate::sockets::access_ok_u64(a[1], requested as u64)?;
                 access_permission(c, file)?;
                 return read_faulting(c, file, &[(a[1], len)], At::Position(false), false);
             };
@@ -12314,6 +12455,9 @@ impl FileHandle for StandardFile {
             return Err(Errno::ESPIPE);
         }
         self.host.stream_seek(self.stream(), o, w)
+    }
+    fn refuses_past_end(&self) -> bool {
+        self.host.streams_refuse_past_end()
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
         if self.channel != 0 || !self.positioned() {

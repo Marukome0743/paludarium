@@ -12,6 +12,9 @@ impl Drop for MemFile {
     }
 }
 impl FileHandle for MemFile {
+    fn refuses_past_end(&self) -> bool {
+        true
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -96,14 +99,13 @@ impl FileHandle for MemFile {
         let Kind::File(contents) = &mut n.kind else {
             return Err(Errno::EISDIR);
         };
-        if s.1 & 1024 != 0 {
-            s.0 = contents.len()
-        }
-        s.0.checked_add(b.len() as u64)
-            .filter(|&end| end <= i64::MAX as u64)
-            .ok_or(Errno::EINVAL)?;
-        let written = contents.write(s.0, b)?;
-        s.0 += written as u64;
+        // By the position even for an append, which then goes to the end.
+        fitting(s.0, b, false)?;
+        let appends = s.1 & 1024 != 0;
+        let start = if appends { contents.len() } else { s.0 };
+        let written = contents.write(start, fitting(start, b, appends)?)?;
+        // One that fails leaves the position.
+        s.0 = start + written as u64;
         if written != 0 {
             n.mtime_ns = i128::from(modified);
         }
@@ -291,6 +293,20 @@ impl FileHandle for MemFile {
         Ok(())
     }
 }
+/// What of a write at `pos` the file can hold. An end past the largest size is
+/// a position the caller may not ask for (`EINVAL`), but an append, which goes
+/// where the file ends, takes what fits, and is `EFBIG` when nothing does.
+fn fitting(pos: u64, b: &[u8], appends: bool) -> Result<&[u8], Errno> {
+    let room = (i64::MAX as u64).saturating_sub(pos);
+    if b.len() as u64 <= room {
+        return Ok(b);
+    }
+    match usize::try_from(room) {
+        _ if !appends => Err(Errno::EINVAL),
+        Ok(room) if room > 0 => Ok(&b[..room]),
+        _ => Err(Errno(27)), // EFBIG
+    }
+}
 impl MemFile {
     /// A positioned write, at the end of an `O_APPEND` file when it
     /// `appends`.
@@ -309,14 +325,9 @@ impl MemFile {
         let Kind::File(contents) = &mut n.kind else {
             return Err(Errno::EISDIR);
         };
-        let pos = if appends && s.1 & 1024 != 0 {
-            contents.len()
-        } else {
-            offset
-        };
-        pos.checked_add(b.len() as u64)
-            .filter(|&end| end <= i64::MAX as u64)
-            .ok_or(Errno::EINVAL)?;
+        let appends = appends && s.1 & 1024 != 0;
+        let pos = if appends { contents.len() } else { offset };
+        let b = fitting(pos, b, appends)?;
         let written = contents.write(pos, b)?;
         if written != 0 {
             n.mtime_ns = i128::from(modified);

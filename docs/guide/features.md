@@ -146,6 +146,17 @@ kernel.
   there are several and at most `MAX_RW_COUNT` when there is one. The lengths
   are cut so that the total is at most `MAX_RW_COUNT`.
 
+- `read`, `write`, `pread64` and `pwrite64` ask as Linux 7.4 does: the
+  descriptor, then for `pread64` and `pwrite64` a negative position
+  (`EINVAL`) and a file without positions (`ESPIPE`), the access mode
+  (`EBADF`), whether the file has a read or a write at all (`EINVAL`: an
+  epoll instance, a pidfd and a namespace file have neither), the whole range in
+  the user half (`EFAULT`), before the count is cut to `MAX_RW_COUNT` and
+  for a count of 0 too, an end past the largest position (`EINVAL`), of a
+  file of `/proc` or `/sys` too, and only then the file. A read of no bytes
+  from a socket is then 0. `readv` and `writev` ask for that end too, and
+  are 0 for no bytes, of a directory as well.
+
 - `pread64`, `pwrite64`, `preadv` and `pwritev` leave the file position
   where it was, and a pipe or socket gives `ESPIPE`; in an `O_APPEND` file a
   positioned write still appends, as on Linux.
@@ -6723,8 +6734,9 @@ kernel.
   `EFAULT` is refused before it only for a buffer outside user memory, as
   `access_ok`, and a copy that faults in a page of user memory fails in it,
   as does that of an inotify, fanotify, signal file, eventfd or timerfd
-  read after it took what it read; an eventfd's `EINVAL` for too small a
-  buffer or too large a value is its own read's or write's, so it counts).
+  read after it took what it read; an `EINVAL` of the file's own read or
+  write counts, as an eventfd's for too small a buffer or too large a value
+  or `clear_refs`'s for a bad number, but not one for a file that has none).
   `splice`, `tee`, `vmsplice`, the `recv` and `send` families and `io_uring`
   count nothing, as on Linux. Exec's own reads of the files it runs count
   for the thread that ran it, each as Linux's `kernel_read` counts one: the

@@ -378,7 +378,48 @@ pub const fn lets_read(flags: u32) -> bool {
 pub const fn lets_write(flags: u32) -> bool {
     matches!(flags & 3, 1 | 2)
 }
+/// Which of read and write a file has, as Linux's `FMODE_CAN_READ` and
+/// `FMODE_CAN_WRITE`: a call for one it has not is `EINVAL` before its range
+/// or its memory is looked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operations {
+    /// Both.
+    Both,
+    /// A read alone.
+    Read,
+    /// A write alone.
+    Write,
+    /// Neither.
+    Neither,
+    /// Both, which refuse every call (`EINVAL`) and never look at the memory.
+    Refusing,
+}
+impl Operations {
+    /// Whether the file has a write, or without `write` a read.
+    pub fn has(self, write: bool) -> bool {
+        match self {
+            Self::Both | Self::Refusing => true,
+            Self::Read => !write,
+            Self::Write => write,
+            Self::Neither => false,
+        }
+    }
+}
 pub trait FileHandle: Send + Sync {
+    /// Whether [`Self::write`] itself refuses a write whose end would pass the
+    /// largest position, `i64::MAX`, from where the position is then (`EINVAL`
+    /// or `EFBIG`, also of an append), and cuts an append to what still fits.
+    /// The kernel then need not ask for the position before every write, which
+    /// for a host's file is a call to the host. One that wraps another gives
+    /// that one's.
+    fn refuses_past_end(&self) -> bool {
+        false
+    }
+    /// Which of read and write the file has. A file that wraps another gives
+    /// that one's.
+    fn operations(&self) -> Operations {
+        Operations::Both
+    }
     /// The lock that keeps one write of the file whole against every other
     /// (Linux's `i_rwsem`), which all its descriptions open for writing
     /// share; none for a file whose writes are whole by themselves.

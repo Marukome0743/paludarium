@@ -11005,6 +11005,636 @@ mod io_uring {
         assert_eq!(bytes(&f, name, 16), b"a long enough n\0");
     }
 
+    /// The original stdout and stderr ask for the whole range too, before a
+    /// part of it is written, and for a count of 0.
+    #[test]
+    fn a_write_to_the_original_output_asks_for_the_whole_range() {
+        let mut f = fixture();
+        // More than is written at a time.
+        let text = f.ret(9, &[0, 0x20000, 3, 0x22, u64::MAX, 0]);
+        f.mem.write(GuestAddr(text), b"shown").unwrap();
+        for fd in [1, 2] {
+            for (at, count) in [
+                (text, 1 << 62),
+                (0, 1 << 62),
+                (text, 1 << 63),
+                (u64::MAX << 47, 0),
+                (u64::MAX << 47, 8),
+            ] {
+                let result = f.ret(1, &[fd, at, count]);
+                assert_eq!(result, errno(Errno::EFAULT), "{fd} {at:x} {count:x}");
+            }
+            assert_eq!(f.ret(1, &[fd, 0, 0]), 0);
+        }
+        assert_eq!(f.host.stdout(), b"");
+        assert_eq!(f.ret(1, &[1, text, 5]), 5);
+        assert_eq!(f.host.stdout(), b"shown");
+    }
+
+    /// The original stdout with a regular file behind it asks for the position
+    /// before the memory too, and the refused write does not count.
+    #[test]
+    fn a_write_to_the_original_output_asks_for_the_last_position() {
+        const FAR: u64 = i64::MAX as u64 - 3;
+        let mut f = fixture();
+        f.host.make_regular(paludarium_host::StreamId::Stdout);
+        let copy = f.ret(32, &[1]);
+        assert_eq!(f.ret(1, &[1, DATA, 5]), 5);
+        assert_eq!(f.ret(8, &[1, FAR, 0]), FAR);
+        for fd in [1, copy] {
+            let before = f.kernel.group.io(None).syscw;
+            for at in [0, DATA] {
+                assert_eq!(f.ret(1, &[fd, at, 4]), errno(Errno::EINVAL), "{fd}");
+            }
+            assert_eq!(f.kernel.group.io(None).syscw, before, "{fd}");
+            assert_eq!(f.ret(1, &[fd, 0, 3]), errno(Errno::EFAULT), "{fd}");
+            assert_eq!(f.kernel.group.io(None).syscw, before + 1, "{fd}");
+        }
+    }
+
+    /// A position that moved without a seek of the guest's, as a host's append
+    /// or another process moves it, comes before memory that is not there.
+    #[test]
+    fn a_position_moved_by_the_host_is_asked_for_before_a_fault() {
+        const FAR: u64 = i64::MAX as u64 - 3;
+        let mut f = fixture();
+        f.host.make_regular(paludarium_host::StreamId::Stdout);
+        let copy = f.ret(32, &[1]);
+        for fd in [1, copy] {
+            assert_eq!(f.ret(8, &[fd, 0, 0]), 0);
+            assert_eq!(f.ret(1, &[fd, 0, 4]), errno(Errno::EFAULT), "{fd}");
+        }
+        let stream = paludarium_host::StreamId::Stdout;
+        assert_eq!(f.host.stream_seek(stream, FAR as i64, 0), Ok(FAR));
+        for fd in [1, copy] {
+            let before = f.kernel.group.io(None).syscw;
+            // The host refuses the one whose memory is there; neither counts.
+            for at in [DATA, 0] {
+                assert_eq!(f.ret(1, &[fd, at, 4]), errno(Errno::EINVAL), "{fd}");
+                assert_eq!(f.kernel.group.io(None).syscw, before, "{fd} {at:x}");
+            }
+        }
+    }
+
+    /// A regular file behind the stdout, which the host then takes to `at`, and
+    /// two descriptors of it, the one that is not the original first.
+    fn moved_output(f: &mut Fixture, at: i64) -> [u64; 2] {
+        let stream = paludarium_host::StreamId::Stdout;
+        f.host.make_regular(stream);
+        let fds = [f.ret(32, &[1]), 1];
+        for fd in fds {
+            assert_eq!(f.ret(8, &[fd, 0, 0]), 0);
+            assert_eq!(f.ret(1, &[fd, 0, 4]), errno(Errno::EFAULT), "{fd}");
+        }
+        assert_eq!(f.host.stream_seek(stream, at, 0), Ok(at as u64));
+        fds
+    }
+
+    fn iovec(f: &Fixture, at: u64, buffer: u64, len: u64) {
+        f.mem.write_u64(GuestAddr(at), buffer).unwrap();
+        f.mem.write_u64(GuestAddr(at + 8), len).unwrap();
+    }
+    /// A file whose reads and writes move its position as a host's do: the
+    /// kernel hears of it only when it asks. It has a write lock, as every
+    /// regular file on a mount, with which a write goes in pieces. With `true` it
+    /// gives `EFBIG` past the end, as a macOS host does.
+    struct LikeAHosts(Arc<dyn paludarium_host::FileHandle>, Arc<Mutex<()>>, bool);
+    impl paludarium_host::FileHandle for LikeAHosts {
+        fn write_lock(&self) -> Option<Arc<Mutex<()>>> {
+            Some(Arc::clone(&self.1))
+        }
+        fn refuses_past_end(&self) -> bool {
+            true
+        }
+        fn read(&self, b: &mut [u8]) -> Result<usize, Errno> {
+            self.0.read(b)
+        }
+        fn write(&self, b: &[u8]) -> Result<usize, Errno> {
+            let too_large = |e| if self.2 { Errno(27) } else { e };
+            self.0.write(b).map_err(too_large)
+        }
+        fn read_at(&self, at: u64, b: &mut [u8]) -> Result<usize, Errno> {
+            self.0.read_at(at, b)
+        }
+        fn write_at(&self, at: u64, b: &[u8]) -> Result<usize, Errno> {
+            self.0.write_at(at, b)
+        }
+        fn write_at_unappended(&self, at: u64, b: &[u8]) -> Result<usize, Errno> {
+            self.0.write_at_unappended(at, b)
+        }
+        fn seek(&self, to: i64, from: u32) -> Result<u64, Errno> {
+            self.0.seek(to, from)
+        }
+        fn stat(&self) -> Result<paludarium_host::FileStat, Errno> {
+            self.0.stat()
+        }
+        fn truncate(&self, len: u64) -> Result<(), Errno> {
+            self.0.truncate(len)
+        }
+        fn flock(&self, how: u32) -> Result<(), Errno> {
+            self.0.flock(how)
+        }
+        fn flags(&self) -> u32 {
+            self.0.flags()
+        }
+        fn set_flags(&self, flags: u32) -> Result<(), Errno> {
+            self.0.set_flags(flags)
+        }
+    }
+
+    /// Every way the position of a file moves to where the end of a write is
+    /// past the largest, on each kind of file: each write from there is
+    /// `EINVAL`, whatever its length and memory, also with `O_APPEND`. It
+    /// writes nothing and moves nothing, and a `write` does not count.
+    #[test]
+    fn every_way_to_the_largest_position_refuses_a_write_past_it() {
+        const PIECE: u64 = 1 << 20;
+        const APPEND: u64 = 0o2000;
+        let (vector, limit) = (DATA + 0x200, i64::MAX as u64);
+        type Way = (&'static str, fn(&mut Fixture, u64, u64) -> u64);
+        // Each takes the position to the last argument.
+        let ways: [Way; 11] = [
+            ("SEEK_SET", |f, fd, to| f.ret(8, &[fd, to, 0])),
+            ("SEEK_CUR", |f, fd, to| {
+                f.ret(8, &[fd, 5, 0]);
+                f.ret(8, &[fd, to - 5, 1])
+            }),
+            ("SEEK_END", |f, fd, to| {
+                f.ret(77, &[fd, to]);
+                f.ret(8, &[fd, 0, 2])
+            }),
+            ("append", |f, fd, to| {
+                f.ret(77, &[fd, to - 2]);
+                f.ret(72, &[fd, 4, APPEND]);
+                f.ret(1, &[fd, DATA, 2]);
+                f.ret(72, &[fd, 4, 0])
+            }),
+            ("append, then a shorter file", |f, fd, to| {
+                f.ret(77, &[fd, to - 2]);
+                f.ret(72, &[fd, 4, APPEND]);
+                f.ret(1, &[fd, DATA, 2]);
+                f.ret(72, &[fd, 4, 0]);
+                f.ret(77, &[fd, 3])
+            }),
+            ("RWF_APPEND", |f, fd, to| {
+                f.ret(77, &[fd, to - 2]);
+                f.ret(328, &[fd, DATA + 0x100, 1, HERE, 0, 0x10])
+            }),
+            ("RWF_NOAPPEND", |f, fd, to| {
+                f.ret(72, &[fd, 4, APPEND]);
+                f.ret(8, &[fd, to - 2, 0]);
+                f.ret(328, &[fd, DATA + 0x100, 1, HERE, 0, 0x20]);
+                f.ret(72, &[fd, 4, 0])
+            }),
+            ("write", |f, fd, to| {
+                f.ret(8, &[fd, to - 2, 0]);
+                f.ret(1, &[fd, DATA, 2])
+            }),
+            ("writev", |f, fd, to| {
+                f.ret(8, &[fd, to - 2, 0]);
+                f.ret(20, &[fd, DATA + 0x100, 1])
+            }),
+            ("read", |f, fd, to| {
+                f.ret(77, &[fd, to]);
+                f.ret(8, &[fd, to - 2, 0]);
+                f.ret(0, &[fd, DATA + 0x800, 2])
+            }),
+            ("a copy of the descriptor", |f, fd, to| {
+                let copy = f.ret(32, &[fd]);
+                f.ret(8, &[copy, to, 0]);
+                f.ret(3, &[copy])
+            }),
+        ];
+        #[allow(unused_mut)]
+        let mut native: Option<String> = None;
+        // A tmpfs of a Linux host's, whose files are as large as Linux's get;
+        // on macOS any, where no file gets that large, but a position does.
+        #[cfg(target_os = "linux")]
+        let host = std::path::PathBuf::from("/dev/shm");
+        #[cfg(target_os = "macos")]
+        let host = std::env::temp_dir();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if host.is_dir() {
+            let name = format!("paludarium-far-{}", std::process::id());
+            let name = host.join(name).into_os_string().into_string().unwrap();
+            std::fs::create_dir_all(&name).unwrap();
+            native = Some(name);
+        }
+        let kinds: &[&str] = if native.is_some() {
+            &["memory", "host's", "a Mac's", "native"]
+        } else {
+            &["memory", "host's", "a Mac's"]
+        };
+        for kind in kinds {
+            for (way, go) in &ways {
+                let alone = ["SEEK_SET", "SEEK_CUR", "a copy of the descriptor"];
+                if *kind == "native" && cfg!(target_os = "macos") && !alone.contains(way) {
+                    continue;
+                }
+                for (room, count) in [(3, 4), (PIECE, 2 * PIECE)] {
+                    let mut f = fixture();
+                    if let ("native", Some(name)) = (*kind, &native) {
+                        let mut mounted =
+                            paludarium_vfs::MountedFs::new(paludarium_vfs::MemFs::new());
+                        let native = paludarium_host::NativeFs::new(name.as_ref()).unwrap();
+                        mounted.mount(b"/data".to_vec(), Arc::new(native)).unwrap();
+                        f.kernel.files.set_file_system(Arc::new(mounted));
+                    }
+                    let name: &[u8] = if *kind == "native" {
+                        b"/data/f\0"
+                    } else {
+                        b"/f\0"
+                    };
+                    f.mem.write(GuestAddr(DATA), name).unwrap();
+                    let mut fd = f.ret(2, &[DATA, 0o1102, 0o600]);
+                    if matches!(*kind, "host's" | "a Mac's") {
+                        let inner = f.kernel.files.descriptor(fd).unwrap().file;
+                        let file = Arc::new(LikeAHosts(inner, Arc::default(), *kind == "a Mac's"));
+                        fd = u64::from(f.kernel.files.install(file, false, 1024).unwrap());
+                    }
+                    iovec(&f, DATA + 0x100, DATA, 2);
+                    let to = limit - room;
+                    let what = format!("{kind} {way} {count}");
+                    assert!((go(&mut f, fd, to) as i64) >= 0, "{what}");
+                    // Where the position is now is asked for only after the first
+                    // write: the question would tell the kernel.
+                    let size = |f: &mut Fixture| {
+                        assert_eq!(f.ret(5, &[fd, DATA + 0xf00]), 0);
+                        f.mem.read_u64(GuestAddr(DATA + 0xf00 + 48)).unwrap()
+                    };
+                    let had = size(&mut f);
+                    // Anonymous private memory, all there.
+                    let there = f.ret(9, &[0, count, 3, 0x22, u64::MAX, 0]);
+                    let mut counted = f.kernel.group.io(None).syscw;
+                    // A macOS host's append does not look at the position.
+                    let appends = *kind != "native" || !cfg!(target_os = "macos");
+                    for flags in [0, APPEND].into_iter().take(1 + usize::from(appends)) {
+                        assert_eq!(f.ret(72, &[fd, 4, flags]), 0);
+                        for memory in [there, 0] {
+                            iovec(&f, vector, memory, count);
+                            for (call, args) in [
+                                (1, [fd, memory, count, 0, 0, 0]),
+                                (20, [fd, vector, 1, 0, 0, 0]),
+                                (328, [fd, vector, 1, HERE, 0, 0x20]),
+                            ] {
+                                let what = format!("{what}: {call} {flags:o} {memory:x}");
+                                assert_eq!(f.ret(call, &args), errno(Errno::EINVAL), "{what}");
+                                assert_eq!(f.ret(8, &[fd, 0, 1]), to, "{what}");
+                                assert_eq!(size(&mut f), had, "{what}");
+                                // Linux counts every `writev`, refused or not.
+                                counted += u64::from(call != 1);
+                                let now = f.kernel.group.io(None).syscw;
+                                assert_eq!(now, counted, "{what}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(name) = native {
+            std::fs::remove_dir_all(name).unwrap();
+        }
+    }
+
+    /// The whole count is asked for, not what `MAX_RW_COUNT` leaves of it.
+    #[test]
+    fn a_position_moved_by_the_host_is_asked_for_with_the_whole_count() {
+        let mut f = fixture();
+        for fd in moved_output(&mut f, i64::MAX - (1 << 31)) {
+            assert_eq!(f.ret(1, &[fd, 0, 1 << 32]), errno(Errno::EINVAL), "{fd}");
+        }
+    }
+
+    /// It is asked for before `RLIMIT_FSIZE` raises `SIGXFSZ`.
+    #[test]
+    fn a_position_moved_by_the_host_comes_before_the_size_limit() {
+        let mut f = fixture();
+        let limit = DATA + 0x200;
+        let fds = moved_output(&mut f, i64::MAX - 3);
+        f.mem.write_u64(GuestAddr(limit), 1 << 24).unwrap();
+        assert_eq!(f.ret(14, &[0, limit, 0, 8]), 0); // block SIGXFSZ
+        f.mem.write_u64(GuestAddr(limit), 1000).unwrap();
+        f.mem.write_u64(GuestAddr(limit + 8), u64::MAX).unwrap();
+        assert_eq!(f.ret(160, &[1, limit]), 0);
+        for fd in fds {
+            assert_eq!(f.ret(1, &[fd, 0, 4]), errno(Errno::EINVAL), "{fd}");
+        }
+        assert!(f.thread.state.pending.iter().all(|s| s.number != 25));
+    }
+
+    /// An append to a file at the largest size asks for the flags, then for the
+    /// limit of `RLIMIT_FSIZE`, which raises `SIGXFSZ`, then for the size.
+    #[test]
+    fn an_append_to_a_full_file_asks_for_the_flags_and_the_limit_first() {
+        let mut f = fixture();
+        let (vector, limit) = (DATA + 0x100, DATA + 0x200);
+        f.mem.write(GuestAddr(DATA), b"/full\0").unwrap();
+        for (n, word) in [DATA, 1, 8, 1].into_iter().enumerate() {
+            f.mem
+                .write_u64(GuestAddr(vector + 8 * n as u64), word)
+                .unwrap();
+        }
+        let full = f.ret(2, &[DATA, 0o2102, 0o600]);
+        assert_eq!(f.ret(77, &[full, i64::MAX as u64]), 0);
+        let big = errno(Errno(27));
+        let signals = |f: &Fixture| {
+            let pending = &f.thread.state.pending;
+            pending.iter().filter(|s| s.number == 25).count()
+        };
+        // RWF_APPEND with RWF_NOAPPEND, and a flag there is not.
+        for (flags, error) in [(0x30, Errno::EINVAL), (1 << 30, Errno::EOPNOTSUPP)] {
+            let result = f.ret(328, &[full, vector, 1, u64::MAX, 0, flags]);
+            assert_eq!(result, errno(error), "{flags:x}");
+        }
+        f.mem.write_u64(GuestAddr(limit), 1 << 24).unwrap();
+        assert_eq!(f.ret(14, &[0, limit, 0, 8]), 0); // block SIGXFSZ
+        for (most, raised) in [(u64::MAX, 0), (1000, 1)] {
+            f.mem.write_u64(GuestAddr(limit), most).unwrap();
+            f.mem.write_u64(GuestAddr(limit + 8), u64::MAX).unwrap();
+            assert_eq!(f.ret(160, &[1, limit]), 0);
+            // Memory that is there, and memory that is not.
+            for at in [vector, vector + 16] {
+                f.thread.state.pending.clear();
+                assert_eq!(f.ret(20, &[full, at, 1]), big, "{most} {at:x}");
+                assert_eq!(signals(&f), raised, "{most} {at:x}");
+            }
+            for at in [DATA, 8] {
+                f.thread.state.pending.clear();
+                assert_eq!(f.ret(1, &[full, at, 1]), big, "{most} {at:x}");
+                assert_eq!(signals(&f), raised, "{most} {at:x}");
+                assert_eq!(f.ret(8, &[full, 0, 1]), 0, "{most} {at:x}");
+            }
+        }
+    }
+
+    /// `readv`, `writev`, `preadv` and `pwritev` ask whether the file has the
+    /// operation before the vector, and before whether it is empty; a file whose
+    /// own operation refuses every call is not asked for no bytes.
+    #[test]
+    fn a_vector_for_a_file_without_the_operation_is_refused_when_empty() {
+        let mut f = fixture();
+        let (none, fault) = (errno(Errno::EINVAL), errno(Errno::EFAULT));
+        let epoll = f.ret(291, &[0]);
+        let timer = f.ret(283, &[1, 2048]);
+        let (path, empty, attributes) = (DATA + 0x100, DATA + 0x200, DATA + 0x300);
+        f.mem
+            .write(GuestAddr(path), b"/proc/self/clear_refs\0")
+            .unwrap();
+        let clear = f.ret(2, &[path, 2, 0]);
+        for (n, word) in [2u32, 4, 4, 1].into_iter().enumerate() {
+            f.mem
+                .write(GuestAddr(attributes + 4 * n as u64), &word.to_le_bytes())
+                .unwrap();
+        }
+        let map = f.ret(321, &[0, attributes, 128]);
+        f.mem.write(GuestAddr(empty), &[0; 16]).unwrap();
+        for (name, call, fd, nothing, bad) in [
+            ("epoll", 19, epoll, none, none),
+            ("epoll", 20, epoll, none, none),
+            ("timer", 19, timer, 0, fault),
+            ("timer", 20, timer, none, none),
+            ("clear_refs", 19, clear, none, none),
+            ("clear_refs", 295, clear, none, none),
+            ("clear_refs", 20, clear, 0, fault),
+            ("clear_refs", 296, clear, 0, fault),
+            ("map", 19, map, 0, fault),
+            ("map", 20, map, 0, fault),
+        ] {
+            assert_eq!(f.ret(call, &[fd, empty, 1, 0]), nothing, "{name} {call}");
+            assert_eq!(f.ret(call, &[fd, empty, 0, 0]), nothing, "{name} {call}");
+            assert_eq!(f.ret(call, &[fd, 8, 1, 0]), bad, "{name} {call} bad");
+        }
+    }
+
+    /// An end past the largest position is `EINVAL` for every read and write of
+    /// a file with positions, one of `/proc` too, and only the vectored calls
+    /// count it. The rows are Linux 7.4's.
+    #[test]
+    fn a_read_or_write_past_the_last_position_is_refused_before_the_file() {
+        const FAR: u64 = i64::MAX as u64 - 3;
+        let mut f = fixture();
+        let (path, text, vector) = (DATA + 0x100, DATA + 0x200, DATA + 0x300);
+        f.mem.write(GuestAddr(text), b"abcdefgh").unwrap();
+        let mut open = |name: &[u8], flags| {
+            f.mem.write(GuestAddr(path), name).unwrap();
+            f.ret(2, &[path, flags, 0o600])
+        };
+        let file = open(b"/far\0", 0o102);
+        let end = open(b"/far\0", 0o2002);
+        let comm = open(b"/proc/self/comm\0", 2);
+        let status = open(b"/proc/self/status\0", 0);
+        let pagemap = open(b"/proc/self/pagemap\0", 0);
+        let root = open(b"/\0", 0o200000);
+        let (none, directory) = (errno(Errno::EINVAL), errno(Errno::EISDIR));
+        for (name, fd, call, few, more) in [
+            ("file", file, 0, 0, none),
+            ("file", file, 1, 3, none),
+            ("file", file, 19, 3, none),
+            ("file", file, 20, 3, none),
+            ("append", end, 0, 3, none),
+            ("append", end, 1, errno(Errno(27)), none),
+            ("append", end, 20, errno(Errno(27)), none),
+            ("comm", comm, 0, 0, none),
+            ("comm", comm, 1, 3, none),
+            ("comm", comm, 20, 3, none),
+            ("status", status, 0, 0, none),
+            ("pagemap", pagemap, 0, none, none),
+            ("root", root, 0, directory, none),
+        ] {
+            assert_eq!(f.ret(8, &[fd, FAR, 0]), FAR, "{name}");
+            for (count, result) in [(3u64, few), (4, more)] {
+                assert_eq!(f.ret(8, &[fd, FAR, 0]), FAR, "{name}");
+                f.mem.write(GuestAddr(vector), &text.to_le_bytes()).unwrap();
+                f.mem
+                    .write(GuestAddr(vector + 8), &count.to_le_bytes())
+                    .unwrap();
+                let a = if call < 2 { [text, count] } else { [vector, 1] };
+                let before = f.kernel.group.io(None);
+                let what = format!("{name} {call} {count}");
+                assert_eq!(f.ret(call, &[fd, a[0], a[1]]), result, "{what}");
+                let after = f.kernel.group.io(None);
+                let calls = after.syscr + after.syscw - before.syscr - before.syscw;
+                assert_eq!(calls == 1, count == 3 || call > 1, "{what}");
+            }
+        }
+        // An append takes what fits below the largest size.
+        assert_eq!(f.ret(77, &[file, FAR + 1]), 0);
+        assert_eq!(f.ret(8, &[end, 0, 0]), 0);
+        assert_eq!(f.ret(1, &[end, text, 3]), 2);
+        assert_eq!(f.ret(18, &[end, text, 3, 0]), errno(Errno(27)));
+        assert_eq!(f.ret(1, &[end, text, 0]), 0);
+        // No bytes are nothing to ask of a file that refuses its reads.
+        f.mem.write(GuestAddr(vector + 8), &[0; 8]).unwrap();
+        for fd in [root, pagemap] {
+            assert_eq!(f.ret(19, &[fd, vector, 1]), 0);
+            assert_eq!(f.ret(295, &[fd, vector, 1, 0]), 0);
+        }
+    }
+
+    /// A read or write that its file's own operation refuses (`EINVAL`) counts
+    /// in `/proc/self/io`, but not one refused before: a file without the
+    /// operation, a range outside the user half, a negative position. The rows
+    /// are Linux 7.4's.
+    #[test]
+    fn a_call_that_the_file_itself_refuses_counts() {
+        let mut f = fixture();
+        let (path, text, none) = (DATA + 0x100, DATA + 0x200, Errno::EINVAL);
+        let signals = f.ret(289, &[u64::MAX, text, 8, 2048]);
+        let timer = f.ret(283, &[1, 2048]);
+        let uffd = f.ret(323, &[2048]);
+        let epoll = f.ret(291, &[0]);
+        for (n, word) in [2u32, 4, 4, 1].into_iter().enumerate() {
+            f.mem
+                .write(GuestAddr(path + 4 * n as u64), &word.to_le_bytes())
+                .unwrap();
+        }
+        let map = f.ret(321, &[0, path, 128]);
+        f.mem.write(GuestAddr(path), &1u64.to_le_bytes()).unwrap();
+        let ruleset = f.ret(444, &[path, 8, 0]);
+        f.mem
+            .write(GuestAddr(path), b"/proc/self/clear_refs\0")
+            .unwrap();
+        let clear = f.ret(2, &[path, 2, 0]);
+        f.mem.write(GuestAddr(text), b"x").unwrap();
+        for (name, call, a, error, counts) in [
+            ("map", 0, [map, text, 8, 0], none, true),
+            ("map", 1, [map, text, 8, 0], none, true),
+            ("map from 0", 1, [map, 0, 8, 0], none, true),
+            (
+                "map outside",
+                1,
+                [map, text, 1 << 62, 0],
+                Errno::EFAULT,
+                false,
+            ),
+            ("ruleset", 0, [ruleset, text, 8, 0], none, true),
+            ("ruleset", 1, [ruleset, text, 8, 0], none, true),
+            ("signalfd", 0, [signals, text, 8, 0], none, true),
+            ("signalfd", 1, [signals, text, 8, 0], none, false),
+            ("timerfd", 0, [timer, text, 0, 0], none, true),
+            ("timerfd", 1, [timer, text, 8, 0], none, false),
+            ("userfaultfd", 0, [uffd, text, 8, 0], none, true),
+            ("epoll", 0, [epoll, text, 8, 0], none, false),
+            ("epoll", 1, [epoll, text, 8, 0], none, false),
+            ("clear_refs", 0, [clear, text, 1, 0], none, false),
+            ("clear_refs", 1, [clear, text, 1, 0], none, true),
+            ("clear_refs", 17, [clear, text, 1, 0], none, false),
+            ("clear_refs", 18, [clear, text, 1, 0], none, true),
+            ("clear_refs", 18, [clear, text, 1, u64::MAX], none, false),
+        ] {
+            let before = f.kernel.group.io(None);
+            assert_eq!(f.ret(call, &a), errno(error), "{name} {call}");
+            let after = f.kernel.group.io(None);
+            let counted = [after.syscr - before.syscr, after.syscw - before.syscw];
+            let mut expected = [0, 0];
+            expected[usize::from(matches!(call, 1 | 18))] = u64::from(counts);
+            assert_eq!(counted, expected, "{name} {call} {a:x?}");
+        }
+    }
+
+    /// `read`, `write`, `pread64` and `pwrite64` look at whether the file has
+    /// the operation, then at the whole range, before the count is cut, and
+    /// then at the file: the rows are Linux 7.4's.
+    #[test]
+    fn a_read_or_write_asks_for_the_operation_then_for_the_range() {
+        let mut f = fixture();
+        f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+        let (path, text, beyond) = (DATA + 0x100, DATA + 0x200, u64::MAX << 47);
+        let (none, range, seek) = (Errno::EINVAL, Errno::EFAULT, Errno::ESPIPE);
+        let pid = f.ret(39, &[]);
+        f.mem.write(GuestAddr(path), &[0; 0x300]).unwrap();
+        let mut kinds = vec![
+            ("epoll", f.ret(291, &[0]), [none, none, seek, seek]),
+            (
+                "eventfd",
+                f.ret(290, &[0, 2048]),
+                [range, range, seek, seek],
+            ),
+            ("timerfd", f.ret(283, &[1, 2048]), [range, none, seek, seek]),
+            (
+                "signalfd",
+                f.ret(289, &[u64::MAX, path, 8, 2048]),
+                [range, none, seek, seek],
+            ),
+            ("pidfd", f.ret(434, &[pid, 0]), [none; 4]),
+            ("fanotify", f.ret(300, &[2, 0]), [range, range, seek, seek]),
+            ("io_uring", f.ret(425, &[1, path]), [none, none, seek, seek]),
+            (
+                "netlink",
+                f.ret(41, &[16, 2051, 0]),
+                [range, range, seek, seek],
+            ),
+            (
+                "userfaultfd",
+                f.ret(323, &[2048]),
+                [range, Errno::EBADF, seek, seek],
+            ),
+        ];
+        f.mem.write(GuestAddr(path), &[0; 0x100]).unwrap();
+        f.mem.write(GuestAddr(path), &1u64.to_le_bytes()).unwrap();
+        kinds.push((
+            "landlock",
+            f.ret(444, &[path, 8, 0]),
+            [range, range, seek, seek],
+        ));
+        for (n, word) in [2u32, 4, 4, 1].into_iter().enumerate() {
+            f.mem
+                .write(GuestAddr(path + 4 * n as u64), &word.to_le_bytes())
+                .unwrap();
+        }
+        kinds.push((
+            "map",
+            f.ret(321, &[0, path, 128]),
+            [range, range, seek, seek],
+        ));
+        f.mem.write(GuestAddr(path), b"tmpfs\0").unwrap();
+        kinds.push((
+            "fscontext",
+            f.ret(430, &[path, 0]),
+            [range, none, seek, seek],
+        ));
+        for (name, flags, rows) in [
+            (
+                "/proc/self/ns/net",
+                0,
+                [none, Errno::EBADF, none, Errno::EBADF],
+            ),
+            ("/proc/self/clear_refs", 2, [none, range, none, range]),
+            ("/proc/self/pagemap", 2, [range, none, range, none]),
+            ("/proc/self/comm", 2, [range, range, range, seek]),
+            ("/", 0, [range, Errno::EBADF, range, Errno::EBADF]),
+        ] {
+            let bytes = format!("{name}\0");
+            f.mem.write(GuestAddr(path), bytes.as_bytes()).unwrap();
+            kinds.push((name, f.ret(2, &[path, flags, 0]), rows));
+        }
+        for (name, fd, rows) in kinds {
+            assert!(fd < 1 << 20, "{name} opens: {fd:x}");
+            for (call, error) in [0, 1, 17, 18].into_iter().zip(rows) {
+                for (at, count) in [
+                    (text, 1 << 62),
+                    (0, 1 << 62),
+                    (text, 1 << 63),
+                    (beyond, 0),
+                    (beyond, 8),
+                ] {
+                    let result = f.ret(call, &[fd, at, count, 0]);
+                    assert_eq!(result, errno(error), "{name} {call} {at:x} {count:x}");
+                }
+                if name == "netlink" && call == 0 {
+                    assert_eq!(f.ret(call, &[fd, text, 0]), 0);
+                }
+                // The memory of a range that is in the user half comes after
+                // a file that refuses every call.
+                if error == none || name == "map" || name == "landlock" {
+                    let result = f.ret(call, &[fd, 0, 8, 0]);
+                    let refused = if error == seek { seek } else { none };
+                    assert_eq!(result, errno(refused), "{name} {call} from 0");
+                }
+            }
+        }
+    }
+
     /// A write to a file of `/proc` whose range leaves the user half is
     /// refused whole, whatever its count, though it reads only the start of
     /// it. One without a write says so first.
@@ -17761,6 +18391,7 @@ mod io_uring {
 
 mod vectored_flags {
     use super::*;
+    use std::sync::Mutex;
     const PREADV2: u64 = 327;
     const PWRITEV2: u64 = 328;
     const HERE: u64 = u64::MAX;
@@ -17860,10 +18491,14 @@ mod vectored_flags {
     /// A regular file of the file system `fs`, as a handle names it.
     struct OnFileSystem {
         fs: Option<u64>,
+        lock: Arc<Mutex<()>>,
     }
     impl paludarium_host::FileHandle for OnFileSystem {
         fn file_system(&self) -> Option<u64> {
             self.fs
+        }
+        fn write_lock(&self) -> Option<Arc<Mutex<()>>> {
+            Some(Arc::clone(&self.lock))
         }
         fn read(&self, _: &mut [u8]) -> Result<usize, Errno> {
             Ok(0)
@@ -17922,7 +18557,14 @@ mod vectored_flags {
             let fd = u64::from(
                 f.kernel
                     .files
-                    .install(Arc::new(OnFileSystem { fs }), false, 1024)
+                    .install(
+                        Arc::new(OnFileSystem {
+                            fs,
+                            lock: Arc::default(),
+                        }),
+                        false,
+                        1024,
+                    )
                     .unwrap(),
             );
             let got = [
@@ -17932,6 +18574,38 @@ mod vectored_flags {
             ];
             assert_eq!(got, [read, write, dontcache], "{fs:x?}");
         }
+        // An aio append that cannot go without waiting is refused before
+        // RLIMIT_FSIZE is asked, and before its memory.
+        let file = Arc::new(OnFileSystem {
+            fs: Some(0xef53),
+            lock: Arc::default(),
+        });
+        let fd = f.kernel.files.install(file, false, 1024).unwrap();
+        let (context, block, limit) = (DATA + 0x500, DATA + 0x540, DATA + 0x600);
+        f.mem.write_u64(GuestAddr(limit), 1 << 24).unwrap();
+        assert_eq!(f.ret(14, &[0, limit, 0, 8]), 0); // block SIGXFSZ
+        f.mem.write_u64(GuestAddr(limit), 0).unwrap();
+        f.mem.write_u64(GuestAddr(limit + 8), u64::MAX).unwrap();
+        assert_eq!(f.ret(160, &[1, limit]), 0);
+        f.mem.write_u64(GuestAddr(context), 0).unwrap();
+        assert_eq!(f.ret(206, &[4, context]), 0);
+        let aio = f.mem.read_u64(GuestAddr(context)).unwrap();
+        // IOCB_CMD_PWRITE of 4 bytes at 8, with RWF_APPEND and RWF_NOWAIT.
+        for (n, word) in [0, 0x18 << 32, 1 | u64::from(fd) << 32, 8, 4, 0, 0, 0]
+            .into_iter()
+            .enumerate()
+        {
+            f.mem
+                .write_u64(GuestAddr(block + 8 * n as u64), word)
+                .unwrap();
+        }
+        f.mem.write_u64(GuestAddr(context + 8), block).unwrap();
+        assert_eq!(f.ret(209, &[aio, 1, context + 8]), 1);
+        assert_eq!(f.ret(208, &[aio, 1, 1, block, 0]), 1);
+        assert_eq!(f.mem.read_u64(GuestAddr(block + 16)).unwrap(), refused);
+        assert!(f.thread.state.pending.iter().all(|s| s.number != 25));
+        f.mem.write_u64(GuestAddr(limit), u64::MAX).unwrap();
+        assert_eq!(f.ret(160, &[1, limit]), 0);
         // A timerfd and /dev/null take NOWAIT too.
         let timer = f.ret(283, &[1, 0]);
         iovec(&f, iov + 16, buf, 8);
@@ -17942,6 +18616,69 @@ mod vectored_flags {
         f.mem.write(GuestAddr(DATA), b"/dev/null\0").unwrap();
         let null = f.ret(2, &[DATA, 2, 0]);
         assert_eq!(f.ret(PREADV2, &[null, iov, 1, HERE, 0, 0x8]), 0);
+    }
+    /// A write with `RWF_NOWAIT`, and an aio write of no bytes, does not wait
+    /// for another write of the file to end.
+    #[test]
+    fn a_write_with_nowait_or_of_nothing_does_not_wait_for_another() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut f = fixture();
+        let lock = Arc::<Mutex<()>>::default();
+        let file = Arc::new(OnFileSystem {
+            fs: Some(0x5846_5342), // xfs
+            lock: Arc::clone(&lock),
+        });
+        let fd = u64::from(f.kernel.files.install(file, false, 1024).unwrap());
+        let (iov, buf) = (DATA + 0x300, DATA + 0x400);
+        let (context, block) = (DATA + 0x500, DATA + 0x540);
+        iovec(&f, iov, buf, 2);
+        f.mem.write_u64(GuestAddr(context), 0).unwrap();
+        assert_eq!(f.ret(206, &[4, context]), 0);
+        let aio = f.mem.read_u64(GuestAddr(context)).unwrap();
+        f.mem.write_u64(GuestAddr(context + 8), block).unwrap();
+        // IOCB_CMD_PWRITE of `count` bytes at 0 with `flags`.
+        let aio_write = |f: &mut Fixture, count: u64, flags: u64| {
+            let words = [0, flags << 32, 1 | fd << 32, buf, count, 0, 0, 0];
+            for (n, word) in words.into_iter().enumerate() {
+                let at = GuestAddr(block + 8 * n as u64);
+                f.mem.write_u64(at, word).unwrap();
+            }
+            assert_eq!(f.ret(209, &[aio, 1, context + 8]), 1);
+            assert_eq!(f.ret(208, &[aio, 1, 1, block, 0]), 1);
+            f.mem.read_u64(GuestAddr(block + 16)).unwrap()
+        };
+        let again = errno(Errno::EAGAIN);
+        type Write<'a> = &'a dyn Fn(&mut Fixture) -> u64;
+        let writes: [(Write<'_>, u64, u64); 4] = [
+            (&|f| f.ret(PWRITEV2, &[fd, iov, 1, 0, 0, 0x8]), again, 2),
+            (&|f| f.ret(PWRITEV2, &[fd, iov, 1, HERE, 0, 0x8]), again, 2),
+            (&|f| aio_write(f, 2, 0x8), again, 2),
+            (&|f| aio_write(f, 0, 0), 0, 0),
+        ];
+        for (n, (write, busy, free)) in writes.into_iter().enumerate() {
+            // The other write ends once this one returned; one that waits for
+            // it ends it only after a minute, which `waited` shows.
+            let waited = AtomicBool::new(false);
+            let (held, holds) = std::sync::mpsc::channel();
+            let (returned, returns) = std::sync::mpsc::channel();
+            let got = std::thread::scope(|scope| {
+                let (lock, waited) = (&lock, &waited);
+                scope.spawn(move || {
+                    let guard = lock.lock().unwrap();
+                    held.send(()).unwrap();
+                    let minute = std::time::Duration::from_secs(60);
+                    waited.store(returns.recv_timeout(minute).is_err(), Ordering::SeqCst);
+                    drop(guard);
+                });
+                holds.recv().unwrap();
+                let result = write(&mut f);
+                let _ = returned.send(());
+                result
+            });
+            let got = (got, waited.load(Ordering::SeqCst));
+            assert_eq!(got, (busy, false), "{n}");
+            assert_eq!(write(&mut f), free, "{n}");
+        }
     }
     #[test]
     fn the_flags_are_checked_as_kiocb_set_rw_flags_checks_them() {

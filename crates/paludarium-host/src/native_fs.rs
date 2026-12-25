@@ -713,6 +713,21 @@ impl NativeFile {
         written.and(restored).map(|_| ())
     }
 
+    /// `lseek` on the host ([`FileHandle::seek`]).
+    fn sought(&self, o: i64, w: u32) -> Result<u64, Errno> {
+        let s = match w {
+            0 => SeekFrom::Start(u64::try_from(o).map_err(|_| Errno::EINVAL)?),
+            1 => SeekFrom::Current(o),
+            2 => SeekFrom::End(o),
+            3 | 4 => return self.seek_data(o, w == 3),
+            _ => return Err(Errno::EINVAL),
+        };
+        self.file
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .seek(s)
+            .map_err(err)
+    }
     /// `lseek` with `SEEK_DATA` (`data`) or `SEEK_HOLE`, asked of the host
     /// where it answers (Linux and macOS), as Linux asks the file system.
     /// Elsewhere, or when the host's file system cannot tell, the whole file
@@ -769,6 +784,11 @@ fn timestamps(atime: Option<i128>, mtime: Option<i128>) -> Result<rustix::fs::Ti
     })
 }
 impl FileHandle for NativeFile {
+    /// As Linux's `write` does (`EINVAL`), and macOS's (`EFBIG`), whose append
+    /// looks only at the file's end: there it goes on.
+    fn refuses_past_end(&self) -> bool {
+        cfg!(any(target_os = "linux", target_os = "macos"))
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -922,20 +942,7 @@ impl FileHandle for NativeFile {
             .map_err(err)
     }
     fn seek(&self, o: i64, w: u32) -> Result<u64, Errno> {
-        if let 3 | 4 = w {
-            return self.seek_data(o, w == 3);
-        }
-        let s = match w {
-            0 => SeekFrom::Start(u64::try_from(o).map_err(|_| Errno::EINVAL)?),
-            1 => SeekFrom::Current(o),
-            2 => SeekFrom::End(o),
-            _ => return Err(Errno::EINVAL),
-        };
-        self.file
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .seek(s)
-            .map_err(err)
+        self.sought(o, w)
     }
     fn stat(&self) -> Result<FileStat, Errno> {
         let file = self.file.lock().unwrap_or_else(PoisonError::into_inner);

@@ -1940,6 +1940,220 @@ fn get_user_pages_fails_where_a_userfaultfd_may_not_be_waited_for() {
     assert_eq!(f.ret(PWRITE, &[memory, DATA + 0x4100, 4, AREA]), 4);
 }
 
+/// A write to a file that has none, or whose own refuses every call, does not
+/// look at the memory, nor does an append at what is past the largest size: the
+/// first fault a `userfaultfd` hears of is of the
+/// write to a pipe after them.
+#[test]
+fn a_write_that_a_file_refuses_leaves_the_memory_alone() {
+    const PIPE2: u64 = 293;
+    const WRITE: u64 = 1;
+    let mut f = fixture();
+    f.kernel.cancellation = f.kernel.inbox.wake_token();
+    let words = |f: &Fixture, words: &[u32]| {
+        for (n, word) in words.iter().enumerate() {
+            let at = GuestAddr(DATA + 0x4000 + 4 * n as u64);
+            f.mem.write(at, &word.to_le_bytes()).unwrap();
+        }
+        DATA + 0x4000
+    };
+    let map = words(&f, &[2, 4, 4, 1]);
+    let map = f.ret(321, &[0, map, 128]);
+    let handled = words(&f, &[1, 0, 0, 0]);
+    let ruleset = f.ret(444, &[handled, 8, 0]);
+    let pid = u64::from(f.thread.state.pid);
+    let kinds = [
+        map,
+        ruleset,
+        f.ret(291, &[0]),
+        f.ret(283, &[1, 0]),
+        f.ret(434, &[pid, 0]),
+    ];
+    // Two bytes short of the largest size, and a vector of those two and one
+    // more in the area.
+    f.mem.write(GuestAddr(DATA + 0x4000), b"/end\0").unwrap();
+    let end = f.ret(2, &[DATA + 0x4000, 0o2102, 0o600]);
+    assert_eq!(f.ret(77, &[end, i64::MAX as u64 - 2]), 0);
+    for (n, word) in [DATA, 2, AREA, 1].into_iter().enumerate() {
+        let at = GuestAddr(DATA + 0x4000 + 8 * n as u64);
+        f.mem.write(at, &word.to_le_bytes()).unwrap();
+    }
+    let fd = f.ready(NONBLOCK, 0);
+    assert_eq!(f.register(fd, AREA, 2 * PAGE), 0);
+    assert_eq!(f.ret(PIPE2, &[ARG, 0]), 0);
+    let writer = f.mem.read_u64(GuestAddr(ARG)).unwrap() >> 32;
+    let first = std::sync::atomic::AtomicU64::new(0);
+    let main = |kernel: &mut Kernel, thread: &mut Thread, mem: &AddressSpace| {
+        let mut results = Vec::new();
+        let writev = (20, end, DATA + 0x4000, 2);
+        for (call, file, at, count) in kinds.iter().map(|&k| (WRITE, k, AREA, 8)).chain([
+            writev,
+            writev,
+            (WRITE, writer, AREA + PAGE, 8),
+        ]) {
+            thread.cpu.gpr[reg::RAX] = call;
+            thread.cpu.gpr[reg::RDI] = file;
+            thread.cpu.gpr[reg::RSI] = at;
+            thread.cpu.gpr[reg::RDX] = count;
+            let reason = ExitReason::Syscall {
+                rip: GuestAddr(0x1000),
+            };
+            kernel.handle(thread, mem, reason);
+            results.push(thread.cpu.gpr[reg::RAX]);
+        }
+        results
+    };
+    let results = served_by(&mut f, fd, main, |call, mem, address| {
+        first.store(address, std::sync::atomic::Ordering::SeqCst);
+        // Both, so that the call goes on wherever the fault is.
+        for page in [AREA, AREA + PAGE] {
+            fill(call, mem, fd, page);
+        }
+    });
+    assert_eq!(first.into_inner(), AREA + PAGE);
+    let none = errno(Errno::EINVAL);
+    // The first append took the position to the last one, which the second's
+    // end would pass.
+    assert_eq!(results, [none, none, none, none, none, 2, none, 8]);
+}
+
+/// A write to the original stdout keeps its file when another thread closes the
+/// descriptor while its memory waits.
+#[test]
+fn a_write_to_the_original_output_outlives_its_descriptor() {
+    let mut f = fixture();
+    f.kernel.cancellation = f.kernel.inbox.wake_token();
+    let fd = f.ready(NONBLOCK, 0);
+    assert_eq!(f.register(fd, AREA, 2 * PAGE), 0);
+    let result = served(&mut f, fd, 1, &[1, AREA, 4], |call, _, _| {
+        assert_eq!(call(CLOSE, &[1]), 0);
+        assert_eq!(call(11, &[AREA, 2 * PAGE]), 0);
+        // The wait ends with its context.
+        assert_eq!(call(CLOSE, &[fd]), 0);
+    });
+    assert_eq!(result, errno(Errno::EFAULT));
+}
+
+/// An append by `RWF_APPEND` moves the position, which `fdinfo` shows, only
+/// once its memory is there.
+#[test]
+fn an_append_that_waits_leaves_the_position_alone() {
+    let mut f = fixture();
+    f.kernel.cancellation = f.kernel.inbox.wake_token();
+    let fd = f.ready(NONBLOCK, 0);
+    assert_eq!(f.register(fd, AREA, 2 * PAGE), 0);
+    let (vector, shown) = (DATA + 0x4000, DATA + 0x4100);
+    f.mem.write(GuestAddr(DATA), b"/appended\0").unwrap();
+    let file = f.ret(2, &[DATA, 0o102, 0o600]);
+    assert_eq!(f.ret(1, &[file, DATA, 9]), 9);
+    assert_eq!(f.ret(8, &[file, 1, 0]), 1);
+    f.mem.write_u64(GuestAddr(vector), AREA).unwrap();
+    f.mem.write_u64(GuestAddr(vector + 8), 2).unwrap();
+    let path = format!("/proc/self/fdinfo/{file}\0");
+    f.mem.write(GuestAddr(shown), path.as_bytes()).unwrap();
+    let mut position = [0; 7];
+    let seen = &mut position;
+    let args = [file, vector, 1, u64::MAX, 0, 0x10];
+    let result = served(&mut f, fd, 328, &args, move |call, mem, address| {
+        let info = call(2, &[shown, 0, 0]);
+        assert_eq!(call(READ, &[info, shown, 7]), 7);
+        mem.read(GuestAddr(shown), seen).unwrap();
+        fill(call, mem, fd, address);
+    });
+    assert_eq!((result, &position), (2, b"pos:\t1\n"));
+    assert_eq!(f.ret(8, &[file, 0, 1]), 11);
+}
+
+/// `writev` holds its file's write lock from before its memory waits, as
+/// `write` does, so that nothing moves the end that cuts an append.
+#[test]
+fn a_vector_waits_with_its_files_write_lock_held() {
+    let mut f = fixture();
+    f.kernel.cancellation = f.kernel.inbox.wake_token();
+    let fd = f.ready(NONBLOCK, 0);
+    assert_eq!(f.register(fd, AREA, 2 * PAGE), 0);
+    f.mem.write(GuestAddr(DATA), b"/held\0").unwrap();
+    let file = f.ret(2, &[DATA, 0o2102, 0o600]);
+    for (n, word) in [AREA, 3].into_iter().enumerate() {
+        let at = GuestAddr(DATA + 8 * n as u64);
+        f.mem.write_u64(at, word).unwrap();
+    }
+    let lock = f.kernel.files.descriptor(file).unwrap().file.write_lock();
+    let lock = lock.unwrap();
+    let held = std::sync::atomic::AtomicBool::new(false);
+    let result = served(&mut f, fd, 20, &[file, DATA, 1], |call, mem, address| {
+        held.store(
+            lock.try_lock().is_err(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        fill(call, mem, fd, address);
+    });
+    assert_eq!((result, held.into_inner()), (3, true));
+}
+
+/// A write that `RLIMIT_FSIZE` cuts leaves alone the memory it does not take,
+/// so that nothing waits for it with the file's write lock held: `writev`, and
+/// an aio write.
+#[test]
+fn a_write_cut_by_the_size_limit_leaves_the_rest_alone() {
+    const PIPE2: u64 = 293;
+    let mut f = fixture();
+    f.kernel.cancellation = f.kernel.inbox.wake_token();
+    let (path, vector, context) = (DATA + 0x4000, DATA + 0x4100, DATA + 0x4200);
+    let (block, limit) = (DATA + 0x4300, DATA + 0x4400);
+    let words = |f: &Fixture, at: u64, words: &[u64]| {
+        for (n, &word) in words.iter().enumerate() {
+            let at = GuestAddr(at + 8 * n as u64);
+            f.mem.write_u64(at, word).unwrap();
+        }
+    };
+    f.mem.write(GuestAddr(path), b"/cut\0").unwrap();
+    let file = f.ret(2, &[path, 0o2102, 0o600]);
+    f.mem.write(GuestAddr(path), b"/aio\0").unwrap();
+    let other = f.ret(2, &[path, 0o2102, 0o600]);
+    words(&f, vector, &[DATA, 2, AREA, 1]);
+    words(&f, limit, &[2, u64::MAX]);
+    assert_eq!(f.ret(160, &[1, limit]), 0);
+    words(&f, context, &[0, block]);
+    assert_eq!(f.ret(206, &[4, context]), 0);
+    let aio = f.mem.read_u64(GuestAddr(context)).unwrap();
+    // IOCB_CMD_PWRITEV of the vector.
+    words(&f, block, &[0, 0, 8 | other << 32, vector, 2, 0, 0, 0]);
+    assert_eq!(f.ret(PIPE2, &[ARG, 0]), 0);
+    let writer = f.mem.read_u64(GuestAddr(ARG)).unwrap() >> 32;
+    let fd = f.ready(NONBLOCK, 0);
+    assert_eq!(f.register(fd, AREA, 2 * PAGE), 0);
+    let first = std::sync::atomic::AtomicU64::new(0);
+    let main = |kernel: &mut Kernel, thread: &mut Thread, mem: &AddressSpace| {
+        [
+            [20, file, vector, 2, 0, 0],
+            [209, aio, 1, context + 8, 0, 0],
+            [208, aio, 1, 1, block, 0],
+            [1, writer, AREA + PAGE, 8, 0, 0],
+        ]
+        .map(|call| {
+            let regs = [reg::RAX, reg::RDI, reg::RSI, reg::RDX, reg::R10, reg::R8];
+            for (r, v) in regs.into_iter().zip(call) {
+                thread.cpu.gpr[r] = v;
+            }
+            let reason = ExitReason::Syscall {
+                rip: GuestAddr(0x1000),
+            };
+            kernel.handle(thread, mem, reason);
+            thread.cpu.gpr[reg::RAX]
+        })
+    };
+    let results = served_by(&mut f, fd, main, |call, mem, address| {
+        first.store(address, std::sync::atomic::Ordering::SeqCst);
+        for page in [AREA, AREA + PAGE] {
+            fill(call, mem, fd, page);
+        }
+    });
+    assert_eq!(first.into_inner(), AREA + PAGE);
+    assert_eq!(results, [2, 1, 1, 8]);
+    assert_eq!(f.mem.read_u64(GuestAddr(block + 16)).unwrap(), 2);
+}
+
 /// A copy that waits goes on once the context is closed, as its page is no
 /// longer registered (`VM_FAULT_RETRY`): it reads zeros.
 #[test]

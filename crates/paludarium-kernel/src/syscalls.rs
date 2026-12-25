@@ -2254,7 +2254,7 @@ fn sys_tgkill(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 
 /// Linux caps one read/write at this many bytes.
 const MAX_RW_COUNT: u64 = 0x7fff_f000;
-const WRITE_CHUNK: usize = 64 * 1024;
+pub(crate) const WRITE_CHUNK: usize = 64 * 1024;
 
 fn sys_write(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     if !c.files.uses_original_stdio(a[0]) {
@@ -2278,18 +2278,15 @@ fn write_stdio(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         2 => |h, b| h.write_stderr(b),
         _ => return err(Errno::EBADF),
     };
-    // With O_NONBLOCK, no room on the host is EAGAIN (an empty write still
-    // writes nothing, as Linux's pipe_write).
-    if count > 0
-        && c.files.descriptor(fd).is_ok_and(|d| {
-            crate::files::standard(&d.file).is_some_and(crate::files::StandardFile::would_block)
-        })
-    {
-        return err(Errno::EAGAIN);
-    }
+    let shared = c.files.shared_description(fd);
+    // The one file throughout, whatever another thread makes of `fd` while
+    // this waits.
+    let file = match c.files.descriptor(fd) {
+        Ok(d) => d.file,
+        Err(e) => return err(e),
+    };
     // A regular file behind the stream keeps its position whole through
     // the write's pieces, as [`crate::files::dispatch`] does for other files.
-    let shared = c.files.shared_description(fd);
     let _position = shared
         .as_deref()
         .and_then(|file| file.position_lock())
@@ -2297,6 +2294,18 @@ fn write_stdio(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             lock.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
+    // The whole range, before the count is cut, and the position, as for any
+    // other file.
+    if let Err(e) = crate::files::verified_write(c, &file, buf, a[2]) {
+        return err(e);
+    }
+    // With O_NONBLOCK, no room on the host is EAGAIN (an empty write still
+    // writes nothing, as Linux's pipe_write).
+    if count > 0
+        && crate::files::standard(&file).is_some_and(crate::files::StandardFile::would_block)
+    {
+        return err(Errno::EAGAIN);
+    }
     let mut done: u64 = 0;
     let mut chunk = vec![0u8; WRITE_CHUNK.min(usize::try_from(count).unwrap_or(WRITE_CHUNK))];
     while done < count {
@@ -2304,11 +2313,11 @@ fn write_stdio(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         let n = usize::try_from(n).unwrap_or(0);
         let addr = GuestAddr(buf.wrapping_add(done));
         if c.mem.read(addr, &mut chunk[..n]).is_err() {
-            return if done == 0 {
-                err(Errno::EFAULT)
-            } else {
-                ok(done)
-            };
+            if done > 0 {
+                return ok(done);
+            }
+            let asked = crate::files::unsought(&file, a[2]);
+            return err(asked.err().unwrap_or(Errno::EFAULT));
         }
         match write(c.host, &chunk[..n]) {
             Ok(w) => {
@@ -2325,7 +2334,11 @@ fn write_stdio(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 if e == Errno::EPIPE {
                     signals::broken_pipe(c.process, c.inbox);
                 }
-                return if done == 0 { err(e) } else { ok(done) };
+                return if done == 0 {
+                    err(crate::files::write_error(&file, a[2], e))
+                } else {
+                    ok(done)
+                };
             }
         }
     }
