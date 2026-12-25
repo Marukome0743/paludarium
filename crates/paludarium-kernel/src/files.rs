@@ -3162,6 +3162,15 @@ fn no_generated_link_followed(
     }
     Ok(())
 }
+/// [`no_generated_link_followed`] again for a way that goes up from a link of a
+/// `/proc` mounted at another place, once [`named_from`] has found where to: on
+/// from there it may come to a link that a mount refuses.
+fn no_led_link_followed(c: &Context<'_>, dir: u64, raw: &[u8], follow: bool) -> Result<(), Errno> {
+    if c.files.led.borrow().is_empty() {
+        return Ok(());
+    }
+    no_generated_link_followed(c, dir, raw, follow)
+}
 /// The mount a walk of `p` finds a file the kernel makes on, and the file:
 /// below the kernel's own `/proc` and `/dev`, which show none of their
 /// names to a walk, the names after the last place it found.
@@ -3419,7 +3428,11 @@ fn last_link_past_magic(c: &Context<'_>, p: &[u8]) -> Result<Option<Vec<u8>>, Er
 /// to `/proc`), taken through the magic links before that name as
 /// [`name_path`] takes an absolute one ([`through_to_name`]).
 fn named_parent_through(c: &Context<'_>, dir: u64, raw: Vec<u8>) -> Result<Vec<u8>, Errno> {
-    searched_first(c, dir, &raw.clone(), parent_named_through(c, dir, raw))
+    let found = parent_named_through(c, dir, raw.clone());
+    let found = searched_first(c, dir, &raw, found)?;
+    // A relative way is asked of here alone, from where it starts.
+    no_generated_link_followed(c, dir, &raw, false)?;
+    Ok(found)
 }
 /// [`Files::named`], also of a path that goes up from a link of a `/proc`
 /// mounted at another place (`/tmp/proc/self/cwd/../name`): by where the walk
@@ -3528,6 +3541,7 @@ fn lookup(
     let p = path_from(c, dir, &raw);
     let p = p.and_then(|p| relative_through_magic_links(c, &raw, p));
     let p = searched_first(c, dir, &raw, p)?;
+    no_led_link_followed(c, dir, &raw, follow)?;
     no_dev_link_from_failfs(c, &p, follow)?;
     jumped_links_within_limit(c, &p, follow)?;
     crate::permissions::may_follow_links(c.files, &c.process.credentials, dir, &raw, follow)?;
@@ -3837,6 +3851,7 @@ fn lookup_named(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result
     let p = named_from(c, dir, &raw);
     let p = p.and_then(|p| relative_through_magic_links(c, &raw, p));
     let p = searched_first(c, dir, &raw, p)?;
+    no_led_link_followed(c, dir, &raw, follow)?;
     jumped_links_within_limit(c, &p, follow)?;
     let credentials = &c.process.credentials;
     crate::permissions::may_follow_links(c.files, credentials, dir, &raw, follow)?;
@@ -4926,6 +4941,7 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
                 Ok(linked.unwrap_or(p))
             });
         let p = searched_first_as(c, creds, dir, &raw, p)?;
+        no_led_link_followed(c, dir, &raw, follow)?;
         jumped_links_within_limit(c, &p, follow)?;
         crate::permissions::may_follow_links(c.files, creds, dir, &raw, follow)?;
         crate::permissions::search(c, creds, dir, &raw, follow)?;
@@ -16726,6 +16742,12 @@ pub(crate) fn led_by_magic_links(
     at: &[u8],
     rest: &[u8],
 ) -> Result<Option<(Vec<u8>, usize)>, Errno> {
+    // The first links that lead out are a process's (`/proc/self/cwd`), and the last
+    // name is the call's own: no walk to a name above them need be looked at.
+    let above = |at: &[u8]| at.iter().filter(|&&b| b == b'/').count() < 4;
+    if rest.is_empty() && at.starts_with(b"/proc/") && above(at) && first_dot(at).is_none() {
+        return Ok(None);
+    }
     let (file, view) = if Generated::of(at).mounted() {
         (at.to_vec(), crate::proc_mounts::current())
     } else {
@@ -17176,6 +17198,11 @@ fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>, FileStat),
         looked_up_at(c.files, &p).unwrap_or(p)
     };
     let stat = path_stat(c, &p, true)?;
+    // A mount of the kernel's files takes every name in it for a directory, one with
+    // no inode number: the lookup went no further there than its links let it.
+    if stat.inode == 0 && !made.kernels() && c.files.namespaced().shows_generated() {
+        return Err(Errno(40)); // ELOOP
+    }
     Ok((p, stat))
 }
 /// The file at `target`, where a process's `cwd`, `root` or `exe` link
@@ -17418,6 +17445,7 @@ pub(crate) fn exec_program(
         None => path_from(c, dir, raw),
     });
     let path = searched_first(c, dir, raw, path)?;
+    no_led_link_followed(c, dir, raw, follow)?;
     if !follow {
         return if is_symlink(c.files, &path) {
             Err(Errno(40)) // ELOOP

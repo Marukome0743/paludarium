@@ -776,7 +776,12 @@ fn walk(
             let Ok(target) = files.fs().follow_link(&candidate) else {
                 return Ok(Found::default());
             };
-            if links > 40 || target.is_empty() {
+            // The call's own walk goes on past a link of `/proc` with a new
+            // count, so what is after this link must not be left unchecked.
+            if links > 40 {
+                return Err(Errno(40)); // ELOOP
+            }
+            if target.is_empty() {
                 return Ok(Found::default());
             }
             link_slash |= last && target.last() == Some(&b'/');

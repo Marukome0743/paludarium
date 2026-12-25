@@ -666,6 +666,18 @@ still follow 7.0 and are moving to master
   - calls by a symbolic link whose text has a `..` after such a link there
     (`/tmp/proc/self/cwd/../name`), and those of mounts and of BPF's pinned
     objects by such a path itself.
+- **How many links a path through `/proc` may have**: Linux follows 40 in all,
+  symbolic links and those of `/proc` (`self`, `cwd`, `fd/3`, `exe`) alike, and
+  gives `ELOOP` at the next. Here some of those of `/proc` are not counted, and by
+  a `/proc` mounted at another place some twice, so that a path with nearly 40 may
+  be followed where Linux refuses it, or refused where Linux follows it. The
+  permissions on the way are asked for in either case (in progress).
+- **`nosymfollow` on a second `/proc`**: a path that goes by a link of one `/proc`
+  into another that is mounted elsewhere may follow a link there, though that one
+  is `nosymfollow` and Linux gives `ELOOP` (in progress).
+- **`.` and `..` after a file of a `/proc` mounted at another place**: `stat`,
+  `access`, `open` and `chdir` may take one (`/tmp/proc/self/comm/..`), where
+  Linux gives `ENOTDIR` (in progress).
 - **`link` and `rename` past a descriptor of another mount namespace**: by
   `/proc/self/fd/3/name`, where the descriptor was opened before `unshare` with
   `CLONE_NEWNS`, they work, where Linux gives `EXDEV` (in progress).
