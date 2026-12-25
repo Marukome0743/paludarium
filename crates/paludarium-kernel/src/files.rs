@@ -3430,13 +3430,15 @@ fn change_generated(
 ) -> Option<Result<u64, Errno>> {
     Generated::of(p)
         .kernels()
-        .then(|| change_generated_file(c, p, follow, change))
+        .then(|| change_generated_file(c, p, follow, None, change))
 }
-/// [`change_generated`] of a generated `p`.
+/// [`change_generated`] of a generated `p`, on the mount `opened` was opened
+/// on for a change by that descriptor.
 fn change_generated_file(
     c: &Context<'_>,
     p: &[u8],
     follow: bool,
+    opened: Option<&Descriptor>,
     change: Change,
 ) -> Result<u64, Errno> {
     // A name too long is `ENAMETOOLONG` before any lookup.
@@ -3445,7 +3447,10 @@ fn change_generated_file(
     let follow = follow || p.ends_with(b"/");
     let (stat, ..) = generated_stat(c, p, follow)?.ok_or(Errno::ENOENT)?;
     let creds = &c.process.credentials;
-    let want_write = || crate::permissions::want_write(c.files, p, follow);
+    let want_write = || match opened {
+        Some(d) => crate::permissions::want_write_opened(c.files, d),
+        None => crate::permissions::want_write(c.files, p, follow),
+    };
     // `truncate` asks for its mount once it knows the file's type.
     if !matches!(change, Change::Size) {
         want_write()?;
@@ -4654,8 +4659,15 @@ fn device_statfs(
 /// filesystem for a namespace file (nsfs), a /proc file (procfs), a
 /// terminal (devpts), a pipe, a socket, a pidfd (pidfs) or another file of
 /// no type (Linux's anonymous inodes), else the statistics of the
-/// filesystem holding its path.
+/// filesystem of the mount it was opened on, wherever that is now.
 fn descriptor_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host::FsStats, Errno> {
+    let on_mount = match &d.keeps {
+        Some(pin) => Some(pin.mount().statfs()),
+        None => d.file.mount_statfs(),
+    };
+    if let Some((Some(stats), _)) = on_mount {
+        return Ok(stats);
+    }
     if is_namespace(d) {
         return Ok(pseudo_fs(NSFS_MAGIC));
     }
@@ -4692,55 +4704,31 @@ fn descriptor_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host:
     {
         return Ok(pseudo_fs(PID_FS_MAGIC));
     }
-    let stat = d.file.stat()?;
-    if let Some(place) = fifo_place(c, d, &stat) {
-        return c.files.fs().statfs(&place);
+    // shmem's internal mount has no limit either.
+    if memfd.is_some() {
+        return Ok(pseudo_fs(paludarium_vfs::TMPFS_MAGIC));
     }
-    Ok(match stat.mode & 0o170000 {
-        0o010000 => pseudo_fs(0x5049_5045), // PIPEFS_MAGIC
-        0o140000 => pseudo_fs(0x534F_434B), // SOCKFS_MAGIC
-        0 if !is_namespace(d) => pseudo_fs(ANON_INODE_FS_MAGIC),
-        _ => c
-            .files
-            .fs()
-            .statfs(&d.path)
-            .or_else(|_| removed_statfs(c, d))?,
-    })
+    let kind = match d.file.stat()?.mode & 0o170000 {
+        _ if on_mount.is_some() => None,
+        0o010000 => Some(0x5049_5045), // PIPEFS_MAGIC
+        0o140000 => Some(0x534F_434B), // SOCKFS_MAGIC
+        0 => Some(ANON_INODE_FS_MAGIC),
+        _ => None,
+    };
+    kind.map_or_else(|| unheld_statfs(c, d), |kind| Ok(pseudo_fs(kind)))
 }
-/// What `fstatfs` reports for the file `d` holds, whose path names nothing any
-/// more: the statistics of a mount of the file system it is on, or the root's
-/// where none is left.
-fn removed_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host::FsStats, Errno> {
+/// What `fstatfs` reports for the file `d` holds, of a file system its mount
+/// does not tell of, as the machine's own: what its path is on, while that is
+/// still the same file system, else what a mount of it is on.
+fn unheld_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host::FsStats, Errno> {
     let device = descriptor_device(c, d);
     let fs = c.files.fs();
-    match fs.mounts().into_iter().find(|m| m.device == device) {
-        Some(mount) if mount.kind == "devtmpfs" => c.files.dev_names.0.statfs(b"/"),
-        Some(mount) => fs.statfs(&mount.path),
-        None => fs.statfs(b"/"),
-    }
-}
-/// Where the file system of a fifo `d` opened by its name is (`stat` its
-/// file's): its path while that still names it, else the mount of its
-/// device, as a removed or renamed fifo is still a file of that file
-/// system; only `pipe`'s fifos are pipefs's. `None` for any other file.
-fn fifo_place(c: &Context<'_>, d: &Descriptor, stat: &FileStat) -> Option<Vec<u8>> {
-    if stat.mode & 0o170000 != 0o010000 || d.path.first() != Some(&b'/') {
-        return None;
-    }
-    let fs = c.files.fs();
-    if fs
-        .metadata(&d.path, false)
-        .is_ok_and(|now| now.inode == stat.inode)
+    if fs.device(&d.path) == device
+        && let Ok(stats) = fs.statfs(&d.path)
     {
-        return Some(d.path.clone());
+        return Ok(stats);
     }
-    let device = descriptor_device(c, d);
-    Some(
-        fs.mounts()
-            .into_iter()
-            .find(|m| m.device == device)
-            .map_or_else(|| b"/".to_vec(), |m| m.path),
-    )
+    c.files.namespaced().statfs_on(device)
 }
 /// `statfs`'s `f_flags` for `path`, whose file system `stats` describes:
 /// the mount's ([`paludarium_vfs::FileSystem::statfs_flags`]) for one a
@@ -4832,8 +4820,9 @@ fn generated_statfs(
     Some(own.unwrap_or((first, paludarium_vfs::ReadOnly::default(), 0)))
 }
 /// `fstatfs`'s `f_flags` for `d`, whose file system `stats` describes: a
-/// memfd is on the kernel's own tmpfs mount, else [`mount_statfs_flags`]
-/// of its path.
+/// memfd is on the kernel's own tmpfs mount, and any other file on the one it
+/// was opened on, wherever that is now; [`mount_statfs_flags`] of its path
+/// tells for one that does not know its mount.
 fn descriptor_statfs_flags(
     c: &Context<'_>,
     d: &Descriptor,
@@ -4846,8 +4835,13 @@ fn descriptor_statfs_flags(
     if memfd {
         return 0x20;
     }
-    let place = d.file.stat().ok().and_then(|stat| fifo_place(c, d, &stat));
-    mount_statfs_flags(c, stats, place.as_deref().unwrap_or(&d.path), true)
+    if let Some(pin) = &d.keeps {
+        return pin.mount().statfs().1;
+    }
+    match d.file.mount_statfs() {
+        Some((stats, flags)) if stats.is_some() || !generated(&d.path) => flags,
+        _ => mount_statfs_flags(c, stats, &d.path, true),
+    }
 }
 /// Linux's 120-byte `struct statfs` of the file system on `device`, with
 /// `f_flags` and `f_fsid` [`crate::fanotify::fsid`]'s.
@@ -4948,19 +4942,18 @@ fn set_times_at(
     if descriptor {
         // `futimens` takes the descriptor as `fdget` does, which an `O_PATH`
         // one is not; `AT_EMPTY_PATH` takes it as a path.
-        let file = if a[1] == 0 {
-            io_descriptor(c, a[0])?
+        let d = if a[1] == 0 {
+            opened_descriptor(c, a[0])?
         } else {
-            c.files.descriptor(a[0])?.file
+            c.files.descriptor(a[0])?
         };
-        let d = c.files.descriptor(a[0])?;
-        if let Some(changed) = change_open(c, &d.path, Change::Times { touch, set, mtime }) {
+        if let Some(changed) = change_open(c, &d, Change::Times { touch, set, mtime }) {
             return changed;
         }
-        crate::permissions::want_write_held(c.files, &*d.file, &d.path)?;
-        let stat = file.stat()?;
+        crate::permissions::want_write_opened(c.files, &d)?;
+        let stat = d.file.stat()?;
         crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
-        return set_descriptor_times(c, &d, &file, &stat, atime, mtime).map(|()| 0);
+        return set_descriptor_times(c, &d, &stat, atime, mtime).map(|()| 0);
     }
     let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
     let (p, found) = looked_up_linked(c, a[0], a[1], follow)?;
@@ -4978,10 +4971,10 @@ fn set_times_at(
             return Ok(0);
         }
         Some(Followed::File(d)) => {
-            crate::permissions::want_write_held(c.files, &*d.file, &d.path)?;
+            crate::permissions::want_write_opened(c.files, &d)?;
             let stat = d.file.stat()?;
             crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
-            return set_descriptor_times(c, &d, &d.file, &stat, atime, mtime).map(|()| 0);
+            return set_descriptor_times(c, &d, &stat, atime, mtime).map(|()| 0);
         }
         None => {}
     }
@@ -5009,20 +5002,13 @@ fn fifo_ends_take_times(c: &Context<'_>, path: &[u8], stat: &FileStat, mtime: Op
 /// still names its node, which is then the open ends' inode on Linux: by the
 /// device too, as another file system may be on that path by now.
 fn fifo_named(c: &Context<'_>, file: &dyn FileHandle, path: &[u8], stat: &FileStat) -> bool {
-    let end = || {
-        let end = file.as_any()?.downcast_ref::<crate::sockets::PipeEnd>()?;
-        Some(end.closing()?.device())
-    };
     stat.mode & 0o170000 == 0o010000
         && path.first() == Some(&b'/')
         && c.files
             .fs()
             .metadata(path, false)
             .is_ok_and(|now| now.inode == stat.inode)
-        && file
-            .mount_device()
-            .or_else(end)
-            .is_none_or(|own| own == device(c, path))
+        && file.mount_device().is_none_or(|own| own == device(c, path))
 }
 /// The node of the FIFO `file`, opened at `path`, takes the mode and owner
 /// its open ends now have, while that path still names it (`fchmod`,
@@ -5056,15 +5042,14 @@ fn fifo_ends_take_attributes(c: &Context<'_>, path: &[u8], follow: bool) {
 fn set_descriptor_times(
     c: &Context<'_>,
     d: &Descriptor,
-    file: &Arc<dyn FileHandle>,
     stat: &FileStat,
     atime: Option<i128>,
     mtime: Option<i128>,
 ) -> Result<(), Errno> {
-    if fifo_named(c, &**file, &d.path, stat) {
+    if fifo_named(c, &*d.file, &d.path, stat) {
         c.files.fs().set_times(&d.path, false, atime, mtime)?;
     }
-    file.set_times(atime, mtime)
+    d.file.set_times(atime, mtime)
 }
 /// `futimesat(dirfd, path, times)` and `utimes(path, times)`, as Linux's
 /// `do_futimesat`: two `struct timeval`s (`EFAULT`), each with fewer than a
@@ -5145,19 +5130,14 @@ fn mode_after_chown(mode: u32, keeps_sgid: bool) -> Option<u32> {
     }
     (kept != mode).then_some(kept & 0o7777)
 }
-/// `fchown(fd, owner, group)` of a descriptor opened at `path`.
-fn chown_file(
-    c: &Context<'_>,
-    file: &Arc<dyn FileHandle>,
-    path: &[u8],
-    uid: u64,
-    gid: u64,
-) -> Result<u64, Errno> {
+/// `fchown(fd, owner, group)` of the descriptor `d`.
+fn chown_file(c: &Context<'_>, d: &Descriptor, uid: u64, gid: u64) -> Result<u64, Errno> {
+    let (file, path) = (&d.file, &d.path[..]);
     if crate::proc_nodes::kept(path, true) {
         let (uid, gid) = owner_ids(c, uid, gid)?;
-        return change_generated_file(c, path, false, Change::Owner(uid, gid));
+        return change_generated_file(c, path, false, Some(d), Change::Owner(uid, gid));
     }
-    crate::permissions::want_write_held(c.files, &**file, path)?;
+    crate::permissions::want_write_opened(c.files, d)?;
     let stat = file.stat()?;
     let (uid, gid) = owner_ids(c, uid, gid)?;
     let keeps_sgid = crate::permissions::chown(&c.process.credentials, &stat, uid, gid)?;
@@ -5187,12 +5167,12 @@ fn chown_path(
 ) -> Result<u64, Errno> {
     match reached_to_change(c, path, follow, true)? {
         Some(Followed::Path { path, follow }) => return chown_path(c, &path, follow, uid, gid),
-        Some(Followed::File(d)) => return chown_file(c, &d.file, &d.path, uid, gid),
+        Some(Followed::File(d)) => return chown_file(c, &d, uid, gid),
         None => {}
     }
     if Generated::of(path).kernels() {
         let (uid, gid) = owner_ids(c, uid, gid)?;
-        return change_generated_file(c, path, follow, Change::Owner(uid, gid));
+        return change_generated_file(c, path, follow, None, Change::Owner(uid, gid));
     }
     let stat = c.files.fs().metadata(path, follow)?;
     crate::permissions::want_write(c.files, path, follow)?;
@@ -5221,10 +5201,10 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let (p, stat) = if raw.is_empty() && a[3] & AT_EMPTY_PATH != 0 {
         if a[0] as i32 != -100 {
             let d = c.files.descriptor(a[0])?;
-            if let Some(changed) = change_open(c, &d.path, Change::Mode(a[2] as u32)) {
+            if let Some(changed) = change_open(c, &d, Change::Mode(a[2] as u32)) {
                 return changed;
             }
-            crate::permissions::want_write_held(c.files, &*d.file, &d.path)?;
+            crate::permissions::want_write_opened(c.files, &d)?;
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &d.file.stat()?, a[2] as u32)?;
             d.file.set_mode(mode)?;
@@ -5267,11 +5247,17 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
 /// `EBADF`, as only path calls (`AT_EMPTY_PATH`, a link in `/proc/self/fd`)
 /// reach its file.
 fn io_descriptor(c: &Context<'_>, fd: u64) -> Result<Arc<dyn FileHandle>, Errno> {
-    let file = c.files.descriptor(fd)?.file;
-    if file.flags() & O_PATH != 0 {
+    opened_descriptor(c, fd).map(|d| d.file)
+}
+/// [`io_descriptor`] with all the descriptor has: a call that needs more than
+/// the file takes both by this one look, as Linux's `fdget` does, since
+/// another thread may put another file on the number at any time.
+fn opened_descriptor(c: &Context<'_>, fd: u64) -> Result<Descriptor, Errno> {
+    let d = c.files.descriptor(fd)?;
+    if d.file.flags() & O_PATH != 0 {
         return Err(Errno::EBADF);
     }
-    Ok(file)
+    Ok(d)
 }
 /// The checks `filename_create` makes of a new name before a link that
 /// fails later: its directory is searched, and the name is not there.
@@ -5732,10 +5718,10 @@ fn chmod_followed(c: &Context<'_>, target: Followed, mode: u32) -> Result<u64, E
             Ok(0)
         }
         Followed::File(d) => {
-            if let Some(changed) = change_open(c, &d.path, Change::Mode(mode)) {
+            if let Some(changed) = change_open(c, &d, Change::Mode(mode)) {
                 return changed;
             }
-            crate::permissions::want_write_held(c.files, &*d.file, &d.path)?;
+            crate::permissions::want_write_opened(c.files, &d)?;
             let mode = crate::permissions::chmod(creds, &d.file.stat()?, mode)?;
             d.file.set_mode(mode)?;
             fifo_node_takes_attributes(c, &d.file, &d.path);
@@ -5754,7 +5740,7 @@ fn fchownat(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if raw.is_empty() && a[4] & AT_EMPTY_PATH != 0 {
         if a[0] as i32 != -100 {
             let d = c.files.descriptor(a[0])?;
-            return chown_file(c, &d.file, &d.path, a[2], a[3]);
+            return chown_file(c, &d, a[2], a[3]);
         }
         let cwd = c.files.cwd_reached()?;
         return chown_path(c, &cwd, true, a[2], a[3]);
@@ -9697,7 +9683,7 @@ fn is_terminal(c: &Context<'_>, d: &Descriptor) -> bool {
     c.files.terminal_size.is_some() || matches!(c.host.terminal_info(stream), Ok(Some(_)))
 }
 /// Whether `d` holds a namespace file (nsfs), which a path in /proc opens.
-fn is_namespace(d: &Descriptor) -> bool {
+pub(crate) fn is_namespace(d: &Descriptor) -> bool {
     d.file
         .as_any()
         .is_some_and(|v| v.is::<crate::namespaces::NamespaceFile>())
@@ -10516,7 +10502,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         crate::permissions::truncate(
                             &c.process.credentials,
                             &d.file.stat()?,
-                            || crate::permissions::want_write_held(c.files, &*d.file, &d.path),
+                            || crate::permissions::want_write_opened(c.files, &d),
                         )?;
                         crate::leases::breaking(c, 1, |_| {
                             crate::inotify::unnoticed(|| d.file.reopen(1))
@@ -11096,16 +11082,15 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             Ok(0)
         }
         91 => {
-            let file = io_descriptor(c, a[0])?;
-            let path = c.files.descriptor(a[0])?.path;
-            if let Some(changed) = change_open(c, &path, Change::Mode(a[1] as u32)) {
+            let d = opened_descriptor(c, a[0])?;
+            if let Some(changed) = change_open(c, &d, Change::Mode(a[1] as u32)) {
                 return changed;
             }
-            crate::permissions::want_write_held(c.files, &*file, &path)?;
+            crate::permissions::want_write_opened(c.files, &d)?;
             let mode =
-                crate::permissions::chmod(&c.process.credentials, &file.stat()?, a[1] as u32)?;
-            file.set_mode(mode)?;
-            fifo_node_takes_attributes(c, &file, &path);
+                crate::permissions::chmod(&c.process.credentials, &d.file.stat()?, a[1] as u32)?;
+            d.file.set_mode(mode)?;
+            fifo_node_takes_attributes(c, &d.file, &d.path);
             Ok(0)
         }
         452 => fchmodat2(c, a),
@@ -11117,13 +11102,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let (p, _) = looked_up_linked(c, (-100i32) as u64, a[0], n == 92)?;
             chown_path(c, &p, n == 92, a[1], a[2])
         }
-        93 => chown_file(
-            c,
-            &io_descriptor(c, a[0])?,
-            &c.files.descriptor(a[0])?.path,
-            a[1],
-            a[2],
-        ),
+        93 => chown_file(c, &opened_descriptor(c, a[0])?, a[1], a[2]),
         260 => fchownat(c, a),
         280 => utimensat(c, a),
         132 => utime(c, a[0], a[1]),
@@ -11630,6 +11609,9 @@ impl FileHandle for LinkPath {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+    fn mount_device(&self) -> Option<u64> {
+        self.itself.as_ref()?.mount_device()
+    }
     fn mount_held(&self) -> Option<u64> {
         self.itself.as_ref()?.mount_held()
     }
@@ -11638,6 +11620,9 @@ impl FileHandle for LinkPath {
     }
     fn mount_flags(&self) -> Option<u32> {
         self.itself.as_ref()?.mount_flags()
+    }
+    fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
+        self.itself.as_ref()?.mount_statfs()
     }
     fn set_mode(&self, _: u32) -> Result<(), Errno> {
         Err(Errno::EOPNOTSUPP)
@@ -11816,6 +11801,12 @@ impl FileHandle for PathOnly {
             Shown::Stat(_) => None,
         }
     }
+    fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
+        match &self.file {
+            Shown::File(file) => file.mount_statfs(),
+            Shown::Stat(_) => None,
+        }
+    }
     fn out_of_mount(&self) -> bool {
         match &self.file {
             Shown::File(file) => file.out_of_mount(),
@@ -11949,6 +11940,9 @@ impl FileHandle for DetachedRoot {
     }
     fn mount_flags(&self) -> Option<u32> {
         self.mount().map(paludarium_vfs::HeldMount::flags)
+    }
+    fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
+        self.mount().map(paludarium_vfs::HeldMount::statfs)
     }
     fn mount_copy(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
         Some(Arc::new(self.mount()?.copy()))
@@ -17626,14 +17620,15 @@ fn descriptor_stat(c: &Context<'_>, d: &Descriptor) -> Result<FileStat, Errno> {
         stat
     })
 }
-/// The change `change` of an open file at `path` when it is one of
-/// `/proc`'s own that keeps it: that of its path.
-fn change_open(c: &Context<'_>, path: &[u8], change: Change) -> Option<Result<u64, Errno>> {
+/// The change `change` of the file `d` holds when it is one of `/proc`'s own
+/// that keeps it: that of its path.
+fn change_open(c: &Context<'_>, d: &Descriptor, change: Change) -> Option<Result<u64, Errno>> {
+    let path = &d.path[..];
     let keeps = match change {
         Change::Times { .. } => crate::proc_nodes::times_kept(path, true),
         _ => crate::proc_nodes::kept(path, true),
     };
-    keeps.then(|| change_generated_file(c, path, false, change))
+    keeps.then(|| change_generated_file(c, path, false, Some(d), change))
 }
 /// The file of `namespace` as an open with `flags` gives it, which its mode
 /// lets anyone read and nobody may write or truncate (`EPERM`).

@@ -157,18 +157,19 @@ pub(crate) fn want_write(files: &Files, path: &[u8], follow: bool) -> Result<(),
     }
     Err(EROFS)
 }
-/// [`want_write`] for the file a descriptor opened at `path` holds: of the
-/// mount it was opened on, wherever that is now, not of the one its path
-/// leads to.
-pub(crate) fn want_write_held(
-    files: &Files,
-    file: &dyn paludarium_host::FileHandle,
-    path: &[u8],
-) -> Result<(), Errno> {
-    match held_read_only(file, path) {
+/// [`want_write`] for the file `d` holds: of the mount it was opened on,
+/// wherever that is now, not of the one its path leads to. A namespace's file
+/// is on nsfs's own mount, never read-only, unless a bind mount showed it.
+pub(crate) fn want_write_opened(files: &Files, d: &crate::files::Descriptor) -> Result<(), Errno> {
+    let read_only = match &d.keeps {
+        Some(pin) => Some(pin.mount().flags() & paludarium_vfs::mount_flags::READONLY != 0),
+        None if crate::files::is_namespace(d) => Some(false),
+        None => held_read_only(&*d.file, &d.path),
+    };
+    match read_only {
         Some(true) => Err(EROFS),
         Some(false) => Ok(()),
-        None => want_write(files, path, false),
+        None => want_write(files, &d.path, false),
     }
 }
 /// Whether the mount `file` was opened on, at `path`, is read-only: none for

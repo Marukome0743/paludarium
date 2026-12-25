@@ -1114,6 +1114,10 @@ impl FileHandle for PipeEnd {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+    /// A FIFO's: the one it was opened on, whatever is at its path now.
+    fn mount_device(&self) -> Option<u64> {
+        Some(self.closing()?.device())
+    }
     fn mount_held(&self) -> Option<u64> {
         Some(self.closing()?.mount()?.id())
     }
@@ -1122,6 +1126,9 @@ impl FileHandle for PipeEnd {
     }
     fn mount_flags(&self) -> Option<u32> {
         Some(self.closing()?.mount()?.flags())
+    }
+    fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
+        Some(self.closing()?.mount()?.statfs())
     }
     /// Its end's wake-ups; for a description of both ends, input as the
     /// read end wakes and output as the write end does, as its readiness
