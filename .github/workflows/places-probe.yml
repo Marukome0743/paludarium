@@ -1,0 +1,63 @@
+# Fork-only probe (never merged): one table of open files on Linux 7.4, on main and here.
+name: proc guests probe
+on:
+  push:
+    branches: ['probe/places*']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  GUESTS: made-events made-events-more
+  MAIN: 94bad1b892ce
+jobs:
+  probe:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/guest-toolchain
+        with:
+          packages: musl-tools qemu-system-x86 seabios ipxe-qemu busybox-static cpio zstd
+      - run: sudo chown "$(id -u)" /dev/kvm
+      - name: Build the probe and the emulators
+        run: |
+          mkdir -p "$RUNNER_TEMP/stage" "$RUNNER_TEMP/out" bin
+          for g in $GUESTS; do musl-gcc -static -O1 -pthread -w -o "$RUNNER_TEMP/stage/$g" tests/guests/processes/$g.c; done
+          git worktree add ../old "$MAIN"
+          for v in "new ." "main ../old"; do set -- $v; (cd $2 && cargo build --locked --release -p paludarium) && cp $2/target/release/paludarium bin/$1; done
+      - run: bash ci/latest-kernel/kernel.sh "$RUNNER_TEMP/kernel"
+      - run: bash ci/latest-kernel/image.sh "$RUNNER_TEMP/kernel" "$RUNNER_TEMP/disk" 6G "$RUNNER_TEMP/stage" "$GITHUB_WORKSPACE"
+      - run: bash ci/latest-kernel/boot.sh "$RUNNER_TEMP/kernel" "$RUNNER_TEMP/disk" 4096 180 "$RUNNER_TEMP/r"
+      - name: The table
+        if: ${{ !cancelled() }}
+        run: |
+          O="$RUNNER_TEMP/out"
+          for g in $GUESTS; do
+            a=$g; [ $g = null-position ] && a=stdin
+            cp "$RUNNER_TEMP/r/$g.1" "$O/$g.linux.txt"; cp "$RUNNER_TEMP/r/$g.2" "$O/$g.linux2.txt"
+            sudo "$RUNNER_TEMP/stage/$g" $a < /dev/null > "$O/$g.runner.txt" || echo "runner $g: $?"
+            for v in main new; do timeout 200 bin/$v "$RUNNER_TEMP/stage/$g" $a < /dev/null > "$O/$g.$v.txt" 2> "$O/$g.$v.err" || echo "$v $g: $?"; done
+            for v in linux linux2 runner main new; do f="$O/$g.$v.txt"; echo "$g $v: $(wc -l < "$f") lines, last '$(tail -n 1 "$f")', $(diff "$O/$g.linux.txt" "$f" | grep -c '^>') differ"; done
+          done
+          g=made-events-more
+          same() { n=0; for i in $(seq 2 100); do cmp -s "$1.1" "$1.$i" || { n=$((n+1)); echo "$1 run $i:"; diff "$1.1" "$1.$i" | head -6 || true; }; done; echo "$1: $n of 99 differ from the first"; }
+          for i in $(seq 100); do
+            [ $i = 51 ] && for j in $(seq $(nproc)); do (while :; do :; done) & done
+            sudo "$RUNNER_TEMP/stage/$g" $g < /dev/null > "$RUNNER_TEMP/runner.$i" 2>&1
+            timeout 60 bin/new "$RUNNER_TEMP/stage/$g" $g < /dev/null > "$RUNNER_TEMP/new.$i" 2>&1
+          done
+          kill $(jobs -p)
+          same "$RUNNER_TEMP/r/again"; same "$RUNNER_TEMP/runner"; same "$RUNNER_TEMP/new"
+          cd "$O"; head -c 600 *.err
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: places
+          path: ${{ runner.temp }}/out/
+          retention-days: 7
