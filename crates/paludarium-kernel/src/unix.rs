@@ -617,7 +617,7 @@ impl UnixSocket {
         let in_use = |e| if e == Errno::EEXIST { EADDRINUSE } else { e };
         let (walked, full) = crate::files::new_socket_name(c, path.to_vec()).map_err(in_use)?;
         let parent =
-            crate::permissions::create(c.files, creds, AT_FDCWD, &walked, false).map_err(in_use)?;
+            crate::permissions::create(c, creds, AT_FDCWD, &walked, false).map_err(in_use)?;
         // A host that makes no socket file refuses it before its name.
         if c.files.fs().metadata(&full, false).is_ok() {
             return Err(EADDRINUSE);

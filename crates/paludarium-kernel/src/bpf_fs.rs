@@ -64,7 +64,7 @@ pub(crate) fn lookup(c: &Context<'_>, p: &[u8]) -> Result<(), Errno> {
     }
     // The walk to the directory comes first: a directory the thread may
     // not search is the call's own error (`EACCES`), not this one.
-    if crate::permissions::search(c.files, &c.process.credentials, AT_FDCWD, p, false).is_err() {
+    if crate::permissions::search(c, &c.process.credentials, AT_FDCWD, p, false).is_err() {
         return Ok(());
     }
     Err(Errno::EPERM)
@@ -116,7 +116,7 @@ pub(crate) fn pin(
     let object = crate::bpf::pinnable(c, fd).ok_or(Errno::EINVAL)?;
     let raw = crate::files::path(c, pathname)?;
     let creds = &c.process.credentials;
-    let found = crate::permissions::search(c.files, creds, dir, &raw, false)?;
+    let found = crate::permissions::search(c, creds, dir, &raw, false)?;
     let p = c.files.named(dir, raw.clone())?;
     let (_, name) = split(&raw);
     if name == b"." || name == b".." {
@@ -183,7 +183,7 @@ pub(crate) fn get(
     lookup(c, &p)?;
     let creds = &c.process.credentials;
     crate::permissions::may_follow_links(c.files, creds, dir, &raw, true)?;
-    crate::permissions::search(c.files, creds, dir, &raw, true)?;
+    crate::permissions::search(c, creds, dir, &raw, true)?;
     let stat = c.files.fs().metadata(&p, true)?;
     // `path_permission` for ACC_MODE of the access.
     let mask = match access {

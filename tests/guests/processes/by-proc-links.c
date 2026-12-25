@@ -1,0 +1,345 @@
+/* Files reached through the links of /proc (fd, cwd, root), written out and by
+   a symbolic link that leads into them: who may open, empty or run them, with
+   each owner, group and mode, below directories that may be read, searched
+   only, or neither. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+
+static const int below[] = {0755, 0711, 0700};
+static const struct {
+    int user, group, mode;
+} files[] = {
+    {0, 0, 0600},    {0, 0, 0644},    {0, 0, 0622},    {0, 0, 0711},    {1000, 0, 0400},
+    {1000, 0, 0077}, {0, 1000, 0640}, {0, 1000, 0604}, {0, 1000, 0110},
+};
+static const int flags[] = {
+    O_RDONLY, O_WRONLY, O_RDWR, O_PATH, O_RDONLY | O_TRUNC, O_WRONLY | O_TRUNC,
+    O_RDONLY | O_CREAT, O_WRONLY | O_CREAT,
+};
+static const char *const ways[] = {
+    "path", "/proc/self/fd/N", "/proc/PID/fd/N", "/proc/self/cwd", "/proc/self/root", "its own fd",
+};
+#define COUNT(a) (sizeof(a) / sizeof *(a))
+
+static int error(long r) { return r < 0 ? errno : 0; }
+
+/* Where the file is by a way, from the directory `top`, open as `at`. */
+static void where(char *to, size_t way, const char *top, int at, const char *name, int own) {
+    switch (way) {
+    case 0: sprintf(to, "%s/%s", top, name); break;
+    case 1: sprintf(to, "/proc/self/fd/%d/%s", at, name); break;
+    case 2: sprintf(to, "/proc/%d/fd/%d/%s", getpid(), at, name); break;
+    case 3: sprintf(to, "/proc/self/cwd/%s", name); break;
+    case 4: sprintf(to, "/proc/self/root%s/%s", top, name); break;
+    default: sprintf(to, "/proc/self/fd/%d", own); break;
+    }
+}
+static int runs(const char *path) {
+    int status;
+    pid_t child = fork();
+    if (!child) {
+        char *const none[] = {NULL};
+        execve(path, none, none);
+        _exit(errno);
+    }
+    return waitpid(child, &status, 0) == child && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+static void row(const char *path) {
+    for (size_t i = 0; i < COUNT(flags); i++) {
+        int fd = open(path, flags[i], 0600);
+        printf(" %d", error(fd));
+        if (fd >= 0) close(fd);
+    }
+    int cut = error(truncate(path, 0));
+    printf(" %d %d", cut, runs(path));
+}
+
+/* What else a path is given to, by each way to a directory, or to what is in
+   it, that `user` may write (0777), only read and search (0755), search only
+   (0711) or neither (0700). Root makes the names anew for each call. */
+static const int modes[] = {0777, 0755, 0711, 0700};
+static const char *const calls[] = {
+    "stat",     "lstat",   "access",  "chmod",   "chown",    "utimensat", "readlink", "getxattr",
+    "setxattr", "statfs",  "chdir",   "unlink",  "rmdir",    "mkdir",     "mknod",    "symlink",
+    "link to",  "link of", "rename",  "rename to", "open tree", "bind",   "connect",  "O_CREAT",
+    "O_EXCL",   "read",
+};
+/* The ways of `others` to the directory T, open as N, of process P; `!` has T
+   for the root. T/proc is /proc at another place. By some of them paludarium
+   does not find each name yet (ENOENT, docs/guide/limitations.md): the calls in
+   `without`, or, `unwritten`, any by the path written out, are left out. */
+struct way {
+    const char *to, *without;
+    int unwritten;
+};
+static const char elsewhere[] = ",chdir,rename,rename to,open tree,O_CREAT,O_EXCL,read,";
+static const char below_root[] =
+    ",chdir,unlink,rmdir,mkdir,mknod,symlink,link to,rename,rename to,open tree,bind,"
+    "O_CREAT,O_EXCL,read,";
+static const char upwards[] = ",access,unlink,mkdir,rename,";
+static const struct way plain[] = {
+    {.to = "T"},
+    {.to = "/proc/self/fd/N"},
+    {.to = "/proc/P/fd/N"},
+    {.to = "/proc/self/cwd"},
+    {.to = "/proc/self/rootT"},
+    {.to = "T/proc/self/fd/N", .without = elsewhere},
+    {.to = "!/proc/self/fd/N", .without = below_root, .unwritten = 1},
+};
+/* With dots in the directories that the kernel makes. */
+static const struct way dotted[] = {
+    {.to = "/proc/..T"},
+    {.to = "/proc/./..T"},
+    {.to = "/proc//..T"},
+    {.to = "/proc/self/../..T", .without = upwards},
+    {.to = "/proc/thread-self/../../../..T", .without = upwards},
+    {.to = "/proc/sys/kernel/../../..T", .without = upwards},
+    {.to = "/proc/self/fd/../../..T", .without = upwards},
+    {.to = "/dev/..T"},
+    {.to = "/dev/./..T"},
+    {.to = "/dev/pts/../..T"},
+    {.to = "/dev/shm/../..T"},
+    {.to = "/dev/fd/../../../..T", .without = upwards},
+    {.to = "/sys/..T"},
+    {.to = "/proc/./self/fd/N", .unwritten = 1},
+    {.to = "/proc/self/./fd/N/.", .without = ",access,unlink,mkdir,rename,O_CREAT,"},
+    {.to = "/proc/self/fd/../fd/N", .unwritten = 1},
+    {.to = "/proc/../proc/self/fd/N", .unwritten = 1},
+    {.to = "/dev/./fd/N", .unwritten = 1},
+    {.to = "T/proc/self/../self/fd/N", .without = elsewhere},
+};
+/* From a working directory of the kernel's, before the `:`. */
+static const struct way from[] = {
+    {.to = "/proc:..T"},
+    {.to = "/proc/self:../..T", .without = upwards},
+    {.to = "/proc/self/fd:./../../..T", .without = upwards},
+    {.to = "/proc/self:fd/N"},
+    {.to = "/dev:..T"},
+    {.to = "/dev/pts:.././..T"},
+    {.to = "T/proc/self:../../../..T"},
+};
+/* Not here yet: the names in /dev/shm (/dev/./shm/NAME), whose directories
+   paludarium does not search by their path. */
+static const char *const shapes[] = {"", ", from a link", ", relative"};
+static void spell(char *to, const char *way, const char *top, int at) {
+    for (; *way; way++) {
+        if (*way == 'T') to += sprintf(to, "%s", top);
+        else if (*way == 'N') to += sprintf(to, "%d", at);
+        else if (*way == 'P') to += sprintf(to, "%d", getpid());
+        else if (*way != '!') *to++ = *way;
+    }
+    *to = 0;
+}
+static long call(size_t which, const char *in, const char *mine) {
+    char ours[64], linked[64], moved[64];
+    char file[128], dir[128], link_[128], new[128], buf[64];
+    struct stat st;
+    struct statfs fs;
+    struct sockaddr_un at = {.sun_family = AF_UNIX};
+    sprintf(ours, "%s/mine/ours", mine);
+    sprintf(linked, "%s/mine/linked", mine);
+    sprintf(moved, "%s/mine/moved", mine);
+    sprintf(file, "%s/file", in);
+    sprintf(dir, "%s/dir", in);
+    sprintf(link_, "%s/link", in);
+    sprintf(new, "%s/new", in);
+    switch (which) {
+    case 0: return stat(file, &st);
+    case 1: return lstat(link_, &st);
+    case 2: return access(file, F_OK);
+    case 3: return chmod(file, 0666);
+    case 4: return chown(file, 1000, 1000);
+    case 5: return utimensat(AT_FDCWD, file, NULL, 0);
+    case 6: return readlink(link_, buf, sizeof buf);
+    case 7: return getxattr(file, "user.none", buf, sizeof buf);
+    case 8: return setxattr(file, "user.new", "1", 1, 0);
+    case 9: return statfs(file, &fs);
+    case 10: return chdir(dir);
+    case 11: return unlink(file);
+    case 12: return rmdir(dir);
+    case 13: return mkdir(new, 0755);
+    case 14: return mknod(new, S_IFIFO | 0644, 0);
+    case 15: return symlink("to", new);
+    case 16: return link(ours, new);
+    case 17: return link(file, linked);
+    case 18: return rename(file, moved);
+    case 19: return rename(ours, new);
+    case 20: return open(dir, O_RDONLY | O_DIRECTORY);
+    case 21:
+    case 22: {
+        int s = socket(AF_UNIX, SOCK_STREAM, 0);
+        strcpy(at.sun_path, which == 21 ? new : file);
+        return which == 21 ? bind(s, (void *)&at, sizeof at) : connect(s, (void *)&at, sizeof at);
+    }
+    case 23: return open(new, O_WRONLY | O_CREAT, 0600);
+    case 24: return open(new, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    default: sprintf(file, "%s/secret", in); return open(file, O_RDONLY);
+    }
+}
+static void remake(const char *in, int own) {
+    char name[64];
+    static const char *const names[] = {"file", "secret", "dir", "link", "new"};
+    for (size_t i = 0; i < COUNT(names); i++) {
+        sprintf(name, "%s/%s", in, names[i]);
+        if (unlink(name)) rmdir(name);
+    }
+    sprintf(name, "%s/file", in);
+    close(open(name, O_WRONLY | O_CREAT, 0600));
+    chmod(name, 0666);
+    if (chown(name, own, own)) printf("  chown\n");
+    sprintf(name, "%s/secret", in);
+    close(open(name, O_WRONLY | O_CREAT, 0600));
+    if (chown(name, own, own)) printf("  chown\n");
+    sprintf(name, "%s/dir", in);
+    mkdir(name, 0755);
+    sprintf(name, "%s/link", in);
+    if (symlink("file", name)) printf("  symlink\n");
+}
+static void others(const char *top, int at, const struct way *ways, size_t count, int all) {
+    char in[16], to[128], relative[140];
+    mkdir("mine", 0777);
+    chmod("mine", 0777);
+    for (size_t m = 0; m < COUNT(modes); m++) {
+        sprintf(in, "at%zu", m);
+        mkdir(in, 0755);
+        chmod(in, modes[m]);
+    }
+    for (size_t way = 0; way < count; way++)
+        for (size_t shape = 0; shape < COUNT(shapes); shape++) {
+            const char *by_way = ways[way].to, *starts = strchr(by_way, ':');
+            if (starts && shape) break;
+            if (ways[way].unwritten && !shape) continue;
+            printf("calls by %s%s\n", by_way, shapes[shape]);
+            for (size_t which = 0; which < COUNT(calls); which++) {
+                /* stat, access, chmod, chdir, unlink, mkdir, link of, rename, O_CREAT, read */
+                if (!all && !(0x2862c0d >> which & 1)) continue;
+                char named[16];
+                sprintf(named, ",%s,", calls[which]);
+                if (ways[way].without && strstr(ways[way].without, named)) continue;
+                printf("  %s:", calls[which]);
+                for (size_t m = 0; m < COUNT(modes); m++) {
+                    int status, made;
+                    sprintf(in, "at%zu", m);
+                    remake(in, m % 2 ? 1000 : 0);
+                    unlink("mine/linked");
+                    unlink("mine/moved");
+                    unlink("mine/ours");
+                    made = open("mine/ours", O_WRONLY | O_CREAT, 0600);
+                    if (fchown(made, 1000, 1000)) printf(" chown");
+                    close(made);
+                    fflush(stdout);
+                    pid_t child = fork();
+                    if (!child) {
+                        /* /proc/<pid>/fd/N is the caller's own. */
+                        char start[128];
+                        spell(start, by_way, top, at);
+                        spell(to, starts ? starts + 1 : by_way, top, at);
+                        sprintf(to + strlen(to), "/%s", in);
+                        /* Up from `top` to the root. */
+                        sprintf(relative, "../..%s", to);
+                        unlink("mine/by");
+                        if (symlink(to, "mine/by")) _exit(99);
+                        if (by_way[0] == '!' && chroot(".")) _exit(97);
+                        const char *const by[] = {to, "mine/by", relative};
+                        if (setgid(1000) || setuid(1000) || prctl(PR_SET_DUMPABLE, 1)) _exit(98);
+                        if (starts) {
+                            *strchr(start, ':') = 0;
+                            if (chdir(start)) _exit(96);
+                        }
+                        _exit(error(call(which, by[shape], by_way[0] == '!' ? "" : top)));
+                    }
+                    waitpid(child, &status, 0);
+                    printf(" %d", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+                }
+                printf("\n");
+            }
+        }
+    fflush(stdout);
+}
+
+/* Everything as `user`, whose links root makes first. */
+static int as(int user, const char *top, int at) {
+    static char paths[COUNT(ways)][COUNT(below) + 1][COUNT(files)][2][96];
+    for (size_t way = 0; way < COUNT(ways); way++)
+        for (size_t in = 0; in <= COUNT(below); in++)
+            for (size_t f = 0; f < COUNT(files); f++) {
+                char name[16], (*to)[96] = paths[way][in][f];
+                if (in < COUNT(below)) sprintf(name, "%zu/%zu", in, f);
+                else sprintf(name, "%zu", in);
+                where(to[0], way, top, at, name, open(name, O_PATH));
+                sprintf(to[1], "%s/links/%d-%zu-%zu-%zu", top, user, way, in, f);
+                if (symlink(to[0], to[1])) return 2;
+            }
+    if (setgid(user) || setuid(user) || prctl(PR_SET_DUMPABLE, 1)) return 3;
+    for (size_t way = 0; way < COUNT(ways); way++)
+        for (int link = 0; link < 2; link++) {
+            printf("%d by %s%s\n", user, ways[way], link ? ", from a link" : "");
+            for (size_t in = 0; in < COUNT(below); in++)
+                for (size_t f = 0; f < COUNT(files); f++) {
+                    printf("  %o/ %d:%d %04o:", below[in], files[f].user, files[f].group, files[f].mode);
+                    row(paths[way][in][f][link]);
+                    printf("\n");
+                }
+            /* A directory that may not be read. */
+            printf("  a directory:");
+            for (size_t i = 0; i < 4; i++) {
+                int fd = open(paths[way][COUNT(below)][0][link], flags[i]);
+                printf(" %d", error(fd));
+                if (fd >= 0) close(fd);
+            }
+            printf("\n");
+        }
+    fflush(stdout);
+    return 0;
+}
+
+int main(void) {
+    static const int users[] = {0, 1000, 2000};
+    char top[] = "/tmp/links-XXXXXX";
+    umask(0);
+    if (!mkdtemp(top) || chdir(top) || chmod(top, 0755) || mkdir("links", 0755)) return 1;
+    for (size_t in = 0; in < COUNT(below); in++) {
+        char name[16];
+        sprintf(name, "%zu", in);
+        mkdir(name, 0755);
+        for (size_t f = 0; f < COUNT(files); f++) {
+            sprintf(name, "%zu/%zu", in, f);
+            close(open(name, O_WRONLY | O_CREAT, 0600));
+            if (chown(name, files[f].user, files[f].group) || chmod(name, files[f].mode)) return 1;
+        }
+        sprintf(name, "%zu", in);
+        chmod(name, below[in]);
+    }
+    mkdir("3", 0711);
+    int at = open(".", O_RDONLY | O_DIRECTORY);
+    for (size_t i = 0; i < COUNT(users); i++) {
+        int status = 1;
+        pid_t child = fork();
+        if (!child) _exit(as(users[i], top, at));
+        waitpid(child, &status, 0);
+        printf("user %d: %d\n", users[i], status);
+        fflush(stdout);
+    }
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 1;
+    if (mkdir("proc", 0755) || mount("/proc", "proc", NULL, MS_BIND, NULL)) return 1;
+    at = open(".", O_RDONLY | O_DIRECTORY); /* On this namespace's mount. */
+    others(top, at, plain, COUNT(plain), 1);
+    others(top, at, dotted, COUNT(dotted), 0);
+    others(top, at, from, COUNT(from), 0);
+    printf("the end\n");
+    return 0;
+}

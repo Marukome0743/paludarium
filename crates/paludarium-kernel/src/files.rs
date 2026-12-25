@@ -3009,12 +3009,18 @@ fn open_path_at(c: &Context<'_>, addr: u64, flags: u64) -> Result<Vec<u8>, Errno
 /// been renamed), a removed one is ENOENT, and a file that is not a
 /// directory ENOTDIR. A link the path ends in is left to the call, which
 /// may not follow it.
-fn through_magic_links(c: &Context<'_>, mut p: Vec<u8>) -> Result<Vec<u8>, Errno> {
+fn through_magic_links(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
     // Under a root of its own, `/proc` and `/dev` are whatever the root
     // holds: no proc filesystem is mounted there.
     if p.first() == Some(&b'/') && c.files.root() != b"/" {
+        // No link led to it, whatever another path of the call is.
+        c.files.jumps.borrow_mut().push((p.clone(), None));
         return Ok(p);
     }
+    through_links_of(c, p)
+}
+/// [`through_magic_links`] of `p`, a path from the machine's root.
+fn through_links_of(c: &Context<'_>, mut p: Vec<u8>) -> Result<Vec<u8>, Errno> {
     // How much of `p` the last link led to.
     let mut landed = None;
     // The links followed on the way, as Linux counts each one.
@@ -3345,14 +3351,28 @@ fn through_links_and_dots(
 /// starts at the root, and Linux's walk jumps through them from wherever
 /// it began.
 fn relative_through_magic_links(c: &Context<'_>, raw: &[u8], p: Vec<u8>) -> Result<Vec<u8>, Errno> {
-    if raw.first() == Some(&b'/') {
+    // One that a mount of the kernel's files led to is not the text itself.
+    if raw.first() == Some(&b'/') && raw == p {
         return Ok(p);
     }
     let dotted = generated_dots(c, &p)?;
     if !dotted.starts_with(b"/proc/") && !dotted.starts_with(b"/dev/") {
         return Ok(p);
     }
-    through_magic_links(c, dotted)
+    through_links_of(c, dotted)
+}
+/// Where the last link of `p` leads when that is past a magic link of a
+/// `/proc` that a mount shows at another place (`/tmp/proc/self/fd/3/f`):
+/// none for any other path.
+fn last_link_past_magic(c: &Context<'_>, p: &[u8]) -> Result<Option<Vec<u8>>, Errno> {
+    if crate::proc_mounts::reached(p).is_some() {
+        return Ok(None);
+    }
+    let Some((file, _)) = c.files.through_generated(p, true) else {
+        return Ok(None);
+    };
+    let through = through_links_of(c, file.clone())?;
+    Ok((through != file).then_some(through))
 }
 /// [`Files::named_parent_linked`] for a call that makes or removes the
 /// last name, with a relative `raw` that goes up and into `/proc` or `/dev`
@@ -3403,12 +3423,12 @@ fn lookup(
         true if crate::proc_mounts::reached(&p).is_none() => c
             .files
             .through_generated(&p, true)
-            .map_or(p, |(file, _)| file),
+            .map_or(Ok(p), |(file, _)| through_links_of(c, file))?,
         _ => p,
     };
     let p = generated_dots(c, &p)?;
     generated_directories_on_the_way(c, &p, true)?;
-    let found = crate::permissions::search(c.files, &c.process.credentials, dir, &raw, follow)?;
+    let found = crate::permissions::search(c, &c.process.credentials, dir, &raw, follow)?;
     Ok((p, found))
 }
 /// [`lookup`], going on at the generated path when a symbolic link on the
@@ -3704,7 +3724,7 @@ fn lookup_named(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result
     jumped_links_within_limit(c, &p, follow)?;
     let credentials = &c.process.credentials;
     crate::permissions::may_follow_links(c.files, credentials, dir, &raw, follow)?;
-    crate::permissions::search(c.files, credentials, dir, &raw, follow)?;
+    crate::permissions::search(c, credentials, dir, &raw, follow)?;
     Ok(p)
 }
 /// [`lookup_named`], going on at the file of `/proc` or `/dev` that a
@@ -4780,9 +4800,13 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     } else {
         no_generated_link_followed(c, dir, &raw, follow)?;
         let p = relative_through_magic_links(c, &raw, c.files.path(dir, raw.clone())?)?;
+        let p = match follow {
+            true => last_link_past_magic(c, &p)?.unwrap_or(p),
+            false => p,
+        };
         jumped_links_within_limit(c, &p, follow)?;
         crate::permissions::may_follow_links(c.files, creds, dir, &raw, follow)?;
-        crate::permissions::search(c.files, creds, dir, &raw, follow)?;
+        crate::permissions::search(c, creds, dir, &raw, follow)?;
         // A link on the way to a generated file is checked there, on its
         // own mount.
         let (stat, p) = match generated_stat(c, &p, follow)? {
@@ -5482,7 +5506,7 @@ fn opened_descriptor(c: &Context<'_>, fd: u64) -> Result<Descriptor, Errno> {
 /// The checks `filename_create` makes of a new name before a link that
 /// fails later: its directory is searched, and the name is not there.
 fn new_name_free(c: &Context<'_>, dir: u64, raw: &[u8], new: &[u8]) -> Result<(), Errno> {
-    crate::permissions::search(c.files, &c.process.credentials, dir, raw, false)?;
+    crate::permissions::search(c, &c.process.credentials, dir, raw, false)?;
     if c.files.fs().metadata(new, false).is_ok() {
         return Err(Errno::EEXIST);
     }
@@ -5506,7 +5530,7 @@ fn link_unnamed(
     if fs.mount_id(&parent(&d.path)) != fs.mount_id(&parent(new)) {
         return Err(EXDEV);
     }
-    crate::permissions::create(c.files, &c.process.credentials, new_dir, new_raw, false)?;
+    crate::permissions::create(c, &c.process.credentials, new_dir, new_raw, false)?;
     fs.link_file(&*d.file, new)?;
     Ok(0)
 }
@@ -5682,7 +5706,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         }
     }
     if source.is_some() && one_mount {
-        crate::permissions::create(c.files, &c.process.credentials, new_dir, &new_raw, false)?;
+        crate::permissions::create(c, &c.process.credentials, new_dir, &new_raw, false)?;
     }
     // Landlock's check (`hook_path_link`) of a new name on the same
     // filesystem, whatever the permission walk found.
@@ -11170,7 +11194,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             crate::bpf_fs::lookup(c, &old)?;
             crate::bpf_fs::lookup(c, &new)?;
             let access = crate::permissions::rename(
-                c.files,
+                c,
                 &c.process.credentials,
                 (old_dir, &old_raw),
                 (new_dir, &new_raw),
@@ -11268,8 +11292,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 (b"", _) => (raw.clone(), p.clone()),
                 (raw, named) => (raw.to_vec(), named.to_vec()),
             };
-            let created =
-                crate::permissions::create(c.files, &c.process.credentials, dir, &raw, true)?;
+            let created = crate::permissions::create(c, &c.process.credentials, dir, &raw, true)?;
             if landlock_named(c, &p).is_some_and(|(_, there)| there.is_none()) {
                 landlock_name(c, &p, crate::landlock::MAKE_DIR)?;
             }
@@ -11320,7 +11343,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if let Some(error) = generated_names::remove(c, &raw, &p, dir) {
                 return Err(error);
             }
-            crate::permissions::delete(c.files, &c.process.credentials, at_dir, &raw, dir)?;
+            crate::permissions::delete(c, &c.process.credentials, at_dir, &raw, dir)?;
             crate::permissions::removable_name(c.files, at_dir, &raw, dir)?;
             if landlock_named(c, &p).is_some_and(|(_, there)| there.is_some()) {
                 let request = if dir {
@@ -11365,8 +11388,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 return Err(error);
             }
             crate::bpf_fs::lookup(c, &p)?;
-            let created =
-                crate::permissions::create(c.files, &c.process.credentials, dir, &raw, false)?;
+            let created = crate::permissions::create(c, &c.process.credentials, dir, &raw, false)?;
             if landlock_named(c, &p).is_some_and(|(_, there)| there.is_none()) {
                 landlock_name(c, &p, crate::landlock::MAKE_SYM)?;
             }
@@ -13685,7 +13707,7 @@ pub(crate) fn open_with(
             };
             // A directory on the way that the caller may not search comes
             // before what is at the end of it.
-            let way = crate::permissions::search(c.files, credentials, dir, &raw, false);
+            let way = crate::permissions::search(c, credentials, dir, &raw, false);
             Err(way.err().filter(|e| *e == Errno::EACCES).unwrap_or(error))
         })
         .and_then(|()| {
@@ -13703,7 +13725,7 @@ pub(crate) fn open_with(
         })
         .and_then(|found| {
             let makes = makes.as_deref();
-            crate::permissions::open(c.files, credentials, dir, &raw, flags, found, makes)
+            crate::permissions::open(c, credentials, dir, &raw, flags, found, makes)
         })
         .and_then(|created| {
             may_write_generated(c, &p, flags)?;
@@ -13927,7 +13949,7 @@ fn creating_through_link(
     // sees only where it ended.
     let credentials = &c.process.credentials;
     crate::permissions::may_follow_links(c.files, credentials, dir, raw, follow)?;
-    crate::permissions::search(c.files, credentials, dir, raw, follow)?;
+    crate::permissions::search(c, credentials, dir, raw, follow)?;
     let mut reached = reached?;
     // The end by a link's `.` is searched from where a link of `/proc` before
     // the `.` led, which the end's own path does not tell.
@@ -14010,9 +14032,9 @@ fn only_regular(c: &Context<'_>, dir: u64, raw: &[u8], p: &[u8], flags: u32) -> 
     let follow = flags & O_NOFOLLOW == 0;
     let credentials = &c.process.credentials;
     if flags & O_CREAT != 0 {
-        crate::permissions::search_to_make(c.files, credentials, dir, raw, follow)?;
+        crate::permissions::search_to_make(c, credentials, dir, raw, follow)?;
     } else {
-        crate::permissions::search(c.files, credentials, dir, raw, follow)?;
+        crate::permissions::search(c, credentials, dir, raw, follow)?;
     }
     match named(c, p, follow).map(|(stat, ..)| stat.mode & 0o170000) {
         Ok(0o040000) if flags & O_CREAT != 0 => Err(Errno::EISDIR),
@@ -16562,6 +16584,108 @@ fn generated_target_as(
     }
     Ok(target)
 }
+/// The directory that `path`'s last name is in.
+fn parent_of(path: &[u8]) -> &[u8] {
+    let slash = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
+    if slash == 0 { b"/" } else { &path[..slash] }
+}
+/// [`crate::permissions::Walked::led`] of a call: as the call's own walk goes
+/// on ([`through_generated_links`]), so that the directories and the file it
+/// comes to are the ones that are checked.
+pub(crate) fn led_by_magic_links(
+    c: &Context<'_>,
+    at: &[u8],
+    rest: &[u8],
+) -> Result<Option<(Vec<u8>, usize)>, Errno> {
+    let (file, view) = if Generated::of(at).mounted() {
+        (at.to_vec(), crate::proc_mounts::current())
+    } else {
+        let namespaced = c.files.namespaced();
+        let Some(shown) = namespaced.generated_in(&c.files.root(), at, false) else {
+            return Ok(None);
+        };
+        let view = crate::proc_mounts::View::of(shown.instance, shown.kept.as_ref());
+        (shown.file, view)
+    };
+    // What the call itself read is told of alone.
+    let read = c.files.jumps.borrow().len();
+    let led = crate::proc_mounts::viewing(view, || led_on(c, at, &file, rest));
+    c.files.jumps.borrow_mut().truncate(read);
+    led
+}
+/// [`led_by_magic_links`] once the kernel's own path of `at` is known, `file`:
+/// up to the first `.` or `..` after it, as what a dot leads to is known only
+/// where the links before it have led.
+fn led_on(
+    c: &Context<'_>,
+    at: &[u8],
+    file: &[u8],
+    rest: &[u8],
+) -> Result<Option<(Vec<u8>, usize)>, Errno> {
+    let whole = [file, rest].concat();
+    let Some((start, end)) = first_dot(&whole) else {
+        return past_magic_link(c, whole);
+    };
+    // The names before the dot, and the dot with what comes after it.
+    let (before, dot, after) = (&whole[..start], &whole[start + 1..end], &whole[end..]);
+    let go_on = |mut path: Vec<u8>, rest: &[u8]| {
+        let led = path.len();
+        path.extend_from_slice(rest);
+        Some((path, led))
+    };
+    if let Some((mut path, led)) = past_magic_link(c, before.to_vec())? {
+        path.extend_from_slice(&whole[start..]);
+        return Ok(Some((path, led)));
+    }
+    let directory = generated_directory(c, before, 0)?;
+    if !Generated::of(&directory).kernels() {
+        return Ok(go_on(directory, &whole[start..]));
+    }
+    // In a mount that shows it at another place, the directory is there.
+    let place = match at == file {
+        true => directory,
+        false => {
+            let named = if start < file.len() {
+                &at[..at.len() - (file.len() - start)]
+            } else {
+                &[at, &whole[file.len()..start]].concat()
+            };
+            generated_place(c, named, true).map_or(directory, |(_, place)| place)
+        }
+    };
+    let next = if dot == b".." && place != c.files.root() {
+        parent_of(&place).to_vec()
+    } else {
+        place
+    };
+    Ok(go_on(next, after))
+}
+/// Where the first name `.` or `..` of `path` is: the `/` before it, and its
+/// end.
+fn first_dot(path: &[u8]) -> Option<(usize, usize)> {
+    let mut start = 0;
+    while start < path.len() {
+        let end = path[start + 1..]
+            .iter()
+            .position(|&b| b == b'/')
+            .map_or(path.len(), |n| start + 1 + n);
+        if matches!(&path[start + 1..end], b"." | b"..") {
+            return Some((start, end));
+        }
+        start = end;
+    }
+    None
+}
+/// The path `path`, one of the kernel's with no dots, goes on at once a magic
+/// link on its way leads out, and how much of that the link led to.
+fn past_magic_link(c: &Context<'_>, path: Vec<u8>) -> Result<Option<(Vec<u8>, usize)>, Errno> {
+    let through = through_links_of(c, path)?;
+    let landed = c.files.jumps.borrow_mut().pop();
+    Ok(landed
+        .filter(|(path, _)| *path == through)
+        .and_then(|(_, at)| at)
+        .map(|at| (through, at)))
+}
 /// Where `p` leads when a symbolic link on the way goes into `/dev` or
 /// `/proc` ([`into_generated`]), jumping through the links there
 /// (`/proc/self/cwd/name`) as the path written out does, and following
@@ -16870,7 +16994,7 @@ fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>, FileStat),
             let view = crate::proc_mounts::current();
             no_generated_link_followed(c, AT_FDCWD, &raw, true)?;
             crate::permissions::may_follow_links(c.files, creds, AT_FDCWD, &raw, true)?;
-            crate::permissions::search(c.files, creds, AT_FDCWD, &raw, true)?;
+            crate::permissions::search(c, creds, AT_FDCWD, &raw, true)?;
             // It may start in another proc file system.
             crate::proc_mounts::restore(view);
             file.clone()
@@ -17423,7 +17547,7 @@ fn rename_queue(
     // permission (`EACCES`), which stops at the generated `/dev` on the
     // `mqueue` side, then the parent itself.
     for (p, (dir, raw), name) in [(old, old_walk, &old_name), (new, new_walk, &new_name)] {
-        crate::permissions::search(c.files, &c.process.credentials, dir, raw, false)?;
+        crate::permissions::search(c, &c.process.credentials, dir, raw, false)?;
         if name.is_none() {
             parent_there(c, p)?;
         }
@@ -19390,7 +19514,7 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
     }
     let p = named_parent_through(c, dir, raw.to_vec())?;
     crate::bpf_fs::lookup(c, &p)?;
-    let created = crate::permissions::create(c.files, &c.process.credentials, dir, raw, false)?;
+    let created = crate::permissions::create(c, &c.process.credentials, dir, raw, false)?;
     let device = matches!(kind, 0o020000 | 0o060000);
     // A host that makes no node of the kind refuses it before its name.
     if !matches!(kind, 0 | 0o100000) {
