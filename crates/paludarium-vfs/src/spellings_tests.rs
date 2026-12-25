@@ -290,6 +290,189 @@ fn only_the_new_mounts_change_where_a_name_leads() {
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// After `pivot_root` and moves of the mounts from start-up, a name leads
+/// where it does by the names listed on a host that tells spellings apart.
+/// Above a mount from start-up it leads where it does on a host without file
+/// numbers, which has its spellings told apart.
+#[test]
+fn moved_mounts_from_start_up_are_found_by_every_spelling() {
+    /// What is done, from where and to where.
+    type Step = (&'static str, &'static str, &'static str);
+    // With the last names as given.
+    let done: [(&str, &[Step]); 9] = [
+        ("root", &[("pivot", "", "/m")]),
+        ("root, spelled", &[("pivot", "", "/M")]),
+        ("root twice", &[("pivot", "", "/m"), ("move", "/m", "/k")]),
+        ("root, back", &[("pivot", "", "/m"), ("move", "/m", "/K")]),
+        ("late", &[("pivot", "", "/m"), ("tmpfs", "", "/m/data/OLD")]),
+        (
+            "memory",
+            &[
+                ("tmpfs", "", "/tmp/b"),
+                ("pivot", "", "/o"),
+                ("tmpfs", "", "/o/data/OLD"),
+            ],
+        ),
+        (
+            "out",
+            &[
+                ("tmpfs", "", "/tmp/b"),
+                ("pivot", "", "/o"),
+                ("move", "/o", "/x"),
+                ("tmpfs", "", "/x/data/OLD"),
+            ],
+        ),
+        ("whole", &[("whole", "", "/old")]),
+        (
+            "whole, moved",
+            &[("whole", "", "/OLD"), ("move", "/OLD", "/Dir/M")],
+        ),
+    ];
+    let names = ["Dir", "Dir/m", "Dir/n", "Dir/k", "old"];
+    let paths = [
+        "/",
+        "/m",
+        "/n",
+        "/k",
+        "/m/data",
+        "/m/data/old",
+        "/m/data/Dir",
+        "/m/data/Dir/m",
+        "/m/data/Dir/n",
+        "/k/data",
+        "/k/data/old",
+        "/k/data/Dir/n",
+        "/o/data",
+        "/o/data/old",
+        "/o/data/Dir",
+        "/o/data/Dir/n",
+        "/x/data/old",
+        "/x/data/Dir/m",
+        "/x/data/Dir/n",
+        "/old",
+        "/old/data/old",
+        "/old/data/Dir/n",
+        "/Dir",
+        "/Dir/m",
+        "/Dir/n",
+        "/Dir/m/data/old",
+        "/Dir/m/data/Dir/n",
+    ];
+    let listed = |path: &str| {
+        let name = |name: &str| match name {
+            "M" | "K" | "OLD" => name.to_lowercase(),
+            _ => name.to_owned(),
+        };
+        path.split('/').map(name).collect::<Vec<_>>().join("/")
+    };
+    let machine = |early: &str, tells: bool, inode: Option<u64>, steps: &[Step]| {
+        let (base, host, below) = (MemFs::new(), MemFs::new(), MemFs::new());
+        for name in ["tmp", "tmp/b", "data"] {
+            base.mkdir(format!("/{name}").as_bytes(), 0o755).unwrap();
+        }
+        base.open(b"/top", 0o102, 0o644).unwrap();
+        for name in names {
+            host.mkdir(format!("/{name}").as_bytes(), 0o755).unwrap();
+            let mark = format!("/{name}/{}", name.replace('/', "-"));
+            host.open(mark.as_bytes(), 0o102, 0o644).unwrap();
+        }
+        host.open(b"/host", 0o102, 0o644).unwrap();
+        below.open(b"/there", 0o102, 0o644).unwrap();
+        let mut mounted = MountedFs::new(base);
+        let mut host = Folding::new(host, tells);
+        host.inode = inode;
+        mounted.mount(b"/data".to_vec(), Arc::new(host)).unwrap();
+        if !early.is_empty() {
+            let below = Folding::new(below, true);
+            mounted
+                .mount(early.as_bytes().to_vec(), Arc::new(below))
+                .unwrap();
+        }
+        let lower: Arc<dyn FileSystem> = Arc::new(mounted);
+        let fs = NamespacedFs::new(Arc::clone(&lower), MountTable::new(&*lower));
+        match steps[0].0 {
+            "pivot" => fs.bind(b"/data/Dir", b"/tmp/b", false).unwrap(),
+            "whole" => fs.bind(b"/data", b"/tmp/b", false).unwrap(),
+            _ => {}
+        }
+        for (what, from, to) in steps {
+            // By the names listed where the host tells them apart.
+            let given = |path: &str| if tells { listed(path) } else { path.to_owned() };
+            let (from, to) = (given(from), given(to));
+            match *what {
+                "pivot" | "whole" => {
+                    let put = format!("/tmp/b{to}");
+                    if to == "/o" {
+                        fs.mkdir(put.as_bytes(), 0o755).unwrap();
+                        fs.mkdir(b"/tmp/b/x", 0o755).unwrap();
+                    }
+                    fs.pivot_root(b"/tmp/b", Some(put.as_bytes()), b"/", &[])
+                        .unwrap();
+                }
+                "move" => {
+                    let moved = fs.move_mount(from.as_bytes(), to.as_bytes(), &[]);
+                    assert!(moved.is_ok(), "{from} to {to}: {moved:?}");
+                }
+                _ => {
+                    fs.mount(to.as_bytes(), tmpfs(0)).unwrap();
+                    put(&fs, &format!("{to}/late"), b"");
+                }
+            }
+        }
+        fs
+    };
+    let marks: Vec<_> = (names.iter().map(|name| name.replace('/', "-")))
+        .chain(["top", "host", "there", "late"].map(String::from))
+        .collect();
+    let found = |fs: &NamespacedFs, path: &str| {
+        let is = |mark: &&String| is_there(fs, &format!("{path}/{mark}"));
+        marks.iter().find(is).cloned().unwrap_or_default()
+    };
+    let (mut other, mut missed) = (Vec::new(), Vec::new());
+    for early in ["", "/data/Dir/n"] {
+        for (how, steps) in done {
+            let ideal = machine(early, true, None, steps);
+            let apart = machine(early, false, Some(0), steps);
+            let real = machine(early, false, None, steps);
+            for path in paths {
+                let parts: Vec<_> = path.split('/').collect();
+                // As listed, and with each of the host's names in upper case.
+                for flipped in 0..1_u32 << parts.len() {
+                    let on = |i: usize| flipped & 1 << i != 0;
+                    let host = |part: &str| ["m", "n", "k", "old", "Dir"].contains(&part);
+                    if (0..parts.len()).any(|i| on(i) && !host(parts[i])) {
+                        continue;
+                    }
+                    let name = |(i, part): (usize, &&str)| match on(i) {
+                        true => part.to_uppercase(),
+                        false => (*part).to_owned(),
+                    };
+                    let spelled = parts.iter().enumerate().map(name).collect::<Vec<_>>();
+                    let spelled = spelled.join("/");
+                    let (want, was) = (found(&ideal, path), found(&apart, &spelled));
+                    let seen = found(&real, &spelled);
+                    let line = format!(
+                        "{early:?} {how}: {spelled} has {seen:?}, not {want:?}, apart {was:?}"
+                    );
+                    if seen != want && seen != was {
+                        other.push(line);
+                    } else if seen != want && early.is_empty() {
+                        missed.push(line);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        other.is_empty() && missed.is_empty(),
+        "{} neither:\n{}\n{} missed:\n{}",
+        other.len(),
+        other.join("\n"),
+        missed.len(),
+        missed.join("\n")
+    );
+}
+
 /// A mount of files the kernel generates, the first in such a directory, is
 /// found by every spelling, and keeps what it is on from removal.
 #[test]
@@ -462,4 +645,237 @@ fn a_mount_is_found_as_this_host_spells_it() {
     put(&fs, "/data/DIR/m/mark", b"above");
     assert!(is_there(&fs, "/data/dir/M/mark"));
     drop(host);
+}
+
+/// The mounts from start-up in any order they were given, one of them on the
+/// root or none, on hosts that tell spellings apart or not: the root's is the
+/// first, no lookup goes by the order, and a mount found by one spelling is
+/// found by every other one.
+#[test]
+fn mounts_from_start_up_are_found_in_any_order() {
+    let sets: [&[&str]; 8] = [
+        &[],
+        &["/"],
+        &["/data"],
+        &["/", "/data"],
+        &["/data", "/"],
+        &["/data/Dir/n", "/", "/data"],
+        &["/", "/data", "/data/Dir/n"],
+        &["/data", "/other", "/data/Dir/n"],
+    ];
+    for given in sets {
+        for tells in [false, true] {
+            let how = format!("{given:?} {tells}");
+            let mut mounted = MountedFs::new(MemFs::new());
+            for point in given {
+                let host = Folding::new(MemFs::new(), tells);
+                mounted
+                    .mount(point.as_bytes().to_vec(), Arc::new(host))
+                    .unwrap();
+            }
+            let lower: Arc<dyn FileSystem> = Arc::new(mounted);
+            let fs = NamespacedFs::new(Arc::clone(&lower), MountTable::new(&*lower));
+            for name in ["/tmp", "/tmp/b", "/data", "/data/Dir", "/data/Dir/n"] {
+                let _ = fs.mkdir(name.as_bytes(), 0o755);
+            }
+            let mounts = fs.mounts();
+            fs.mount(b"/data/Dir/n", tmpfs(0)).unwrap();
+            put(&fs, "/data/Dir/n/above", b"");
+            assert!(is_there(&fs, "/data/Dir/n/above"), "{how}");
+            let folds = |point: &str| !tells && given.contains(&point);
+            // The directory `n` is in, and the one `Dir` is in.
+            // A mount from start-up is itself found by its own name alone.
+            let in_data = (folds("/data") || folds("/") && !given.contains(&"/data"))
+                && !given.contains(&"/data/Dir/n");
+            assert_eq!(is_there(&fs, "/data/Dir/N/above"), in_data, "{how}");
+            assert_eq!(is_there(&fs, "/data/DIR/N/above"), in_data, "{how}");
+            assert_eq!(mounts[0].path, b"/", "{how}");
+            assert_eq!((mounts[0].id, mounts[0].parent), (21, 1), "{how}");
+            let all = given.len() + usize::from(!given.contains(&"/"));
+            assert_eq!(mounts.len(), all, "{how}");
+            for m in &mounts {
+                let file = joined(&m.path, b"/mark");
+                let (_, on) = lower.open_on_device(&file, 0o102, 0o644).unwrap();
+                assert_eq!(on, Some(m.device), "{how}: {}", m.path.escape_ascii());
+                assert_eq!(lower.device(&file), m.device, "{how}");
+                assert!(m.parent == 1 || m.parent == 21, "{how}");
+            }
+        }
+    }
+}
+
+/// A mount from start-up, bound to where a bind mount shows the directory it is
+/// on, is found there by every spelling.
+#[test]
+fn a_start_up_mount_is_found_where_a_bind_shows_its_place() {
+    for rooted in [false, true] {
+        let host = MemFs::new();
+        for name in ["/Dir", "/Dir/n"] {
+            host.mkdir(name.as_bytes(), 0o755).unwrap();
+        }
+        host.open(b"/Dir/n/covered", 0o102, 0o644).unwrap();
+        let below = MemFs::new();
+        below.open(b"/there", 0o102, 0o644).unwrap();
+        let mut mounted = MountedFs::new(MemFs::new());
+        let host = Arc::new(Folding::new(host, false));
+        mounted.mount(b"/data".to_vec(), host).unwrap();
+        mounted
+            .mount(b"/data/Dir/n".to_vec(), Arc::new(Folding::new(below, true)))
+            .unwrap();
+        if rooted {
+            mounted
+                .mount(b"/".to_vec(), Arc::new(Folding::new(MemFs::new(), true)))
+                .unwrap();
+        }
+        let lower: Arc<dyn FileSystem> = Arc::new(mounted);
+        let fs = NamespacedFs::new(Arc::clone(&lower), MountTable::new(&*lower));
+        for name in ["/tmp", "/tmp/b"] {
+            fs.mkdir(name.as_bytes(), 0o755).unwrap();
+        }
+        fs.bind(b"/data/Dir", b"/tmp/b", false).unwrap();
+        assert!(is_there(&fs, "/tmp/b/N/covered"), "{rooted}");
+        fs.bind(b"/data/Dir/n", b"/tmp/b/n", false).unwrap();
+        for name in ["n", "N"] {
+            let at = format!("/tmp/b/{name}");
+            assert!(is_there(&fs, &format!("{at}/there")), "{rooted} {at}");
+            assert!(!is_there(&fs, &format!("{at}/covered")), "{rooted}");
+        }
+    }
+}
+
+/// Two bind mounts, one below the other, with a mount in the directory they
+/// show, from start-up or later: each place is found by every spelling, as by
+/// the names listed on a host that tells spellings apart. By some spellings
+/// the host's own file is there instead, as limitations.md lists: with a mount
+/// from start-up in the directory, or where a source and its place spell the
+/// directory in two ways.
+#[test]
+fn a_mount_below_a_bind_is_found_by_every_spelling() {
+    /// What is done, from where and to where: with `B` for where the first
+    /// bind mount shows `Dir`.
+    type Step = (&'static str, &'static str, &'static str);
+    let firsts: [(&str, Step); 6] = [
+        ("/tmp/b", ("bind", "/data/Dir", "/tmp/b")),
+        ("/tmp/b", ("bind", "/data/DIR", "/tmp/b")),
+        ("/tmp/b", ("tree", "/data/Dir", "/tmp/b")),
+        ("/tmp/b/Dir", ("bind", "/data", "/tmp/b")),
+        ("/tmp/b/Dir", ("tree", "/data", "/tmp/b")),
+        ("/tmp/b/DIR", ("bind", "/data", "/tmp/b")),
+    ];
+    let seconds: [&[Step]; 13] = [
+        &[],
+        &[("bind", "/data/Dir/n", "B/n")],
+        &[("bind", "/data/Dir/n", "B/N")],
+        &[("bind", "/data/Dir/n", "B/m")],
+        &[("bind", "B/N", "/data/Dir/m")],
+        &[("tmpfs", "", "B/N")],
+        &[("tmpfs", "", "/data/DIR/M")],
+        &[("tmpfs", "", "B/N"), ("tmpfs", "", "/data/Dir/m")],
+        &[("bind", "/data/Dir/n", "B/n"), ("move", "B/N", "B/M")],
+        &[("bind", "/data/Dir/n", "B/M"), ("move", "B/m", "B/N")],
+        &[("tmpfs", "", "B/N"), ("move", "B/n", "/data/DIR/M")],
+        &[("bind", "/data/Dir/n", "B/n"), ("umount", "", "B/N")],
+        &[("tmpfs", "", "B/n"), ("move", "/tmp/b", "/tmp/c")],
+    ];
+    let listed = |path: &str| {
+        let name = |name: &str| match name {
+            "N" | "M" => name.to_lowercase(),
+            "DIR" => "Dir".to_owned(),
+            _ => name.to_owned(),
+        };
+        path.split('/').map(name).collect::<Vec<_>>().join("/")
+    };
+    let machine = |inner: &str, tells: bool, first: (&str, Step), then: &[Step]| {
+        let (base, host, below) = (MemFs::new(), MemFs::new(), MemFs::new());
+        for name in ["/tmp", "/tmp/b", "/tmp/c", "/data"] {
+            base.mkdir(name.as_bytes(), 0o755).unwrap();
+        }
+        for name in ["/Dir", "/Dir/n", "/Dir/m"] {
+            host.mkdir(name.as_bytes(), 0o755).unwrap();
+        }
+        host.open(b"/Dir/n/covered", 0o102, 0o644).unwrap();
+        host.open(b"/Dir/m/plain", 0o102, 0o644).unwrap();
+        below.open(b"/there", 0o102, 0o644).unwrap();
+        let mut mounted = MountedFs::new(base);
+        let host = Folding::new(host, tells);
+        mounted.mount(b"/data".to_vec(), Arc::new(host)).unwrap();
+        if inner == "start" {
+            let below = Arc::new(Folding::new(below, true));
+            mounted.mount(b"/data/Dir/n".to_vec(), below).unwrap();
+        }
+        let lower: Arc<dyn FileSystem> = Arc::new(mounted);
+        let fs = NamespacedFs::new(Arc::clone(&lower), MountTable::new(&*lower));
+        if inner == "late" {
+            fs.mount(b"/data/Dir/n", tmpfs(0)).unwrap();
+            put(&fs, "/data/Dir/n/there", b"");
+        }
+        let mut done = Vec::new();
+        for (i, (what, from, to)) in [first.1].iter().chain(then).enumerate() {
+            let given = |path: &str| {
+                let path = path.replace('B', first.0);
+                if tells { listed(&path) } else { path }
+            };
+            let (from, to) = (given(from), given(to));
+            let (from, to) = (from.as_bytes(), to.as_bytes());
+            done.push(match *what {
+                "bind" => fs.bind(from, to, false),
+                "tree" => fs.bind(from, to, true),
+                "move" => fs.move_mount(from, to, &[]).map(drop),
+                "umount" => fs.umount_target(to).and_then(|on| fs.umount(on.id, false)),
+                _ => fs.mount(to, tmpfs(0)).map(|()| {
+                    put(&fs, &format!("{}/late{i}", to.escape_ascii()), b"");
+                }),
+            });
+        }
+        (fs, done)
+    };
+    let marks = ["covered", "plain", "there", "late1", "late2"];
+    let found = |fs: &NamespacedFs, path: &str| {
+        let is = |mark: &&&str| is_there(fs, &format!("{path}/{mark}"));
+        marks.iter().find(is).copied().unwrap_or_default()
+    };
+    let (mut wrong, mut listed_gaps) = (Vec::new(), 0);
+    for inner in ["", "start", "late"] {
+        for first in firsts {
+            for then in seconds {
+                let (ideal, wanted) = machine(inner, true, first, then);
+                let (real, done) = machine(inner, false, first, then);
+                let how = format!("{inner:?} {:?} {then:?}", first.1);
+                // A move beside a mount from start-up is not supported.
+                if wanted.last() == Some(&Err(Errno::EOPNOTSUPP)) && inner == "start" {
+                    continue;
+                }
+                assert_eq!(done, wanted, "{how}");
+                let gaps = inner == "start" || first.0.ends_with("DIR");
+                for at in [
+                    "/data/Dir",
+                    "/data/DIR",
+                    "/tmp/b",
+                    "/tmp/b/Dir",
+                    "/tmp/b/DIR",
+                    "/tmp/c",
+                ] {
+                    for name in ["n", "N", "m", "M"] {
+                        let path = format!("{at}/{name}");
+                        let (seen, want) = (found(&real, &path), found(&ideal, &listed(&path)));
+                        if seen == want {
+                            continue;
+                        }
+                        let file = if name.eq_ignore_ascii_case("n") {
+                            "covered"
+                        } else {
+                            "plain"
+                        };
+                        if gaps && seen == file {
+                            listed_gaps += 1;
+                        } else {
+                            wrong.push(format!("{how}: {path} has {seen:?}, not {want:?}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(listed_gaps > 0);
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
