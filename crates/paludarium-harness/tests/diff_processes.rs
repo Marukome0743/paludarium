@@ -1193,6 +1193,10 @@ mod linux {
         perf_throttle => ("perf-throttle", "perf", root),
         // Its events of the kernel and of CPUs need CAP_PERFMON.
         perf_wakeup => ("perf-wakeup", "perf", root),
+        // Asks as other users and mounts file systems.
+        proc_access => ("proc-access", "proc-access", root),
+        // An ended task's directories are root's.
+        proc_inherited => ("proc-inherited", "proc-inherited", root),
         // Mounts another proc file system (CAP_SYS_ADMIN).
         proc_inodes => ("proc-inodes", "proc-inodes", root),
         // Mounts a tmpfs in a mount namespace of its own (CAP_SYS_ADMIN).
@@ -1203,6 +1207,12 @@ mod linux {
         proc_net_groups => ("proc-net-groups", "proc-net-groups", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         proc_net_sockets => ("proc-net-sockets", "proc-net-sockets", root),
+        // Opens files as other users and changes their owner.
+        proc_owners => ("proc-owners", "proc-owners", root),
+        // Opens files as other users and changes their owner.
+        proc_places => ("proc-places", "proc-places", root),
+        // An ended task's files are root's.
+        proc_reopened => ("proc-reopened", "proc-reopened", root),
         // Lowers its OOM score, takes other users' credentials and makes user
         // namespaces.
         proc_ring => ("proc-ring", "proc-ring", root),

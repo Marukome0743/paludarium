@@ -490,10 +490,6 @@ still follow 7.0 and are moving to master
   `stat` does. A file of a process and one of `/proc/sys` keep their number,
   where Linux gives them another once nothing uses them and it has let go of
   their inodes, as a write to `/proc/sys/vm/drop_caches` makes it.
-  `fstat` of an open `/proc/<pid>/fd` does not count the descriptors anew: it
-  gives the size of the open, and 0 for the process's own. `.` looked up in an
-  open `/proc/<pid>/net` whose task has ended is `ENOENT`, where Linux finds
-  the directory. Both are being implemented.
   A thread shows another process what it published at its last system call
   or signal check, so a mask changed only for the length of a call
   (`rt_sigsuspend`, `ppoll`) is seen
@@ -517,32 +513,49 @@ still follow 7.0 and are moving to master
   Its `GPUActive` and `GPUReclaim` lines come from kernels after 7.0, as the
   CI runners' kernels print them, so a program that expects 7.0's lines
   exactly sees two more.
-- **Roots of their own, in part**: once the task of a directory in its
-  `/proc` directory is gone, a path from there that ends at a directory of
-  the task without a name (`.`, `..` or the root itself) finds that
-  directory only for `stat`, `statx`, `open`, `chdir` and `fchdir`. Other
-  calls, `openat2` with `RESOLVE_*` flags, and a path that ends at a
-  directory of the task other than the process's or a thread's, `task`,
-  `fd` and `ns` look it up again by its path. That gives `ENOENT`, `ESRCH`
-  for the process's directory as the root, or the directory of a new task
-  given the same ID, where Linux finds the old directory. Such a `task`
-  keeps the owner the task had when the directory the walk started from
-  was taken, where Linux keeps the one its last lookup gave it. Below
-  `net` there, names are `ENOENT` and `..` leads out, where Linux still
-  finds them. Another root's `/proc` or `/dev` shows
-  the generated files only through a proc file system mounted there or a
-  bind mount of `/proc` or `/dev` (or a directory in them) made onto it
-  before. In a path that climbs above the root as written,
-  `..` in the generated files such a bind mount shows is taken from the
-  names as written, where Linux takes a `..` after a link in `/proc` (such
-  as `/proc/self/cwd`) from its target.
-  By a path relative to a process's directory in `/proc`, `access` of
+- **Roots of their own, in part**: once the task of a directory in its `/proc`
+  directory is gone, a path from there may end at a directory of the task
+  without a name (`.`, `..` or the root itself). `stat`, `statx`, `open`,
+  `chdir` and `fchdir` find that directory when it is the process's or a
+  thread's, `task`, `fd`, `fdinfo`, `map_files`, `net` or `ns`. Any other
+  directory, any other call and `openat2` with `RESOLVE_*` flags look it up
+  again by its path. That gives `ENOENT`, `ESRCH` for the process's directory
+  as the root, or the directory of a new task given the same ID, where Linux
+  finds the old directory. In another `proc` mount than `/proc`, `.`, `..` and
+  the working directory of such a task are always looked up again so; that is
+  being implemented. Such a `task` keeps the owner the task had when the
+  directory the walk started from was taken, where Linux keeps the one its
+  last lookup gave it. Below `net` there, names are `ENOENT` and `..` leads
+  out, where Linux still finds them. Another root's `/proc` or `/dev` shows
+  the generated files only through a proc file system mounted there or a bind
+  mount of `/proc` or `/dev` (or a directory in them) made onto it before. In
+  a path that climbs above the root as written, `..` in the generated files
+  such a bind mount shows is taken from the names as written, where Linux
+  takes a `..` after a link in `/proc` (such as `/proc/self/cwd`) from its
+  target. By a path relative to a process's directory in `/proc`, `access` of
   `cwd/.` and `cwd/..` is `ENOENT`, and so is every call that does not change
-  mounts for `cwd/NAME/..`; Linux finds them. `readlink` of a symbolic link
-  to such a link followed by `/` gives the target of the link in `/proc`,
-  where Linux gives `EINVAL`.
-  `fchroot` of a removed directory's descriptor is `ENOENT`, where Linux
-  makes it the root.
+  mounts for `cwd/NAME/..`; Linux finds them. `readlink` of a symbolic link to
+  such a link followed by `/` gives the target of the link in `/proc`, where
+  Linux gives `EINVAL`. `fchroot` of a removed directory's descriptor is
+  `ENOENT`, where Linux makes it the root.
+- **`access` in a process's directory, in part**: these answers differ from
+  Linux's, and are being implemented. To write `/proc/<pid>` itself is
+  `EPERM` on Linux, where here its mode decides. The process's own `fd` and
+  `map_files` let it do anything on Linux, where here a mode or an owner may
+  refuse it (`EACCES`). To execute `exe` is `EACCES` here for a program Linux
+  lets be executed. `..` after another task's `fd`, `fdinfo` or `map_files`,
+  and a name looked up from a descriptor of one, is `EACCES` on Linux for who
+  may not look in it, where here the first is found and the second `ENOENT`.
+  In another `proc` mount than `/proc`, `cwd/` and `root/` of `self`, and
+  what is below a descriptor of a directory of `/proc` in `fd`, are
+  `ENOENT`, where Linux finds them. A task that `hidepid=4` hides is always
+  `ENOENT`, where Linux gives `EPERM` once someone who may see it has looked
+  it up.
+- **An `fdinfo` file held open**: it goes on showing what it did when it was
+  opened. Linux makes its text at each read: with the position and the flags
+  the descriptor has then, those of another file once the number is another's,
+  and `ENOENT` once the number is closed or the process has ended. This is
+  being implemented.
 - **The program of a removed file, in part**: being implemented is what
   `/proc/<pid>/exe` leads to once the program's file has no name, or its
   mount is detached: `stat` and `open` of the link are `ENOENT`, where Linux
@@ -569,6 +582,21 @@ still follow 7.0 and are moving to master
   Linux a proc file system that had already looked at a file shows the mode
   and owner it had until the file's cached inode goes, where here every one
   shows the new ones at once, and the times last only as long as that inode.
+  A file of a process's directory (`/proc/<pid>/stat`) changes through a
+  descriptor of it, `fchown`, `futimens` or its link in `/proc/self/fd`,
+  and each open file of it then shows that, as on Linux; by its path, `chown`
+  and `utimensat` succeed and change nothing, and `stat` does not show the
+  time an open file has, where Linux does both while the file's inode is
+  cached. A process's directory, which takes no time, shows a modification
+  time of 0, where Linux shows when its inode was made. An open file of
+  `/proc/net` takes no new time by `futimens`
+  (`EPERM`). The descriptor of a link opened itself (`O_PATH | O_NOFOLLOW`)
+  of a process that has ended differs in two: that of `/proc/<pid>/fd/3` has
+  `(deleted)` at the end of its name only once the name is looked up, where Linux's has
+  it at once, and `readlinkat` of that of `/proc/<pid>/ns/net` is `ENOENT`,
+  where Linux gives `EACCES`. A process that is not dumpable opens its own
+  `/proc/self/ns`, where Linux refuses it (`EACCES`). All of these are being
+  implemented.
   A change of mode, owner or times, or a `truncate`, by the link of another
   process's descriptor (`/proc/<pid>/fd/3`) to a file on a read-only mount of
   `/proc` does not ask that mount, where Linux refuses it (`EROFS`); this is
@@ -592,9 +620,8 @@ still follow 7.0 and are moving to master
   of `/proc`, a namespace's file, `/dev/pts`, `/dev/mqueue` or a pidfd is
   `ENODATA`, where Linux gives `EOPNOTSUPP`, as their file systems have no
   attributes. `fchown` that leaves both owners as they are is `EPERM` for
-  `/proc/self/fd`, a namespace's file and `/dev/pts`, `futimens`
-  to now is for the first and the last, and `fchmod` is for `/dev/pts`, where
-  Linux takes them. On an eventfd and a pidfd these three, and `fsetxattr` on
+  a namespace's file and `/dev/pts`, and `futimens` to now and `fchmod` are
+  for `/dev/pts`, where Linux takes them. On an eventfd and a pidfd these three, and `fsetxattr` on
   a pidfd, are `EPERM`, where Linux gives `EOPNOTSUPP`. This is being
   implemented.
 - **Device nodes and FIFOs on the host**: `mknod` of a character or block
