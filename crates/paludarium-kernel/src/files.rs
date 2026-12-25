@@ -7319,14 +7319,22 @@ fn written_from<'s>(
     if appends && len > 0 && asked {
         len = below_the_end(c, file, len)?;
     }
-    let mut take = len;
-    let mut left = len;
     // Only what is taken: even a check of the rest may wait (`userfaultfd`).
-    if !segments.iter().all(|&(base, length)| {
-        let here = length.min(left);
-        left -= here;
-        c.mem.check_read(GuestAddr(base), here).is_ok()
-    }) {
+    let whole = |len: usize, readable: &dyn Fn(GuestAddr, usize) -> bool| {
+        let mut left = len;
+        segments.iter().all(|&(base, length)| {
+            let here = length.min(left);
+            left -= here;
+            readable(GuestAddr(base), here)
+        })
+    };
+    let ready = whole(len, &|at, length| c.mem.readable_now(at, length));
+    if !ready {
+        let (nosignal, dontwait) = (flags & RWF_NOSIGNAL != 0, flags & RWF_NOWAIT != 0);
+        crate::sockets::before_memory(c, file, nosignal, dontwait)?;
+    }
+    let mut take = len;
+    if !ready && !whole(len, &|at, length| c.mem.check_read(at, length).is_ok()) {
         // What an ordinary write leaves to its file comes before the memory.
         if !asked {
             if at.is_none() {
@@ -7371,8 +7379,8 @@ fn written_from<'s>(
             }
         } else if let Some(socket) = crate::inet::of(file).filter(|s| s.is_stream()) {
             // TCP sends the pieces before the one that faults.
-            let error = faulted(c);
             take = socket.sent_before_fault(&c.process.fragment, readable.min(len), len);
+            let error = faulted(c);
             if take == 0 {
                 return Err(error);
             }
@@ -8113,8 +8121,16 @@ fn aio_write(
         Memory::Pinned { .. } => Ok(Written::pinned(file, memory).cut(len)),
     };
     if !aio_positioned(file) {
+        // What `written_from` checks of a socket before the guest's memory.
+        if let Memory::Pinned { .. } = memory {
+            if let Some(socket) = crate::sockets::endpoint(file) {
+                socket.check_datagram_send(memory.total())?;
+            }
+            crate::netlink::check_write(c, file, memory.total())?;
+        }
         let bytes = taken(c, memory.total(), None)?;
-        if bytes.is_empty() {
+        // A socket's `write_iter` runs for no bytes too, a vector's as well.
+        if bytes.is_empty() && !crate::sockets::is_socket(file) {
             return Ok(0);
         }
         let written = bytes.write(c, |c, _, b| write_io_with(c, file, b, nosignal, nowait))?;
@@ -8341,12 +8357,13 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     if !file.operations().has(true) {
         return Err(Errno::EINVAL);
     }
+    let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
+    let total = segments.iter().map(|(_, length)| length).sum::<usize>();
+    // The file hears nothing of no bytes: no socket sends an empty datagram.
+    if total == 0 {
+        return Ok(0);
+    }
     if crate::sockets::pipe(&file).is_some() {
-        let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
-        let total = segments.iter().map(|(_, length)| length).sum::<usize>();
-        if total == 0 && flags != 0 {
-            return Ok(0);
-        }
         let flags = rw_flags(&file, flags, true)?;
         let nosignal = flags & RWF_NOSIGNAL != 0;
         let written = pipe_write(
@@ -8362,10 +8379,6 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     }
     // An AF_UNIX stream sends the parts before the page that faults.
     if crate::sockets::endpoint(&file).is_some_and(|s| s.sends_in_parts()) {
-        let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
-        if segments.iter().all(|&(_, length)| length == 0) && flags != 0 {
-            return Ok(0);
-        }
         let flags = rw_flags(&file, flags, true)?;
         let written = crate::sockets::write_guest(
             c,
@@ -8377,8 +8390,6 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
         return sync_written(&file, flags, written);
     }
     if crate::inet::of(&file).is_some_and(|s| !s.is_stream()) {
-        let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
-        let total = segments.iter().map(|(_, length)| length).sum::<usize>();
         let flags = rw_flags(&file, flags, true)?;
         let written = crate::inet::write_guest(
             c,
@@ -8389,11 +8400,6 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
             flags & RWF_NOWAIT != 0,
         )?;
         return sync_written(&file, flags, written);
-    }
-    let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
-    let total = segments.iter().map(|(_, length)| length).sum::<usize>();
-    if total == 0 {
-        return Ok(0);
     }
     if let Some(position) = position_asked(c, &file, total as u64, flags) {
         area(&file, total as u64, position)?;
@@ -11425,8 +11431,16 @@ pub(crate) fn write_total(
                             if !wait.forever() {
                                 c.process.restart = None;
                             }
-                            return Err(e);
+                            return if done != 0 { Ok(done as u64) } else { Err(e) };
                         }
+                    }
+                    // Its `EPIPE` raises no SIGPIPE, even on a stream.
+                    if let Some(error) = crate::sockets::error_on_waking(file) {
+                        return if done != 0 {
+                            Ok(done as u64)
+                        } else {
+                            Err(error)
+                        };
                     }
                 }
             }

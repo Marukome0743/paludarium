@@ -3741,6 +3741,12 @@ impl State {
             _ => {}
         }
     }
+    /// Takes the pending error, also one the stream failed with only now:
+    /// after a call noted it, and before the stream refused the call.
+    fn take_error(&mut self) -> Option<Errno> {
+        self.note();
+        self.error.take()
+    }
 }
 
 /// The `int` options a TCP or UDP socket keeps, with Linux's defaults.
@@ -4431,9 +4437,7 @@ impl InetSocket {
     }
     /// Takes the pending error (`sock_error`), as `SO_ERROR` does.
     pub(crate) fn take_error(&self) -> Option<Errno> {
-        let mut s = self.lock();
-        s.note();
-        s.error.take()
+        self.lock().take_error()
     }
     /// Takes the error `SO_ERROR` reports: the pending one, else a TCP
     /// connection's soft error, which it clears (`sk_err_soft`).
@@ -5102,7 +5106,7 @@ impl InetSocket {
                 })
             }
             Err(e) if e == Errno::EAGAIN => Err(e),
-            Err(_) => match s.error.take() {
+            Err(_) => match s.take_error() {
                 Some(error) => Err(error),
                 None => Ok(Received::bytes(0)),
             },
@@ -5307,21 +5311,43 @@ impl InetSocket {
             let last = bytes[..*n].last().copied().filter(|_| push.urgent);
             link.wrote(side, *n, last);
         }
-        match written {
+        written
+            .map(|n| (n, end))
+            .map_err(|e| self.refused_send(&mut s, &stream, e, was_open))
+    }
+    /// The error of a TCP send that `stream`, open before it if `was_open`,
+    /// refused with `e`.
+    fn refused_send(&self, s: &mut State, stream: &Stream, e: Errno, was_open: bool) -> Errno {
+        if e == Errno::EAGAIN {
+            if was_open {
+                self.signals.full();
+            }
+            e
+        } else if e != Errno::EPIPE || matches!(stream.phase(), Phase::Failed(_)) {
             // A failed connection's error goes once, as `sk_stream_error`
             // takes it.
-            Err(e)
-                if e != Errno::EAGAIN
-                    && (e != Errno::EPIPE || matches!(stream.phase(), Phase::Failed(_))) =>
-            {
-                Err(s.error.take().unwrap_or(Errno::EPIPE))
-            }
-            Err(e) if e == Errno::EAGAIN && was_open => {
-                self.signals.full();
-                Err(e)
-            }
-            result => result.map(|n| (n, end)),
+            s.take_error().unwrap_or(Errno::EPIPE)
+        } else {
+            e
         }
+    }
+    /// What a TCP send looks at before the first of its bytes, as
+    /// `tcp_sendmsg_locked`: a connection that is open, for sending too,
+    /// and, for `room`, has some.
+    pub(crate) fn check_stream_send(&self, room: bool) -> Result<(), Errno> {
+        self.settle();
+        let mut s = self.lock();
+        s.note();
+        let Some(stream) = s.stream.clone() else {
+            return Err(Errno::EPIPE);
+        };
+        let was_open = stream.phase() == Phase::Open;
+        let checked = match stream.check_write() {
+            Ok(()) if room && self.lowat_takes(&s, 1) == 0 => Err(Errno::EAGAIN),
+            Err(e) if e == Errno::EAGAIN && was_open && !room => Ok(()),
+            checked => checked,
+        };
+        checked.map_err(|e| self.refused_send(&mut s, &stream, e, was_open))
     }
 
     /// Starts connecting to `address`, or goes on with a connection already
@@ -5533,8 +5559,7 @@ impl InetSocket {
                 // Linux then disconnects the socket, which is as new.
                 Phase::Failed(_) => {
                     let mut s = self.lock();
-                    s.note();
-                    let error = s.error.take().unwrap_or(ECONNABORTED);
+                    let error = s.take_error().unwrap_or(ECONNABORTED);
                     self.renew(&mut s);
                     return Err(error);
                 }
@@ -6086,7 +6111,7 @@ impl InetSocket {
     /// (`udp_sendmsg`'s `corkreq`).
     fn send_datagram(
         &self,
-        (bytes, past_packet, fault): (&[u8], bool, Option<usize>),
+        (bytes, past_packet, fault): (&[u8], bool, Option<Fault>),
         (to, fragment): (Option<SocketAddr>, Option<&mut PageFragment>),
         (ids, flags, may_mark): ((u32, u32), u64, bool),
         control: &[u8],
@@ -6094,6 +6119,13 @@ impl InetSocket {
         let corking = flags & MSG_MORE != 0 || self.options().udp_cork;
         let dont_route = flags & MSG_DONTROUTE != 0;
         let waits = self.lock().cork.as_ref().map(|cork| cork.v4);
+        let fault = match fault {
+            // What waits, another thread's too, stays as it is.
+            Some(Fault::Look) if waits.is_some() => return Err(Errno::EFAULT),
+            Some(Fault::Look) => Some(0),
+            Some(Fault::At(at)) => Some(at),
+            None => None,
+        };
         if let Some(waits_v4) = waits {
             // An IPv6 socket's send to an IPv4 address adds to no IPv6
             // datagram (`udp_sendmsg`: `EINVAL`), and IPv4 takes no more
@@ -10167,10 +10199,13 @@ pub(crate) fn dispatch(
             };
             let to = destination(c, socket, name.as_deref(), (len, a[3]))?;
             if socket.datagram {
-                let (bytes, fault) = datagram_bytes(c, &[(a[1], len)], len);
-                return send(c, file, socket, (&bytes, fault), a[3], to);
+                let send = |c: &mut Context<'_>, bytes: (&[u8], Option<Fault>)| {
+                    send(c, file, socket, bytes, a[3], to)
+                };
+                let (bytes, fault) = datagram_sendable(c, &[(a[1], len)], len, send)?;
+                return send(c, (&bytes, fault));
             }
-            let take = stream_sendable(c, socket, &[(a[1], len)], len)?;
+            let take = stream_sendable(c, file, socket, &[(a[1], len)], (len, a[3]))?;
             let mut bytes = vec![0; take];
             c.mem
                 .read(GuestAddr(a[1]), &mut bytes)
@@ -10234,12 +10269,17 @@ pub(crate) fn dispatch(
             let len = header.iov.iter().map(|&(_, len)| len).sum();
             let to = destination(c, socket, name.as_deref(), (len, a[2]))?;
             let mut flags = a[2];
+            if !socket.datagram {
+                check_stream_control(c, file, socket, &control, flags)?;
+            }
             let (bytes, fault) = match header.memory() {
                 crate::files::Memory::Guest(segments) if socket.datagram => {
-                    datagram_bytes(c, segments, len)
+                    datagram_sendable(c, segments, len, |c, (bytes, fault)| {
+                        send_with(c, file, socket, (bytes, false, fault), flags, to, &control)
+                    })?
                 }
                 crate::files::Memory::Guest(segments) => {
-                    let take = stream_sendable(c, socket, segments, len)?;
+                    let take = stream_sendable(c, file, socket, segments, (len, a[2]))?;
                     flags = cut_short(flags, take, len);
                     (stream_bytes(c, segments, take)?, None)
                 }
@@ -10877,7 +10917,7 @@ fn send(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     socket: &InetSocket,
-    (bytes, fault): (&[u8], Option<usize>),
+    (bytes, fault): (&[u8], Option<Fault>),
     flags: u64,
     to: Option<SocketAddr>,
 ) -> Result<u64, Errno> {
@@ -11202,16 +11242,45 @@ impl PageFragment {
         self.offset = Some(after);
     }
 }
-/// How many bytes of `segments`, `len` in all, a TCP send takes: all of
-/// them when they can all be read, else the pieces before the fault
-/// ([`InetSocket::sent_before_fault`]), and with none of those the copy's
-/// `EFAULT`, which counts the fault as the copy takes it.
+/// Refuses a TCP send with `flags` for its `control`, as
+/// `tcp_sendmsg_locked`: once the connection is open, for sending too, which
+/// it waits for, and before it looks for room or at the memory.
+fn check_stream_control(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    socket: &InetSocket,
+    control: &[u8],
+    flags: u64,
+) -> Result<(), Errno> {
+    let Err(error) = stream_control(control, may_mark(c, socket)) else {
+        return Ok(());
+    };
+    let (nosignal, dontwait) = (flags & MSG_NOSIGNAL != 0, flags & MSG_DONTWAIT != 0);
+    crate::files::write_total(c, file, 0, nosignal, dontwait, |_, _| {
+        socket.check_stream_send(false).map(|()| 0)
+    })?;
+    Err(error)
+}
+/// How many bytes of `segments`, `len` in all, a TCP send with `flags`
+/// takes: all of them when they can all be read, else the pieces before the
+/// fault ([`InetSocket::sent_before_fault`]), and with none of those the
+/// copy's `EFAULT`, which counts the fault as the copy takes it. What comes
+/// before the memory is done first ([`crate::sockets::before_memory`]).
 fn stream_sendable(
-    c: &Context<'_>,
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
     socket: &InetSocket,
     segments: &[(u64, usize)],
-    len: usize,
+    (len, flags): (usize, u64),
 ) -> Result<usize, Errno> {
+    if segments
+        .iter()
+        .all(|&(base, length)| c.mem.readable_now(GuestAddr(base), length))
+    {
+        return Ok(len);
+    }
+    let (nosignal, dontwait) = (flags & MSG_NOSIGNAL != 0, flags & MSG_DONTWAIT != 0);
+    crate::sockets::before_memory(c, file, nosignal, dontwait)?;
     if segments
         .iter()
         .all(|&(base, length)| c.mem.check_read(GuestAddr(base), length).is_ok())
@@ -11226,11 +11295,12 @@ fn stream_sendable(
             break;
         }
     }
+    let take = socket.sent_before_fault(&c.process.fragment, readable.min(len), len);
     let error = segments
         .iter()
         .find_map(|&(base, length)| c.copy_checked(base, length, false).err())
         .unwrap_or(Errno::EFAULT);
-    match socket.sent_before_fault(&c.process.fragment, readable.min(len), len) {
+    match take {
         0 => Err(error),
         take => Ok(take),
     }
@@ -11269,7 +11339,7 @@ fn datagram_bytes(
     c: &Context<'_>,
     segments: &[(u64, usize)],
     len: usize,
-) -> (Vec<u8>, Option<usize>) {
+) -> (Vec<u8>, Option<Fault>) {
     let mut bytes = vec![0; len.min(65_536)];
     let mut done = 0;
     for &(base, length) in segments {
@@ -11283,14 +11353,43 @@ fn datagram_bytes(
                 .read(GuestAddr(base), &mut bytes[done..done + readable])
                 .is_err()
         {
-            return (bytes, Some(done));
+            return (bytes, Some(Fault::At(done)));
         }
         done += readable;
         if readable < want {
-            return (bytes, Some(done));
+            return (bytes, Some(Fault::At(done)));
         }
     }
     (bytes, None)
+}
+/// Why a datagram has not all its bytes.
+#[derive(Clone, Copy)]
+enum Fault {
+    /// The bytes from here on cannot be read.
+    At(usize),
+    /// They are not read yet: the send only looks at what comes before them,
+    /// and is `EFAULT` once nothing else refuses it. It changes nothing of a
+    /// corked datagram, which it would add to.
+    Look,
+}
+/// [`datagram_bytes`] of a UDP send, whose `look` at its route and socket
+/// ([`Fault::Look`]) comes before its memory where that is not all there.
+fn datagram_sendable(
+    c: &mut Context<'_>,
+    segments: &[(u64, usize)],
+    len: usize,
+    look: impl FnOnce(&mut Context<'_>, (&[u8], Option<Fault>)) -> Result<u64, Errno>,
+) -> Result<(Vec<u8>, Option<Fault>), Errno> {
+    let ready = paludarium_mmu::faults::unresolved(|| datagram_bytes(c, segments, len));
+    if ready.1.is_none() {
+        return Ok(ready);
+    }
+    if let Err(error) = look(c, (&ready.0, Some(Fault::Look)))
+        && error != Errno::EFAULT
+    {
+        return Err(error);
+    }
+    Ok(datagram_bytes(c, segments, len))
 }
 /// A `write` or `writev` of a UDP socket from `segments`, `len` in all
 /// ([`datagram_bytes`]): its datagram filters run as the writer.
@@ -11304,17 +11403,20 @@ pub(crate) fn write_guest(
 ) -> Result<u64, Errno> {
     let socket = of(file).ok_or(ENOTSOCK)?;
     socket.landlock_send(c, None, 0)?;
-    let (bytes, fault) = datagram_bytes(c, segments, len);
     let ids = (c.process.credentials.uid, c.process.credentials.gid);
-    crate::files::write_total(c, file, bytes.len(), nosignal, dontwait, |c, done| {
-        let fragment = Some(&mut c.process.fragment);
-        socket.send_datagram(
-            (&bytes[done..], false, fault),
-            (None, fragment),
-            (ids, 0, false),
-            &[],
-        )
-    })
+    let send = |c: &mut Context<'_>, (bytes, fault): (&[u8], Option<Fault>)| {
+        crate::files::write_total(c, file, bytes.len(), nosignal, dontwait, |c, done| {
+            let fragment = Some(&mut c.process.fragment);
+            socket.send_datagram(
+                (&bytes[done..], false, fault),
+                (None, fragment),
+                (ids, 0, false),
+                &[],
+            )
+        })
+    };
+    let (bytes, fault) = datagram_sendable(c, segments, len, send)?;
+    send(c, (&bytes, fault))
 }
 /// [`send`] with sendmsg's control buffer `control`, which a datagram's
 /// [`DatagramControl`] reads and TCP passes over. With the bytes, whether
@@ -11325,7 +11427,7 @@ fn send_with(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     socket: &InetSocket,
-    (bytes, past_packet, fault): (&[u8], bool, Option<usize>),
+    (bytes, past_packet, fault): (&[u8], bool, Option<Fault>),
     flags: u64,
     to: Option<SocketAddr>,
     control: &[u8],
@@ -13271,6 +13373,20 @@ mod tests {
     fn some_file() -> Arc<dyn FileHandle> {
         let lines = crate::seq::Lines(Vec::new);
         Arc::new(crate::seq::SeqFile::open(Box::new(lines), 0))
+    }
+    /// A connection that fails after a call noted its state, and before the
+    /// call reads or writes, tells its error to that call, once.
+    #[test]
+    fn a_failure_in_the_midst_of_a_call_is_its_error() {
+        let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+        let mut s = State {
+            stream: Some(Arc::clone(&stream)),
+            ..State::default()
+        };
+        s.note();
+        stream.fail(Errno(104));
+        assert_eq!(s.take_error(), Some(Errno(104)));
+        assert_eq!(s.take_error(), None);
     }
     #[test]
     fn a_namespace_counts_its_open_sockets_and_lets_the_closed_go() {
