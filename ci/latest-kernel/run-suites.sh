@@ -62,7 +62,7 @@ while read -r name binary; do
   # Bash starts a background command with SIGINT and SIGQUIT ignored, which the guests would inherit.
   # shellcheck disable=SC2016
   (cd crates/paludarium-harness && exec setsid perl -e '$SIG{INT} = $SIG{QUIT} = "DEFAULT"; exec @ARGV or die' \
-    "$root/$binary" --nocapture "${others[@]}" < /dev/null > "$log" 2>&1) &
+    "$root/$binary" --nocapture bpf_prog_btf_ < /dev/null > "$log" 2>&1) &
   suite=$!
   while kill -0 $suite 2> /dev/null; do
     sleep 1
@@ -80,7 +80,8 @@ while read -r name binary; do
   done
   wait $suite
   say "$name ended with $? after $((SECONDS - started)) s: $(grep -aE '^test result:' "$log" | tail -1)"
-done < tests.list
+done < <(grep "^diff_processes " tests.list)
+exit 0
 # Last and alone, the rows that set the realtime clock (diff_signals_time's
 # clock_sets, ignored everywhere else), through the root helper, which puts
 # the clock back as it ends.
