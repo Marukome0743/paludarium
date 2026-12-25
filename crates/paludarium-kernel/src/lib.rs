@@ -1219,11 +1219,6 @@ fn ran_out_of_memory(mem: &AddressSpace) -> bool {
 fn register_usage(group: &ThreadGroup, tid: u32, account: &mut CpuAccount) {
     if !account.registered {
         account.registered = true;
-        // One made a deadline task before it was listed is one still.
-        account.used.deadline.store(
-            group.sched(tid).deadline_policy(),
-            std::sync::atomic::Ordering::SeqCst,
-        );
         group.register_cpu(tid, Arc::clone(&account.used));
     }
 }

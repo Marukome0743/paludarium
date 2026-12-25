@@ -29,7 +29,7 @@ thread_local! {
 
 /// Whether the host measures the calling thread's CPU time, rather than
 /// [`crate::host_cpu_time`] standing the wall time in for it.
-fn measured(host: &dyn Host) -> bool {
+pub(crate) fn measured(host: &dyn Host) -> bool {
     MEASURED.with(|measured| match measured.get() {
         Some(known) => known,
         None => {
@@ -123,7 +123,7 @@ fn woke(host: &dyn Host, asleep: Option<u64>) {
     };
     let now = host.clock(ClockId::Monotonic).unwrap_or(0);
     let awake = awake(host, now, base, asleep);
-    if let Some(until) = group.deadline_waited(tid, asleep, awake) {
+    if let Some(until) = group.deadline_waited(tid, asleep, awake, measured(host)) {
         sit_out(host, &group, tid, base, until);
     }
 }
@@ -186,7 +186,7 @@ pub(crate) fn throttle(host: &dyn Host, group: &ThreadGroup, tid: u32, base: Opt
     };
     let cpu = crate::host_cpu_time(host).saturating_sub(base);
     let now = host.clock(ClockId::Monotonic).unwrap_or(0);
-    if let Some(until) = group.deadline_throttle(tid, now, cpu) {
+    if let Some(until) = group.deadline_throttle(tid, now, cpu, measured(host)) {
         sit_out(host, group, tid, base, until);
     }
 }
@@ -287,6 +287,60 @@ mod tests {
         drop(entered);
         until(&host, ClockId::Monotonic, 1200 * MS, &cancel).unwrap();
         assert_eq!(group.sched(5).dl, dl);
+    }
+
+    /// A thread that left the class as it could not tell yet with what is
+    /// marked until its call ends.
+    #[test]
+    fn a_task_that_left_is_marked_until_it_tells() {
+        let host = RecordingHost::new();
+        let group = Arc::new(ThreadGroup::default());
+        let used = Arc::new(crate::Usage::default());
+        group.register_cpu(5, Arc::clone(&used));
+        group.mark_deadline(5, true);
+        let marked = || used.deadline.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(marked());
+        throttle(&host, &group, 5, Some(0));
+        assert!(!marked());
+    }
+
+    /// Without a CPU clock, the time between the parts of a wait, and from the
+    /// last one to the end of its call, is a part of the sleep, also where
+    /// the host does not run the thread for long.
+    #[test]
+    fn a_deadline_task_pays_for_no_time_between_the_parts_of_its_wait() {
+        let host = RecordingHost::new();
+        host.set_clock(ClockId::Monotonic, 1000 * MS);
+        let group = Arc::new(ThreadGroup::default());
+        group.change_sched(5, |sched| {
+            sched.policy = SCHED_DEADLINE;
+            (sched.runtime, sched.deadline, sched.period) = (100 * MS, 1000 * MS, 1000 * MS);
+            sched.dl_new_period(1000 * MS, 0);
+        });
+        let used = crate::Usage::default();
+        used.deadline
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _entered = Deadline::enter(&group, 5, &used, Some(1000 * MS));
+        // It runs for 30 ms first, so that its period goes on as it wakes.
+        for start in [1030, 1100] {
+            host.set_clock(ClockId::Monotonic, start * MS);
+            until(
+                &host,
+                ClockId::Monotonic,
+                (start + 10) * MS,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        }
+        host.set_clock(ClockId::Monotonic, 1200 * MS);
+        throttle(&host, &group, 5, Some(1000 * MS));
+        // Then for 3 more.
+        host.set_clock(ClockId::Monotonic, 1203 * MS);
+        throttle(&host, &group, 5, Some(1000 * MS));
+        let dl = group.sched(5).dl;
+        assert_eq!(dl.wake, Wake::Counted);
+        assert_eq!(dl.deadline, 2000 * MS);
+        assert_eq!(dl.runtime, i64::try_from(67 * MS).unwrap());
     }
 
     /// The parts of a wait are one sleep, and what comes after a wake-up, or

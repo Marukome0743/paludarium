@@ -8,6 +8,7 @@ use crate::{
     AltStack, Kernel, Next, SignalAction, SignalInbox, Thread, ThreadState, futex::Futexes, signals,
 };
 use paludarium_cpu::reg;
+use paludarium_host::blocked::Look;
 use paludarium_host::{ClockId, WaitOutcome};
 use paludarium_mmu::AddressSpace;
 use paludarium_types::{Errno, ExitStatus, GuestAddr};
@@ -977,11 +978,21 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+    /// Lists what thread `tid` has used, and marks it if it is a deadline task
+    /// ([`crate::Usage::deadline`]): one made so before it was listed is one
+    /// still, and [`Self::mark_deadline`] finds it for a change after that.
     pub(crate) fn register_cpu(&self, tid: u32, used: Arc<crate::Usage>) {
         self.cpu
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push((tid, used));
+            .push((tid, Arc::clone(&used)));
+        // Under the lock of the change, which marks it after.
+        let tasks = self.tasks();
+        let sched = tasks.get(tid).and_then(|task| task.sched);
+        used.deadline.store(
+            sched.is_some_and(|sched| sched.deadline_policy()),
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
     /// The process's CPU time now: the sum of its threads', each brought up
     /// to now ([`crate::Usage::sample`]).
@@ -2319,24 +2330,49 @@ impl ThreadGroup {
             sched.dl
         })
     }
-    /// Thread `tid` is a deadline task now, or is not, as its waits are to
-    /// know without a lock ([`crate::Usage::deadline`]).
+    /// Thread `tid` is a deadline task now, or was one and has to tell with
+    /// what it left, or is not, as its waits are to know without a lock
+    /// ([`crate::Usage::deadline`]).
     pub(crate) fn mark_deadline(&self, tid: u32, deadline: bool) {
         if let Some(used) = self.last_thread_usage(tid) {
             used.deadline
                 .store(deadline, std::sync::atomic::Ordering::SeqCst);
         }
     }
+    /// How many parts of sleeps thread `tid` has begun.
+    fn parts_of(&self, tid: u32) -> u64 {
+        self.inbox_of(tid)
+            .map_or(0, |inbox| inbox.blocked_flag().parts())
+    }
     /// A wait of thread `tid`, a deadline task, which it started with
     /// `asleep` of CPU time, has ended; its CPU time counts from `awake`, so
     /// that a host clock that counts the wait does not charge it. Whether it
-    /// has woken, its system call's end tells ([`Self::deadline_throttle`]).
+    /// has woken, its system call's end tells ([`Self::deadline_throttle`]):
+    /// until then, unless the host `measured` its CPU time, what passes after
+    /// a wait is a part of its sleep too, however long its host leaves it.
     /// Returns when its next period starts if it has no runtime left, for it
     /// to wait until then ([`Self::deadline_replenish`]).
-    pub(crate) fn deadline_waited(&self, tid: u32, asleep: u64, awake: u64) -> Option<u64> {
+    pub(crate) fn deadline_waited(
+        &self,
+        tid: u32,
+        asleep: u64,
+        awake: u64,
+        measured: bool,
+    ) -> Option<u64> {
+        let parts = self.parts_of(tid);
         self.change_sched(tid, |sched| {
             if !sched.deadline_policy() {
                 return None;
+            }
+            // One made as it was awake pays until it slept.
+            let first = sched.dl.changed_awake();
+            let due = sched.dl_due(parts, measured);
+            if first && due == Wake::Counted {
+                // The wait was over before the change.
+                return None;
+            }
+            if !measured && !first && due != Wake::Counted {
+                sched.dl.cpu = sched.dl.cpu.max(asleep);
             }
             sched.dl_charge(asleep);
             sched.dl.cpu = sched.dl.cpu.max(awake);
@@ -2346,7 +2382,8 @@ impl ThreadGroup {
                 .filter(|_| sched.dl.deadline != 0);
             sched.dl.wake = match until {
                 Some(_) => Wake::Counted,
-                None => Wake::Waited,
+                None if measured => Wake::Waited,
+                None => Wake::Set,
             };
             until
         })
@@ -2355,17 +2392,30 @@ impl ThreadGroup {
     /// next period starts if it has no runtime left
     /// ([`crate::scheduling::Sched::dl_throttled_until`]).
     /// A wake-up still to be counted ([`Wake`]) is, as of `now`.
-    pub(crate) fn deadline_throttle(&self, tid: u32, now: u64, cpu: u64) -> Option<u64> {
-        self.change_sched(tid, |sched| {
-            if sched.dl.wake == Wake::Set {
-                sched.dl.cpu = cpu;
-            }
-            if sched.dl.wake != Wake::Counted {
-                sched.dl_wake(now, cpu);
-            }
+    pub(crate) fn deadline_throttle(
+        &self,
+        tid: u32,
+        now: u64,
+        cpu: u64,
+        measured: bool,
+    ) -> Option<u64> {
+        let parts = self.parts_of(tid);
+        let (until, left) = self.change_sched(tid, |sched| {
+            sched.dl_settle(now, cpu, parts, measured);
             sched.dl_charge(cpu);
-            sched.dl_throttled_until()
-        })
+            (sched.dl_throttled_until(), !sched.deadline_policy())
+        });
+        // One that left the class has told by now with what: it is marked no
+        // more, unless another change has come.
+        if left && let Some(used) = self.last_thread_usage(tid) {
+            self.change_sched(tid, |sched| {
+                if !sched.deadline_policy() && !sched.dl_undecided() {
+                    used.deadline
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
+        until
     }
     /// Thread `tid` was throttled until now, `now`, and counts its CPU time
     /// from `awake` ([`crate::scheduling::Sched::dl_replenish`]).
@@ -3663,9 +3713,12 @@ impl Kernel {
         }
         let now = self.host.clock(ClockId::Monotonic).unwrap_or(0);
         let cpu = self.group.last_thread_cpu(tid).unwrap_or(0);
+        let measured = crate::waits::measured(&*self.host);
+        let parts = self.group.parts_of(tid);
         self.group.change_sched(tid, |sched| {
+            sched.dl_settle(now, cpu, parts, measured);
             sched.dl_charge(cpu);
-            sysctls.dl_left().leaves(sched, now, false, None);
+            sysctls.dl_left().leaves(sched, now, Look::Awake, None);
             sched.ended = true;
         });
     }
@@ -5183,6 +5236,33 @@ mod fault_count_tests {
         group.reaped_faults(faults(5, 0));
         assert_eq!(group.children_faults(), faults(12, 1));
         assert_eq!(group.waited_faults(), faults(22, 3));
+    }
+
+    /// Made a deadline task as it starts, a thread is marked as one, whichever
+    /// comes first.
+    #[test]
+    fn a_thread_made_a_deadline_task_as_it_is_listed_is_marked() {
+        for round in 0..5_000 {
+            let group = ThreadGroup::default();
+            let used = Arc::new(crate::Usage::default());
+            let ready = std::sync::atomic::AtomicUsize::new(0);
+            let meet = || {
+                ready.fetch_add(1, SeqCst);
+                while ready.load(SeqCst) < 2 {
+                    std::hint::spin_loop();
+                }
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    meet();
+                    group.register_cpu(5, Arc::clone(&used));
+                });
+                meet();
+                group.change_sched(5, |sched| sched.policy = 6);
+                group.mark_deadline(5, true);
+            });
+            assert!(used.deadline.load(SeqCst), "{round}");
+        }
     }
 
     #[test]

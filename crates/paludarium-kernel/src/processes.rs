@@ -7,6 +7,7 @@ use crate::scheduling;
 use crate::targets::Sent;
 use crate::{Kernel, Next, SignalInbox, Thread, ThreadGroup, ThreadState, signals};
 use paludarium_cpu::{CpuState, reg};
+use paludarium_host::blocked::Look;
 use paludarium_host::{ClockId, FileHandle, WaitToken};
 use paludarium_loader::{LoadError, StartInfo};
 use paludarium_mmu::AddressSpace;
@@ -4824,9 +4825,7 @@ impl Kernel {
         let may_nice = caller.capable(crate::credentials::CAP_SYS_NICE);
         let now = self.host.clock(ClockId::Monotonic).unwrap_or(0);
         let cpu = target.group.last_thread_cpu(target.tid).unwrap_or(0);
-        let inbox = (target.tid != thread.tid)
-            .then(|| target.group.inbox_of(target.tid))
-            .flatten();
+        let inbox = target.group.inbox_of(target.tid);
         let who = (Arc::downgrade(&target.group), target.tid);
         // Decided and made under the lock, so that no other change of the
         // thread's attributes (a write of its timer slack) comes between.
@@ -4835,13 +4834,19 @@ impl Kernel {
             let change = scheduling::set(&decided, attr, may_nice, room)?;
             let mut change = change;
             // Whether it sleeps now, as its wake-up takes the lock too.
-            let asleep = inbox.as_ref().is_some_and(|inbox| inbox.waits());
-            let deadline = change.sched.dl_set_from(sched, now, cpu, asleep);
+            // It is looked at once, for all that follows from it.
+            let mut seen = inbox
+                .as_ref()
+                .map_or((Look::Awake, 0), |inbox| inbox.blocked_flag().seen());
+            if target.tid == thread.tid {
+                seen.0 = Look::Awake;
+            }
+            let deadline = change.sched.dl_set_from(sched, now, cpu, &seen);
             let mut left = self.processes.sysctls.dl_left();
             if change.sched.deadline_policy() {
                 left.returns(&who);
             } else if sched.deadline_policy() {
-                left.leaves(sched, now, asleep, Some(who));
+                left.leaves(sched, now, seen.0, Some(who));
             }
             drop(left);
             *sched = change.sched;
@@ -4850,9 +4855,10 @@ impl Kernel {
         drop(share);
         let change = change?;
         let (change, deadline) = change;
-        target
-            .group
-            .mark_deadline(target.tid, change.sched.deadline_policy());
+        target.group.mark_deadline(
+            target.tid,
+            change.sched.deadline_policy() || change.sched.dl_undecided(),
+        );
         if let Some(nice) = change.nice {
             target.group.update_nice(target.tid, nice);
         }

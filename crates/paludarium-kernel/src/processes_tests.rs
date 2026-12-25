@@ -13622,7 +13622,7 @@ mod proc_other {
             move || {
                 assert_eq!(std::thread::current().id(), caller);
                 // It slept before, and runs now.
-                assert!(own.blocked() && !own.waits());
+                assert!(own.blocked() && !own.blocked_flag().waits());
                 group.send_process_from(10, 9, 0).unwrap();
                 assert!(own.tif().looks());
                 group.send_process_from(12, 9, 0).unwrap();
@@ -15563,6 +15563,13 @@ mod id_reuse {
             };
             full.after(0);
             full.write("550000", 6);
+            // The queues of locks are one for all tests of the process, and
+            // name who waits by its ID: each of these has 1000 of its own.
+            static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+            let last = 1000 * LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let last = last.to_string();
+            let wrote = write(&mut full.k, &mut full.t, &full.m, LAST_PID, &last);
+            assert_eq!(wrote, last.len() as u64);
             let cpus = full.k.host.cpu_count();
             for n in 0..cpus + 2 {
                 let child = fork(&mut full.k, &mut full.t, &full.m);
@@ -15652,6 +15659,274 @@ mod id_reuse {
         full.after(40);
         full.normal(0);
         assert_eq!(full.room(), 1);
+    }
+    /// A task made a deadline task that has not slept since counts no wake-up
+    /// at the end of its call: its period goes on.
+    #[test]
+    fn a_new_deadline_task_that_did_not_sleep_keeps_its_period() {
+        let mut full = Full::new();
+        let made = full.now;
+        full.after(10);
+        for _ in 0..2 {
+            let (c, ct, cm) = &mut full.children[1];
+            assert_eq!(syscall(c, ct, cm, 39, [0; 6]), u64::from(ct.tid));
+            let dl = c.group.sched(ct.tid).dl;
+            assert_eq!(
+                (dl.deadline, dl.wake),
+                (made + 100 * Full::MS, crate::scheduling::Wake::Counted)
+            );
+        }
+    }
+    /// A deadline task past its deadline, whose runtime is changed between two
+    /// parts of its wait for a priority-inheritance lock, still waits with the
+    /// deadline it has: it gets the lock before one with a later deadline,
+    /// which the period it would start awake ends after.
+    #[test]
+    fn a_change_between_the_parts_of_a_lock_wait_keeps_its_place() {
+        use crate::futex::{PiCaller, PiLocked};
+        use paludarium_host::{ClockId, blocked};
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let mut full = Full::new();
+        full.after(150);
+        let (group, tid) = (
+            Arc::clone(&full.children[0].0.group),
+            full.children[0].1.tid,
+        );
+        let mem = Arc::clone(&full.children[0].2);
+        let (owner, other) = (tid + 500, tid + 501);
+        let at = DATA + 0x800;
+        mem.write(GuestAddr(at), &owner.to_le_bytes()).unwrap();
+        let caller = |task, deadline| PiCaller {
+            task,
+            number: task,
+            prio: -1,
+            deadline,
+            number_of: &|task| task,
+            task_of: &|number| Some((number, true)),
+        };
+        let wait = |task, deadline| {
+            let caller = caller(task, deadline);
+            match group.futexes.lock_pi(&mem, at, true, &caller, false) {
+                Ok(PiLocked::Wait(waiter)) => waiter,
+                _ => panic!("{task} does not wait"),
+            }
+        };
+        // Its deadline is 1100 ms, and would be 1250 were it awake.
+        let first = wait(tid, group.absolute_deadline(tid));
+        let second = wait(other, 1200 * Full::MS);
+        let flag = Arc::clone(full.children[0].0.inbox.blocked_flag());
+        let host = Arc::clone(&full.host);
+        let until = full.now;
+        std::thread::scope(|scope| {
+            let (parted, parts) = std::sync::mpsc::channel();
+            let (go, goes) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                let _attached = blocked::attach(&flag);
+                let cancel = AtomicBool::new(false);
+                crate::waits::until(&*host, ClockId::Monotonic, until + Full::MS, &cancel).unwrap();
+                parted.send(()).unwrap();
+                goes.recv().unwrap();
+            });
+            parts.recv().unwrap();
+            let attr = [48 | 6 << 32, 0, 0, 30 * Full::MS, 100 * Full::MS, 0];
+            assert_eq!(full.set(0, attr), 0);
+            go.send(()).unwrap();
+        });
+        // Another test's machine at this time has no task of its ID.
+        let mut another = Full::new();
+        another.normal(0);
+        let unlocked = group.futexes.unlock_pi(&mem, at, true, &caller(owner, 0));
+        assert_eq!(unlocked, Ok(0));
+        let woken = [&first, &second].map(|waiter| waiter.state.load(SeqCst));
+        assert_eq!(woken, [1, 0]);
+        group.futexes.finish(&second, 2);
+    }
+    /// A task made normal between two parts of a wait, past its 0-lag time,
+    /// counts until the machine counts anew if it sleeps on, and no more if
+    /// it had been woken, whichever it turns out to be, and whenever. Once the
+    /// machine has counted anew, that changes nothing.
+    #[test]
+    fn a_task_between_the_parts_of_a_wait_leaves_as_it_goes_on() {
+        use paludarium_host::{ClockId, blocked, switches};
+        for (sleeps_on, recounted) in [(true, false), (false, false), (true, true), (false, true)] {
+            let mut full = Full::new();
+            full.after(30);
+            let flag = Arc::clone(full.children[0].0.inbox.blocked_flag());
+            std::thread::scope(|scope| {
+                let (parted, parts) = std::sync::mpsc::channel();
+                let (go, goes) = std::sync::mpsc::channel::<()>();
+                let host = Arc::clone(&full.host);
+                // The first part goes on to its 0-lag time.
+                full.now += 10 * Full::MS;
+                let until = full.now;
+                scope.spawn(move || {
+                    let _attached = blocked::attach(&flag);
+                    let cancel = std::sync::atomic::AtomicBool::new(false);
+                    let part = |until| {
+                        crate::waits::until(&*host, ClockId::Monotonic, until, &cancel).unwrap();
+                    };
+                    part(until);
+                    parted.send(flag.waits()).unwrap();
+                    goes.recv().unwrap();
+                    if sleeps_on {
+                        part(until + Full::MS);
+                    }
+                    switches::over();
+                    parted.send(flag.waits()).unwrap();
+                });
+                assert_eq!(parts.recv(), Ok(false));
+                full.normal(0);
+                assert_eq!(full.room(), 0);
+                if recounted {
+                    full.k.processes.recount_deadline(&*full.host);
+                }
+                go.send(()).unwrap();
+                assert_eq!(parts.recv(), Ok(false));
+            });
+            let room = usize::from(!sleeps_on || recounted);
+            assert_eq!(full.room(), room, "{sleeps_on} {recounted}");
+        }
+    }
+    /// When, in a call that sleeps in parts, another task sets the attributes:
+    /// before its sleep, in it, between two parts of which the second is slept
+    /// too or is not, once it has woken, and after the call.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum During {
+        Before,
+        Asleep,
+        SleepsOn,
+        Woken,
+        Awake,
+        After,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Set {
+        Deadline,
+        Runtime,
+        Normal,
+    }
+    /// The call begins at 0, sleeps from 10 to 30 ms and, unless the task was
+    /// woken then, from 35 to 60, and ends at 70. A task `set` at each time of
+    /// it, and what it has at the end: its deadline and its runtime, in ms,
+    /// and whether one made normal then leaves room for another.
+    fn set_during(set: Set, during: During) -> (Full, u64, [u64; 2]) {
+        use paludarium_host::{ClockId, blocked, switches};
+        let mut full = Full::new();
+        if set == Set::Deadline {
+            full.normal(1);
+            full.after(100);
+        }
+        let start = full.now;
+        let host = Arc::clone(&full.host);
+        let (group, tid) = (
+            Arc::clone(&full.children[1].0.group),
+            full.children[1].1.tid,
+        );
+        let flag = Arc::clone(full.children[1].0.inbox.blocked_flag());
+        let used = crate::Usage::default();
+        used.deadline
+            .store(set != Set::Deadline, std::sync::atomic::Ordering::SeqCst);
+        let ms = |n| start + n * Full::MS;
+        // As another thread does, whose own waits mark its own flag.
+        let change = |full: &mut Full| {
+            let done = match set {
+                Set::Deadline => full.deadline(1),
+                Set::Runtime => full.set(1, [48 | 6 << 32, 0, 0, 30 * Full::MS, 100 * Full::MS, 0]),
+                Set::Normal => full.set(1, [48, 0, 0, 0, 0, 0]),
+            };
+            assert_eq!(done, 0, "{set:?} {during:?}");
+        };
+        let other = |full: &mut Full| {
+            std::thread::scope(|scope| scope.spawn(|| change(full)).join().unwrap());
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        {
+            let _attached = blocked::attach(&flag);
+            let _entered = crate::waits::Deadline::enter(&group, tid, &used, Some(start));
+            full.after(10);
+            if during == During::Before {
+                other(&mut full);
+            }
+            if during == During::Asleep {
+                let token = paludarium_host::WaitToken::default();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        while !matches!(flag.look(), blocked::Look::Asleep) {
+                            std::thread::yield_now();
+                        }
+                        change(&mut full);
+                        full.after(20);
+                        paludarium_host::Host::wake(&*host, &token);
+                    });
+                    crate::waits::on(&*host, &token, 0, None, &cancel).unwrap();
+                });
+            } else {
+                crate::waits::until(&*host, ClockId::Monotonic, ms(30), &cancel).unwrap();
+                full.now = ms(30);
+            }
+            full.after(5);
+            if matches!(during, During::SleepsOn | During::Woken) {
+                other(&mut full);
+            }
+            if during != During::Woken {
+                crate::waits::until(&*host, ClockId::Monotonic, ms(60), &cancel).unwrap();
+                full.now = ms(60);
+            }
+            switches::over();
+            full.after(ms(65).saturating_sub(full.now) / Full::MS);
+            if during == During::Awake {
+                other(&mut full);
+            }
+            full.after(5);
+        }
+        crate::waits::throttle(&*host, &group, tid, Some(start));
+        if during == During::After {
+            full.after(5);
+            other(&mut full);
+            full.after(5);
+            crate::waits::throttle(&*host, &group, tid, Some(start));
+        }
+        let sched = group.sched(tid);
+        if set != Set::Normal {
+            assert_eq!(sched.dl.wake, crate::scheduling::Wake::Counted);
+        }
+        let has = [
+            sched.dl.deadline.saturating_sub(start),
+            u64::try_from(sched.dl.runtime).unwrap(),
+        ];
+        (full, start, has.map(|ns| ns / Full::MS))
+    }
+    /// Attributes set at any time of a sleeping call: a task made a deadline
+    /// task, or given a new runtime, wakes as one if it was asleep, slept on
+    /// or fell asleep after that, and pays from then on if it did not. One made
+    /// normal counts past its 0-lag time only if it was asleep.
+    #[test]
+    fn attributes_set_at_each_time_of_a_wait_count_as_the_task_was_then() {
+        for (during, made, runtime, leaves_room) in [
+            (During::Before, [170, 50], [170, 30], 1),
+            (During::Asleep, [170, 50], [170, 30], 0),
+            (During::SleepsOn, [170, 50], [170, 30], 0),
+            (During::Woken, [135, 15], [170, 30], 1),
+            (During::Awake, [165, 45], [170, 30], 1),
+            // Its wake-up has counted before.
+            (During::After, [175, 45], [170, 40], 1),
+        ] {
+            let (mut full, start, has) = set_during(Set::Deadline, during);
+            assert_eq!(has, made, "made a deadline task: {during:?}");
+            // It ends: its share is free at its 0-lag time.
+            let free = start + (has[0] - 2 * has[1]) * Full::MS;
+            let (mut c, mut ct, cm) = full.children.remove(1);
+            finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+            if free > full.now {
+                assert_eq!(full.room(), 0, "ended: {during:?}");
+                full.after((free - full.now) / Full::MS);
+            }
+            assert_eq!(full.room(), 1, "ended, later: {during:?}");
+            let (_, _, has) = set_during(Set::Runtime, during);
+            assert_eq!(has, runtime, "given a runtime: {during:?}");
+            let (mut full, _, _) = set_during(Set::Normal, during);
+            assert_eq!(full.room(), leaves_room, "made normal: {during:?}");
+        }
     }
     /// A leader that ended counts no more after its 0-lag time, though its
     /// other threads run on and it is there until the process is reaped.
