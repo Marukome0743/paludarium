@@ -327,7 +327,7 @@ fn a_descriptors_link_leads_past_the_file_that_covers_its_own() {
 }
 
 /// A host folder, removed with this.
-struct Folder(std::path::PathBuf);
+pub(super) struct Folder(std::path::PathBuf);
 impl Drop for Folder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -335,7 +335,7 @@ impl Drop for Folder {
 }
 /// Start-up mounts alone: a host folder on `/data` with a file `f`, to which
 /// the link `/l` on the root leads. The folder goes with the second value.
-fn start_up(name: &str) -> (Env, Folder) {
+pub(super) fn start_up(name: &str) -> (Env, Folder) {
     let host = std::env::temp_dir().join(format!("paludarium-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&host).unwrap();
     let mut e = Env::new();
@@ -756,7 +756,8 @@ fn an_open_by_a_descriptors_link_does_all_that_one_by_path_does() {
                 assert_eq!(heard > 0, emptied, "{label} {heard}");
                 if emptied {
                     let event = e.m.read_u64(GuestAddr(OUT)).unwrap() >> 32;
-                    assert_ne!(event as u32 & MODIFY, 0, "{label}");
+                    // With `IN_ATTRIB`, of the set-ID bits it lost.
+                    assert_eq!(event as u32, MODIFY | 4, "{label}");
                 }
                 if got >= 0 && flags & 3 == READ_WRITE {
                     assert_eq!(e.call(1, [got as u64, OUT, 1, 0, 0]), 1, "{label}");
