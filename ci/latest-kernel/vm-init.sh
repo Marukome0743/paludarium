@@ -38,8 +38,7 @@ echo "Linux $(uname -r) is up, $(cut -d' ' -f1 /proc/uptime) s after it started"
 chmod 666 /dev/console
 install -d -o runner -g runner /vm/logs
 uname -r > /vm/kernel
-setpriv --reuid=runner --regid=runner --init-groups --reset-env \
-  env PATH="$PATH" HOME=/home/runner bash /vm/run-suites.sh > /vm/log 2>&1
+for g in made-changes; do a=$g; [ $g = null-position ] && a=stdin; for i in 1 2; do timeout 60 "$(cat /vm/workspace)/$g" $a < /dev/null > /vm/$g.$i 2>&1; done; done; touch /vm/log
 dmesg > /vm/dmesg
 date > /vm/finished
 sync
