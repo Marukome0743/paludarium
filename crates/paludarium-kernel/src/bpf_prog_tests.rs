@@ -7103,6 +7103,57 @@ fn a_value_kept_on_the_stack_is_followed() {
     assert_explained(&mut e, rows);
 }
 
+/// Past the kept events, a register no kept one tells of may have been
+/// unreadable from the start or since a call: master says neither.
+#[test]
+fn an_unreadable_register_past_the_kept_events_may_have_been_either() {
+    const BIG: u64 = 0x1000_0000;
+    let mut e = Env::new();
+    e.m.map_shared(
+        Some(GuestAddr(BIG)),
+        0x40_0000,
+        Prot::READ_WRITE,
+        MappingKind::Anonymous,
+    )
+    .unwrap();
+    let mut reason = |adds: usize, first: &[Insn], last: &[Insn]| -> String {
+        let mut insns = first.to_vec();
+        insns.extend(std::iter::repeat_n(add(0, 1), adds));
+        insns.extend(last);
+        e.m.write(GuestAddr(BIG), &insns.concat()).unwrap();
+        e.put(LOG, &[0; LOG_SIZE as usize]);
+        let p = ProgAttr {
+            insns: BIG,
+            ..ProgAttr::logged(insns.len() as u32)
+        };
+        e.put(ATTR, &p.bytes());
+        let got = e.call(BPF, [PROG_LOAD, ATTR, 168, 0, 0, 0]);
+        // The trace of many fills the log, which has its end.
+        assert_eq!(got, if adds > 9 { -28 } else { -13 });
+        let text = e.get(LOG, LOG_SIZE as usize);
+        let end = text.iter().position(|&b| b == 0).unwrap();
+        let text = String::from_utf8(text[..end].to_vec()).unwrap();
+        let from = text.find("Reason:\n").unwrap() + 8;
+        let reason = &text[from..text.find("\nAt:").unwrap()];
+        reason.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let either = "R9 is not readable here. It may never have been initialized, or an earlier \
+                  operation may have invalidated it.";
+    let taken = "R3 is not readable here. A previous operation invalidated this register, so \
+                 the verifier cannot use it as an input.";
+    let zero = [mov(3, 0), mov(0, 0)];
+    let never = [i(0xbf, 2, 9, 0, 0), exit()];
+    // R3 = 0 and R0 = 0 are events too.
+    assert!(reason(9, &zero, &never).starts_with("R9 has never been initialized on this path"));
+    assert_eq!(reason(441_515, &zero, &never), either);
+    let call = [call(7), i(0xbf, 2, 3, 0, 0), exit()];
+    assert_eq!(reason(441_515, &zero, &call), taken);
+    // The same in a function that began after them.
+    let called = [&[i(0x85, 0, 1, 0, 1), exit()], &never[..]].concat();
+    assert!(reason(9, &zero, &called).starts_with("R9 has never been initialized on this path"));
+    assert_eq!(reason(441_515, &zero, &called), either);
+}
+
 /// Master keeps a path's newest 441505 events, of every register, for its
 /// explanation: a walk back stops at the oldest kept, and the causal path
 /// ends, right after its last event, with how many it left out, also when
@@ -10355,6 +10406,543 @@ fn a_write_names_what_was_left_in_the_slot() {
         let end = text.iter().position(|&b| b == 0).unwrap();
         let text = String::from_utf8(text[..end].to_vec()).unwrap();
         assert!(text.lines().any(|l| l.ends_with(line)), "{name}: {text}");
+    }
+}
+
+/// A function named by a `BPF_LD_IMM64`, as a callback is, in a program
+/// with no BTF: refused where a path comes to it, and followed as a call is
+/// by the checks before and after the walk. The verdicts and lines are
+/// master's.
+#[test]
+fn a_function_is_referred_to_only_where_no_path_comes() {
+    let mut e = Env::new();
+    let rows: [(&str, i64, &str, Vec<Insn>); 25] = [
+        (
+            "never used",
+            -22,
+            "missing btf func_info",
+            vec![
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "to the main program",
+            -22,
+            "unreachable insn 4",
+            vec![
+                i(24, 2, 4, 0, -1),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "to past the end",
+            -22,
+            "call to invalid destination",
+            vec![
+                i(24, 2, 4, 0, 5),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "its offset set",
+            -22,
+            "BPF_LD_IMM64 uses reserved fields",
+            vec![
+                i(24, 2, 4, 1, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "its second half's imm set",
+            -22,
+            "missing btf func_info",
+            vec![
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 1),
+                mov(0, 0),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "in R10",
+            -13,
+            "frame pointer is read only",
+            vec![
+                i(24, 10, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "on a way known never taken",
+            0,
+            "",
+            vec![
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "on a way known never taken, to the main program",
+            -22,
+            "recursive call from () to ()",
+            vec![
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, -3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "on a way known never taken, called too",
+            0,
+            "",
+            vec![
+                i(0x85, 0, 1, 0, 6),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "on a way only the walk knows is not taken",
+            -22,
+            "missing btf func_info",
+            vec![
+                call(7),
+                i(0xbf, 6, 0, 0, 0),
+                i(0x5f, 6, 0, 0, 0),
+                mov(6, 0),
+                i(0xbf, 7, 10, 0, 0),
+                i(0x15, 7, 0, 1, 0),
+                i(5, 0, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "a function that has an instruction no way comes to, never taken",
+            -22,
+            "unreachable insn 8",
+            vec![
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(0, 0),
+                exit(),
+                exit(),
+            ],
+        ),
+        (
+            "a function that calls itself, never taken",
+            -22,
+            "recursive call from () to ()",
+            vec![
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                i(0x85, 0, 1, 0, -1),
+                exit(),
+            ],
+        ),
+        (
+            "a function that refers to itself",
+            -22,
+            "missing btf func_info",
+            vec![
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                i(24, 2, 4, 0, -1),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "in a function called",
+            -22,
+            "missing btf func_info",
+            vec![
+                i(0x85, 0, 1, 0, 1),
+                exit(),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "in a function called, never taken",
+            0,
+            "",
+            vec![
+                i(0x85, 0, 1, 0, 1),
+                exit(),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "after a register never written",
+            -13,
+            "R9 !read_ok",
+            vec![
+                i(0xbf, 3, 9, 0, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "a jump into its second half",
+            -22,
+            "jump into the middle of ldimm64 insn 2",
+            vec![
+                call(7),
+                i(0x15, 0, 0, 1, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "a chain of references never taken, 4 functions of 512 bytes called, 0 in the main program",
+            0,
+            "",
+            vec![
+                i(0x85, 0, 1, 0, 5),
+                i(0x85, 0, 1, 0, 11),
+                i(0x85, 0, 1, 0, 17),
+                i(0x85, 0, 1, 0, 23),
+                mov(0, 0),
+                exit(),
+                i(0x7a, 10, 0, -512, 0),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                i(0x7a, 10, 0, -512, 0),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                i(0x7a, 10, 0, -512, 0),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                i(0x7a, 10, 0, -512, 0),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "a chain of references never taken, 4 functions of 512 bytes called, 8 in the main program",
+            -13,
+            "combined stack size of 5 calls is 2064. Too large",
+            vec![
+                i(0x7a, 10, 0, -8, 0),
+                i(0x85, 0, 1, 0, 5),
+                i(0x85, 0, 1, 0, 11),
+                i(0x85, 0, 1, 0, 17),
+                i(0x85, 0, 1, 0, 23),
+                mov(0, 0),
+                exit(),
+                i(0x7a, 10, 0, -512, 0),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                i(0x7a, 10, 0, -512, 0),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                i(0x7a, 10, 0, -512, 0),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                i(0x7a, 10, 0, -512, 0),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "a circle of a call and a reference",
+            -22,
+            "recursive call from () to ()",
+            vec![
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(6, 0),
+                i(0x15, 6, 0, 1, 0),
+                i(0x85, 0, 1, 0, 2),
+                mov(0, 0),
+                exit(),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, -8),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "a circle come to from its second function",
+            -22,
+            "recursive call from () to ()",
+            vec![
+                mov(6, 0),
+                i(0x15, 6, 0, 4, 0),
+                i(24, 2, 4, 0, 11),
+                i(0, 0, 0, 0, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, -9),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "a circle, then a chain too large",
+            -22,
+            "recursive call from () to ()",
+            vec![
+                i(0x7a, 10, 0, -16, 0),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 8),
+                i(0, 0, 0, 0, 0),
+                i(0x85, 0, 1, 0, 12),
+                i(0x85, 0, 1, 0, 18),
+                i(0x85, 0, 1, 0, 24),
+                i(0x85, 0, 1, 0, 30),
+                i(0x85, 0, 1, 0, 36),
+                mov(0, 0),
+                exit(),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, -3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                i(0x7a, 10, 0, -512, 0),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                i(0x7a, 10, 0, -512, 0),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                i(0x7a, 10, 0, -512, 0),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                i(0x7a, 10, 0, -512, 0),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                i(0x7a, 10, 0, -512, 0),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "a chain that is a circle past the stack's size",
+            -22,
+            "recursive call from () to ()",
+            vec![
+                i(0x7a, 10, 0, -16, 0),
+                i(0x85, 0, 1, 0, 4),
+                i(0x85, 0, 1, 0, 10),
+                i(0x85, 0, 1, 0, 16),
+                mov(0, 0),
+                exit(),
+                i(0x7a, 10, 0, -512, 0),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                i(0x7a, 10, 0, -512, 0),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                i(0x7a, 10, 0, -512, 0),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, -18),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        (
+            "a function called that refers to one of 512 bytes called",
+            0,
+            "",
+            vec![
+                i(0x85, 0, 1, 0, 3),
+                i(0x85, 0, 1, 0, 9),
+                mov(0, 0),
+                exit(),
+                i(0x7a, 10, 0, -256, 0),
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(24, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                i(0x7a, 10, 0, -512, 0),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+        // Its second call is skipped by a jump decided beforehand.
+        (
+            "two functions in a circle of calls never taken",
+            -22,
+            "recursive call from () to ()",
+            vec![
+                mov(6, 0),
+                i(0x15, 6, 0, 2, 0),
+                i(0x18, 2, 4, 0, 3),
+                i(0, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(6, 0),
+                i(0x15, 6, 0, 1, 0),
+                i(0x85, 0, 1, 0, 2),
+                mov(0, 0),
+                exit(),
+                mov(6, 0),
+                i(0x15, 6, 0, 1, 0),
+                i(0x85, 0, 1, 0, -8),
+                mov(0, 0),
+                exit(),
+            ],
+        ),
+    ];
+    for (name, verdict, line, insns) in rows {
+        e.put(LOG, &[0; LOG_SIZE as usize]);
+        let got = e.load_with(&insns, &ProgAttr::logged(insns.len() as u32));
+        assert_eq!(got.min(0), verdict, "{name}");
+        if got >= 0 {
+            continue;
+        }
+        let text = e.get(LOG, LOG_SIZE as usize);
+        let end = text.iter().position(|&b| b == 0).unwrap();
+        let text = String::from_utf8(text[..end].to_vec()).unwrap();
+        // The line before the explanation, or before the counts.
+        let lines = text
+            .lines()
+            .take_while(|l| !l.is_empty() && !l.starts_with("processed "));
+        assert_eq!(lines.last(), Some(line), "{name}: {text}");
     }
 }
 
