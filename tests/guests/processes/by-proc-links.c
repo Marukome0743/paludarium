@@ -78,19 +78,19 @@ static const char *const calls[] = {
     "link to",  "link of", "rename",  "rename to", "open tree", "bind",   "connect",  "O_CREAT",
     "O_EXCL",   "read",
 };
-/* The ways of `others` to the directory T, open as N, of process P; `!` has T
-   for the root. T/proc is /proc at another place. By some of them paludarium
-   does not find each name yet (ENOENT, docs/guide/limitations.md): the calls in
-   `without`, or, `unwritten`, any by the path written out, are left out. */
+/* The ways of `others` to the directory T, named B in its own, open as N, of
+   process P; `!` has T for the root. T/proc is /proc at another place. By some
+   of them paludarium does not find each name yet (ENOENT,
+   docs/guide/limitations.md), which are left out: the calls in `without`, and,
+   `unwritten`, any by the path written out, or, `unlinked`, from a link. */
 struct way {
     const char *to, *without;
-    int unwritten;
+    int unwritten, unlinked;
 };
 static const char elsewhere[] = ",chdir,rename,rename to,open tree,O_CREAT,O_EXCL,read,";
 static const char below_root[] =
     ",chdir,unlink,rmdir,mkdir,mknod,symlink,link to,rename,rename to,open tree,bind,"
     "O_CREAT,O_EXCL,read,";
-static const char upwards[] = ",access,unlink,mkdir,rename,";
 static const struct way plain[] = {
     {.to = "T"},
     {.to = "/proc/self/fd/N"},
@@ -105,41 +105,59 @@ static const struct way dotted[] = {
     {.to = "/proc/..T"},
     {.to = "/proc/./..T"},
     {.to = "/proc//..T"},
-    {.to = "/proc/self/../..T", .without = upwards},
-    {.to = "/proc/thread-self/../../../..T", .without = upwards},
-    {.to = "/proc/sys/kernel/../../..T", .without = upwards},
-    {.to = "/proc/self/fd/../../..T", .without = upwards},
+    {.to = "/proc/self/../..T"},
+    {.to = "/proc/thread-self/../../../..T"},
+    {.to = "/proc/sys/kernel/../../..T"},
+    {.to = "/proc/self/fd/../../..T"},
     {.to = "/dev/..T"},
     {.to = "/dev/./..T"},
     {.to = "/dev/pts/../..T"},
     {.to = "/dev/shm/../..T"},
-    {.to = "/dev/fd/../../../..T", .without = upwards},
+    {.to = "/dev/fd/../../../..T"},
     {.to = "/sys/..T"},
     {.to = "/proc/./self/fd/N", .unwritten = 1},
-    {.to = "/proc/self/./fd/N/.", .without = ",access,unlink,mkdir,rename,O_CREAT,"},
+    {.to = "/proc/self/./fd/N/."},
     {.to = "/proc/self/fd/../fd/N", .unwritten = 1},
     {.to = "/proc/../proc/self/fd/N", .unwritten = 1},
     {.to = "/dev/./fd/N", .unwritten = 1},
     {.to = "T/proc/self/../self/fd/N", .without = elsewhere},
+    {.to = "/proc/self/fd/N/../B"},
+    {.to = "/proc/self/cwd/../B"},
+    {.to = "/proc/self/root/..T"},
+    {.to = "T/proc/self/fd/N/../B", .unlinked = 1},
+    {.to = "T/proc/self/cwd/../B", .unlinked = 1},
+    {.to = "T/proc/self/root/..T", .unlinked = 1},
 };
 /* From a working directory of the kernel's, before the `:`. */
 static const struct way from[] = {
     {.to = "/proc:..T"},
-    {.to = "/proc/self:../..T", .without = upwards},
-    {.to = "/proc/self/fd:./../../..T", .without = upwards},
+    {.to = "/proc/self:../..T"},
+    {.to = "/proc/self/fd:./../../..T"},
     {.to = "/proc/self:fd/N"},
     {.to = "/dev:..T"},
     {.to = "/dev/pts:.././..T"},
     {.to = "T/proc/self:../../../..T"},
 };
-/* Not here yet: the names in /dev/shm (/dev/./shm/NAME), whose directories
-   paludarium does not search by their path. */
+/* Where T is /dev/shm. */
+static const struct way shared[] = {
+    {.to = "/dev/shm"},
+    {.to = "/dev//shm"},
+    {.to = "/dev/./shm"},
+    {.to = "/dev/shm/."},
+    {.to = "/dev/./shm/."},
+    {.to = "/dev/pts/../shm"},
+    {.to = "/dev/shm/../shm"},
+    {.to = "/proc/../dev/shm"},
+    {.to = "/proc/self/fd/N"},
+    {.to = "/dev/./shm/./at0/.."},
+};
 static const char *const shapes[] = {"", ", from a link", ", relative"};
 static void spell(char *to, const char *way, const char *top, int at) {
     for (; *way; way++) {
         if (*way == 'T') to += sprintf(to, "%s", top);
         else if (*way == 'N') to += sprintf(to, "%d", at);
         else if (*way == 'P') to += sprintf(to, "%d", getpid());
+        else if (*way == 'B') to += sprintf(to, "%s", strrchr(top, '/') + 1);
         else if (*way != '!') *to++ = *way;
     }
     *to = 0;
@@ -223,6 +241,7 @@ static void others(const char *top, int at, const struct way *ways, size_t count
             const char *by_way = ways[way].to, *starts = strchr(by_way, ':');
             if (starts && shape) break;
             if (ways[way].unwritten && !shape) continue;
+            if (ways[way].unlinked && shape == 1) continue;
             printf("calls by %s%s\n", by_way, shapes[shape]);
             for (size_t which = 0; which < COUNT(calls); which++) {
                 /* stat, access, chmod, chdir, unlink, mkdir, link of, rename, O_CREAT, read */
@@ -271,6 +290,43 @@ static void others(const char *top, int at, const struct way *ways, size_t count
     fflush(stdout);
 }
 
+/* A `..` after a link of /proc goes up from where the link leads: here to what
+   the user made beside the working directory, laid out as the machine is from
+   its root, and never to the closed file that `root` of /proc/self leads to. */
+static void beside(const char *top, const char *proc) {
+    char closed[64], made[200] = "mine", path[200];
+    struct stat hidden, st;
+    int status;
+    sprintf(closed, "%s/at3/secret", top);
+    remake("at3", 0);
+    if (stat(closed, &hidden)) printf("  stat\n");
+    mkdir("mine/a", 0777);
+    sprintf(path, "/root%s/at3/", top);
+    for (char *end = path + 1; (end = strchr(end, '/')); end++) {
+        *end = 0;
+        sprintf(made + 4, "%s", path);
+        mkdir(made, 0777);
+        *end = '/';
+    }
+    sprintf(made, "mine%ssecret", path);
+    close(open(made, O_WRONLY | O_CREAT, 0666));
+    printf("beside the link in %s:", *proc ? "T/proc" : "/proc");
+    fflush(stdout);
+    pid_t child = fork();
+    if (!child) {
+        if (chdir("mine/a") || setgid(1000) || setuid(1000)) _exit(98);
+        sprintf(path, "%s/proc/self/cwd/../root%s", proc, closed);
+        int fd = open(path, O_RDONLY), same = 0;
+        same |= fd >= 0 && !fstat(fd, &st) && st.st_ino == hidden.st_ino;
+        same |= (!stat(path, &st) && st.st_ino == hidden.st_ino) << 1;
+        unlink(path);
+        _exit(same);
+    }
+    waitpid(child, &status, 0);
+    printf(" %d, %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1, error(stat(closed, &st)));
+    fflush(stdout);
+}
+
 /* Everything as `user`, whose links root makes first. */
 static int as(int user, const char *top, int at) {
     static char paths[COUNT(ways)][COUNT(below) + 1][COUNT(files)][2][96];
@@ -307,7 +363,9 @@ static int as(int user, const char *top, int at) {
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "";
+    int dots = !strcmp(mode, "by-proc-links-dots"), shm = !strcmp(mode, "by-proc-links-shm");
     static const int users[] = {0, 1000, 2000};
     char top[] = "/tmp/links-XXXXXX";
     umask(0);
@@ -326,7 +384,7 @@ int main(void) {
     }
     mkdir("3", 0711);
     int at = open(".", O_RDONLY | O_DIRECTORY);
-    for (size_t i = 0; i < COUNT(users); i++) {
+    for (size_t i = 0; !dots && !shm && i < COUNT(users); i++) {
         int status = 1;
         pid_t child = fork();
         if (!child) _exit(as(users[i], top, at));
@@ -337,9 +395,21 @@ int main(void) {
     if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 1;
     if (mkdir("proc", 0755) || mount("/proc", "proc", NULL, MS_BIND, NULL)) return 1;
     at = open(".", O_RDONLY | O_DIRECTORY); /* On this namespace's mount. */
-    others(top, at, plain, COUNT(plain), 1);
-    others(top, at, dotted, COUNT(dotted), 0);
-    others(top, at, from, COUNT(from), 0);
+    if (dots) {
+        others(top, at, dotted, COUNT(dotted), 0);
+        others(top, at, from, COUNT(from), 0);
+        beside(top, "");
+        beside(top, top);
+    } else if (shm) {
+        if (mount("shared", "/dev/shm", "tmpfs", 0, "mode=755") || chdir("/dev/shm")) return 1;
+        at = open(".", O_RDONLY | O_DIRECTORY);
+        others("/dev/shm", at, shared, COUNT(shared), 0);
+        printf("closed\n");
+        chmod(".", 0700);
+        others("/dev/shm", at, shared, COUNT(shared), 0);
+    } else {
+        others(top, at, plain, COUNT(plain), 1);
+    }
     printf("the end\n");
     return 0;
 }

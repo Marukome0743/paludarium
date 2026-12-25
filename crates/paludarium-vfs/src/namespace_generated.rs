@@ -212,6 +212,21 @@ impl GeneratedFs {
             && path != self.0.path.as_slice()
             && place == joined(&self.0.base, path)
     }
+    /// Whether `path`, a name a walk goes through alone, may be one of the
+    /// links to a directory that a proc file system has: one more `..` goes up
+    /// from the directory it leads to.
+    pub(super) fn may_lead_elsewhere(&self, path: &[u8]) -> bool {
+        if self.0.backing.is_some() || self.0.shallow {
+            return false;
+        }
+        let file = joined(&self.0.base, path);
+        let mut names = file.rsplit(|&b| b == b'/');
+        let (last, parent) = (names.next(), names.next());
+        matches!(
+            last,
+            Some(b"cwd" | b"root" | b"exe" | b"thread-self" | b"net" | b"mounts")
+        ) || matches!(parent, Some(b"fd" | b"map_files" | b"ns"))
+    }
     /// The file system that holds the names the kernel does not make
     /// ([`GeneratedSource::backing`]), if any.
     fn backing(&self) -> Option<&dyn FileSystem> {
@@ -1003,6 +1018,23 @@ impl NamespacedFs {
             return self.generated_of(path, follow);
         }
         self.rooted(root).generated_of(path, follow)
+    }
+    /// Whether a walk of `path` by a process whose root is `root` comes to a
+    /// `..` after what may be a link of the kernel's in a mount of its files
+    /// (`/tmp/proc/self/cwd/..`), which the text of the path does not tell the
+    /// end of. No call of this file system goes on there (`ENOENT`).
+    #[must_use]
+    pub fn goes_up_from_a_link(&self, root: &[u8], path: &[u8]) -> bool {
+        if !self.shows_generated() {
+            return false;
+        }
+        let entries = self.table.snapshot();
+        let mut noted = Noted::default();
+        // Only what the walk met counts.
+        let _ =
+            self.rooted(root)
+                .walk_noting(&entries, path, false, Last::Missing, true, &mut noted);
+        noted.up_from_link
     }
     /// [`Self::generated_in`], the kernel's own `/proc` and `/dev` where
     /// they are too: the mount a walk finds a file the kernel makes on.

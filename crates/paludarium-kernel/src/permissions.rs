@@ -557,9 +557,9 @@ impl Walked for crate::syscalls::Context<'_> {
 /// whose own ancestors are not checked, and through each symbolic link on
 /// the way and, when `follow`, the last. Returns what it found. The kernel's
 /// own files in `/proc` and `/dev` are not checked, but a walk that a link
-/// of `/proc` leads out of them goes on where that led. An absolute path or link starts at
-/// the process's root, where `..` stays, and one that went through a magic
-/// link at the file it led to ([`Files::jumped`]).
+/// of `/proc` leads out of them goes on where that led. An absolute path or
+/// link starts at the process's root, where `..` stays, and one that went
+/// through a magic link at the file it led to ([`Files::jumped`]).
 ///
 /// The first `jumped` bytes of `raw`, if any, are the file that
 /// a magic link on the way led to: the walk goes on from it, as from a

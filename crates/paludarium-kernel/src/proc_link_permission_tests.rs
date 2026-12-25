@@ -212,15 +212,19 @@ fn differing(user: u32, chroot: bool) -> Vec<String> {
         ("/proc/self/cwd".to_string(), !chroot),
         (format!("/proc/self/root{base}/w"), !chroot),
         (format!("/proc/self/fd/../fd/{fd}"), false),
-        (format!("/proc/..{base}/w"), false),
-        (format!("/dev/./..{base}/w"), false),
-        (format!("/proc/self/../..{base}/w"), false),
+        (format!("/proc/..{base}/w"), !chroot),
+        (format!("/dev/./..{base}/w"), !chroot),
+        (format!("/proc/self/../..{base}/w"), !chroot),
         (format!("/proc/./self/fd/{fd}"), false),
+        (format!("/proc/self/fd/{fd}/../w"), !chroot),
+        ("/proc/self/cwd/../w".to_string(), !chroot),
     ];
     if !chroot {
         ways.push((format!("/proc/thread-self/fd/{fd}"), true));
         ways.push((format!("/dev/fd/{fd}"), true));
         ways.push((format!("/tmp/proc/self/fd/{fd}"), false));
+        ways.push((format!("/tmp/proc/self/fd/{fd}/../w"), false));
+        ways.push(("/tmp/proc/self/root/../tmp/w".to_string(), false));
     }
     let mut wrong = Vec::new();
     for (directory, _) in DIRECTORIES {
@@ -247,7 +251,9 @@ fn differing(user: u32, chroot: bool) -> Vec<String> {
                     let got = t.calls(user, directory, &path, by);
                     for (i, (call, ..)) in CALLS.iter().enumerate() {
                         let (got, expected) = (got[i], expected[i]);
-                        let fine = if *found {
+                        // A program is not found yet by a path with a `..`.
+                        let program = call.starts_with("execve") && way.contains("..");
+                        let fine = if *found && !program {
                             got == expected
                         } else {
                             expected != EACCES && (expected == 0 || got != 0)
@@ -349,4 +355,243 @@ fn o_creat_past_a_link_of_proc_is_as_by_the_path() {
             }
         }
     }
+}
+/// A `..` after a link of `/proc` goes up from where the link leads, for the
+/// permission checks and for the call: `/proc/self/cwd/../root` is a name
+/// beside the working directory, which the user may make lead to what they may
+/// open, and never the `root` of `/proc/self`.
+#[test]
+fn a_dot_after_a_link_of_proc_leads_the_checks_and_the_call_to_one_file() {
+    const FSTAT: u64 = 5;
+    const OUT: u64 = 0x60_4000;
+    const HIDDEN: &str = "/tmp/w/closed";
+    let mut t = Table::new(false);
+    // The user's own directories, laid out as the machine's from its root.
+    for name in [
+        "a/b",
+        "1/2/3/4",
+        "root/tmp/w/closed",
+        "cwd/closed",
+        "proc/self/root/tmp/w/closed",
+        "by2/self/root/tmp/w/closed",
+    ] {
+        let mut at = "/tmp/mine".to_string();
+        for part in name.split('/') {
+            at = format!("{at}/{part}");
+            t.e.on(MKDIR, &at, [0o755, 0]);
+            assert_eq!(t.e.on(CHMOD, &at, [0o777, 0]), 0);
+        }
+    }
+    t.link("/proc", "/tmp/by2");
+    let below = t.e.on(OPEN, "/tmp/mine/a/b", [0o200_000, 0]);
+    assert!(below >= 0);
+    let word = |t: &Table, at: u64| {
+        let at = paludarium_types::GuestAddr(OUT + at);
+        t.e.m.read_u64(at).unwrap()
+    };
+    // What the call may have changed in the closed directory, as root sees it.
+    let state = |t: &mut Table| -> Vec<Option<[u64; 5]>> {
+        t.user(0);
+        ["secret", "sub", "new"]
+            .iter()
+            .map(|name| {
+                let got = t.e.on(4, &format!("{HIDDEN}/{name}"), [OUT, 0]);
+                // Its inode, links, mode and user, size and modification time.
+                (got == 0).then(|| [8, 16, 24, 48, 88].map(|at| word(t, at)))
+            })
+            .collect()
+    };
+    let mut wrong = Vec::new();
+    for proc in ["/proc", "/tmp/proc"] {
+        for (start, way) in [
+            ("/tmp/mine/a", format!("{proc}/self/cwd/../root{HIDDEN}")),
+            (
+                "/tmp/mine/a",
+                format!("{proc}/self/fd/{below}/../../root{HIDDEN}"),
+            ),
+            ("/tmp/w", format!("{proc}/self/fd/{below}/../../cwd/closed")),
+            (
+                "/tmp/mine/a",
+                format!("{proc}/thread-self/cwd/../root{HIDDEN}"),
+            ),
+            (
+                "/tmp/mine/1/2/3/4",
+                format!("{proc}/self/cwd/../../../../proc/self/root{HIDDEN}"),
+            ),
+            (
+                "/tmp/mine/1/2/3",
+                format!("{proc}/self/cwd/../../../by2/self/root{HIDDEN}"),
+            ),
+            (proc, format!("self/fd/{below}/../../root{HIDDEN}")),
+        ] {
+            for shape in ["written out", "relative", "by a link", "a link"] {
+                if start == proc && shape != "written out" {
+                    continue;
+                }
+                for name in ["secret", "sub", "new"] {
+                    let target = format!("{way}/{name}");
+                    for (call, number, arguments) in CALLS {
+                        if matches!(number, 59 | 322) {
+                            continue;
+                        }
+                        t.make("closed");
+                        for own in [
+                            "root/tmp/w",
+                            "cwd",
+                            "proc/self/root/tmp/w",
+                            "by2/self/root/tmp/w",
+                        ] {
+                            let own = format!("/tmp/mine/{own}/closed");
+                            for old in ["secret", "sub", "new"] {
+                                t.e.on(UNLINK, &format!("{own}/{old}"), [0, 0]);
+                                t.e.on(RMDIR, &format!("{own}/{old}"), [0, 0]);
+                            }
+                            let fd = t.e.on(OPEN, &format!("{own}/secret"), [0o101, 0o666]);
+                            assert!(fd >= 0);
+                            t.e.call(CLOSE, [fd as u64, 0, 0, 0, 0]);
+                            assert_eq!(t.e.on(MKDIR, &format!("{own}/sub"), [0o755, 0]), 0);
+                        }
+                        let path = match shape {
+                            "relative" => format!("../../../../..{target}"),
+                            "by a link" => {
+                                t.link(&way, "/tmp/by");
+                                format!("/tmp/by/{name}")
+                            }
+                            "a link" => {
+                                t.link(&target, "/tmp/to");
+                                "/tmp/to".to_string()
+                            }
+                            _ => target.clone(),
+                        };
+                        let before = state(&mut t);
+                        assert_eq!(t.e.on(CHDIR, start, [0, 0]), 0);
+                        t.user(1000);
+                        let (at, ours, to) = (
+                            t.e.put(1, &path),
+                            t.e.put(2, "/tmp/mine/ours"),
+                            t.e.put(3, "/tmp/mine/moved"),
+                        );
+                        let got = t.e.call(
+                            number,
+                            arguments.map(|a| match a {
+                                Path => at,
+                                Ours => ours,
+                                Moved => to,
+                                Out => OUT,
+                                V(value) => value,
+                            }),
+                        );
+                        // The file that the call came to.
+                        let mut came = None;
+                        if got >= 0 && matches!(number, 4 | 6) {
+                            came = Some(word(&t, 8));
+                        } else if number == OPEN && got > 2 {
+                            assert_eq!(t.e.call(FSTAT, [got as u64, OUT, 0, 0, 0]), 0);
+                            came = Some(word(&t, 8));
+                            t.e.call(CLOSE, [got as u64, 0, 0, 0, 0]);
+                        } else if number == CHDIR && got == 0 {
+                            t.user(0);
+                            let there = t.e.on(4, ".", [OUT, 0]);
+                            assert_eq!(there, 0, "{path} {shape} from {start}");
+                            came = Some(word(&t, 8));
+                        }
+                        let after = state(&mut t);
+                        let hidden = after.iter().flatten().any(|stat| Some(stat[0]) == came);
+                        if hidden || after != before {
+                            wrong.push(format!("{call} {path} {shape} from {start}: {got}"));
+                        }
+                        t.e.on(CHDIR, "/tmp/w", [0, 0]);
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+}
+/// What a mount refuses is refused past a `..` after a link of a mounted
+/// `/proc` too: the checks look at the file the call comes to.
+#[test]
+fn a_dot_after_a_link_of_a_mounted_proc_keeps_what_the_mounts_refuse() {
+    const OUT: u64 = 0x60_4000;
+    const RDONLY: u64 = 1;
+    const REMOUNT: u64 = 32;
+    const NOSYMFOLLOW: u64 = 256;
+    let mut t = Table::new(false);
+    t.make("open");
+    for (from, place, flags) in [
+        ("/tmp/w/open", "/tmp/ro", RDONLY),
+        ("/proc", "/tmp/nf", NOSYMFOLLOW),
+    ] {
+        assert_eq!(t.e.on(MKDIR, place, [0o755, 0]), 0);
+        let (from, to) = (t.e.put(1, from), t.e.put(2, place));
+        assert_eq!(t.e.call(MOUNT, [from, to, 0, MS_BIND, 0]), 0);
+        let again = MS_BIND | REMOUNT | flags;
+        assert_eq!(t.e.call(MOUNT, [0, to, 0, again, 0]), 0);
+    }
+    assert_eq!(t.e.on(CHDIR, "/tmp/w", [0, 0]), 0);
+    for (number, name, arguments, error) in [
+        (OPEN, "ro/file", [1, 0], -30),
+        (OPEN, "ro/file", [0o1000, 0], -30),
+        (OPEN, "ro/made", [0o101, 0o600], -30),
+        (CHMOD, "ro/file", [0o600, 0], -30),
+        (UNLINK, "ro/file", [0, 0], -30),
+        (MKDIR, "ro/made", [0o755, 0], -30),
+        (76, "ro/file", [0, 0], -30),
+    ] {
+        for before in [
+            "/tmp",
+            "/tmp/proc/self/cwd/..",
+            "/tmp/proc/self/root/../tmp",
+        ] {
+            let path = format!("{before}/{name}");
+            assert_eq!(t.e.on(number, &path, arguments), error, "{number} {path}");
+        }
+    }
+    let path = "/tmp/nf/self/cwd/../w/open/file";
+    for (number, arguments) in [(4, [OUT, 0]), (OPEN, [0, 0]), (UNLINK, [0, 0])] {
+        assert_eq!(t.e.on(number, path, arguments), -40, "{number}");
+    }
+}
+/// A `/proc` mounted below a directory that the user may not search is not
+/// looked into: whether a descriptor's number is open there is not told.
+#[test]
+fn a_proc_below_a_closed_directory_tells_nothing_of_its_links() {
+    let mut t = Table::new(false);
+    t.make("closed");
+    let inside = "/tmp/w/closed/proc";
+    assert_eq!(t.e.on(MKDIR, inside, [0o755, 0]), 0);
+    let (from, to) = (t.e.put(1, "/proc"), t.e.put(2, inside));
+    assert_eq!(t.e.call(MOUNT, [from, to, 0, MS_BIND, 0]), 0);
+    t.make("open");
+    let mut wrong = Vec::new();
+    for link in [format!("fd/{}", t.fd), "fd/99".into(), "cwd".into()] {
+        for before in ["", "../.."] {
+            for name in ["open/file", "open/new", "open/sub"] {
+                let path = format!("{before}{inside}/self/{link}/{name}");
+                for (call, number, arguments) in CALLS {
+                    t.user(1000);
+                    let (at, ours, to, out) = (
+                        t.e.put(1, &path),
+                        t.e.put(2, "/tmp/mine/ours"),
+                        t.e.put(3, "/tmp/mine/moved"),
+                        t.e.put(4, "user.x"),
+                    );
+                    let got = t.e.call(
+                        number,
+                        arguments.map(|a| match a {
+                            Path => at,
+                            Ours => ours,
+                            Moved => to,
+                            Out => out,
+                            V(value) => value,
+                        }),
+                    );
+                    if got != EACCES {
+                        wrong.push(format!("{call} {path}: {got}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
 }

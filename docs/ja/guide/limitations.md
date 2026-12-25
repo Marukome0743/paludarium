@@ -535,13 +535,16 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   Linux は `EINVAL` を返します（どちらも実装中）。
 - **`/proc` の先の名前を見つけない呼び出し**：次のものは、名前があっても `ENOENT` を
   返します。Linux は見つけます（実装中）。
-  - `/proc` の中のディレクトリから上がって外へ出るパス（`/proc/self/../../tmp/name`）での
-    `access`、`unlink`、`mkdir`、`rename`。
+  - `/proc` から上がって外へ出るパス（`/proc/../tmp/name`）と、`/proc` のリンクのあとに `..` が
+    続く相対パス（`proc/self/cwd/../name`）での、`execve` と `execveat`。
   - `/proc` のリンクの前に `.` や `..` があるパス（`/proc/./self/fd/3/name`）での、
     ほとんどの呼び出し。
   - 別の場所にマウントした `/proc` のリンクの先（`/tmp/proc/self/fd/3/name`）での `chdir` と
     `open`。`rename` は `EXDEV` になることもあります。プロセス自身のルートの中にある `/proc` の
     リンクの先では、ほとんどの呼び出し。
+  - そこにあるリンクのすぐあとに `..` が続くパス（`/tmp/proc/self/cwd/../name`）を中身に持つ
+    シンボリックリンクを通る呼び出しと、そのようなパスそのものでの、マウントと BPF のピン留めの
+    呼び出し。
 - **別のマウント名前空間のディスクリプタの先での `link` と `rename`**：`CLONE_NEWNS` の
   `unshare` より前に開いたディスクリプタを通る `/proc/self/fd/3/name` で、どちらも成功します。
   Linux は `EXDEV` を返します（実装中）。

@@ -60,7 +60,7 @@ struct Name {
 }
 
 /// The name `raw` (as written) resolves to at `p` (from the machine's
-/// root, as [`super::Files::named_parent_linked`] gives it), when its
+/// root, as [`super::Files::parent_linked`] gives it), when its
 /// directory is in `/proc` or `/dev`. None for any other: `/dev/shm`, the
 /// queues of `/dev/mqueue` and `/proc` or `/dev` themselves, whose
 /// directory is the root's.

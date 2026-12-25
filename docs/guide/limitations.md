@@ -655,13 +655,17 @@ still follow 7.0 and are moving to master
   in progress).
 - **Names past `/proc` that some calls do not find**: these are `ENOENT` for a
   name that is there, where Linux finds it (in progress):
-  - `access`, `unlink`, `mkdir` and `rename` by a path that goes up out of
-    `/proc` from a directory in it (`/proc/self/../../tmp/name`);
+  - `execve` and `execveat` by a path that goes up out of `/proc`
+    (`/proc/../tmp/name`), or by a relative one with a `..` after a link there
+    (`proc/self/cwd/../name`);
   - most calls by a path with a dot before a link of `/proc`
     (`/proc/./self/fd/3/name`);
   - `chdir` and `open` past a link of a `/proc` mounted at another place
     (`/tmp/proc/self/fd/3/name`), where `rename` may be `EXDEV` too, and most
-    calls past one of the `/proc` in a process's own root.
+    calls past one of the `/proc` in a process's own root;
+  - calls by a symbolic link whose text has a `..` after such a link there
+    (`/tmp/proc/self/cwd/../name`), and those of mounts and of BPF's pinned
+    objects by such a path itself.
 - **`link` and `rename` past a descriptor of another mount namespace**: by
   `/proc/self/fd/3/name`, where the descriptor was opened before `unshare` with
   `CLONE_NEWNS`, they work, where Linux gives `EXDEV` (in progress).
