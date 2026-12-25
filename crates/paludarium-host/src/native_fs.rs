@@ -301,6 +301,31 @@ mod read_only {
         }
     }
 }
+/// Another handle of the file `file` holds, to write. It is opened by that
+/// handle, not by a name, which may be gone or another file's by now.
+#[cfg(windows)]
+fn another_to_write(file: &std::fs::File) -> std::io::Result<std::fs::File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ReOpenFile(
+            handle: *mut core::ffi::c_void,
+            access: u32,
+            share: u32,
+            flags: u32,
+        ) -> *mut core::ffi::c_void;
+    }
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const SHARE_ALL: u32 = 0x7;
+    // SAFETY: `file` owns a live handle for the call.
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_WRITE, SHARE_ALL, 0) };
+    // `INVALID_HANDLE_VALUE`.
+    if handle.addr() == usize::MAX {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `ReOpenFile` gave this new handle, which nothing else owns.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+}
 fn path(b: &[u8]) -> Result<PathBuf, Errno> {
     if b.contains(&0) {
         return Err(Errno::EINVAL);
@@ -415,8 +440,23 @@ impl NativeFs {
             .write(f & 3 != 0)
             .create(f & 64 != 0)
             .create_new(f & 192 == 192)
-            .truncate(f & 512 != 0)
-            .append(f & 1024 != 0);
+            .truncate(f & 512 != 0);
+        // Not `append`, which refuses O_TRUNC and opens for writing whatever
+        // the access mode.
+        #[cfg(unix)]
+        if f & 1024 != 0 {
+            use cap_std::fs::OpenOptionsExt;
+            o.custom_flags(rustix::fs::OFlags::APPEND.bits() as i32);
+        }
+        // A Windows handle that appends may not empty its file: another does,
+        // once this one is open.
+        #[cfg(windows)]
+        let empties = {
+            let appends = f & 1024 != 0 && f & 3 != 0;
+            let empties = appends && f & 512 != 0 && f & 192 != 192;
+            o.append(appends).truncate(f & 512 != 0 && !empties);
+            empties
+        };
         if f & 131072 != 0 {
             o.follow(FollowSymlinks::No);
         }
@@ -459,6 +499,12 @@ impl NativeFs {
         if !existed {
             self.made_key(file_key(&file)?, p);
         }
+        #[cfg(windows)]
+        if empties {
+            another_to_write(&file)
+                .and_then(|other| other.set_len(0))
+                .map_err(err)?;
+        }
         Ok(NativeFile::new(file, f))
     }
     /// An open with the access mode 3, which asks the host for reading and
@@ -467,8 +513,7 @@ impl NativeFs {
     #[cfg(unix)]
     fn open_for_neither(&self, p: &[u8], f: u32, m: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         const O_RDWR: u32 = 2;
-        // Without O_APPEND, which would open it for writing (`append`).
-        let to_read = f & !(3 | 64 | 128 | 512 | 1024);
+        let to_read = f & !(3 | 64 | 128 | 512);
         let asked = match self.open_file(p, f & !3 | O_RDWR, m) {
             // A program that runs refuses writers alone.
             Err(ETXTBSY) if f & 512 == 0 => None,
@@ -1877,6 +1922,10 @@ mod files_tests {
             ("plain", fs.open(b"f", 3, 0).unwrap()),
             ("appending", fs.open(b"f", 3 | APPEND, 0).unwrap()),
             ("emptied", fs.open(b"f", 3 | 512, 0).unwrap()),
+            (
+                "emptied, appending",
+                fs.open(b"f", 3 | 512 | APPEND, 0).unwrap(),
+            ),
             ("made", fs.open(b"n", 3 | 64 | APPEND, 0o600).unwrap()),
         ];
         // Unless root made it, this process may not open it to read again.
@@ -1912,6 +1961,67 @@ mod files_tests {
                 }
             }
         }
+    }
+
+    /// The handle that empties a file is of the file that was opened, though
+    /// it was renamed since and another has its name.
+    #[cfg(windows)]
+    #[test]
+    fn another_handle_to_write_is_of_the_same_file() {
+        let x = Fixture::new();
+        let root = x.base.join("root");
+        std::fs::write(root.join("f"), b"bytes").unwrap();
+        let mut o = std::fs::OpenOptions::new();
+        let file = o.append(true).open(root.join("f")).unwrap();
+        std::fs::rename(root.join("f"), root.join("moved")).unwrap();
+        std::fs::write(root.join("f"), b"other").unwrap();
+        another_to_write(&file).unwrap().set_len(0).unwrap();
+        assert_eq!(std::fs::read(root.join("moved")).unwrap(), b"");
+        assert_eq!(std::fs::read(root.join("f")).unwrap(), b"other");
+    }
+    /// `O_TRUNC | O_APPEND` empties the file, new or not, and the writes
+    /// then go to its end; `O_EXCL` empties none that is there. `O_APPEND`
+    /// alone asks for no permission to write.
+    #[test]
+    fn an_open_that_empties_the_file_appends_to_it() {
+        const TRUNC_APPEND: u32 = 0o3000;
+        let x = Fixture::new();
+        let (fs, root) = (x.fs(), x.base.join("root"));
+        for access in 0..3 {
+            for (make, name) in [(0, "f"), (64, "f"), (64, "n"), (192, "x")] {
+                let what = format!("{access} {make} {name}");
+                if name == "f" {
+                    std::fs::write(root.join("f"), b"bytes").unwrap();
+                } else {
+                    let _ = std::fs::remove_file(root.join(name));
+                }
+                let file = fs
+                    .open(name.as_bytes(), access | make | TRUNC_APPEND, 0o600)
+                    .unwrap();
+                assert_eq!(std::fs::read(root.join(name)).unwrap(), b"", "{what}");
+                assert_eq!(file.flags() & 0o2003, access | 0o2000, "{what}");
+                if access != 0 {
+                    assert_eq!(file.write(b"ab"), Ok(2), "{what}");
+                    assert_eq!(file.seek(0, 0), Ok(0), "{what}");
+                    assert_eq!(file.write(b"c"), Ok(1), "{what}");
+                    assert_eq!(std::fs::read(root.join(name)).unwrap(), b"abc", "{what}");
+                }
+            }
+            std::fs::write(root.join("f"), b"bytes").unwrap();
+            let there = fs.open(b"f", access | 192 | TRUNC_APPEND, 0o600);
+            assert_eq!(there.err(), Some(Errno::EEXIST));
+            assert_eq!(std::fs::read(root.join("f")).unwrap(), b"bytes");
+        }
+        let mut permissions = std::fs::metadata(root.join("f")).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(root.join("f"), permissions.clone()).unwrap();
+        let file = fs.open(b"f", 0o2000, 0).unwrap();
+        let mut bytes = [0; 5];
+        assert_eq!(file.read(&mut bytes), Ok(5));
+        drop(file);
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(root.join("f"), permissions).unwrap();
     }
     /// The host's file of an open with the access mode 3 is open only to
     /// read, so that the host can run it, after all such an open does to it.
