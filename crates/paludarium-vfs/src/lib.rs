@@ -250,6 +250,26 @@ pub trait FileSystem: HostFs {
     fn device(&self, path: &[u8]) -> u64 {
         mount_device(&self.mounts(), path)
     }
+    /// [`Self::device`] of what `path` names, a last symbolic link itself
+    /// unless `_follow`.
+    fn device_at(&self, path: &[u8], _follow: bool) -> u64 {
+        self.device(path)
+    }
+    /// [`HostFs::metadata`], and [`Self::device_at`] of the same file, found
+    /// by one lookup where the file system can.
+    fn metadata_on(&self, path: &[u8], follow: bool) -> Result<(FileStat, u64), Errno> {
+        Ok((self.metadata(path, follow)?, self.device_at(path, follow)))
+    }
+    /// [`Self::mount_id`] of what `path` names, a last symbolic link itself
+    /// unless `_follow`.
+    fn mount_id_at(&self, path: &[u8], _follow: bool) -> u64 {
+        self.mount_id(path)
+    }
+    /// [`Self::device_at`] and [`Self::mount_id_at`], found by one lookup
+    /// where the file system can.
+    fn mount_on(&self, path: &[u8], follow: bool) -> (u64, u64) {
+        (self.device_at(path, follow), self.mount_id_at(path, follow))
+    }
     /// The ID of the mount holding `path`, as `/proc/self/mountinfo` and
     /// `statx` give it.
     fn mount_id(&self, path: &[u8]) -> u64 {
@@ -860,6 +880,44 @@ impl MemFs {
     pub fn number_from(&self, first: u64) {
         let mut tree = lock(&self.tree);
         tree.next = tree.next.max(first);
+    }
+    /// Numbers what is below the directory `at`, and the files made from now
+    /// on, `by` higher: those another file system shows among its own, which
+    /// may have files of the same numbers.
+    pub(crate) fn renumber_below(&self, at: &[u8], by: u64) {
+        let mut tree = lock(&self.tree);
+        let mut moved = BTreeMap::new();
+        let mut queue: Vec<u64> = tree.resolve(at, false).into_iter().collect();
+        while let Some(id) = queue.pop() {
+            let Some(node) = tree.nodes.get(&id) else {
+                continue;
+            };
+            if let Kind::Dir(children) = &lock(node).kind {
+                for &child in children.values().filter(|&&child| child < by) {
+                    if moved.insert(child, child + by).is_none() {
+                        queue.push(child);
+                    }
+                }
+            }
+        }
+        if moved.is_empty() {
+            return;
+        }
+        for (&from, &to) in &moved {
+            if let Some(node) = tree.nodes.remove(&from) {
+                tree.nodes.insert(to, node);
+            }
+        }
+        for node in tree.nodes.values() {
+            if let Kind::Dir(children) = &mut lock(node).kind {
+                for child in children.values_mut() {
+                    *child = *moved.get(child).unwrap_or(child);
+                }
+            }
+        }
+        if tree.next < by {
+            tree.next += by;
+        }
     }
     /// Counts `n` inodes more as taken for good: those of files of its file
     /// system that something else makes, as the kernel's nodes in `/dev`.

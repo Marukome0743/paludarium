@@ -1,6 +1,20 @@
 //! Compose inode-backed private files with explicit directory capabilities.
 use crate::*;
 use std::collections::BTreeSet;
+/// How much higher the files kept in memory that show in a mount are
+/// numbered (their inodes) than others, as they have that mount's device.
+/// Hosts number their files from 1 on, as those kept in memory are, so that
+/// without it two files would often share a device and a number.
+/// - Bit 47 is in the record number of an NTFS file ID, whose sequence number
+///   is above it: a volume has fewer than 2^32 records, so no ID has it set.
+/// - With bit 52 a number is below 2^53, so that programs that keep one in a
+///   double (Node.js, by default) tell the files apart. The low 32 bits stay
+///   as they were, for those that keep only them.
+///
+/// A network or FUSE file system can use all 64 bits. A file there that has
+/// this very number is then taken for the one kept in memory, as any file of
+/// a low number was before: the two share locks, hints and cached pages.
+const SHOWN_IN_A_MOUNT: u64 = 1 << 52 | 1 << 47;
 pub struct MountedFs {
     shared: Arc<Shared>,
     /// Where absolute paths and links start and `..` stops for the process
@@ -109,6 +123,7 @@ impl MountedFs {
                 Err(e) => return Err(e),
             }
         }
+        shared.base.renumber_below(&path, SHOWN_IN_A_MOUNT);
         shared.mounts.push((path, fs));
         shared
             .mounts
@@ -150,6 +165,18 @@ impl MountedFs {
             }
         }
         Ok((self.mounts.len(), &self.base, p.to_vec()))
+    }
+    /// [`FileSystem::device`] of `p`, a path with every link followed: that
+    /// of the longest mount point above it, which are the first ones here.
+    /// An in-memory file shown in a mount ([`Self::route`]) is on that mount,
+    /// whose files have other inodes ([`SHOWN_IN_A_MOUNT`]).
+    fn device_of(&self, p: &[u8]) -> u64 {
+        let on = |(point, _): &(Vec<u8>, _)| {
+            let hidden = (self.above.as_ref()).is_some_and(|above| covered(point, above));
+            !hidden && point != b"/" && (point == p || covered(p, point))
+        };
+        // The root's is the first, the in-memory one or a mount that covers it.
+        (self.mounts.iter().position(on)).map_or(1, |i| i as u64 + 2)
     }
     fn raw_metadata(&self, p: &[u8]) -> Result<FileStat, Errno> {
         let (i, fs, relative) = self.route(p)?;
@@ -309,16 +336,18 @@ impl FileSystem for MountedFs {
             return Err(Errno::EEXIST);
         }
         let p = self.resolve(p, f & 131072 == 0, f & 64 != 0)?;
-        let (i, fs, p) = self.route(&p)?;
-        // As [`Self::mounts`] numbers them, the root's first: the in-memory
-        // one, or a mount that covers it, whose number it has then.
-        let root = self.mounts.iter().position(|(point, _)| point == b"/");
-        let index = if i < root.unwrap_or(self.mounts.len()) {
-            i + 1
-        } else {
-            0
-        };
-        Ok((fs.open(&p, f, m)?, Some(index as u64 + 1)))
+        let device = self.device_of(&p);
+        let (_, fs, p) = self.route(&p)?;
+        Ok((fs.open(&p, f, m)?, Some(device)))
+    }
+    /// Of a path that leads nowhere, by the path itself.
+    fn device_at(&self, p: &[u8], follow: bool) -> u64 {
+        self.resolve(p, follow, true)
+            .map_or_else(|_| self.device(p), |p| self.device_of(&p))
+    }
+    fn metadata_on(&self, p: &[u8], follow: bool) -> Result<(FileStat, u64), Errno> {
+        let p = self.resolve(p, follow, false)?;
+        Ok((self.raw_metadata(&p)?, self.device_of(&p)))
     }
 }
 impl HostFs for MountedFs {
@@ -879,6 +908,36 @@ mod mount_tests {
                 .iter()
                 .any(|e| e.name == b"program")
         );
+    }
+    #[test]
+    fn files_kept_in_memory_in_a_mount_have_numbers_of_their_own() {
+        let base = MemFs::new();
+        for folder in [&b"/d"[..], b"/d/in", b"/e"] {
+            base.mkdir(folder, 0o755).unwrap();
+        }
+        for file in [&b"/d/in/f"[..], b"/e/out"] {
+            drop(base.open(file, 0o102, 0o600).unwrap());
+        }
+        base.link(b"/d/in/f", b"/e/linked").unwrap();
+        let inode = |fs: &dyn HostFs, path: &[u8]| fs.metadata(path, false).unwrap().inode;
+        let before = inode(&base, b"/d/in/f");
+        let outside = inode(&base, b"/e/out");
+        let mut fs = MountedFs::new(base);
+        fs.mount(b"/d".to_vec(), Arc::new(MemFs::new())).unwrap();
+        // A second mount, above it, moves nothing twice.
+        fs.mount(b"/".to_vec(), Arc::new(MemFs::new())).unwrap();
+        let now = inode(&fs.base, b"/d/in/f");
+        assert_eq!(now, before + SHOWN_IN_A_MOUNT);
+        assert_eq!((now as f64) as u64, now);
+        assert_eq!(now as u32, before as u32);
+        assert_eq!(inode(&fs.base, b"/e/linked"), now);
+        assert_eq!(fs.base.metadata(b"/e/linked", false).unwrap().links, 2);
+        assert_eq!(inode(&fs.base, b"/e/out"), outside + SHOWN_IN_A_MOUNT);
+        // One made since, in a removed one's place for example.
+        drop(fs.base.open(b"/e/new", 0o102, 0o600).unwrap());
+        assert!(inode(&fs.base, b"/e/new") > SHOWN_IN_A_MOUNT);
+        let opened = fs.base.open(b"/d/in/f", 0, 0).unwrap();
+        assert_eq!(opened.stat().unwrap().inode, now);
     }
     #[test]
     fn mount_private_nested_preload() {

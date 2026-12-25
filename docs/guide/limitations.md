@@ -2403,13 +2403,20 @@ still follow 7.0 and are moving to master
   took is lost. An open end has no extended attributes (`EOPNOTSUPP`) and does
   not keep a removed FIFO's inode, so `fstatfs` counts one less. On Linux the
   file and its open ends are one inode. This is being implemented.
-  A descriptor of a symbolic link itself (`O_PATH` with `O_NOFOLLOW`) that
-  leads to another mount gives the device of what it leads to in `fstat` and
-  in `fstatfs`'s `f_fsid`, not its own file system's. This is being
-  implemented.
   `MNT_EXPIRE`'s mark is cleared by a lookup that ends on the mount and by
   the close of a file on it, but not by a lookup that only passes through
   it, as Linux's every `mntput` does.
+  A file given at start-up that is kept in memory shows in the `--mount` at
+  its place, but a `rename` or `link` between it and a name among the host's
+  files there gives `EXDEV`, where one Linux mount takes both. A bind mount of
+  what that `--mount` covers shows the file too, where Linux shows the covered
+  directory without it: the file has another device there, and one moved onto
+  it there shows in the `--mount` as well. This is being implemented.
+  A name opened from a directory that something has since been mounted on
+  (`openat` with its descriptor, a relative path in it as the working
+  directory) is looked up in what covers it, where Linux opens the file of the
+  covered directory. With `RESOLVE_NO_XDEV` the open gives `EXDEV` where the
+  name leads to a mount on what covers the directory. This is being implemented.
   The mounts from start-up (the root and each `--mount`) cannot be
   unmounted: `umount2` gives `EINVAL` when one is locked (in a mount
   namespace a new user namespace made, where the root is locked too, as
