@@ -3179,13 +3179,19 @@ still follow 7.0 and are moving to master
   socket is lost, and no process is ended. The next receive tells of it with
   `ENOBUFS`: for a notification that of the socket it was for, unless that
   has `NETLINK_NO_ENOBUFS`; for an answer that of the socket that asked, even
-  with it. A dump goes on with the next receive
-  while something of it is queued, and else ends with `ENOBUFS`, even with
-  `NETLINK_NO_ENOBUFS`, for the program to ask again. What TCP sockets hold is not counted yet, nor the
-  messages of a netlink dump still to come, those `mq_notify` queues on a
-  netlink socket, the transmit timestamps that wait in a socket's error queue
-  (`SO_TIMESTAMPING`), or what a UDP socket gathers with `UDP_CORK` or
-  `MSG_MORE`; this is being implemented.
+  with it. A dump goes on with the next receive while something of it is
+  queued, and else ends with `ENOBUFS`, even with `NETLINK_NO_ENOBUFS`, for
+  the program to ask again. The transmit timestamps of a UDP socket
+  (`SO_TIMESTAMPING`) count until they are read; one that does not fit beside
+  its datagram is lost, as one that finds the receive buffer full is, and no
+  process is ended. A datagram a socket sends to itself finds the place of
+  such a timestamp taken all the same, as where the timestamp is kept: it is
+  dropped where the receive buffer has no room for both. Whether Linux counts
+  them was not measured. What TCP
+  sockets hold, their transmit timestamps included, is not counted yet, nor
+  the messages of a netlink dump still to come, those `mq_notify` queues on a
+  netlink socket, or what a UDP socket gathers with `UDP_CORK` or `MSG_MORE`;
+  this is being implemented.
 - **Netlink dumps beside other data**: as in Linux master, the next part of
   a dump goes whenever the receive buffer is not full, however large the
   part is. The CI runners' older kernel gives `ENOBUFS` for a part that does
