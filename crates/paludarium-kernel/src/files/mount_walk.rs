@@ -35,6 +35,13 @@ enum Link {
     /// To a program's file whose name is removed, of the caller's mount
     /// namespace or, with true, of another.
     Removed(bool),
+    /// To a file, of a program or a descriptor, on no mount of a namespace: a
+    /// memfd, or a file on a mount that was detached.
+    Unmounted,
+    /// To a directory on a mount that was unmounted: by its path in the mount
+    /// namespace with this number, empty for one no path names. It is no
+    /// mount's to change, but names below it are looked up.
+    Left(Vec<u8>, u64),
     /// To a file of the kernel's own that is on no mount to change.
     Other,
 }
@@ -98,8 +105,11 @@ struct Walk<'a, 'b> {
     made: Option<Made>,
     /// Whether a link of `/proc` jumped to a file by now.
     jumped: bool,
-    /// Whether the last name's link led to a program that is removed.
+    /// Whether the last name's link led to a program that no path names, or to
+    /// a file or directory on a mount that was unmounted.
     removed: bool,
+    /// Whether that is a directory on a mount that was unmounted.
+    left: bool,
 }
 
 /// Where `raw` from `dir`, its last link followed with `follow`, leads if a
@@ -121,6 +131,10 @@ pub(super) fn led(
 /// program is removed: a file still, which is no mount's root.
 pub(super) fn to_removed(c: &Context<'_>, dir: u64, raw: &[u8], follow: bool) -> bool {
     walked(c, dir, raw, (follow, false)).1
+}
+/// Whether [`to_removed`] tells of a directory on a mount that was unmounted.
+pub(super) fn to_left(c: &Context<'_>, dir: u64, raw: &[u8], follow: bool) -> bool {
+    walk(c, dir, raw, (follow, false)).is_some_and(|(walk, _)| walk.left)
 }
 /// [`led`], with [`to_removed`].
 fn walked(
@@ -170,6 +184,7 @@ fn walk<'a, 'b>(
         path: start,
         jumped: false,
         removed: false,
+        left: false,
     };
     walk.settle();
     let ended = walk.go(raw, follow, directory);
@@ -262,9 +277,21 @@ impl Walk<'_, '_> {
                         self.jump(path, namespace)?;
                         continue;
                     }
+                    Link::Left(..) if pending.is_empty() && !directory => {
+                        self.jumped = true;
+                        self.removed = true;
+                        self.left = true;
+                        return Err(Errno::EINVAL.into());
+                    }
+                    Link::Left(path, _) if path.is_empty() => return Err(Errno::ENOTDIR.into()),
+                    Link::Left(path, namespace) => {
+                        self.jumped = true;
+                        self.jump(path, namespace)?;
+                        continue;
+                    }
                     Link::Unnamed if pending.is_empty() && !directory => return Ok(Some(file)),
                     Link::Unnamed => return Err(Errno::ENOTDIR.into()),
-                    Link::Removed(_) if directory || !pending.is_empty() => {
+                    Link::Removed(_) | Link::Unmounted if directory || !pending.is_empty() => {
                         return Err(Errno::ENOTDIR.into());
                     }
                     Link::Removed(true) => {
@@ -273,6 +300,10 @@ impl Walk<'_, '_> {
                     Link::Removed(false) => {
                         self.removed = true;
                         return Err(Errno::ENOENT.into());
+                    }
+                    Link::Unmounted => {
+                        self.removed = true;
+                        return Err(Errno::EINVAL.into());
                     }
                     Link::Other if pending.is_empty() => continue,
                     Link::Other => return Err(Errno::ENOTDIR.into()),
@@ -478,19 +509,63 @@ impl Walk<'_, '_> {
     /// Where the link of descriptor `d` leads: to the place it was opened
     /// through, for a file the kernel generates that a mount showed.
     fn descriptor(&mut self, d: super::Descriptor) -> Result<Link, Errno> {
-        let namespace = d.mount_namespace.unwrap_or(self.own);
+        let held = super::namespace_held(self.c.files, &d);
+        if held.is_none() && d.file.stat()?.mode & TYPE != DIRECTORY {
+            return Ok(Link::Unmounted);
+        }
+        let namespace = held.or(d.mount_namespace).unwrap_or(self.own);
         let path = match d.shown.clone() {
             Some(shown) => shown,
             None => match super::descriptor_place(self.c.files, d)? {
                 Some(path) => path,
+                None if held.is_none() => Vec::new(),
                 None => return Ok(Link::Unnamed),
             },
         };
+        if held.is_none() {
+            return Ok(Link::Left(path, namespace));
+        }
         self.jumped = true;
         Ok(Link::File(path, namespace))
     }
-    /// Where the `exe` link of a process that runs `program` leads.
+    /// Where the `exe` link of a process that runs `program` leads. One in a
+    /// directory that a mount covers is told as a removed one: no path leads
+    /// to it. One that is itself mounted on is, as these calls go on to the
+    /// mount there.
     fn program(&self, program: &crate::program_name::ProgramName) -> Link {
+        if let Some(d) = program.descriptor() {
+            if super::on_no_mount(&d) {
+                return Link::Unmounted;
+            }
+            // In a tree that no path of a namespace leads to. Another link of
+            // the file may have the name it lost.
+            let held = super::namespace_held(self.c.files, &d);
+            if d.path.starts_with(b"/\0") {
+                // Only the namespace it was made in has the tree, also once
+                // it is attached, where that path leads nowhere.
+                if held != Some(self.own) {
+                    return Link::Removed(true);
+                }
+                if program.removed() {
+                    return Link::Removed(false);
+                }
+                return match super::descriptor_followed(self.c.files, d) {
+                    Ok(super::Followed::Path { path, .. }) => Link::File(path, self.own),
+                    _ => Link::Removed(false),
+                };
+            }
+            if held == Some(self.own)
+                && matches!(
+                    super::descriptor_followed(self.c.files, d),
+                    Ok(super::Followed::File(_))
+                )
+                && !program
+                    .followed()
+                    .is_some_and(|(path, _)| self.fs.target(&path).is_ok_and(|at| at.root))
+            {
+                return Link::Removed(false);
+            }
+        }
         match program.followed() {
             Some((path, namespace)) => Link::File(path, namespace),
             None => Link::Removed(program.namespace().is_some_and(|of| of != self.own)),

@@ -542,8 +542,7 @@ still follow 7.0 and are moving to master
   Linux's, and are being implemented. To write `/proc/<pid>` itself is
   `EPERM` on Linux, where here its mode decides. The process's own `fd` and
   `map_files` let it do anything on Linux, where here a mode or an owner may
-  refuse it (`EACCES`). To execute `exe` is `EACCES` here for a program Linux
-  lets be executed. `..` after another task's `fd`, `fdinfo` or `map_files`,
+  refuse it (`EACCES`). `..` after another task's `fd`, `fdinfo` or `map_files`,
   and a name looked up from a descriptor of one, is `EACCES` on Linux for who
   may not look in it, where here the first is found and the second `ENOENT`.
   In another `proc` mount than `/proc`, `cwd/` and `root/` of `self`, and
@@ -556,12 +555,19 @@ still follow 7.0 and are moving to master
   the descriptor has then, those of another file once the number is another's,
   and `ENOENT` once the number is closed or the process has ended. This is
   being implemented.
-- **The program of a removed file, in part**: being implemented is what
-  `/proc/<pid>/exe` leads to once the program's file has no name, or its
-  mount is detached: `stat` and `open` of the link are `ENOENT`, where Linux
-  finds the file. The link of a program run by a descriptor on a detached
-  mount reads with `(deleted)` at the end, where Linux adds that only once
-  the file's name is removed.
+- **The mount of a program, in part**: a call by `/proc/<pid>/exe` reaches the
+  program's own file, but asks a mount found by the program's path, where
+  Linux asks the one it was run from. So once a mount covers that path, or the
+  program's mount is detached, `statfs` may describe another file system, and
+  `access` with `X_OK` and an exec may be refused for the `noexec` of a bind
+  mount of the same file. The mount ID `statx` gives a program run through a
+  bind mount is that of the first mount of its file system. `access` with
+  `W_OK` never finds the mount read-only (`EROFS`), and `statx` gives neither
+  the file's inode flags nor whether it is a mount's root. Landlock checks an
+  open by the link, as by one in `/proc/<pid>/fd`, at the link in `/proc`, not
+  at the file. On a host other than Linux, an open by the link of a program in
+  a host folder that no name shows any more is `ENXIO`. These are being
+  implemented, but for the last, as such a host opens a file only by its name.
 - **Names in `/dev`, in part**: root makes, removes, links and renames
   names of its own in `/dev` for the whole machine, as devtmpfs keeps them,
   but the kernel's own names there (`/dev/null` and the like) can be
@@ -636,6 +642,9 @@ still follow 7.0 and are moving to master
   path (080434cbb0). Unit tests cover them. The differential tests compare
   `O_EMPTYPATH`, for `openat`, `openat2` and `io_uring`'s opens, on the
   latest kernel only; `OPENAT2_REGULAR` only unit tests cover.
+- **`RESOLVE_CACHED` through a process's `exe` link**: `openat2` opens the
+  program, or gives the error it gives without the flag, where Linux 7.4 gives
+  `EAGAIN` as it follows the link (in progress).
 - **Errors an `open` tells before `EMFILE`**: with no descriptor free, a descriptor that is not open, an empty path, a path through a link in
   `/proc/self/fd` (or `/dev/fd`) that leads to no directory and `openat2`
   with a flag that limits its walk tell their own error, where Linux tells
@@ -2299,18 +2308,23 @@ still follow 7.0 and are moving to master
   `fspick` through a link of `/proc` into another mount namespace
   (`/proc/PID/cwd`) is `EINVAL`, where Linux gives a context of that mount's
   superblock; this is being implemented.
-  Five more differences of the calls that change mounts are being
+  Four more differences of the calls that change mounts are being
   implemented. From a working directory outside of the process's root, a path
   that goes on after a link of `/proc` to a file outside of it too (`fd/3/.`)
   is `ENOENT`, where Linux finds the file, and `UMOUNT_NOFOLLOW` with a slash
   after the link (`fd/3/`) still takes the link itself. After a `cwd` link to
   a directory that a mount covers, names are those of the covering mount,
-  where Linux's are the directory's. By a path without a link of `/proc`, a
-  symbolic link whose text ends in a slash may lead to a file, where Linux
-  gives `ENOTDIR`. By such a path too, `.` and `..` in another process's `fd`
+  where Linux's are the directory's; so a program that a mount covers is not
+  bound by its `exe` link, nor is what `open_tree` copied by it attached (both
+  `ENOENT`), nor is it linked by it (`EXDEV`), where Linux does all three.
+  Where the mount is on the program itself, both take the file that covers it.
+  `open_tree` of an `exe` link itself (`AT_SYMLINK_NOFOLLOW` with
+  `OPEN_TREE_CLONE`) is `EOPNOTSUPP` in the kernel's own `/proc`, where Linux
+  copies the mount of `/proc`. By
+  a path without a link of `/proc`, a symbolic link whose text ends in a slash
+  may lead to a file, where Linux gives `ENOTDIR`. By such a path too, `.` and `..` in another process's `fd`
   and `fdinfo` ask for no permission to look in them, where Linux gives
-  `EACCES`. And `open_tree` with `OPEN_TREE_CLONE` of a process's `exe` is
-  `ENOENT` once the program's file is removed, where Linux copies its mount.
+  `EACCES`.
   The differential test of `FSMOUNT_NAMESPACE`, new in Linux master, runs on
   the latest kernel alone ([The latest
   kernel](../design/quality#the-latest-kernel)). Unique mount IDs and
@@ -2340,7 +2354,24 @@ still follow 7.0 and are moving to master
   `open_tree` belongs to the table of the mount namespace it was made in,
   where Linux gives it an anonymous namespace of its own: after an
   `unshare(CLONE_NEWNS)` its descriptor no longer reaches it, and only a
-  tree from the caller's namespace attaches. It goes at the next change of
+  tree from the caller's namespace attaches. Once `move_mount` attached it,
+  a path from a descriptor opened in it before is `ENOENT`, and that
+  descriptor and a program run from it keep the names they had in the tree,
+  where Linux finds the files and names them where the tree is, or as removed
+  once they are; a bind of either, and `move_mount` of a copy that `open_tree`
+  makes of one, is `ENOENT`, where Linux makes the mount. Below a directory's
+  descriptor whose mount was unmounted, names are looked up only while something
+  else still uses that mount, from the namespace it was in and in a directory
+  that is not removed; otherwise a path from it is `ENOENT`, where Linux still
+  finds the names. A link in `/proc/<pid>/fd` to any of these directories that
+  another link of `/proc` leads to (`/proc/self/root/proc/self/fd/3/name`) gives
+  `ENOTDIR` for `ENOENT`. This is planned.
+  `move_mount` of such a descriptor, or of one of a file removed in
+  the tree, is `ENOENT` too, where Linux gives `EINVAL` for one that is no
+  mount's root. Nor is a descriptor of a removed file, whose name another hard
+  link of the file took since, told as removed: its link in `/proc/self/fd`
+  reads the name without `(deleted)`, and the file is bound, and a copy of it
+  attached, where Linux gives `ENOENT` (planned). It goes at the next change of
   the mounts after its descriptor's last close, not at the close. A detached
   tree gets no copy of a mount propagated to its peers. The mounts from
   start-up are private, where Linux's root is often shared (`shared:1`, and

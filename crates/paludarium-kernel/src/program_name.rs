@@ -18,6 +18,8 @@ pub(crate) struct ProgramName {
     /// The number of the mount namespace it was opened in; none for a name
     /// that does not change.
     namespace: Option<u64>,
+    /// The path the file was found at, where `path` is what the link reads.
+    found: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for ProgramName {
@@ -34,10 +36,33 @@ impl ProgramName {
     pub(crate) fn fixed(path: Vec<u8>) -> Self {
         Self {
             path,
-            place: None,
-            file: None,
-            namespace: None,
+            ..Self::default()
         }
+    }
+    /// The program `file`, which exec was given by a descriptor and no path
+    /// names, with the name `name` that its link reads where its open does
+    /// not tell another: found at `found`, or a memfd.
+    pub(crate) fn given(name: Vec<u8>, file: Arc<dyn FileHandle>, found: Option<Vec<u8>>) -> Self {
+        Self {
+            path: name,
+            file: Some(file),
+            found: Some(found.unwrap_or_default()),
+            ..Self::default()
+        }
+    }
+    /// The program's file as a descriptor of it, for what follows the link to
+    /// it: none for a program that did not open, or that ended.
+    pub(crate) fn descriptor(&self) -> Option<crate::files::Descriptor> {
+        let file = Arc::clone(self.file.as_ref()?);
+        let mut held = crate::files::Descriptor::unnamed(file, false);
+        let opened = self.found.as_ref().unwrap_or(&self.path);
+        let now = self.reached().0;
+        // On a mount that was detached since, the path it was opened at, as
+        // for any other descriptor: a path in a tree is of one opened there.
+        let detached = now.starts_with(b"/\0") && !opened.starts_with(b"/\0");
+        held.path = if detached { opened.clone() } else { now };
+        held.mount_namespace = self.namespace;
+        Some(held)
     }
     /// The program at `path`, resolved, as exec opened it: a place the
     /// kernel keeps for it, which renames and removals move from now on,
@@ -59,6 +84,7 @@ impl ProgramName {
             place,
             file,
             namespace: Some(files.mount_table().namespace_id()),
+            found: None,
         }
     }
     /// The program `file`, which exec opened at `place`, in the mount
@@ -70,17 +96,28 @@ impl ProgramName {
         namespace: u64,
     ) -> Self {
         Self {
-            path: Vec::new(),
+            path: crate::page_cache::Place::at(&place).0,
             place: Some(place),
             file: Some(file),
             namespace: Some(namespace),
+            found: None,
         }
     }
     /// The name as Linux's `d_path` gives it now: where its place is,
     /// marked once that name is removed (`d_unlinked`) or nothing links the
     /// file.
+    ///
+    /// On a mount that was detached, `d_path` names it from that mount's
+    /// root.
     pub(crate) fn get(&self) -> Vec<u8> {
-        let (path, unlinked) = self.now();
+        let detached = self.file.as_ref().and_then(|file| file.detached_name());
+        let (path, unlinked) = match detached {
+            Some((name, unlinked)) => (name, unlinked || self.unlinked()),
+            None => match self.shown() {
+                Some((path, removed)) => (path, removed || self.unlinked()),
+                None => return self.path.clone(),
+            },
+        };
         if unlinked {
             [&path[..], b" (deleted)"].concat()
         } else {
@@ -91,27 +128,48 @@ impl ProgramName {
     /// number of the mount namespace that path is in: none once the name is
     /// removed, or for a file no path names.
     pub(crate) fn followed(&self) -> Option<(Vec<u8>, u64)> {
-        let (path, unlinked) = self.now();
-        Some((path, self.namespace.filter(|_| !unlinked)?))
+        let namespace = self.namespace?;
+        let (path, removed) = self.reached();
+        (!removed && !self.unlinked()).then_some((path, namespace))
     }
     /// The number of the mount namespace the program was opened in.
     pub(crate) fn namespace(&self) -> Option<u64> {
         self.namespace
     }
-    /// The path its place has, and whether that name is removed or nothing
-    /// links the file.
-    fn now(&self) -> (Vec<u8>, bool) {
-        let (path, removed) = match &self.place {
-            Some(place) => crate::page_cache::Place::name(place),
+    /// The name its link reads, and whether that name is removed: a rename
+    /// and a removal move it, also while a mount covers it. None for a name
+    /// that does not change. Only to show: [`Self::reached`] leads there.
+    fn shown(&self) -> Option<(Vec<u8>, bool)> {
+        match (&self.found, &self.place) {
+            (Some(found), _) if found.is_empty() => None,
+            (Some(_), _) => self.file.as_ref()?.dentry_path(),
+            (None, Some(place)) => Some(crate::page_cache::Place::name(place)),
+            (None, None) => Some((self.path.clone(), false)),
+        }
+    }
+    /// The path that leads to the file, and whether it is removed there: in a
+    /// tree that no path of a namespace leads to, with the name of that tree,
+    /// which [`Self::shown`] leaves out. Empty for a memfd.
+    fn reached(&self) -> (Vec<u8>, bool) {
+        if let Some(found) = &self.found {
+            let open = self.file.as_ref().filter(|_| !found.is_empty());
+            let now = open.and_then(|file| Some((file.guest_path_hint()?, file.dentry_path()?.1)));
+            return now.unwrap_or_else(|| (found.clone(), false));
+        }
+        match &self.place {
+            Some(place) => crate::page_cache::Place::reached(place),
             None => (self.path.clone(), false),
-        };
-        let unlinked = removed
-            || self
-                .file
-                .as_ref()
-                .and_then(|file| file.stat().ok())
-                .is_some_and(|stat| stat.links == 0);
-        (path, unlinked)
+        }
+    }
+    /// Whether the name it was run by is gone, also with another link of the
+    /// file at that name since.
+    pub(crate) fn removed(&self) -> bool {
+        self.reached().1 || self.unlinked()
+    }
+    /// Whether nothing links the file.
+    fn unlinked(&self) -> bool {
+        let stat = self.file.as_ref().and_then(|file| file.stat().ok());
+        stat.is_some_and(|stat| stat.links == 0)
     }
     /// What the program's segments keep while they last, naming them as
     /// this does, with `keep` besides ([`paludarium_loader::Named`]).

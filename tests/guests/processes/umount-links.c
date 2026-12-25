@@ -101,8 +101,145 @@ static void write_file(const char *path, const char *text) {
     close(fd);
 }
 static int bound(const char *from, const char *to) { return failed(mount(from, to, NULL, MS_BIND, NULL)); }
+/* Copies of the mount this program is on, its name removed: what each is, and
+   whether it can be attached to `target`. */
+static void copies(const char *target) {
+    char pid[64], link_to[64], name[256], magic[4] = "";
+    snprintf(pid, sizeof pid, "/proc/%d/exe", getpid());
+    const char *of[] = {"/proc/self/exe", pid, "/proc/self/exe/", "/proc/self/exe/x"};
+    for (int which = 0; which < 4; which++) {
+        int tree = syscall(428, AT_FDCWD, of[which], 1);
+        printf(" copy=%d", failed(tree));
+        if (tree < 0) continue;
+        snprintf(link_to, sizeof link_to, "/proc/self/fd/%d", tree);
+        ssize_t n = readlink(link_to, name, sizeof name - 1);
+        name[n < 0 ? 0 : n] = 0;
+        int file = open(link_to, O_RDONLY);
+        int got = failed(read(file, magic, 4));
+        printf(" [%s] open=%d", name, failed(file));
+        printf(" read=%d %d", got, !memcmp(magic, "\177ELF", 4));
+        struct stat was, is;
+        need(stat("/proc/self/exe", &was), "exe");
+        need(fstat(tree, &is), "copy");
+        printf(" same=%d links=%d", was.st_ino == is.st_ino, (int)is.st_nlink);
+        int again = syscall(428, tree, "", AT_EMPTY_PATH | 1);
+        printf(" again=%d", failed(again));
+        if (again >= 0) close(again);
+        printf(" attach=%d", failed(syscall(429, tree, "", AT_FDCWD, target, 4)));
+        close(file);
+        close(tree);
+    }
+    printf(" recursive=%d", failed(syscall(428, AT_FDCWD, of[0], 0x8000 | 1)));
+    printf(" namespace=%d", failed(syscall(428, AT_FDCWD, of[0], 2)));
+}
 /* What this program is after it ran from `path`: its `exe` link as the source
    of a bind, with its name there, gone, and taken by another file. */
+/* What the link to the program and its first mapping read, without `path`,
+   the directory all is in. */
+static void named(const char *when, const char *path) {
+    char line[512], name[256] = "";
+    ssize_t n = readlink("/proc/self/exe", name, sizeof name - 1);
+    name[n < 0 ? 0 : n] = 0;
+    size_t skip = strlen(path);
+    printf(" %s [%s]", when, !strncmp(name, path, skip) ? name + skip : "elsewhere");
+    FILE *maps = fopen("/proc/self/maps", "r");
+    while (maps && fgets(line, sizeof line, maps))
+        if (strchr(line, '/')) {
+            line[strcspn(line, "\n")] = 0;
+            char *at = strchr(line, '/');
+            printf(" [%s]", !strncmp(at, path, skip) ? at + skip : "elsewhere");
+            break;
+        }
+    if (maps) fclose(maps);
+}
+/* As the program at `path`/d/prog: covers it, runs itself by a link, and tells
+   its name as the name changes in the way `change` once nothing covers it. */
+static int as_covered(int argc, char **argv) {
+    const char *path = argv[2], *how = argv[3], *change = argv[4];
+    char program[128], other[128], moved[128], directory[128], left[128];
+    snprintf(program, sizeof program, "%s/d/prog", path);
+    snprintf(other, sizeof other, "%s/other", path);
+    snprintf(moved, sizeof moved, "%s/new", path);
+    snprintf(directory, sizeof directory, "%s/d", path);
+    snprintf(left, sizeof left, "%s/e", path);
+    if (argc == 5) {
+        char *const next[] = {argv[0], argv[1], argv[2], argv[3], argv[4], "run", NULL}, *const none[] = {NULL};
+        int fd = open("/proc/self/exe", O_RDONLY);
+        need(fd, "exe");
+        need(mount(other, program, NULL, MS_BIND, NULL), "cover");
+        if (!strcmp(how, "link")) execve("/proc/self/exe", next, none);
+        else syscall(322, fd, "", next, none, AT_EMPTY_PATH);
+        need(-1, "exec");
+    }
+    printf("covered, run by %s, %s", how, change);
+    named("first", path);
+    printf(" umount=%d", failed(umount2(program, MNT_DETACH)));
+    named("uncovered", path);
+    if (!strcmp(change, "remove")) printf(" %d", failed(unlink(program)));
+    if (!strcmp(change, "replace")) printf(" %d", failed(rename(other, program)));
+    if (!strcmp(change, "directory")) printf(" %d", failed(rename(directory, left)));
+    if (!strcmp(change, "rename")) {
+        printf(" %d", failed(rename(program, moved)));
+        named("moved", path);
+        printf(" %d", failed(unlink(moved)));
+    }
+    named("then", path);
+    printf("\n");
+    fflush(stdout);
+    return 0;
+}
+/* Copies of a removed program's mount by its links in another proc file
+   system, mounted at `at`. */
+static void through_another(const char *at) {
+    char names[2][128];
+    snprintf(names[0], sizeof names[0], "%s/self/exe", at);
+    snprintf(names[1], sizeof names[1], "%s/%d/exe", at, getpid());
+    for (int i = 0; i < 2; i++) {
+        struct stat was = {0}, is = {0};
+        int tree = syscall(428, AT_FDCWD, names[i], 1);
+        printf(" another proc tree=%d", failed(tree));
+        printf(",%d", stat("/proc/self/exe", &was) == 0 && fstat(tree, &is) == 0 && is.st_ino == was.st_ino);
+        printf(" namespace=%d", failed(syscall(428, AT_FDCWD, names[i], 2)));
+        if (tree >= 0) close(tree);
+    }
+}
+/* As the program in a tree no path leads to, open as `tree`: copies and binds
+   of it by its link. */
+static int as_in_tree(const char *path, const char *how, const char *change, int tree) {
+    char other_proc[128], onto[128];
+    snprintf(other_proc, sizeof other_proc, "%s/p", path);
+    snprintf(onto, sizeof onto, "%s/other", path);
+    printf("in a tree, run by %s, %s", how, change);
+    named("first", "");
+    if (!strcmp(change, "rename")) printf(" %d", failed(renameat(tree, "d/prog", tree, "new")));
+    if (!strcmp(change, "remove")) printf(" %d", failed(unlinkat(tree, "d/prog", 0)));
+    if (!strcmp(change, "close")) printf(" %d", failed(close(tree)));
+    /* Another link of the file takes the name it lost. */
+    if (!strcmp(change, "anew")) {
+        printf(" %d", failed(linkat(tree, "d/prog", tree, "keep", 0)));
+        printf(" %d", failed(unlinkat(tree, "d/prog", 0)));
+        printf(" %d", failed(linkat(tree, "keep", tree, "d/prog", 0)));
+    }
+    named("then", "");
+    through_another("/proc");
+    through_another(other_proc);
+    printf(" bind=%d", bound("/proc/self/exe", onto));
+    umount2(onto, MNT_DETACH);
+    /* In another namespace than the tree was made in, or the files opened. */
+    int held[2] = {open("/", O_PATH), open("/proc/self/exe", O_PATH)};
+    printf(" unshare=%d", failed(unshare(CLONE_NEWNS)));
+    through_another("/proc");
+    printf(" bind=%d", bound("/proc/self/exe", onto));
+    for (int i = 0; i < 2; i++) {
+        char link[64];
+        snprintf(link, sizeof link, "/proc/self/fd/%d", held[i]);
+        printf(" %s tree=%d", i ? "file" : "directory", failed(syscall(428, AT_FDCWD, link, 1)));
+        printf(" namespace=%d", failed(syscall(428, AT_FDCWD, link, 2)));
+    }
+    printf("\n");
+    fflush(stdout);
+    return 0;
+}
 static int as_program(const char *path) {
     char gone[128], target[128];
     snprintf(gone, sizeof gone, "%s (deleted)", path);
@@ -111,6 +248,9 @@ static int as_program(const char *path) {
     printf("exe bind=%d", bound("/proc/self/exe", target));
     holds(target);
     umount2(target, MNT_DETACH);
+    printf(" umount=%d", failed(umount2("/proc/self/exe", MNT_DETACH)));
+    printf(" on it=%d", bound(target, "/proc/self/exe"));
+    holds(path);
     printf(" umount=%d", failed(umount2("/proc/self/exe", MNT_DETACH)));
     need(unlink(path), "unlink");
     /* It is a file still, which is no mount's root and takes no mount. */
@@ -125,6 +265,20 @@ static int as_program(const char *path) {
     printf(" fspick=%d", failed(syscall(433, AT_FDCWD, exe, 0)));
     printf(" pivot_root=%d", failed(syscall(SYS_pivot_root, exe, exe)));
     printf(" a name in it=%d", failed(umount2("/proc/self/exe/x", MNT_DETACH)));
+    copies(target);
+    /* By a symbolic link that leads to that link. */
+    struct stat was = {0}, is = {0};
+    need(symlink(exe, gone), "symlink");
+    int tree = syscall(428, AT_FDCWD, gone, 1);
+    printf(" by a link tree=%d", failed(tree));
+    printf(",%d", stat(exe, &was) == 0 && fstat(tree, &is) == 0 && is.st_ino == was.st_ino);
+    if (tree >= 0) close(tree);
+    unlink(gone);
+    need(mkdir(gone, 0755), "proc");
+    need(mount("proc", gone, "proc", 0, NULL), "mount proc");
+    through_another(gone);
+    need(umount2(gone, MNT_DETACH), "proc");
+    need(rmdir(gone), "proc");
     printf(" on it=%d", bound(target, exe));
     printf(" bind=%d", bound("/proc/self/exe", target));
     holds(target);
@@ -257,6 +411,22 @@ static void on_the_way(void) {
             printf("may not look %s bind=%d", of[i], bound(name, to));
             printf(" umount=%d", failed(umount2(name, 0)));
             printf(" tree=%d\n", failed(syscall(428, AT_FDCWD, name, 1)));
+            /* What an open tells first: that a link is there, or the caller. */
+            static const char *opens[] = {"open", "path", "nofollow", "itself"};
+            static const int as[] = {0, O_PATH, O_NOFOLLOW, O_PATH | O_NOFOLLOW};
+            static const int walks[] = {0, 1, 2, 4, 8, 16, 6};
+            for (int f = 0; f < 4; f++) {
+                int got = open(name, as[f]);
+                printf("  %s %s=%d", of[i], opens[f], failed(got));
+                if (got >= 0) close(got);
+                for (int r = 0; r < 7; r++) {
+                    unsigned long how[3] = {as[f], 0, walks[r]};
+                    got = syscall(437, AT_FDCWD, name, how, sizeof how);
+                    printf(" %d", failed(got));
+                    if (got >= 0) close(got);
+                }
+                printf("\n");
+            }
         }
         fflush(stdout);
         _exit(0);
@@ -310,6 +480,81 @@ static void on_the_way(void) {
         exit(1);
     }
     waitpid(child, NULL, 0);
+
+    /* The name of one that runs while a mount covers it. */
+    static const char *hows[] = {"link", "descriptor"}, *changes[] = {"remove", "rename", "directory", "replace"};
+    char at[80], part_of[3][96];
+    snprintf(at, sizeof at, "%s/covered", base);
+    need(mkdir(at, 0755), "covered");
+    snprintf(part_of[0], sizeof part_of[0], "%s/d", at);
+    snprintf(part_of[1], sizeof part_of[1], "%s/d/prog", at);
+    snprintf(part_of[2], sizeof part_of[2], "%s/other", at);
+    for (int i = 0; i < 8; i++) {
+        need(mount("none", at, "tmpfs", 0, NULL), "covered");
+        need(mkdir(part_of[0], 0755), "d");
+        for (int which = 1; which < 3; which++) {
+            from = open("/proc/self/exe", O_RDONLY), copy = open(part_of[which], O_CREAT | O_WRONLY, 0755);
+            need(from, "exe");
+            need(copy, "copy");
+            for (ssize_t n; (n = read(from, part, sizeof part)) > 0;) need(write(copy, part, n), "copy");
+            close(from);
+            close(copy);
+        }
+        fflush(stdout);
+        child = fork();
+        need(child, "fork");
+        if (child == 0) {
+            execl(part_of[1], "program", "as-covered", at, hows[i / 4], changes[i % 4], NULL);
+            exit(1);
+        }
+        int status = 0;
+        waitpid(child, &status, 0);
+        printf("status=%d\n", status);
+        away(at);
+    }
+    /* The copies of one that runs from a tree of `open_tree`. */
+    static const char *tree_hows[] = {"path", "link", "descriptor"}, *in_tree[] = {"kept", "rename", "remove", "close", "anew"};
+    char other_proc[96];
+    snprintf(other_proc, sizeof other_proc, "%s/p", at);
+    for (int i = 0; i < 15; i++) {
+        need(mount("none", at, "tmpfs", 0, NULL), "tree");
+        need(mkdir(part_of[0], 0755), "d");
+        need(mkdir(other_proc, 0755), "p");
+        for (int which = 1; which < 3; which++) {
+            from = open("/proc/self/exe", O_RDONLY), copy = open(part_of[which], O_CREAT | O_WRONLY, 0755);
+            need(from, "exe");
+            need(copy, "copy");
+            for (ssize_t n; (n = read(from, part, sizeof part)) > 0;) need(write(copy, part, n), "copy");
+            close(from);
+            close(copy);
+        }
+        int tree = syscall(428, AT_FDCWD, at, 1);
+        need(tree, "open_tree");
+        need(mount("proc", other_proc, "proc", 0, NULL), "proc");
+        fflush(stdout);
+        child = fork();
+        need(child, "fork");
+        if (child == 0) {
+            const char *how = tree_hows[i / 5];
+            char number[16], by[64];
+            snprintf(number, sizeof number, "%d", tree);
+            char *const next[] = {"program", "in-tree", at, (char *)how, (char *)in_tree[i % 5], number, NULL}, *const none[] = {NULL};
+            int fd = openat(tree, "d/prog", O_RDONLY | O_CLOEXEC);
+            need(fd, "program");
+            snprintf(by, sizeof by, "/proc/self/fd/%d", fd);
+            if (!strcmp(how, "path")) syscall(322, tree, "d/prog", next, none, 0);
+            else if (!strcmp(how, "link")) execve(by, next, none);
+            else syscall(322, fd, "", next, none, AT_EMPTY_PATH);
+            need(-1, "exec");
+        }
+        int status = 0;
+        waitpid(child, &status, 0);
+        printf("status=%d\n", status);
+        close(tree);
+        away(other_proc);
+        away(at);
+    }
+    need(rmdir(at), "covered");
     unlink(program);
 }
 
@@ -600,6 +845,8 @@ static void names_past_a_link(void) {
 }
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "as-program")) return as_program(argv[2]);
+    if (argc >= 5 && !strcmp(argv[1], "as-covered")) return as_covered(argc, argv);
+    if (argc == 6 && !strcmp(argv[1], "in-tree")) return as_in_tree(argv[2], argv[3], argv[4], atoi(argv[5]));
     char below[80], name[64];
     need(unshare(CLONE_NEWNS), "unshare");
     need(mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL), "private");

@@ -581,7 +581,8 @@ kernel.
   `RESOLVE_IN_ROOT` takes the directory as the root, where those stay but
   a magic link (`EXDEV`). With both scoping flags the call is `EINVAL`.
   `RESOLVE_CACHED` gives `EAGAIN` with `O_CREAT`, `O_TRUNC` or `O_TMPFILE`,
-  and otherwise always finds the file, as if every name were cached.
+  and otherwise always finds the file, as if every name were cached
+  ([one path differs](limitations.md)).
 
 - `O_TMPFILE` makes a regular file with no name in a directory of the
   in-memory file system (`/tmp` and every directory not mounted from the
@@ -4175,9 +4176,9 @@ kernel.
   into the copy, and `..` stays at its root. What is generated in `/proc`
   and `/dev`, a directory or a file, is copied as a bind mount shows it. A
   memfd, a pipe or a socket is on an internal mount that is copied for no
-  one (`EINVAL`). A removed file or directory is the root of its copy, which
-  stays in no tree: the descriptor's link and that of a file opened through
-  it read `/ (deleted)`, `fstat` shows the file with no links, `linkat` from
+  one, and a file of another mount namespace is not copied either (`EINVAL`).
+  A removed file or directory is the root of its copy, which stays in no
+  tree: the descriptor's link and that of a file opened through it read `/ (deleted)`, `fstat` shows the file with no links, `linkat` from
   it is `EXDEV`, and `move_mount` attaches it nowhere (`ENOENT`, `EINVAL`
   for a file onto a directory or the other way round). A removed directory,
   its copy or a descriptor of it opened by `.`, lists nothing, not even `.`
@@ -6837,7 +6838,9 @@ kernel.
   resolved; for the first program, the path the CLI gives it: its path in a
   `--mount`, else `/<file name>`)
   and to the current directory. `stat` and `open` follow them, and
-  `O_NOFOLLOW` does not (`ELOOP`). `execve` of `exe` (this process's or,
+  `O_NOFOLLOW` does not (`ELOOP`). `exe` leads to the program's file itself,
+  also once its name is removed, taken by another file or covered by a mount,
+  or its mount is detached. `execve` of `exe` (this process's or,
   for a reader that may look at it, another's) runs the program it leads
   to, as Linux's walk jumps to the file without searching its
   directories; `AT_SYMLINK_NOFOLLOW` refuses it (`ELOOP`), and a

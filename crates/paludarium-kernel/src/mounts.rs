@@ -461,25 +461,76 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
         let raw = maybe_empty(c, ptr, empty)?;
         return crate::files::open_tree_path(c, dfd, raw, !follow, cloexec);
     }
-    let raw = maybe_empty_mount(c, (dfd, ptr), empty, follow)?;
+    let (raw, no_path) = match maybe_empty_mount(c, (dfd, ptr), empty, follow) {
+        // A removed program, by its `exe` link: a file as below. Or what is on
+        // a mount that was unmounted, by a descriptor's.
+        Err(e) if crate::files::names_removed(c, dfd, ptr, follow) => {
+            let raw = crate::files::string(c, ptr)?;
+            if flags & OPEN_TREE_NAMESPACE != 0 {
+                let directory = crate::files::names_left(c, dfd, ptr, follow);
+                return Err(if directory { e } else { Errno::ENOTDIR });
+            }
+            (raw, Some(e))
+        }
+        // A file of another namespace is no directory before it is no
+        // mount's of the caller's.
+        Err(_)
+            if flags & OPEN_TREE_NAMESPACE != 0
+                && follow
+                && crate::files::leads_to_file(c, dfd, ptr) =>
+        {
+            return Err(Errno::ENOTDIR);
+        }
+        // A mount that is not the caller's to copy, which is asked once the
+        // copy is counted.
+        Err(Errno::EINVAL) if flags & OPEN_TREE_CLONE != 0 => {
+            count_detached(c)?;
+            return Err(Errno::EINVAL);
+        }
+        raw => (raw?, None),
+    };
     // A file no path names: a namespace needs a directory (`ENOTDIR`), and
-    // the kernel's internal mounts copy none (`EINVAL`). A removed file or
-    // directory is the root of the copy of its mount, which stays detached.
-    if let Some(d) = crate::files::unnamed_at(c, dfd, &raw, follow)? {
+    // the kernel's internal mounts and those of another namespace copy none
+    // (`EINVAL`). A removed file or directory is the root of the copy of its
+    // mount, which stays detached.
+    if let Some(d) = crate::files::unnamed_at(c, dfd, &raw, follow, no_path.is_some())? {
         if flags & OPEN_TREE_NAMESPACE != 0 && d.file.stat()?.mode & 0o170000 != 0o040000 {
             return Err(Errno::ENOTDIR);
         }
         if flags & OPEN_TREE_CLONE != 0 {
-            if crate::files::on_uncopied_mount(c, &d) {
+            let counted = count_detached(c)?;
+            if crate::files::on_uncopied_mount(c, &d) || crate::files::opened_elsewhere(c, &d) {
                 return Err(Errno::EINVAL);
             }
-            return crate::files::open_tree_copy(c, (dfd, raw), !follow, cloexec, &d);
+            return crate::files::open_tree_copy(c, (dfd, raw), !follow, cloexec, &d, counted);
         }
     }
+    // Not what the path as given is, such as the link itself.
+    if let Some(e) = no_path {
+        return Err(e);
+    }
     let found = crate::files::mount_at(c, dfd, raw.clone(), follow, empty)?;
-    // A mount that was unmounted and is only held is in no namespace.
-    let held = |found: &Vec<u8>| c.files.namespaced().on_unmounted(found);
-    if found.as_ref().is_some_and(held) {
+    // Before anything is asked of the mount.
+    let counted = match &found {
+        Some(_) if flags & OPEN_TREE_CLONE != 0 => Some(count_detached(c)?),
+        _ => None,
+    };
+    // A mount that was unmounted and is only held is in no namespace, which
+    // is asked after a new namespace's root is found to be a directory.
+    if let Some(found) = &found
+        && c.files.namespaced().on_unmounted(found)
+    {
+        let directory = |s: paludarium_vfs::FileStat| s.mode & 0o170000 == 0o040000;
+        let needs = flags & OPEN_TREE_NAMESPACE != 0;
+        if needs
+            && !c
+                .files
+                .namespaced()
+                .metadata(found, follow)
+                .is_ok_and(directory)
+        {
+            return Err(Errno::ENOTDIR);
+        }
         return Err(Errno::EINVAL);
     }
     if flags & OPEN_TREE_NAMESPACE != 0 {
@@ -491,7 +542,8 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
     let drops = flags & OPEN_TREE_DROP_MNTNS_MOUNTS != 0;
     let (point, pin) = match found {
         Some(found) => {
-            let admit = || Ok(count_detached(c)? as Arc<dyn std::any::Any + Send + Sync>);
+            let counted = counted.ok_or(Errno::EINVAL)?;
+            let admit = || Ok(counted as Arc<dyn std::any::Any + Send + Sync>);
             c.files
                 .namespaced()
                 .clone_tree(&found, follow, (recurse, drops), admit)?
@@ -778,8 +830,9 @@ fn lock_moved(c: &Context<'_>, source: &[u8], refused: bool) -> Result<(), Errno
 }
 
 /// The errno of a `mount` with `flags` on the path at `ptr`, whose lookup gave
-/// `e`: a removed program there is found, so what is asked before the target
-/// is used comes first, and a change of a mount finds none (`EINVAL`).
+/// `e`: a program that no path names is found there, so what is asked before
+/// the target is used comes first, a change of a mount finds none (`EINVAL`),
+/// and nothing is mounted on it (`ENOENT`).
 fn refused_target(c: &Context<'_>, ptr: u64, flags: u64, e: Errno) -> Errno {
     if !crate::files::names_removed(c, AT_FDCWD, ptr, true) {
         return e;
@@ -797,7 +850,11 @@ fn refused_target(c: &Context<'_>, ptr: u64, flags: u64, e: Errno) -> Errno {
     }
     let changes = flags & MS_REMOUNT != 0
         || flags & MS_BIND == 0 && flags & (MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE) != 0;
-    if changes { Errno::EINVAL } else { e }
+    if changes {
+        Errno::EINVAL
+    } else {
+        Errno::ENOENT
+    }
 }
 /// `mount(source, target, type, flags, data)`, as Linux's `SYSCALL_DEFINE5(mount)`,
 /// `do_mount` and `path_mount`: the type, the source and the options are
@@ -1014,7 +1071,7 @@ fn bind(
     // A memfd's, a pipe's or a socket's link: the kernel's internal mounts
     // bind none (`__do_loopback`), once the target takes a mount; nor does
     // the mount of another namespace that holds a removed file.
-    if let Some(d) = crate::files::unnamed_at(c, AT_FDCWD, &source, true)?
+    if let Some(d) = crate::files::unnamed_at(c, AT_FDCWD, &source, true, false)?
         && (crate::files::on_uncopied_mount(c, &d) || crate::files::opened_elsewhere(c, &d))
     {
         lock_mount(refused)?;
