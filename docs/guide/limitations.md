@@ -2165,7 +2165,7 @@ still follow 7.0 and are moving to master
   paths or descriptors, one through a proc file system `mount` or
   `fsmount` made, reads the other through that file system's view too
   (which can only matter where both are in `/proc`, which most such calls
-  refuse). Four more are being implemented. `stat` through a `cwd` or
+  refuse). More are being implemented. `stat` through a `cwd` or
   `root` link that leads into another proc file system than the link's, or
   that has a slash after it, can show another device and inode than the
   directory's. In a proc file system `mount` made, a name after such a link
@@ -2174,12 +2174,42 @@ still follow 7.0 and are moving to master
   And there a `..` after a file or a name that is not there
   (`/tmp/p/version/..`) opens the directory, where Linux gives `ENOTDIR` or
   `ENOENT`, as `/proc` itself does here; an open with `O_CREAT` tells
-  `EISDIR` or `EEXIST` of it, and of a `.` after a file. An `open` by
-  `/proc/self/cwd` or `root` fails (`EOPNOTSUPP`, `ENOENT`) when it leads
-  into a proc file system `mount` made; an `open` there takes a slash or a
-  `.` after a file, and `O_NOFOLLOW` for a link with one after it; and
-  `openat2`'s `RESOLVE_NO_MAGICLINKS`, `RESOLVE_NO_SYMLINKS` and
-  `RESOLVE_IN_ROOT` do not see the magic links there.
+  `EISDIR` or `EEXIST` of it, and of a `.` after a file. So does `openat2`
+  with `RESOLVE_*` flags by an absolute path, where `O_CREAT` can also open
+  the file itself, and `RESOLVE_NO_SYMLINKS` does not refuse a link there
+  (`/tmp/p/self`) with `ELOOP`. And a `..` out of
+  such a file system, from a descriptor of its root, does not ask whether
+  the caller may search the directories it then goes through (`EACCES`), and
+  with `RESOLVE_*` flags it may find nothing (`ENOENT`). A path without
+  those flags that leaves the kernel's own `/proc` by `..` for such a file
+  system (`/proc/../tmp/p`) is `EACCES` where only the second refuses the
+  caller (`EOPNOTSUPP` by way of `sysvipc`), and so is one through a bind
+  mount of the caller's own `fd`, where Linux opens both. Where one proc file
+  system is mounted on another at `/proc`, a covered one that is closed to the
+  caller still refuses it (`EACCES`). An open without `RESOLVE_*` flags from a
+  descriptor of a third, mounted elsewhere, may reach the one on `/proc`, and an
+  open from a directory of such a file system, by a descriptor or as the working
+  directory, goes on in what is mounted over its root since. With them, a file
+  of another file system that is mounted in such a covered one is looked for by
+  its path, which may lead to what the covering one has there. And with them, `..`
+  from a descriptor of such a file system goes on by the file's path out of a
+  mount that `MNT_DETACH` took away, where Linux stays at its root, or that is in
+  another mount namespace, where Linux goes on in that one; a scoped walk
+  (`RESOLVE_BENEATH`, `RESOLVE_IN_ROOT`) in one taken away that goes through
+  `self/..` is not told `EAGAIN`, as Linux tells it. Where a file system of another
+  kind is mounted on `/proc`, the names in it are looked for in the kernel's own
+  (`ENOENT`). What `openat2` with
+  `RESOLVE_*` flags opens from a descriptor of a bind mount of the kernel's own
+  `/proc`, or of a directory in it, does not keep that mount in use: once the
+  descriptor is closed, `umount2` takes the mount away, where Linux gives
+  `EBUSY`.
+  And a name or a slash after a `cwd` or descriptor link in `/proc` that
+  leads into such a file system (`/proc/self/fd/N/uptime`) goes on in the
+  kernel's own `/proc`.
+- **A symbolic link whose text ends in a slash**: an open that follows one as
+  the last name of its path reaches a file it leads to, and one with
+  `O_CREAT` makes or opens that file. Linux gives `ENOTDIR`, and `EISDIR` for
+  `O_CREAT`. This is being implemented.
 - **A mount on a file in a process's `net`**: nothing is mounted there
   (`ENOENT`), as in Linux master (eeecea75ece2), where Linux 7.0 without that
   fix mounts on it and loses the mount at the next lookup. A unit test checks

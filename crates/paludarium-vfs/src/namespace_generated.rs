@@ -878,10 +878,16 @@ impl NamespacedFs {
     }
     /// [`Self::generated`], with the file system the file is of.
     fn generated_of(&self, path: &[u8], follow: bool) -> Option<GeneratedAt> {
-        if !self.table.generated.load(Ordering::SeqCst) {
+        if !self.shows_generated() {
             return None;
         }
         self.generated_mount_of(path, follow)
+    }
+    /// Whether a mount has shown files the kernel makes, so that
+    /// [`Self::generated`] may find any.
+    #[must_use]
+    pub fn shows_generated(&self) -> bool {
+        self.table.generated.load(Ordering::SeqCst)
     }
     /// [`Self::generated_of`], the kernel's own `/proc` and `/dev` where
     /// they are too, whose files it finds without asking.
@@ -901,6 +907,37 @@ impl NamespacedFs {
             .iter()
             .find(|e| e.token.unique == unique && within(path, &e.point))?;
         Self::generated_at(e, path.to_vec())
+    }
+    /// The root of the mount whose unique ID is `unique`, whatever is mounted on
+    /// top of it: the place it is mounted at, and the kernel's file there.
+    /// `None` where the namespace has no such mount, or it is one of other files.
+    #[must_use]
+    pub fn generated_root_on(&self, unique: u64) -> Option<GeneratedAt> {
+        let entries = self.table.snapshot();
+        let e = entries.iter().find(|e| e.token.unique == unique)?;
+        Self::generated_at(e, e.point.clone())
+    }
+    /// Whether a mount covers `place`, a path on the mount whose unique ID is
+    /// `unique`.
+    #[must_use]
+    pub fn covered_on(&self, unique: u64, place: &[u8]) -> bool {
+        let entries = self.table.snapshot();
+        entries
+            .iter()
+            .find(|e| e.token.unique == unique)
+            .is_some_and(|below| {
+                entries
+                    .iter()
+                    .any(|e| e.parent == below.id() && e.id() != below.id() && e.point == place)
+            })
+    }
+    /// What keeps the mount whose unique ID is `unique` in use, whatever is
+    /// mounted on top of it now: `None` where the namespace has no such mount.
+    #[must_use]
+    pub fn pin_on(&self, unique: u64) -> Option<MountPin> {
+        let entries = self.table.snapshot();
+        let e = entries.iter().find(|e| e.token.unique == unique)?;
+        Some(MountPin::new(&e.token, false))
     }
     /// The file of the kernel's at `place` on the mount `e`, if `e` shows
     /// those.

@@ -47,7 +47,7 @@ pub(crate) fn last_is_name(raw: &[u8]) -> bool {
     !name.is_empty() && name != b"." && name != b".."
 }
 /// Whether `raw` ends in a slash after a name.
-fn slash_after_name(raw: &[u8]) -> bool {
+pub(crate) fn slash_after_name(raw: &[u8]) -> bool {
     raw.last() == Some(&b'/') && last_is_name(raw)
 }
 /// `raw` without the slashes it ends in, which would have a walk follow
@@ -493,10 +493,21 @@ pub(crate) fn walk(
     raw: &[u8],
     follow: bool,
 ) -> Result<Found, Errno> {
+    walk_on(files, creds, dir, raw, files.jumped(raw), follow)
+}
+/// [`walk`] of `raw`, whose first `jumped` bytes, if any, are the file that
+/// a magic link on the way led to: the walk goes on from it, as from a
+/// starting directory.
+fn walk_on(
+    files: &Files,
+    creds: &Credentials,
+    dir: u64,
+    raw: &[u8],
+    jumped: Option<usize>,
+    follow: bool,
+) -> Result<Found, Errno> {
     let follow = follow || raw.last() == Some(&b'/');
-    // A magic link on the way leads to a file the walk goes on from, as from
-    // a starting directory.
-    let (start, raw) = match files.jumped(raw) {
+    let (start, raw) = match jumped {
         Some(at) => (raw[..at].to_vec(), &raw[at..]),
         None if raw.first() == Some(&b'/') => (files.root(), raw),
         None => (files.path(dir, b".".to_vec())?, raw),
@@ -552,6 +563,11 @@ pub(crate) fn walk(
                 parts.push(part);
                 continue;
             }
+        }
+        // The root of the proc file system an `openat2` walk ended in was searched
+        // just now. What the file system shows at `/proc` may be another's.
+        if here == b"/proc" && crate::proc_mounts::own_paths() {
+            return Ok(Found::default());
         }
         if in_proc.is_some() && crate::files::generated(&here) {
             match &part[..] {
@@ -677,6 +693,33 @@ fn added_below_dev(here: &[u8], part: &[u8]) -> bool {
         && !matches!(part, b"." | b".." | b"shm" | b"pts" | b"mqueue")
         && crate::devices::entry(&[b"/dev/", part].concat()).is_none()
 }
+/// Searches the one directory `here` for the name `part`, as [`walk`] does
+/// each that it goes through. What is there and no directory, or not there,
+/// is left for the walk to tell. `known` is what the file system gave for
+/// `here`, if the walk has asked it.
+pub(crate) fn search_one(
+    files: &Files,
+    creds: &Credentials,
+    here: &[u8],
+    part: &[u8],
+    known: Option<FileStat>,
+) -> Result<(), Errno> {
+    if unchecked(creds) {
+        return Ok(());
+    }
+    if let Some(directory) = crate::proc_nodes::directory(files, here) {
+        return permission(creds, &directory, MAY_EXEC);
+    }
+    if crate::files::generated(here) {
+        return searched_in_dev(files, creds, here, std::iter::once(&part.to_vec()));
+    }
+    match known.or_else(|| files.fs().metadata(here, false).ok()) {
+        Some(stat) if stat.mode & TYPE == DIRECTORY => {
+            permission(creds, &as_it_is(files, here, stat), MAY_EXEC)
+        }
+        _ => Ok(()),
+    }
+}
 /// Searches `/dev` and `/dev/pts`, with any mode root gave them, for each
 /// of `names` that a walk going on from `at` looks up in them, `.` and `..`
 /// too.
@@ -760,14 +803,28 @@ pub(crate) fn open(
     // A name with a trailing slash is no file to make, whatever is there,
     // once the directory it is in is found: a link there is not followed
     // first (`open_last_lookups`).
-    if flags & (O_CREAT | O_PATH) == O_CREAT
-        && raw.last() == Some(&b'/')
-        && last_is_name(raw)
-        && walk(files, creds, dir, trimmed(raw), false)?
+    if flags & (O_CREAT | O_PATH) == O_CREAT && raw.last() == Some(&b'/') && last_is_name(raw) {
+        // Where the open's own walk went on from is told of the whole path.
+        let name = trimmed(raw);
+        let jumped = files
+            .jumped(raw)
+            .filter(|&at| at <= name.len())
+            .or_else(|| files.jumped(name));
+        // A walk through `/dev` does not tell of `/dev/shm`, whose files are
+        // the file system's.
+        let in_a_directory = walk_on(files, creds, dir, name, jumped, false)?
             .parent
             .is_some()
-    {
-        return Err(Errno::EISDIR);
+            || directory_of(files, dir, raw).is_some_and(|parent| {
+                !generated(&parent)
+                    && files
+                        .fs()
+                        .metadata(&parent, true)
+                        .is_ok_and(|stat| stat.mode & TYPE == DIRECTORY)
+            });
+        if in_a_directory {
+            return Err(Errno::EISDIR);
+        }
     }
     may_follow_links(files, creds, dir, raw, follow)?;
     let found = search(files, creds, dir, raw, follow)?;
@@ -805,9 +862,9 @@ pub(crate) fn open(
             }
             match file.mode & TYPE {
                 // A symbolic link not followed is ELOOP, and a directory
-                // opened to write EISDIR, which open finds.
+                // opened to write or with O_CREAT EISDIR, which open finds.
                 SYMLINK => Ok(None),
-                DIRECTORY if mask & MAY_WRITE != 0 => Ok(None),
+                DIRECTORY if mask & MAY_WRITE != 0 || flags & O_CREAT != 0 => Ok(None),
                 _ => {
                     permission(creds, &file, mask)?;
                     attributes::may_open(creds, &file, flags).map(|()| None)
