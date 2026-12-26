@@ -327,6 +327,11 @@ fn next(c: &mut Context<'_>, file: &SignalFile) -> Result<Option<signals::Pendin
     );
     let mask = file.mask.load(Ordering::SeqCst) & !immutable;
     if !crate::waits::held() {
+        // One of its timers may be due since the wait for its period.
+        if crate::waits::may_sit_out() {
+            let now = c.host.clock(paludarium_host::ClockId::Monotonic)?;
+            c.group.expire_timer(c.process, now);
+        }
         return Ok(take(c, mask));
     }
     c.group.drain_process(c.process);

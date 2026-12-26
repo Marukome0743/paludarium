@@ -909,6 +909,47 @@ fn bpf_prog_verify_takes_and_refuses_programs() {
     );
 }
 
+/// The receiver's filter runs once for a datagram whose sender slept, not
+/// also for the held attempt before it, with room or without.
+#[test]
+fn a_held_send_runs_no_filter() {
+    let mut e = Env::new();
+    let (a, b) = e.pair();
+    // The filter counts its runs in the map's one value.
+    let counts = e.map(2, 4, 8, 1, 0);
+    let mut insns = key4(counts).to_vec();
+    insns.extend([
+        call(LOOKUP),
+        jeq(0, 0, 3),
+        ldx_dw(1, 0, 0),
+        add(1, 1),
+        stx_dw(0, 1, 0),
+        mov(0, -1),
+        exit(),
+    ]);
+    let counter = e.program(&insns);
+    assert!(counter >= 0, "{counter}");
+    assert_eq!(e.attach(b, counter), 0);
+    // `BPF_MAP_LOOKUP_ELEM` of the key 0.
+    let runs = |e: &mut Env| {
+        let (key, value) = (ARG + 0x40, ARG + 0x50);
+        e.put(key, &[0; 8]);
+        let attr = [counts as u64, key, value, 0].map(u64::to_le_bytes);
+        e.put(ARG + 0x60, &attr.concat());
+        assert_eq!(e.call(BPF, [1, ARG + 0x60, 32, 0, 0, 0]), 0);
+        e.word(value)
+    };
+    let wakes = i64::from(-crate::waits::WAKES.0);
+    for sent in 1..=3 {
+        for _ in 0..2 {
+            let held = crate::waits::hold(|| e.send(a, OUT, 5, 0x40));
+            assert_eq!((held, runs(&mut e)), (wakes, sent - 1));
+        }
+        assert_eq!(e.send(a, OUT, 5, 0x40), 5);
+        assert_eq!(runs(&mut e), sent);
+    }
+}
+
 /// bpf-prog-attach, to its division and remainder: `SO_ATTACH_BPF` and the
 /// other filter options' errors, filters that drop, keep part of or read a
 /// datagram, a locked filter, a map that counts, and the results of

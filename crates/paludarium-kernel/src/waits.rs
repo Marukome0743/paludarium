@@ -130,6 +130,22 @@ pub(crate) fn moves() -> Result<(), Errno> {
     if held() { Err(WAKES) } else { Ok(()) }
 }
 
+/// Takes the pending `error` of a socket or the like, as a file does for
+/// the call it ends: a held attempt leaves it there and gives [`WAKES`] in
+/// its place, as another may take it before the task runs.
+pub(crate) fn take_error(error: &mut Option<Errno>) -> Option<Errno> {
+    if error.is_some() && held() {
+        return Some(WAKES);
+    }
+    error.take()
+}
+
+/// Whether the calling thread runs a system call of a deadline task, which
+/// may wait for its period in the middle of it: its timers go on then.
+pub(crate) fn may_sit_out() -> bool {
+    WAKER.with(|waker| waker.borrow().is_some())
+}
+
 /// Makes one attempt as [`Slept::attempt`] holds it, which holds no later
 /// one of the thread, also if this one panics.
 pub(crate) fn hold<T>(attempt: impl FnOnce() -> T) -> T {
@@ -180,7 +196,7 @@ impl Slept {
     /// Whether a wake-up of the call is to be counted before it moves
     /// anything: it slept, in a deadline task.
     pub(crate) fn counts(&self) -> bool {
-        self.0 && WAKER.with(|waker| waker.borrow().is_some())
+        self.0 && may_sit_out()
     }
     /// The call, if it slept, has woken ([`woken`]).
     pub(crate) fn over(&mut self, host: &dyn Host) {
