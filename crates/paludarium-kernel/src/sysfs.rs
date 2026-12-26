@@ -12,10 +12,9 @@
 //! switch reads `0\n` or `1\n`; a write needs `CAP_SYS_TIME` (`EPERM`), then
 //! takes a boolean as `kstrtobool` reads it (`EINVAL`), and turns the clock
 //! on or off, all of it taken whatever it held. No name can be made, removed
-//! or renamed there (`EPERM`, and `EOPNOTSUPP` for a regular file, as on
-//! master, 48bcdb86d9ff), but
-//! `chmod`, `chown` and `utimensat` change any of them until the machine
-//! ends.
+//! or renamed there (`EPERM`, and `EOPNOTSUPP` for a new regular file or
+//! directory, as on master, 48bcdb86d9ff), but `chmod`, `chown` and
+//! `utimensat` change any of them until the machine ends.
 //!
 //! It is mounted on `/sys` from start-up, and `mount -t sysfs` mounts it
 //! again: one superblock for each network namespace ([`Super`]), which all
@@ -386,6 +385,14 @@ fn node_stat(node: Node, cpus: usize, started: i128) -> FileStat {
     }
 }
 
+impl SysFs {
+    /// A call that makes a name: `EEXIST` for one that is there, before
+    /// `refused`, what a directory without the operation gives.
+    fn made(&self, path: &[u8], refused: Errno) -> Errno {
+        self.at(path).map_or(refused, |_| Errno::EEXIST)
+    }
+}
+
 impl HostFs for SysFs {
     fn open(&self, path: &[u8], flags: u32, _mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         let Some((node, cpus)) = self.at(path) else {
@@ -425,18 +432,18 @@ impl HostFs for SysFs {
             .map(|(node, cpus)| self.changes.shown(node_stat(node, cpus, self.started)))
             .ok_or(Errno::ENOENT)
     }
-    fn mkdir(&self, _: &[u8], _: u32) -> Result<(), Errno> {
-        Err(Errno::EPERM)
+    fn mkdir(&self, path: &[u8], _: u32) -> Result<(), Errno> {
+        Err(self.made(path, Errno::EOPNOTSUPP))
     }
     fn unlink(&self, path: &[u8], _: bool) -> Result<(), Errno> {
         self.at(path)
             .map_or(Err(Errno::ENOENT), |_| Err(Errno::EPERM))
     }
-    fn link(&self, _: &[u8], _: &[u8]) -> Result<(), Errno> {
-        Err(Errno::EPERM)
+    fn link(&self, _: &[u8], path: &[u8]) -> Result<(), Errno> {
+        Err(self.made(path, Errno::EPERM))
     }
-    fn symlink(&self, _: &[u8], _: &[u8]) -> Result<(), Errno> {
-        Err(Errno::EPERM)
+    fn symlink(&self, _: &[u8], path: &[u8]) -> Result<(), Errno> {
+        Err(self.made(path, Errno::EPERM))
     }
     fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, Errno> {
         self.at(path)
@@ -735,7 +742,7 @@ mod tests {
         for missing in [&b"/class"[..], b"/kernel/time/aux_clocks/8", b"/kernel/mm"] {
             assert_eq!(fs.metadata(missing, true), Err(Errno::ENOENT));
         }
-        assert_eq!(fs.mkdir(b"/x", 0o755), Err(Errno::EPERM));
+        assert_eq!(fs.mkdir(b"/x", 0o755), Err(Errno::EOPNOTSUPP));
         assert_eq!(
             fs.open(b"/x", O_CREAT | 1, 0o644).err(),
             Some(Errno::EOPNOTSUPP)
