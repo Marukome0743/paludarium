@@ -1785,7 +1785,8 @@ struct Cut {
 #[cfg(test)]
 thread_local! {
     /// Run once by this thread's next open before it takes write access to its
-    /// mount, all it asks before that being done.
+    /// mount, all it asks before that being done; or, of a FIFO, before it
+    /// waits for the other end.
     pub(crate) static BEFORE_WRITER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -2873,6 +2874,7 @@ impl HostFs for CoherentFs {
         // found. That none is made there is for the open's own walk to tell.
         if flags & O_TRUNC != 0
             && flags & O_PATH == 0
+            && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL
             && self.inner.read_only(path, follow).mount
             && lookup().is_ok_and(|(_, stat)| stat.mode & 0o170000 == REGULAR)
         {
@@ -2912,18 +2914,12 @@ impl HostFs for CoherentFs {
             .and_then(Result::ok)
             .filter(|(_, stat)| stat.mode & 0o170000 == REGULAR)
             .map(|(device, stat)| self.caches.write_lock((device, stat.inode)));
-        // `mnt_want_write`, before the file is changed.
+        // The open itself takes write access to the one mount its walk ends on
+        // before it makes or empties a file there (`mnt_want_write`).
         #[cfg(test)]
-        if truncation.is_some() {
+        if truncation.is_some() || flags & O_CREAT != 0 {
             before_writer();
         }
-        #[cfg(test)]
-        if truncation.is_none() && flags & O_CREAT != 0 {
-            before_writer();
-        }
-        let writes = truncation.is_some();
-        let writes = writes.then(|| self.inner.mount_writer(path, follow));
-        let writes = writes.transpose()?;
         let truncating = truncation
             .as_deref()
             .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
@@ -2975,7 +2971,7 @@ impl HostFs for CoherentFs {
             quiet: quiet_now(),
         }
         .writing(flags)?;
-        drop((writes, made));
+        drop(made);
         if later {
             let file = file.emptying(flags)?.opened(flags);
             // `handle_truncate`, after the open: at once where nobody was

@@ -1520,7 +1520,12 @@ fn no_remount_comes_between_an_opens_look_and_its_count() {
         let (there, seen) = (Arc::clone(&fs), Arc::clone(&told));
         super::BETWEEN.with(|between| {
             *between.borrow_mut() = Some(Box::new(move || {
-                std::thread::spawn(move || tell.send(remount(&there, id)).unwrap());
+                let (start, started) = mpsc::channel();
+                std::thread::spawn(move || {
+                    start.send(()).unwrap();
+                    tell.send(remount(&there, id)).unwrap();
+                });
+                started.recv().unwrap();
                 // It must not be through before the open is.
                 let early = lock(&seen).recv_timeout(std::time::Duration::from_millis(100));
                 assert!(early.is_err(), "{name}: {early:?}");
