@@ -4100,7 +4100,9 @@ fn change_generated_file(
             kernels_times(c, &target, opened, &stat, (touch, set))?;
             if let Some(entry) = node {
                 c.files.dev_nodes.change(entry, None, None, None, mtime);
-            } else if crate::proc_nodes::times_kept(&target, !follow) {
+            } else if (sysctl || !target.starts_with(b"/proc/sys/"))
+                && crate::proc_nodes::times_kept(&target, !follow)
+            {
                 keep(crate::proc_nodes::Changed {
                     mtime_ns: mtime,
                     ..Default::default()
@@ -5269,6 +5271,10 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     match (opened, crate::sysctl::entry(c, named)) {
         (Some(allowed), _) => allowed?,
         (None, Some(entry)) => crate::sysctl::permission(c, entry, creds, mode)?,
+        // A directory of a network device that is gone.
+        (None, None) if held.is_some() && named.starts_with(b"/proc/sys/") => {
+            return Err(Errno::ENOENT);
+        }
         (None, None) => crate::permissions::permission(creds, &stat, mode as u32)?,
     }
     // "SuS v2 requires we report a read only fs too": writing a file that
@@ -5346,10 +5352,11 @@ fn own_file_system_at(path: &[u8]) -> Option<u64> {
 }
 /// Whether the caller may use the file at `path`, which `stat` describes,
 /// in the ways of `mask`: a setting of `/proc/sys` by its own rule
-/// (`proc_sys_permission`), `opened` as it was opened, a process's own `fd`
-/// always (`proc_fd_permission`; of an `opened` one, that of the task it was
-/// opened for, whose number another may have by now), and any other by its
-/// mode.
+/// (`proc_sys_permission`), `opened` as it was opened and `ENOENT` for a
+/// directory that is gone, a process's own `fd` that is `opened` always
+/// (`proc_fd_permission`: that of the task it was opened for, whose number
+/// another may have by now, which a path alone does not tell), and any other
+/// by its mode.
 fn kernels_permission(
     c: &Context<'_>,
     path: &[u8],
@@ -5361,7 +5368,11 @@ fn kernels_permission(
     let setting = opened
         .and_then(|d| crate::sysctl::opened_permission(&d.file, creds, u64::from(mask)))
         .or_else(|| {
-            let entry = crate::sysctl::entry(c, path)?;
+            let Some(entry) = crate::sysctl::entry(c, path) else {
+                return path
+                    .starts_with(b"/proc/sys/")
+                    .then_some(Err(Errno::ENOENT));
+            };
             Some(crate::sysctl::permission(c, entry, creds, u64::from(mask)))
         });
     if let Some(allowed) = setting {
@@ -5370,19 +5381,11 @@ fn kernels_permission(
     let pid = c.process.pid;
     let descriptors = crate::proc::dentry(path, pid, c.tid)
         .is_some_and(|(.., rest)| matches!(&rest[..], b"fd" | b"map_files"));
-    let own = || match opened {
-        Some(d) => d
-            .file
-            .as_any()
-            .and_then(crate::proc::task_inode)
-            .is_some_and(|inode| inode.is_of(pid, c.processes)),
-        // Nor is the working directory's, once that task is gone.
-        None => {
-            dentry(c, path).is_some_and(|(of, ..)| of == pid)
-                && !(c.files.cwd_task_gone() && c.files.cwd_reached().is_ok_and(|cwd| cwd == path))
-        }
-    };
-    if descriptors && own() {
+    let own = opened
+        .and_then(|d| d.file.as_any())
+        .and_then(crate::proc::task_inode)
+        .is_some_and(|inode| inode.is_of(pid, c.processes));
+    if descriptors && own {
         return Ok(());
     }
     crate::permissions::permission(creds, stat, mask)

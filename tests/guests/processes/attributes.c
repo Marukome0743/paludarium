@@ -48,6 +48,8 @@ enum {
     USER = 1, TRUSTED = 2, SECURITY = 4, NAMES_BY_FD = 8, SHOWS = 16, FD_CHANGES = 32, FD_TIMES = 64,
     /* The two `user.` names, which only the newest kernels take of a socket, and all others. */
     NEW_NAMES = 128, ALL_BUT_NEW = 256,
+    /* All by its path, for a caller who is not root. */
+    PATH_BUT_ROOT = 512,
 };
 static int root;
 
@@ -202,7 +204,7 @@ static void one_without(struct file f, int without) {
     f.without = without;
     snprintf(f.link, sizeof f.link, "/proc/self/fd/%d", f.fd);
     for (int way = 0; way < WAYS; way++) {
-        if (way == BY_PATH && !*f.path) continue;
+        if (way == BY_PATH && (!*f.path || (!root && without & PATH_BUT_ROOT))) continue;
         plain(&f, way);
         extended(&f, way);
     }
@@ -231,7 +233,7 @@ static int own(void) {
         one_without(of("terminal", slave), SHOWS | FD_TIMES);
     }
     one_without(at("task file", "/proc/self/comm", O_RDWR), SHOWS);
-    one_without(at("task fd", "/proc/self/fd", O_RDONLY | O_DIRECTORY), SHOWS);
+    one_without(at("task fd", "/proc/self/fd", O_RDONLY | O_DIRECTORY), SHOWS | PATH_BUT_ROOT);
     one(at("namespace", "/proc/self/ns/uts", O_RDONLY));
     struct { long flags, maxmsg, msgsize, curmsgs, pad[4]; } attr = {.maxmsg = 1, .msgsize = 8};
     /* A name that nothing else on the machine has. */
@@ -469,7 +471,8 @@ static int removed(void) {
     static const unsigned made[] = {0, 1000, 0, 0, NAME, VA, 48 | 18 << 16, 9 | 1 << 16, 0x68746576, 0,
                                     32 | 2 << 16, 28 | 1 << 16, 0, 1001, 0, 0, NAME, VB};
     static const unsigned gone[] = {0, 1000, 0, 0};
-    static const char *const paths[] = {"/proc/sys/net/ipv4/conf/va/forwarding", "/proc/sys/net/ipv4/neigh/va/app_solicit"};
+    static const char *const paths[] = {"/proc/sys/net/ipv4/conf/va/forwarding", "/proc/sys/net/ipv4/neigh/va/app_solicit",
+                                        "/proc/sys/net/ipv4/conf/va", "/proc/sys/net/ipv4/neigh/va"};
     if (unshare(CLONE_NEWNET) || link_message(NEW, made, COUNT(made))) return 1;
     int fds[COUNT(paths)];
     for (unsigned i = 0; i < COUNT(paths); i++)

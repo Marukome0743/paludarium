@@ -330,6 +330,8 @@ fn an_open_setting_of_a_removed_device_is_not_there() {
     let fds = [
         open(&mut e, "/proc/sys/net/ipv4/conf/va/forwarding"),
         open(&mut e, "/proc/sys/net/ipv4/neigh/va/app_solicit"),
+        open(&mut e, "/proc/sys/net/ipv4/conf/va"),
+        open(&mut e, "/proc/sys/net/ipv4/neigh/va"),
     ];
     let given: Vec<u8> = [1u64, 5, 2, 6]
         .iter()
@@ -343,6 +345,9 @@ fn an_open_setting_of_a_removed_device_is_not_there() {
     e.m.write(GuestAddr(OUT), &given).unwrap();
     for fd in fds {
         assert_eq!(e.call(280, [fd, 0, 0, 0, 0]), -2);
+        // `faccessat2` with AT_EMPTY_PATH.
+        let empty = e.put(0, "");
+        assert_eq!(e.call(439, [fd, empty, 4, 0x1000, 0]), -2);
         assert_eq!(e.call(280, [fd, 0, OUT, 0, 0]), -1);
     }
 }
