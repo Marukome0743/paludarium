@@ -13617,7 +13617,7 @@ pub(crate) fn open_with(
     let below = flags & (O_CREAT | O_TMPFILE & !O_DIRECTORY) == 0
         && (raw.ends_with(b"/") || !crate::permissions::last_is_name(&raw));
     let mut searched = None;
-    let folder = kept_by_folder(c, dir, &raw);
+    let folder = kept_by_folder(c, dir, &raw, flags, resolve);
     // The mount that a walk in a mounted proc file system ended on.
     let mut came = None;
     // Whether it went by the files' own paths on a bind mount of the kernel's,
@@ -13733,7 +13733,7 @@ pub(crate) fn open_with(
             crate::permissions::open(c.files, credentials, dir, &raw, flags, found, makes)
         })
         .and_then(|created| {
-            may_write_generated(c, &p, flags)?;
+            may_write_generated(c, &p, flags, came.as_deref())?;
             Ok(created)
         }) {
         Ok(created) => landlock_before_open(
@@ -15808,7 +15808,11 @@ fn open_path(
             // A link on the way to a file the kernel generates.
             Err(e) => {
                 let target = generated_target(c, p, flags & O_NOFOLLOW == 0, e)?;
-                may_write_generated(c, &target, flags)?;
+                let on = mount_reached(c, None, &target, None, flags);
+                may_write_generated(c, &target, flags, on.as_deref())?;
+                if REOPENED.with_borrow(Option::is_none) && on.is_some() {
+                    REOPENED.set(Some((None, on)));
+                }
                 return open_path(c, &target, flags, mode);
             }
             Ok(file) => file,
@@ -15859,7 +15863,8 @@ fn kept_for(
     Ok(Arc::new(if writes { mount.writer()? } else { mount.pin() }))
 }
 /// The mount that the walk of an open with `flags` came to the kernel's file
-/// `p` on, which its descriptor keeps ([`Descriptor::keeps`]). Every open takes
+/// `p` on, which its descriptor keeps ([`Descriptor::keeps`]), and which tells
+/// whether it may write ([`may_write_generated`]). Every open takes
 /// it from here, once its walk is over, but for a walk that was on one mount
 /// all the way ([`Walked`]) and an open by a descriptor's link, which is on the
 /// mount that descriptor keeps.
@@ -15872,7 +15877,7 @@ fn kept_for(
 /// file it leads to is at `shown`.
 fn mount_reached(
     c: &Context<'_>,
-    folder: Option<(&'static [u8], Arc<paludarium_vfs::MountPin>)>,
+    folder: Option<Arc<paludarium_vfs::MountPin>>,
     p: &[u8],
     shown: Option<&[u8]>,
     flags: u32,
@@ -15884,8 +15889,8 @@ fn mount_reached(
     if shown.is_none() && base.is_none() || !stays_on_mount(p, flags) && !there() {
         return None;
     }
-    if let Some((_, keeps)) = folder.filter(|(of, _)| Some(*of) == base) {
-        return Some(keeps);
+    if folder.is_some() {
+        return folder;
     }
     let namespaced = c.files.namespaced();
     let pin = match (shown, crate::proc_mounts::reached(p)) {
@@ -15895,36 +15900,79 @@ fn mount_reached(
     };
     pin.map(Arc::new)
 }
-/// The mount that the folder `dir` keeps, where a walk of `raw` from it starts
-/// and stays, with the path the kernel has that file system at: for one that is
-/// not in the caller's namespace alone (as after `unshare`), where no path of
-/// the caller's leads to it.
+/// The mount that the folder `dir` keeps, where that is not in the caller's
+/// namespace (as after `unshare`), so that no path of the caller's leads to it:
+/// for a walk of `raw` from there, with `flags` and the `RESOLVE_*` flags
+/// `resolve`, which ends on that mount. It follows the links the kernel makes in
+/// the mount, and `..` as far as its root, which is as far as one that is
+/// unmounted goes; a scoped walk goes as far as the folder.
 fn kept_by_folder(
     c: &Context<'_>,
     dir: u64,
     raw: &[u8],
-) -> Option<(&'static [u8], Arc<paludarium_vfs::MountPin>)> {
-    if dir as i32 == -100 || raw.first() == Some(&b'/') {
+    flags: u32,
+    resolve: u64,
+) -> Option<Arc<paludarium_vfs::MountPin>> {
+    const O_NOFOLLOW: u32 = 0o400000;
+    let scoped = resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0;
+    if dir as i32 == -100 || raw.first() == Some(&b'/') && !scoped {
         return None;
     }
-    let mut below = 0;
-    for name in raw.split(|&b| b == b'/') {
-        below += match name {
-            b"" | b"." => 0,
-            b".." => -1,
-            _ => 1,
-        };
-        if below < 0 {
-            return None;
-        }
-    }
-    let (base, keeps) = {
+    let (folder, keeps) = {
         let fds = c.files.fds.lock().unwrap_or_else(PoisonError::into_inner);
         let d = fds.get(&(dir as u32))?;
-        (generated_mount(&d.path)?.1, d.keeps.clone()?)
+        generated_mount(&d.path)?;
+        (
+            crate::permissions::trimmed(&d.path).to_vec(),
+            d.keeps.clone()?,
+        )
     };
-    let elsewhere = c.files.namespaced().pin_on(keeps.unique()).is_none();
-    elsewhere.then_some((base, keeps))
+    if c.files.namespaced().pin_on(keeps.unique()).is_some() {
+        return None;
+    }
+    let mount = keeps.mount();
+    let root = mount.kernels_root()?;
+    let top = if scoped { &folder[..] } else { root };
+    let names = |text: &[u8]| -> Vec<Vec<u8>> {
+        text.split(|&b| b == b'/')
+            .filter(|name| !name.is_empty() && *name != b".")
+            .rev()
+            .map(<[u8]>::to_vec)
+            .collect()
+    };
+    let follow_last = flags & O_NOFOLLOW == 0 && flags & 0o300 != 0o300;
+    let mut at = folder.clone();
+    let mut left = names(raw);
+    let mut links = 0;
+    while let Some(name) = left.pop() {
+        if name == b".." {
+            if at == top {
+                if scoped || keeps.unmounted() {
+                    continue;
+                }
+                return None;
+            }
+            at.truncate(at.iter().rposition(|&b| b == b'/')?);
+            continue;
+        }
+        let next = [&at[..], b"/", &name].concat();
+        if !left.is_empty() || follow_last {
+            if crate::proc::leads_out(&next) {
+                return None;
+            }
+            if let Ok(Some(link)) = LinkPath::of(c, &next) {
+                let text = link.target(c).ok()?;
+                links += 1;
+                if text.first() == Some(&b'/') || links > 40 {
+                    return None;
+                }
+                left.extend(names(&text));
+                continue;
+            }
+        }
+        at = next;
+    }
+    Some(keeps)
 }
 /// Opening `/proc/self/fd/<n>`: a new handle on the file descriptor `n`
 /// holds, as Linux opens the link's file again. A file with a path is opened
@@ -18866,11 +18914,17 @@ pub(crate) fn opens_to_write(flags: u32) -> bool {
     open_mask(flags) & crate::permissions::MAY_WRITE != 0
 }
 /// `file_get_write_access` of an open to write of the file at `p`, once it
-/// may be opened: of a regular file, which in the kernel's own mounts
+/// may be opened, on the mount `on` that its walk came to ([`mount_reached`]):
+/// of a regular file, which in the kernel's own mounts
 /// `/proc` alone has, and which is no directory (`ENOTDIR`) before either.
 /// The open itself tells of a name that is not there and of a link it may
 /// not follow (`ELOOP`).
-fn may_write_generated(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errno> {
+fn may_write_generated(
+    c: &Context<'_>,
+    p: &[u8],
+    flags: u32,
+    on: Option<&paludarium_vfs::MountPin>,
+) -> Result<(), Errno> {
     const O_NOFOLLOW: u32 = 0o400000;
     const O_DIRECTORY: u32 = 0o200000;
     if flags & O_PATH == 0
@@ -18882,24 +18936,37 @@ fn may_write_generated(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errn
         if flags & O_DIRECTORY != 0 {
             return Err(Errno::ENOTDIR);
         }
-        generated_may_open(c, p, &stat, flags)?;
-        crate::permissions::want_write(c.files, p, true)?;
+        // A link out of `/proc` leads to a file its own open checks.
+        if crate::proc::leads_out(p) {
+            return Ok(());
+        }
+        let read_only = match on {
+            Some(pin) => pin.mount().read_only(),
+            None => (c.files.generated_flags(p)).map_or_else(Default::default, |(_, ro)| ro),
+        };
+        generated_may_open(c, p, &stat, flags, read_only.superblock)?;
+        if read_only.mount {
+            return Err(Errno(30)); // EROFS
+        }
     }
     Ok(())
 }
 /// `may_open` of the kernel's regular file at `p`, of `stat`, for an open
 /// that writes, as far as it comes before the mount's own `EROFS`: that of
-/// the superblock, then the file's permission. One that cuts the file asks
-/// the mount first (`mnt_want_write` of `O_TRUNC`), and a link out of
-/// `/proc` leads to a file its own open checks.
-fn generated_may_open(c: &Context<'_>, p: &[u8], stat: &FileStat, flags: u32) -> Result<(), Errno> {
+/// the superblock, where that is `read_only`, then the file's permission. One
+/// that cuts the file asks the mount first (`mnt_want_write` of `O_TRUNC`).
+fn generated_may_open(
+    c: &Context<'_>,
+    p: &[u8],
+    stat: &FileStat,
+    flags: u32,
+    read_only: bool,
+) -> Result<(), Errno> {
     const O_TRUNC: u32 = 0o1000;
-    if flags & O_TRUNC != 0 || crate::proc::leads_out(p) {
+    if flags & O_TRUNC != 0 {
         return Ok(());
     }
-    if let Some((_, read_only)) = c.files.generated_flags(p)
-        && read_only.superblock
-    {
+    if read_only {
         return Err(Errno(30)); // EROFS
     }
     let credentials = &c.process.credentials;

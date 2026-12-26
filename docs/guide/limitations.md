@@ -2433,6 +2433,11 @@ still follow 7.0 and are moving to master
   Linux's tmpfs can ignore case. A remount read-only of a whole file system
   from start-up (the root, or a host folder) is not refused for a file that is
   unlinked but still open (Linux's `s_remove_count`); this is being implemented.
+  Nor is one refused while a process has a removed directory of the file system
+  as its root since `chroot` (`EBUSY` on Linux), and a call of another thread
+  that changes a name or an attribute (`unlink`, `mkdir`, `rename`, `chmod`) may
+  still do so just after the mount became read-only, where Linux's holds write
+  access to the mount until it is through. Both are being implemented.
   A remount of a mount from start-up changes only its superblock's common
   flags: a `hostfs` one takes no option but the common ones
   (`EINVAL`), and the root's tmpfs options are checked but keep nothing.

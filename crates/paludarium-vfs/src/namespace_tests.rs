@@ -1339,6 +1339,37 @@ fn an_open_makes_a_file_where_a_link_leads_from_a_read_only_mount() {
     assert!(fs.metadata(b"/dev/shm/new", true).is_ok());
 }
 
+/// Where a walk fails before the last name of a file to make, that error comes
+/// before the one of the read-only mount, on a machine with nothing but its
+/// mounts from start-up too.
+#[test]
+fn a_walk_that_fails_is_told_before_a_read_only_mount() {
+    const MAKE: u32 = 0o101;
+    for (fs, fast) in [(machine().1, true), (started_machine(), false)] {
+        assert_eq!(fs.fast(), fast);
+        fs.symlink(b"/tmp/loop", b"/tmp/loop").unwrap();
+        fs.symlink(b"/tmp/absent/child", b"/tmp/link").unwrap();
+        fs.symlink(b"/tmp/new", b"/tmp/own").unwrap();
+        fs.open(b"/tmp/file", MAKE, 0o600).unwrap();
+        let root = fs.target(b"/").unwrap().id;
+        fs.reconfigure_mount(root, mount_flags::READONLY).unwrap();
+        let error = |path: &[u8]| fs.open_held(path, MAKE, 0o600).err();
+        for (path, wanted) in [
+            (&b"/tmp/new"[..], Errno(30)),
+            (b"/tmp/own", Errno(30)),
+            (b"/new", Errno(30)),
+            (b"/absent/child", Errno::ENOENT),
+            (b"/tmp/absent/child", Errno::ENOENT),
+            (b"/tmp/link", Errno::ENOENT),
+            (b"/tmp/file/child", Errno::ENOTDIR),
+            (b"/tmp/loop", Errno(40)),
+        ] {
+            let name = String::from_utf8_lossy(path);
+            assert_eq!(error(path), Some(wanted), "{name}, fast {fast}");
+        }
+    }
+}
+
 /// A remount that comes as an open is between its look at the mount and its
 /// count of a writer waits for the count, however it asks.
 #[test]
