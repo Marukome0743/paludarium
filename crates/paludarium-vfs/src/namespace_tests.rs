@@ -1283,7 +1283,7 @@ fn a_writer_keeps_a_mount_and_its_superblock_writable() {
         fs.target(b"/tmp/b").unwrap().id,
     );
     fs.open(b"/tmp/m/f", 66, 0o600).unwrap();
-    let writer = fs.mount_writer(b"/tmp/m/f", true);
+    let writer = fs.mount_writer(b"/tmp/m/f", true).unwrap();
     assert!(writer.is_some());
     assert_eq!(fs.reconfigure_mount(m, mount_flags::READONLY), Err(EBUSY));
     // The bind mount has no writer of its own, but its superblock has.
@@ -1301,6 +1301,59 @@ fn a_writer_keeps_a_mount_and_its_superblock_writable() {
     let lines = fs.mounts();
     let m_line = lines.iter().find(|l| l.id == m).unwrap();
     assert!(!m_line.read_only && m_line.super_read_only);
+}
+
+/// A remount that comes as an open is between its look at the mount and its
+/// count of a writer waits for the count, however it asks.
+#[test]
+fn no_remount_comes_between_an_opens_look_and_its_count() {
+    use std::sync::mpsc;
+    type Remount = fn(&NamespacedFs, u64) -> Result<(), Errno>;
+    let ways: [(&str, Remount); 4] = [
+        ("bind", |fs, id| {
+            fs.reconfigure_mount(id, mount_flags::READONLY)
+        }),
+        ("whole", |fs, id| {
+            fs.reconfigure(id, true, Some(0), None, &mut |_| Ok(None))
+        }),
+        ("attributes", |fs, id| {
+            fs.set_attributes(id, false, 0, mount_flags::READONLY, None)
+        }),
+        ("attributes of the tree", |fs, id| {
+            let above = fs.target(b"/tmp/m").unwrap().id;
+            assert_ne!(above, id);
+            fs.set_attributes(above, true, 0, mount_flags::READONLY, None)
+        }),
+    ];
+    for (name, remount) in ways {
+        let (_, fs) = machine();
+        fs.mount(b"/tmp/m", tmpfs(0)).unwrap();
+        fs.mkdir(b"/tmp/m/d", 0o755).unwrap();
+        fs.mount(b"/tmp/m/d", tmpfs(0)).unwrap();
+        fs.open(b"/tmp/m/d/f", 66, 0o600).unwrap();
+        let id = fs.target(b"/tmp/m/d").unwrap().id;
+        let fs = Arc::new(fs);
+        let (tell, told) = mpsc::channel();
+        let told = Arc::new(Mutex::new(told));
+        let (there, seen) = (Arc::clone(&fs), Arc::clone(&told));
+        super::BETWEEN.with(|between| {
+            *between.borrow_mut() = Some(Box::new(move || {
+                std::thread::spawn(move || tell.send(remount(&there, id)).unwrap());
+                // It must not be through before the open is.
+                let early = lock(&seen).recv_timeout(std::time::Duration::from_millis(100));
+                assert!(early.is_err(), "{name}: {early:?}");
+            }));
+        });
+        let writer = fs.mount_writer(b"/tmp/m/d/f", true).unwrap();
+        assert!(super::BETWEEN.with(|between| between.borrow().is_none()));
+        assert_eq!(lock(&told).recv().unwrap(), Err(EBUSY), "{name}");
+        // Of the tree, none was changed.
+        assert!(!fs.any_read_only(), "{name}");
+        drop(writer);
+        assert_eq!(remount(&fs, id), Ok(()), "{name}");
+        let late = fs.mount_writer(b"/tmp/m/d/f", true);
+        assert_eq!(late.err(), Some(Errno(30)), "{name}");
+    }
 }
 
 #[test]
@@ -2117,7 +2170,7 @@ fn a_propagated_unmount_leaves_a_busy_or_covered_copy() {
     fs.mount(b"/tmp/m/d", tmpfs(0)).unwrap();
     // A file open on the copy keeps the unmount from happening.
     fs.open(b"/tmp/p/d/f", 66, 0o644).unwrap();
-    let held = fs.mount_writer(b"/tmp/p/d/f", true);
+    let held = fs.mount_writer(b"/tmp/p/d/f", true).unwrap();
     let d = fs.target(b"/tmp/m/d").unwrap().id;
     assert!(held.is_some());
     assert_eq!(fs.umount(d, false), Err(EBUSY));
