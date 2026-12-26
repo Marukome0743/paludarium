@@ -5385,7 +5385,7 @@ impl SocketPairEnd {
             // nothing is queued (`unix_stream_read_generic`).
             let queued = !own.bytes.is_empty() || !own.writes.is_empty();
             if (self.pair.messages() || !queued)
-                && let Some(error) = own.error.take()
+                && let Some(error) = crate::waits::take_error(&mut own.error)
             {
                 return Err(error);
             }
@@ -5801,7 +5801,7 @@ impl SocketPairEnd {
         // Before anything goes, also the descriptors of the places below,
         // whose files may take this lock as they close.
         let skip = usize::try_from(own.peek_offset).unwrap_or(0);
-        if own.bytes.len() > if peek { skip } else { 0 } {
+        if !peek && !own.bytes.is_empty() {
             crate::waits::moves()?;
         }
         // The empty places out-of-band bytes were taken from go first.
@@ -5829,22 +5829,22 @@ impl SocketPairEnd {
         }
         if peek {
             let received = Self::peek_stream(own, buf, skip, inline, glue, room);
-            Self::peeked(own, received.count);
-            return if received.count == 0
+            if received.count == 0
                 && received.passed.is_empty()
                 && !buf.is_empty()
                 && !received.at_mark
                 && !received.other_sender
                 && !received.faulted
             {
-                if eof {
+                return if eof {
                     Ok(Received::default())
                 } else {
                     Err(Errno::EAGAIN)
-                }
-            } else {
-                Ok(received)
-            };
+                };
+            }
+            crate::waits::moves()?;
+            Self::peeked(own, received.count);
+            return Ok(received);
         }
         let mut received = Received {
             discarded,
@@ -6658,7 +6658,7 @@ impl SocketPairEnd {
     }
     /// The pending error, which goes with this (`sock_error`).
     pub(crate) fn take_error(&self) -> Option<Errno> {
-        self.lock_sides()[self.side].error.take()
+        crate::waits::take_error(&mut self.lock_sides()[self.side].error)
     }
     /// Makes `error` this end's pending error without reporting it, as
     /// `do_recvmmsg` writes `sk_err`: no wake, and no `POLL_ERR`.
@@ -6770,6 +6770,12 @@ impl SocketPairEnd {
         self.pair.hub.changed();
         self.notify(self.side, Reason::In);
         Ok(whole)
+    }
+    /// Whether [`Self::enqueue`] would find more than `limit` messages here,
+    /// and nothing before that to refuse the datagram for.
+    pub(crate) fn refuses_more(&self, limit: Option<usize>) -> bool {
+        let own = &self.lock_sides()[self.side];
+        !own.read_shutdown && limit.is_some_and(|limit| own.writes.len() > limit)
     }
     /// `sk_filter` of a message `sender` sends to this end: the bytes of
     /// `buf` its filter keeps, all of them with none attached, or `None`

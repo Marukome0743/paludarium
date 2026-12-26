@@ -3802,7 +3802,7 @@ impl State {
     /// after a call noted it, and before the stream refused the call.
     fn take_error(&mut self) -> Option<Errno> {
         self.note();
-        self.error.take()
+        crate::waits::take_error(&mut self.error)
     }
 }
 
@@ -5236,7 +5236,7 @@ impl InetSocket {
         s.note();
         let Some(stream) = s.stream.clone() else {
             // An error kept over a disconnect goes first ([`Self::renew`]).
-            return match s.error.take() {
+            return match crate::waits::take_error(&mut s.error) {
                 Some(error) => Err(error),
                 None if s.read_shut => Ok(Received::bytes(0)),
                 None => Err(ENOTCONN),
@@ -5248,7 +5248,8 @@ impl InetSocket {
             s.eof_read |= ends && stream.readiness().read_closed;
             return Ok(Received::bytes(0));
         }
-        if crate::waits::held() {
+        // A peek takes nothing: what it finds is known only once it is made.
+        if crate::waits::held() && !peek {
             // More may come at any time, but for a stream that has ended:
             // what this finds there, or not, is the attempt's answer.
             let ended = stream.readiness().read_closed;
@@ -5269,6 +5270,9 @@ impl InetSocket {
         };
         match read {
             Ok((n, at_mark, came)) => {
+                if n > 0 {
+                    crate::waits::moves()?;
+                }
                 s.eof_read |= n == 0 && ends && stream.readiness().read_closed;
                 if n > 0 && !peek {
                     s.counts.read += n as u64;
@@ -5530,7 +5534,7 @@ impl InetSocket {
             Some(stream) if !s.write_shut || stream.phase() != Phase::Open => {
                 Ok(Arc::clone(stream))
             }
-            _ => Err(s.error.take().unwrap_or(Errno::EPIPE)),
+            _ => Err(crate::waits::take_error(&mut s.error).unwrap_or(Errno::EPIPE)),
         }
     }
     /// What a TCP send looks at before the first of its bytes, as
@@ -6471,7 +6475,7 @@ impl InetSocket {
         };
         // What waited was checked as its first part went: its buffer was
         // made then (`sock_alloc_send_skb`).
-        let sendable = |s: &mut State| match s.error.take() {
+        let sendable = |s: &mut State| match crate::waits::take_error(&mut s.error) {
             _ if matches!(step, Step::Push(..)) => Ok(()),
             Some(error) => Err(error),
             None if s.write_shut => Err(Errno::EPIPE),
@@ -7321,7 +7325,7 @@ impl InetSocket {
             (options.timestamps.wanted(), options.receive_buffer)
         };
         let mut s = self.lock();
-        if let Some(error) = s.error.take() {
+        if let Some(error) = crate::waits::take_error(&mut s.error) {
             return Err(error);
         }
         refill(&mut s);

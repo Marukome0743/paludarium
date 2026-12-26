@@ -13326,6 +13326,9 @@ impl FileHandle for StandardFile {
                 self.refused.store(true, Ordering::SeqCst);
                 return Err(Errno::EAGAIN);
             }
+            if !b.is_empty() {
+                crate::waits::moves()?;
+            }
             self.host.read_stdin(b)
         } else {
             Err(Errno::EBADF)
