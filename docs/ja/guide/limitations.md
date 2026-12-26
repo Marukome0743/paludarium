@@ -2014,6 +2014,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   タイムアウトが過ぎてからプローブへの答えが来ると、プローブのタイマーは 2 ms（`TCP_TIMEOUT_MIN`）
   になります。Linux master（2b9f6f7065）と同じです。CI のランナーの Linux 7.0 は、プローブの
   待ち時間をまるごと待ちます。差分テストではなく単体テストで確かめています。
+- **`listen` したことのある TCP のソケットの、Linux 7.0 と違うところ**：もう `connect` できません。
+  接続を始めたことのあるソケットと、`accept` で得たソケットは、もう `listen` できません。どちらも
+  `EINVAL` で、`shutdown` や `AF_UNSPEC` への `connect` のあとも同じです。Linux 7.4 と同じです。CI の
+  ランナーの Linux 7.0 は、どちらも許します。ユニットテストで確かめ、差分テストは最新のカーネルで
+  だけこれを比べます（[最新のカーネル](../design/quality#the-latest-kernel)）。
 - **`fchroot` の、Linux 7.0 と違うところ**：CI のランナーの Linux 7.0 には、Linux master
   にある `fchroot`（20370a5f5d9b）がありません（`ENOSYS`）。ユニットテストで確かめ、
   差分テストは最新のカーネルでだけこれを比べます
@@ -2130,8 +2135,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   引き直します。最初の名前空間では、ゲストのネットワークの外の宛先は、ホストの経路で出ていきます。
   TCP Fast Open は再現していません。接続していないソケットの
   `MSG_FASTOPEN` 付きの `sendto` と `sendmsg` は、フラグのないときと同じく `EPIPE` です。
-  Linux は接続します。一度 `listen` した TCP のソケットは、`shutdown` か `AF_UNSPEC` への `connect` の
-  あとなら `connect` できます。Linux 7.4 は `EINVAL` で断ります（実装中です）。
+  Linux は接続します。同じアドレスとポートに `bind` した（`SO_REUSEADDR`）2 つの TCP のソケットは、
+  どちらも同じ相手へ `connect` できます。Linux 7.4 は 2 つ目を `EADDRNOTAVAIL` で断ります（実装中です）。
+  Linux は、自動で割り当てるポートに空きがなくなると、相手の違う接続どうしで 1 つのポートを使います。
+  ここでは接続ごとに 1 つを使い、28,232 個を使い切ると `connect` は `EADDRNOTAVAIL` です（実装中です）。
+  127.0.0.1 で `listen` したあと `AF_UNSPEC` で解いたソケットの `connect` は、エラーが 2 つ Linux 7.4 と
+  違います（実装中です）。`prohibit` の経路の先にある IPv4 のグループと 255.255.255.255 は、
+  `ENETUNREACH` でなく `EACCES` です。サブネットのブロードキャストアドレスは、`EINVAL` でなく
+  `ENETUNREACH` です。
   データグラムの `sendmsg` は、Linux の受け付けるほかの制御メッセージを確かめますが、それ以上の
   ことはしません。`IP_PKTINFO`、`IP_RETOPTS`、`IP_PROTOCOL`、`IPV6_PKTINFO`、`IPV6_FLOWINFO`、
   拡張ヘッダー、`IPV6_DONTFRAG`（長さだけ）、`SOL_SOCKET` の `SO_MARK` と

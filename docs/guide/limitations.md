@@ -2532,6 +2532,12 @@ still follow 7.0 and are moving to master
   probe timer 2 ms (`TCP_TIMEOUT_MIN`), as in Linux master (2b9f6f7065),
   where the CI runners' Linux 7.0 waits the whole probe time. Unit tests
   cover it, not the differential tests.
+- **A TCP socket that has listened, where Linux 7.0 differs**: it connects
+  no more, and one that has begun to connect, or was accepted, listens no
+  more (`EINVAL`), also once shut down or dissolved (`AF_UNSPEC`), as on
+  Linux 7.4, where the CI runners' Linux 7.0 allows both. Unit tests cover
+  it, and a differential test compares it on the latest kernel alone
+  ([The latest kernel](../design/quality#the-latest-kernel)).
 - **`fchroot`, where Linux 7.0 differs**: the CI runners' Linux 7.0 has
   no `fchroot` (`ENOSYS`), which Linux master has (20370a5f5d9b). Unit tests
   cover it, and a differential test compares it on the latest kernel alone
@@ -2668,9 +2674,16 @@ still follow 7.0 and are moving to master
   guest's networks, which goes out by the host's routes. TCP
   Fast Open is not modelled: `sendto` and `sendmsg` with `MSG_FASTOPEN` of a
   socket that is not connected are `EPIPE`, as without the flag, where Linux
-  connects it. A TCP socket that has listened can `connect` once it was shut
-  down or dissolved (`AF_UNSPEC`), where Linux 7.4 refuses it (`EINVAL`):
-  this is being implemented. A
+  connects it. Two TCP sockets bound to one address and port
+  (`SO_REUSEADDR`) can both `connect` to the same peer, where Linux 7.4
+  refuses the second (`EADDRNOTAVAIL`): this is being implemented. So is
+  sharing a port of the ephemeral range between connections to different
+  peers, as Linux does once none is free: here each takes one of its own, and
+  with all 28,232 taken `connect` is `EADDRNOTAVAIL`. A socket that listened
+  on 127.0.0.1 and was dissolved (`AF_UNSPEC`) gets two other errors from
+  `connect` than on Linux 7.4 (being implemented too): behind a `prohibit`
+  route an IPv4 group or 255.255.255.255 is `EACCES`, not `ENETUNREACH`, and
+  a subnet's broadcast address `ENETUNREACH`, not `EINVAL`. A
   datagram's `sendmsg` checks the other control messages Linux takes but
   does nothing more with them: `IP_PKTINFO`, `IP_RETOPTS`, `IP_PROTOCOL`,
   `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and

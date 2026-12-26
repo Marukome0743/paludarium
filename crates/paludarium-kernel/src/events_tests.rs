@@ -6236,6 +6236,179 @@ fn a_udp_connect_off_the_loopback_takes_a_port() {
     f.mem.read(GuestAddr(DATA + 0x84), &mut name).unwrap();
     assert!(u16::from_be_bytes([name[2], name[3]]) >= 32768);
 }
+/// A Unix listener whose receiving is shut down refuses who connects, whether
+/// it has room or not, and also once it listens again; who waited is accepted
+/// (measured on Linux 7.4).
+#[test]
+fn a_unix_listener_shut_down_refuses_who_connects() {
+    let mut f = Fixture::new();
+    for (how, refuses) in [(0, true), (1, false), (2, true)] {
+        let name = [1, 0, 0, b's', b'0' + how as u8];
+        f.mem.write(GuestAddr(DATA + 0x100), &name).unwrap();
+        let [own, first, late] = [0; 3].map(|_| f.ret(41, [1, 1 | 0x800, 0, 0, 0, 0]));
+        let connect = |f: &mut Fixture, fd| f.ret(42, [fd, DATA + 0x100, 5, 0, 0, 0]);
+        let or = |e: Errno| if refuses { Errno(111) } else { e }.to_syscall_return();
+        assert_eq!(f.ret(49, [own, DATA + 0x100, 5, 0, 0, 0]), 0);
+        assert_eq!(f.ret(50, [own, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(connect(&mut f, first), 0);
+        assert_eq!(f.ret(48, [own, how, 0, 0, 0, 0]), 0);
+        // Full, with itself too.
+        assert_eq!(connect(&mut f, late), or(Errno::EAGAIN), "{how}");
+        assert_eq!(connect(&mut f, own), or(Errno::EAGAIN), "{how}");
+        assert!((f.ret(43, [own, 0, 0, 0, 0, 0]) as i64) >= 0);
+        assert_eq!(f.ret(50, [own, 4, 0, 0, 0, 0]), 0);
+        assert_eq!(connect(&mut f, own), or(Errno::EINVAL), "{how}");
+        let came = connect(&mut f, late);
+        assert_eq!(came, if refuses { or(Errno::EAGAIN) } else { 0 }, "{how}");
+        let accepted = f.ret(43, [own, 0, 0, 0, 0, 0]);
+        assert_eq!((accepted as i64) < 0, refuses, "{how}");
+    }
+}
+/// No TCP socket connects to a group or to the broadcast address, whatever it
+/// was before (measured on Linux 7.4): the host is not asked, though the policy
+/// allows it or the port is DNS's.
+#[test]
+fn tcp_reaches_no_group_and_no_broadcast() {
+    let mut f = network_fixture(&["239.1.2.3:9", "255.255.255.255:9", "[ff0e::1]:9"]);
+    let (server, port) = loopback_listener(&mut f, 9);
+    let to = DATA + 0x100;
+    let none = DATA + 0x180;
+    f.mem.write(GuestAddr(none), &[0; 28]).unwrap();
+    let mapped = |ip: [u8; 4]| std::net::Ipv4Addr::from(ip).to_ipv6_mapped().octets();
+    let group = |first: u8| {
+        let mut ip = [0; 16];
+        (ip[0], ip[1], ip[15]) = (0xff, first, 1);
+        ip
+    };
+    let v4: [[u8; 4]; 3] = [[239, 1, 2, 3], [224, 0, 0, 1], [255; 4]];
+    let v6 = [group(0xe), group(2), group(1), mapped(v4[0]), mapped(v4[2])];
+    let all = v4
+        .iter()
+        .map(|ip| &ip[..])
+        .chain(v6.iter().map(|ip| &ip[..]));
+    for (ip, port_to) in all.flat_map(|ip| [(ip, 9u16), (ip, 53)]) {
+        for history in ["fresh", "listened", "connected"] {
+            let (family, len) = if ip.len() == 4 { (2, 16) } else { (10, 28) };
+            let own = f.ret(41, [family, 1 | 0x800, 0, 0, 0, 0]);
+            if history == "listened" {
+                assert_eq!(f.ret(50, [own, 1, 0, 0, 0, 0]), 0);
+            } else if history == "connected" {
+                if family == 2 {
+                    inet_address(&f, to, [127, 0, 0, 1], port);
+                } else {
+                    let mut raw = [0; 28];
+                    raw[0] = 10;
+                    raw[2..4].copy_from_slice(&port.to_be_bytes());
+                    raw[8..24].copy_from_slice(&mapped([127, 0, 0, 1]));
+                    f.mem.write(GuestAddr(to), &raw).unwrap();
+                }
+                // It does not wait, but the server has it at once.
+                assert_eq!(
+                    f.ret(42, [own, to, len, 0, 0, 0]),
+                    Errno(115).to_syscall_return()
+                );
+                let accepted = f.ret(43, [server, 0, 0, 0, 0, 0]);
+                assert_eq!(f.ret(3, [accepted, 0, 0, 0, 0, 0]), 0);
+            }
+            if history != "fresh" {
+                assert_eq!(f.ret(42, [own, none, len, 0, 0, 0]), 0);
+            }
+            let mut raw = [0; 28];
+            raw[0] = family as u8;
+            raw[2..4].copy_from_slice(&port_to.to_be_bytes());
+            let at = if family == 2 { 4 } else { 8 };
+            raw[at..at + ip.len()].copy_from_slice(ip);
+            f.mem.write(GuestAddr(to), &raw).unwrap();
+            assert_eq!(
+                f.ret(42, [own, to, len, 0, 0, 0]),
+                Errno(101).to_syscall_return(),
+                "{ip:?} port {port_to}, {history}"
+            );
+            assert_eq!(f.ret(3, [own, 0, 0, 0, 0, 0]), 0);
+        }
+    }
+}
+/// Once a TCP socket has listened it connects no more, and once it has begun
+/// to connect, or was accepted, it listens no more; both also after it was
+/// closed (measured on Linux 7.4).
+#[test]
+fn a_tcp_socket_is_a_listener_or_connects_for_good() {
+    const EINVAL: u64 = Errno::EINVAL.0 as u64;
+    let error = |e: u64| e.wrapping_neg();
+    let mut f = network_fixture(&[]);
+    let (server, port) = loopback_listener(&mut f, 5);
+    let to = DATA + 0x100;
+    let none = DATA + 0x180;
+    f.mem.write(GuestAddr(none), &[0; 16]).unwrap();
+    // Shut, dissolved, or both.
+    for (shut, dissolve) in [(true, false), (false, true), (true, true)] {
+        let (own, _) = loopback_listener(&mut f, 5);
+        inet_address(&f, to, [127, 0, 0, 1], port);
+        assert_eq!(f.ret(42, [own, to, 16, 0, 0, 0]), error(106));
+        if shut {
+            assert_eq!(f.ret(48, [own, 2, 0, 0, 0, 0]), 0);
+        }
+        if dissolve {
+            assert_eq!(f.ret(42, [own, none, 16, 0, 0, 0]), 0);
+        }
+        assert_eq!(f.ret(42, [own, to, 16, 0, 0, 0]), error(EINVAL));
+        // No route is told of first.
+        inet_address(&f, to, [192, 0, 2, 1], 9);
+        assert_eq!(f.ret(42, [own, to, 16, 0, 0, 0]), error(101));
+        assert_eq!(f.ret(50, [own, 5, 0, 0, 0, 0]), 0);
+    }
+    // One that gave its port up shows it on, takes none by a connect, and
+    // may have another.
+    for dissolve in [false, true] {
+        let own = f.ret(41, [2, 1, 0, 0, 0, 0]);
+        assert_eq!(f.ret(50, [own, 5, 0, 0, 0, 0]), 0);
+        let name = name_of(&mut f, 51, own);
+        let had = u16::from_be_bytes([name[2], name[3]]);
+        assert_ne!(had, 0);
+        assert_eq!(f.ret(48, [own, 2, 0, 0, 0, 0]), 0);
+        if dissolve {
+            assert_eq!(f.ret(42, [own, none, 16, 0, 0, 0]), 0);
+        }
+        inet_address(&f, to, [127, 0, 0, 1], port);
+        for _ in 0..2 {
+            assert_eq!(name_of(&mut f, 51, own), name);
+            assert_eq!(f.ret(42, [own, to, 16, 0, 0, 0]), error(EINVAL));
+        }
+        let other = f.ret(41, [2, 1, 0, 0, 0, 0]);
+        inet_address(&f, to, [127, 0, 0, 1], had);
+        assert_eq!(f.ret(49, [other, to, 16, 0, 0, 0]), 0);
+        inet_address(&f, to, [127, 0, 0, 1], 0);
+        assert_eq!(f.ret(49, [own, to, 16, 0, 0, 0]), 0);
+        let now = name_of(&mut f, 51, own);
+        assert_eq!(now[4..8], [127, 0, 0, 1]);
+        assert!(now[2..4] != name[2..4] && now[2..4] != [0, 0]);
+    }
+    // One whose connect found no route may listen.
+    inet_address(&f, to, [192, 0, 2, 1], 9);
+    let unreached = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    assert_eq!(f.ret(42, [unreached, to, 16, 0, 0, 0]), error(101));
+    assert_eq!(f.ret(50, [unreached, 5, 0, 0, 0, 0]), 0);
+    // One refused, blocking or not, connected or accepted may not.
+    for flags in [0, 0x800] {
+        inet_address(&f, to, [127, 0, 0, 1], 1);
+        let refused = f.ret(41, [2, 1 | flags, 0, 0, 0, 0]);
+        let said = if flags == 0 { 111 } else { 115 };
+        assert_eq!(f.ret(42, [refused, to, 16, 0, 0, 0]), error(said));
+        assert_eq!(f.ret(50, [refused, 5, 0, 0, 0, 0]), error(EINVAL));
+        assert_eq!(f.ret(42, [refused, none, 16, 0, 0, 0]), 0);
+        assert_eq!(f.ret(50, [refused, 5, 0, 0, 0, 0]), error(EINVAL));
+    }
+    inet_address(&f, to, [127, 0, 0, 1], port);
+    let client = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    assert_eq!(f.ret(42, [client, to, 16, 0, 0, 0]), 0);
+    let accepted = f.ret(43, [server, 0, 0, 0, 0, 0]);
+    for fd in [client, accepted] {
+        assert_eq!(f.ret(50, [fd, 5, 0, 0, 0, 0]), error(EINVAL));
+        assert_eq!(f.ret(42, [fd, none, 16, 0, 0, 0]), 0);
+        assert_eq!(f.ret(50, [fd, 5, 0, 0, 0, 0]), error(EINVAL));
+        assert_eq!(f.ret(42, [fd, to, 16, 0, 0, 0]), 0);
+    }
+}
 #[test]
 fn a_failed_connection_reports_its_error_once() {
     let mut f = network_fixture(&["127.0.0.1"]);
