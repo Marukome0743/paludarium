@@ -288,7 +288,9 @@ fn read_signals(
         return Err(Errno::EINVAL);
     }
     let mut taken = 0;
+    let mut slept = false;
     while taken < records {
+        crate::waits::woken_for(c.host, file, crate::waits::READABLE, &mut slept);
         // Again each time, as the actions may change while it waits.
         let immutable = signals::immutable_set(
             &c.group
@@ -314,6 +316,7 @@ fn read_signals(
             return Err(Errno(4));
         }
         crate::events::wait(c, ticket, None)?;
+        slept = true;
     }
     observe(c.process, c.inbox, c.group);
     Ok(taken * RECORD)
