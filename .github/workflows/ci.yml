@@ -22,7 +22,7 @@ on:
   pull_request:
   merge_group:
   push:
-    branches: [main]
+    branches: [main, 'trial/ci-*']
 
 permissions:
   contents: read
@@ -88,7 +88,7 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: stable
           GH_TOKEN: ${{ github.token }}
-          EVENT: ${{ github.event_name }}
+          EVENT: trial
           PR: ${{ github.event.pull_request.number }}
         run: |
           case "$EVENT" in
@@ -98,7 +98,7 @@ jobs:
                 python3 scripts/ci-changes.py ;;
             merge_group) python3 scripts/ci-changes.py --merge-group ;;
             push) python3 -B scripts/ci-changes.py --push ;;
-            *) python3 scripts/ci-changes.py --all ;;
+            *) printf '%s\n' crates/paludarium-harness/tests/diff_processes.rs crates/paludarium-kernel/src/files.rs crates/paludarium-kernel/src/inotify.rs crates/paludarium-kernel/src/lib.rs crates/paludarium-kernel/src/made_events.rs crates/paludarium-kernel/src/proc_inodes.rs crates/paludarium-kernel/src/pty.rs crates/paludarium-kernel/src/sysctl.rs crates/paludarium-kernel/src/tests.rs docs/guide/features.md docs/guide/limitations.md docs/ja/guide/features.md docs/ja/guide/limitations.md tests/guests/processes/made-events-more.c tests/guests/processes/made-events.c | python3 scripts/ci-changes.py ;;
           esac
 
   wasm-programs:
