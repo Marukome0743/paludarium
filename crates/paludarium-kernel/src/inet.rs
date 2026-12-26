@@ -7644,7 +7644,9 @@ impl InetSocket {
             return Err(EOPNOTSUPP);
         }
         let wait = crate::sockets::wait_for(c, self.timeout(true))?;
+        let mut slept = false;
         loop {
+            crate::waits::woken_for(c.host, self, crate::waits::READABLE, &mut slept);
             let ticket = c.files.readiness.token.value();
             self.settle();
             let child = {
@@ -7669,6 +7671,7 @@ impl InetSocket {
                 return Err(Errno::EAGAIN);
             };
             crate::events::wait(c, ticket, deadline)?;
+            slept = true;
         }
     }
     /// Sends again the dropped handshakes whose time has come, in the
