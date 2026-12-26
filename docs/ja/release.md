@@ -1,16 +1,30 @@
 # リリースの流れ
 
-paludarium の新しい版は、決まった流れで自動的に公開されます。人が判断するのは、
-release PR をマージするかどうかだけです。詳しい手順と、すべての確かめの一覧は、
+paludarium の新しい版は、決まった流れで毎週月曜に自動的に公開されます。人が動かすのは、
+ほかの日にリリースするときだけです。詳しい手順と、すべての確かめの一覧は、
 英語の [Release process](/release) にあります。
 
 ## 流れ
 
 1. **release PR**：[Release Please](https://github.com/googleapis/release-please) が、
    main に入ったコミットの種類（Conventional Commits）から次の版を決めて、版を更新する
-   release PR を開いたままにします。リリースノートは release PR の本文に書かれ、
-   `CHANGELOG.md` は作りません。
-2. **マージ**：人が release PR をマージします。毎週月曜には、自動でマージする仕組みもあります。
+   release PR を開くか、開いているものを新しくします。動くのは毎週月曜（00:23 UTC。GitHub の
+   都合で数時間遅れることがよくあります）と、人が `release-pr.yml` を起動したときだけです。
+   release PR を更新するたびに CI がすべて動くため、main への push では動きません。
+   リリースするものがなければ、PR を開かずに成功で終わります。前の run の release PR がまだ開いて
+   いれば、それは古くなっているので、自動マージを切り、開いたまま notice で知らせます。リリースノートは release PR の
+   本文に書かれ、`CHANGELOG.md` は作りません。マージせずに閉じた release PR は次の run の
+   じゃまをせず、次の run が新しい PR を開きます。
+2. **マージ**：同じ run が release PR の自動マージを有効にし、必須のチェックが通ると GitHub が
+   マージします。すでに有効なら、いったん切ってから今の head で有効にし直します（どの head を待って
+   いるかを GitHub が示さないため）。有効にし直せなければ、run は失敗で終わります。ほかの日にリリースするときは、`release-pr.yml` を 1 回起動します
+   （`gh workflow run release-pr.yml --repo aletheia-works/paludarium --ref main`）。
+   リリースを見送るときは、チェックが通る前に PR の自動マージを切るか、ドラフトにします。
+   版は、run のときに main にあるコミットから決まります。PR のチェックが動いている間に main に
+   入った `feat:` や互換を壊す変更は、リリースされてノートにも載りますが、版は変えません。
+   これが問題になるのは、予定の版が patch のときだけです（1.0 より前は、どちらも minor を上げます）。
+   版を決め直すには、PR がマージされる前に `release-pr.yml` をもう一度起動します。PR のチェックは
+   最初からやり直しになります。push のたびに PR を更新しないのは、そのたびに CI が最初から動くためです。
 3. **同じコードでの確かめ**：マージしたコードで、[テストと検証](./design/quality) のすべて
    （3 つの OS、4 つの WebAssembly の環境、JIT ありとなし、速さの測定）を動かし、
    受け入れの条件がそろったことを確かめます。
@@ -49,12 +63,12 @@ release PR をマージするかどうかだけです。詳しい手順と、す
    失敗すると（0.22.0 では GitHub が "The rule did not run because of a timeout" と答えました）
    ブランチにファイルが残りません。そのときは、マージより前でこの版のノートを持っていた
    いちばん新しいブランチの head（ブランチの activity から探します）のファイルを読みます。
-   Release Please のほうは、オーナーがファイルを戻すまで、push のたびに
+   Release Please のほうは、オーナーがファイルを戻すまで、run のたびに
    "Failed to find file: release-notes.md" で止まります（戻す head はブランチの activity にあります）。
    ノートに載っていないコミットも書き足します。前の Publish の run が止まっている間に main が
    進んで、公開するのが release PR のマージコミットより後の main の head になったときの、
    マージより後のコミットと、Release Please が最後に PR を更新した後（PR 自身のコミットの親より後）、
-   マージより前に main に入ったコミット（その run が失敗していた間など）です。そのうち
+   マージより前に main に入ったコミット（PR のチェックが動いていた間など）です。そのうち
    `feat`、`fix`、`perf`、`revert` を、Release Please と同じ形でそれぞれの節に書き足します。
    互換を壊す変更（`!` か `BREAKING CHANGE:` の footer）は、その説明を
    `⚠ BREAKING CHANGES` の節にも書きます。
