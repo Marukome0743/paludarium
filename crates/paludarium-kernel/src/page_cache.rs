@@ -2971,9 +2971,9 @@ impl HostFs for CoherentFs {
             quiet: quiet_now(),
         }
         .writing(flags)?;
-        drop(made);
         if later {
             let file = file.emptying(flags)?.opened(flags);
+            drop(made);
             // `handle_truncate`, after the open: at once where nobody was
             // asked.
             if !file.held.load(Ordering::SeqCst) {
@@ -2981,6 +2981,7 @@ impl HostFs for CoherentFs {
             }
             return Ok(Arc::new(file));
         }
+        drop(made);
         let file = file.opened(flags);
         if flags & O_TRUNC != 0
             && let Some(cache) = file.cache()

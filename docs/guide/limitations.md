@@ -2349,11 +2349,7 @@ still follow 7.0 and are moving to master
   directory in a proc file system that `mount` made on `/proc`. Made at
   another place, such a mount shows there, but not by way of `self` or
   `thread-self` for a file of the caller's, nor once `pivot_root` or a move
-  makes the place `/proc`. `fstatfs` of a file of `/proc` or `/dev` opened
-  while a mount made later shows such files tells the flags of the mount now at
-  the place it was opened at, or of the mount from start-up for one reached by
-  a link of `/dev` (`/dev/fd/.`), where Linux tells those of the mount it was
-  opened on (in progress). A context `fspick` gives cannot reconfigure
+  makes the place `/proc`. A context `fspick` gives cannot reconfigure
   (`EINVAL`) once
   the mount it was picked at is unmounted, though its superblock is mounted
   elsewhere, where Linux's holds the superblock itself (in progress). Not
