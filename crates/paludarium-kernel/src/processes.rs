@@ -526,6 +526,11 @@ pub struct Processes {
     /// tmpfs and memfds hold ([`crate::shmem_account`]), which
     /// `Committed_AS` counts.
     pub(crate) shmem_charges: paludarium_mmu::ShmemCharges,
+    /// The pages that execs under way hold for their strings
+    /// ([`ExecCharge`]). Held over a count of the charged pages, and as an
+    /// exec's new address space takes its pages over, so that each page
+    /// counts once.
+    exec_pages: Mutex<u64>,
     /// The machine's clock of wake-ups, which its calls stamp by.
     pub(crate) wake_clock: Option<Arc<paludarium_host::WakeClock>>,
     /// The machine's keys and keyrings.
@@ -589,6 +594,7 @@ impl Processes {
             mqueue_charges: Arc::default(),
             secret_pages: Arc::default(),
             shmem_charges: paludarium_mmu::ShmemCharges::default(),
+            exec_pages: Mutex::new(0),
             wake_clock: None,
             keys: crate::keys::Keys::default(),
             mqueue_mount: group.namespaces(1).ipc.mq.clone(),
@@ -849,19 +855,29 @@ impl Processes {
                 })
             })
     }
-    /// The pages charged against overcommit (`Committed_AS`) now
-    /// ([`Self::committed_pages_of`] of every address space).
+    /// The pages charged against overcommit (`Committed_AS`) now, which a
+    /// strict overcommit ([`Self::overcommit`]) counts.
     pub(crate) fn committed_pages(&self) -> u64 {
-        self.committed_pages_of(&self.memories().0)
+        self.charged_memories().2
     }
-    /// The pages charged against overcommit (`Committed_AS`) with the
-    /// address spaces `memories`, each once ([`Self::memories`]): those of
-    /// their private writable memory ([`crate::proc::committed_pages`])
-    /// and those of shared memory and of tmpfs and memfd files
-    /// ([`Self::shmem_charges`]). Both `/proc/meminfo` and a strict
-    /// overcommit ([`Self::overcommit`]) count with it.
-    pub(crate) fn committed_pages_of(&self, memories: &[paludarium_mmu::MemoryView]) -> u64 {
+    /// [`Self::memories`], and the pages charged against overcommit
+    /// (`Committed_AS`) with them: those of their private writable memory
+    /// ([`crate::proc::committed_pages`]), those of shared memory and of
+    /// tmpfs and memfd files ([`Self::shmem_charges`]), and those execs hold
+    /// for their strings ([`ExecCharge`]).
+    pub(crate) fn charged_memories(&self) -> (Vec<paludarium_mmu::MemoryView>, usize, u64) {
+        let execs = self.exec_pages();
+        let (memories, threads) = self.memories();
+        let committed = self.committed_but_execs(&memories).saturating_add(*execs);
+        (memories, threads, committed)
+    }
+    fn committed_but_execs(&self, memories: &[paludarium_mmu::MemoryView]) -> u64 {
         crate::proc::committed_pages(memories).saturating_add(self.shmem_charges.pages())
+    }
+    fn exec_pages(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.exec_pages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
     /// The tasks made, for `/proc/stat`'s `processes`.
     pub(crate) fn forks(&self) -> u32 {
@@ -6910,33 +6926,35 @@ impl Kernel {
             }
         };
         // `alloc_bprm`, before anything of the arguments is read.
-        if !self.stack_page_charged(thread) {
+        let mut strings = self.strings(thread);
+        if !strings.take_pages(1) {
             return Err(Errno::ENOMEM);
         }
         // `do_execveat_common`: the pointers are counted, which with the
         // caller's RLIMIT_STACK bound the strings (`bprm_stack_limits`),
         // and then its name, the environment and the arguments are copied
-        // within that; an exec without arguments is given an empty one.
+        // within that, each vector from its last string to its first, so of
+        // several that are wrong the last one's error is given; an exec
+        // without arguments is given an empty one.
         let argc = count_vector(mem, a[1])?;
         let envc = count_vector(mem, a[2])?;
-        let mut budget = paludarium_loader::argument_limit(
+        strings.room = paludarium_loader::argument_limit(
             self.processes.soft_limit(self.process.pid, 3),
             argc,
             envc,
         )
         .and_then(|limit| usize::try_from(limit).ok())
         .ok_or(Errno(7))?;
-        budget = budget.checked_sub(named.len() + 1).ok_or(Errno(7))?;
-        let envp = read_vector(mem, a[2], envc, &mut budget)?;
-        let mut argv = read_vector(mem, a[1], argc, &mut budget)?;
+        strings.take(&named)?;
+        let envp = read_vector(mem, a[2], envc, &mut strings)?;
+        let mut argv = read_vector(mem, a[1], argc, &mut strings)?;
         if argv.is_empty() {
-            budget = budget.checked_sub(1).ok_or(Errno(7))?;
+            strings.take(b"")?;
             argv.push(Vec::new());
         }
         // A check ends here: the file may run, whatever it holds, and is
         // not read.
         if a[3] & AT_EXECVE_CHECK != 0 {
-            self.charge_strings(thread, &argv, &envp, &named)?;
             return Ok(None);
         }
         let (named_first, first, comm) = start;
@@ -6975,7 +6993,7 @@ impl Kernel {
                         }
                         splice_script(
                             &mut argv,
-                            &mut budget,
+                            &mut strings,
                             &interpreter,
                             argument,
                             named.clone(),
@@ -6992,7 +7010,7 @@ impl Kernel {
                             (interpreter, first),
                             program,
                             &mut unread,
-                            (&mut argv, &mut budget),
+                            (&mut argv, &mut strings),
                             opens,
                         )?;
                         // The script's own denial ends once its interpreter
@@ -7029,7 +7047,7 @@ impl Kernel {
                             (named, path, loaded),
                             program,
                             unread,
-                            (argv, envp),
+                            (argv, envp, strings),
                             image,
                             exe,
                             (gathering, &*opens),
@@ -7057,7 +7075,7 @@ impl Kernel {
                     (named_first, Running::Path(first)),
                     program,
                     &mut unread,
-                    (&mut argv, &mut budget),
+                    (&mut argv, &mut strings),
                     opens,
                 )?;
                 // The program's own open closes with the process's last use
@@ -7082,7 +7100,7 @@ impl Kernel {
             (named, path, loaded),
             program,
             unread,
-            (argv, envp),
+            (argv, envp, strings),
             image,
             exe,
             (gathering, &*opens),
@@ -7095,53 +7113,20 @@ impl Kernel {
         }
         done.map(Some)
     }
-    /// Whether overcommit lets a new image have the pages `copy_strings` grows
-    /// its stack by before the point of no return (`get_arg_page`, E2BIG),
-    /// the old one still counted, each weighed with the new space's
-    /// `total_vm` as it then is. The first is charged by then
-    /// ([`Self::stack_page_charged`]). Strings too many for the stack are the
-    /// loader's E2BIG.
-    fn charge_strings(
-        &self,
-        thread: &Thread,
-        argv: &[Vec<u8>],
-        envp: &[Vec<u8>],
-        execfn: &[u8],
-    ) -> Result<(), Errno> {
-        let Ok(strings) = paludarium_loader::argument_pages(argv, envp, execfn) else {
-            return Ok(());
-        };
-        let committed = std::cell::OnceCell::new();
-        if (1..strings).all(|taken| self.stack_page_counted(thread, taken, &committed)) {
-            Ok(())
-        } else {
-            Err(Errno(7))
-        }
-    }
-    /// Whether overcommit lets a new image have its stack's first page
-    /// (`bprm_mm_init`).
-    fn stack_page_charged(&self, thread: &Thread) -> bool {
-        self.stack_page_counted(thread, 0, &std::cell::OnceCell::new())
-    }
-    /// Whether overcommit lets a new image have one more page of its stack
-    /// than the `taken` it has, with the machine's `committed` pages counted
-    /// at most once for all the pages asked of.
-    fn stack_page_counted(
-        &self,
-        thread: &Thread,
-        taken: u64,
-        committed: &std::cell::OnceCell<u64>,
-    ) -> bool {
+    /// The strings of an exec of `thread`, none taken yet, whose pages
+    /// overcommit weighs.
+    fn strings(&self, thread: &Thread) -> Strings {
         const CAP_SYS_ADMIN: u64 = 1 << 21;
-        let admin = thread.state.credentials.capable(CAP_SYS_ADMIN);
-        let committed = || {
-            committed
-                .get_or_init(|| self.processes.committed_pages())
-                .saturating_add(taken)
-        };
-        self.processes
-            .overcommit_counted(taken, admin, committed)
-            .take(1)
+        Strings {
+            room: 0,
+            held: 0,
+            pages: 0,
+            charge: Some(ExecCharge {
+                processes: Arc::clone(&self.processes),
+                admin: thread.state.credentials.capable(CAP_SYS_ADMIN),
+                pages: 0,
+            }),
+        }
     }
     /// The rest of exec, once the program is known: `raw` is its name,
     /// `path` names the process, and `loaded` is what loads, unless `image`
@@ -7156,7 +7141,7 @@ impl Kernel {
         (raw, path, loaded): (Vec<u8>, Vec<u8>, Vec<u8>),
         program: Option<paludarium_host::FileStat>,
         mut unread: Vec<(u32, u32)>,
-        (argv, envp): (Vec<Vec<u8>>, Vec<Vec<u8>>),
+        (argv, envp, taken): (Vec<Vec<u8>>, Vec<Vec<u8>>, Strings),
         held: Option<HeldProgram>,
         program_file: Option<crate::page_cache::WriteAccess>,
         (gathering, opens): (&mut Option<crate::fanotify::Gathering>, &ExecOpens),
@@ -7269,11 +7254,6 @@ impl Kernel {
         // TASK_UNMAPPED_BASE (a third of TASK_SIZE), not randomized here.
         if personality & crate::syscalls::ADDR_COMPAT_LAYOUT != 0 {
             memory.set_bottom_up(Some(GuestAddr(TASK_UNMAPPED_BASE)));
-        }
-        if let Err(error) = self.charge_strings(thread, &argv, &envp, &raw) {
-            let exe = failing.exe.as_ref().and_then(|exe| exe.opened());
-            self.settle(thread, mem, gathering, opens, exe)?;
-            return Err(error);
         }
         // The loader reads the files whole, which is no open of the guest's:
         // exec's own are told of as Linux makes them.
@@ -7447,12 +7427,13 @@ impl Kernel {
                 .max(1);
             let new = memory.view();
             let old = mem.view();
-            // What is charged once the old space is let go, the strings'
-            // pages with it: asked only by a strict overcommit.
+            // What is charged once the old space is let go, the pages this
+            // exec holds for its strings with it: asked only by a strict
+            // overcommit.
             let base = std::cell::OnceCell::new();
             let base = || {
                 *base.get_or_init(|| {
-                    let all = self.processes.committed_pages().saturating_add(strings);
+                    let all = self.processes.committed_pages();
                     if self
                         .processes
                         .memory_shared(self.process.pid, old.identity())
@@ -7662,7 +7643,12 @@ impl Kernel {
         // The process runs in the new space from here on, before its parent
         // goes on: what ends the parent for the old one
         // ([`Processes::kill_sharers`]) leaves it alone.
-        self.publish(thread.tid, &thread.state, &memory);
+        // It has the strings' pages now.
+        let mut publish = || self.publish(thread.tid, &thread.state, &memory);
+        match taken.charge {
+            Some(charge) => charge.hand_over(publish),
+            None => publish(),
+        }
         self.exec_memory = Some(memory);
         self.release_vfork();
         Ok((closed, image.fails || copy_failed || overcommitted))
@@ -8137,7 +8123,7 @@ pub(crate) fn follow_scripts(
     (mut named, mut loaded): (Vec<u8>, Running),
     mut program: Option<paludarium_host::FileStat>,
     unread: &mut Vec<(u32, u32)>,
-    (argv, budget): (&mut Vec<Vec<u8>>, &mut usize),
+    (argv, strings): (&mut Vec<Vec<u8>>, &mut Strings),
     opens: &mut ExecOpens,
 ) -> Result<(Running, Option<paludarium_host::FileStat>), Errno> {
     for depth in 0.. {
@@ -8173,7 +8159,7 @@ pub(crate) fn follow_scripts(
             }
             break;
         };
-        splice_script(argv, budget, &interpreter, argument, named)?;
+        splice_script(argv, strings, &interpreter, argument, named)?;
         // `open_exec` of an empty name finds the working directory.
         if interpreter.is_empty() {
             return Err(Errno::EACCES);
@@ -8726,30 +8712,118 @@ pub(crate) fn script_interpreter(head: &[u8; SCRIPT_HEAD]) -> Result<Option<Scri
         argument.map(|argument| string(argument, end)),
     )))
 }
+/// What an exec's strings take as each is copied to the new stack: its room
+/// within the limit on them all, and then the pages it reaches, each weighed by
+/// overcommit, so that what comes after a string refused is not looked at.
+pub(crate) struct Strings {
+    /// The bytes left of the limit.
+    pub(crate) room: usize,
+    /// The bytes taken.
+    pub(crate) held: u64,
+    /// The most pages they have taken, which the stack keeps.
+    pub(crate) pages: u64,
+    /// What weighs the pages and holds them, unless nothing does.
+    pub(crate) charge: Option<ExecCharge>,
+}
+/// The pages an exec under way has charged against overcommit for its
+/// strings, which count for every other task as well
+/// ([`Processes::charged_memories`]) while the exec waits. They go back as
+/// this drops, however the exec fails, unless its new address space takes
+/// them over ([`Self::hand_over`]).
+pub(crate) struct ExecCharge {
+    processes: Arc<Processes>,
+    admin: bool,
+    pages: u64,
+}
+impl ExecCharge {
+    /// Whether overcommit lets the stack have `pages` more, one at a time,
+    /// the old image still counted: weighed against what is charged now, and
+    /// held at once.
+    fn take(&mut self, pages: u64) -> bool {
+        let mut execs = self.processes.exec_pages();
+        let others = std::cell::OnceCell::new();
+        for _ in 0..pages {
+            let held = *execs;
+            let committed = || {
+                others
+                    .get_or_init(|| {
+                        self.processes
+                            .committed_but_execs(&self.processes.memories().0)
+                    })
+                    .saturating_add(held)
+            };
+            if !self
+                .processes
+                .overcommit_counted(self.pages, self.admin, committed)
+                .take(1)
+            {
+                return false;
+            }
+            self.pages += 1;
+            *execs += 1;
+        }
+        true
+    }
+    /// Lets the pages go as `publish` shows the address space that has them,
+    /// with no count of the charged pages between the two.
+    fn hand_over(mut self, publish: impl FnOnce()) {
+        let mut execs = self.processes.exec_pages();
+        publish();
+        *execs -= std::mem::take(&mut self.pages);
+    }
+}
+impl Drop for ExecCharge {
+    fn drop(&mut self) {
+        if self.pages > 0 {
+            *self.processes.exec_pages() -= self.pages;
+        }
+    }
+}
+impl Strings {
+    /// Takes the room and the pages of `string` and its null (`E2BIG`).
+    fn take(&mut self, string: &[u8]) -> Result<(), Errno> {
+        const E2BIG: Errno = Errno(7);
+        let size = string.len() + 1;
+        self.room = self.room.checked_sub(size).ok_or(E2BIG)?;
+        self.held += size as u64;
+        let pages = paludarium_loader::string_pages(self.held).map_err(|_| E2BIG)?;
+        if self.take_pages(pages.saturating_sub(self.pages)) {
+            Ok(())
+        } else {
+            Err(E2BIG)
+        }
+    }
+    /// Gives back the room of `string`, but none of its pages.
+    fn give_back(&mut self, string: &[u8]) {
+        let size = string.len() + 1;
+        self.room += size;
+        self.held = self.held.saturating_sub(size as u64);
+    }
+    /// Whether the stack may have `pages` more ([`ExecCharge::take`]).
+    fn take_pages(&mut self, pages: u64) -> bool {
+        self.pages += pages;
+        pages == 0 || self.charge.as_mut().is_none_or(|charge| charge.take(pages))
+    }
+}
 /// The arguments of a script's interpreter, as Linux's `load_script` splices
 /// them: the first of `argv` gives back its room, and the script's path, its
 /// argument if any and then its name take theirs in front (`E2BIG`), within
 /// what `bprm_stack_limits` left, which their pointers do not take from.
 fn splice_script(
     argv: &mut Vec<Vec<u8>>,
-    budget: &mut usize,
+    strings: &mut Strings,
     interpreter: &[u8],
     argument: Option<Vec<u8>>,
     script: Vec<u8>,
 ) -> Result<(), Errno> {
     if !argv.is_empty() {
-        let first = argv.remove(0);
-        *budget += first.len() + 1;
+        strings.give_back(&argv.remove(0));
     }
-    let mut take = |length: usize| {
-        *budget = budget.checked_sub(length + 1).ok_or(Errno(7))?;
-        Ok::<(), Errno>(())
-    };
-    take(script.len())?;
+    strings.take(&script)?;
     if let Some(argument) = &argument {
-        take(argument.len())?;
+        strings.take(argument)?;
     }
-    take(interpreter.len())?;
+    strings.take(interpreter)?;
     argv.insert(0, script);
     if let Some(argument) = argument {
         argv.insert(0, argument);
@@ -8780,24 +8854,25 @@ fn count_vector(mem: &AddressSpace, address: u64) -> Result<u64, Errno> {
     }
     Err(Errno(7))
 }
-/// The `count` strings of the vector at `address`, as Linux's
-/// `copy_strings` copies them: each of at most `MAX_ARG_STRLEN` (32 pages)
-/// with its null, which takes its room from `budget` (`E2BIG`).
+/// The `count` strings of the vector at `address`, taken from the last to the
+/// first: each of at most `MAX_ARG_STRLEN` (32 pages) with its null (`E2BIG`),
+/// and `EFAULT` for one that is not there up to its end or that length.
 fn read_vector(
     mem: &AddressSpace,
     address: u64,
     count: u64,
-    budget: &mut usize,
+    strings: &mut Strings,
 ) -> Result<Vec<Vec<u8>>, Errno> {
     const MAX_ARG_STRLEN: usize = 32 * 4096;
-    let mut strings = Vec::new();
-    for index in 0..count {
+    let mut read = Vec::new();
+    for index in (0..count).rev() {
         let pointer = vector_pointer(mem, address, index)?;
-        let value = read_string(mem, pointer, MAX_ARG_STRLEN, Errno(7))?;
-        *budget = budget.checked_sub(value.len() + 1).ok_or(Errno(7))?;
-        strings.push(value);
+        let string = read_string(mem, pointer, MAX_ARG_STRLEN, Errno(7))?;
+        strings.take(&string)?;
+        read.push(string);
     }
-    Ok(strings)
+    read.reverse();
+    Ok(read)
 }
 
 /// Whether a `si_code` is one only the kernel, `kill` or `tkill` gives:
