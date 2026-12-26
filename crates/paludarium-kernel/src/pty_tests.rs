@@ -101,6 +101,7 @@ const TIOCSCTTY: u64 = 0x540e;
 const TIOCGPGRP: u64 = 0x540f;
 const TIOCSPGRP: u64 = 0x5410;
 const TIOCOUTQ: u64 = 0x5411;
+const TIOCSTI: u64 = 0x5412;
 const TIOCGWINSZ: u64 = 0x5413;
 const TIOCSWINSZ: u64 = 0x5414;
 const TIOCMGET: u64 = 0x5415;
@@ -2385,6 +2386,54 @@ fn pty_vhangup_hangs_up_either_side_and_tioccons_takes_one_terminal() {
     );
 }
 
+/// An epoll that watches another, or one that watches that, is told of a new
+/// `termios` whenever the inner one, which waits for the slave's room to
+/// write by an edge, has an event for it, and so is `poll`.
+#[test]
+fn an_epoll_of_an_epoll_hears_of_a_new_termios() {
+    const ET: u32 = 1 << 31;
+    let wait = |e: &mut Env, ep: i64| {
+        let events = e.call(232, [ep as u64, BUF, 4, 0, 0, 0]);
+        assert!((0..=1).contains(&events), "{events}");
+        if events == 0 {
+            return 0;
+        }
+        u32::from_le_bytes(e.get(BUF, 4).try_into().unwrap())
+    };
+    for inner_events in [POLLOUT as u32 | ET, (POLLIN | POLLOUT) as u32 | ET] {
+        for edge in [0, ET] {
+            let mut e = Env::new();
+            let (_, s) = e.openpty();
+            let [inner, outer, top] = [(); 3].map(|()| e.call(291, [0; 6]));
+            for (ep, fd, events) in [
+                (inner, s, inner_events),
+                (outer, inner, POLLIN as u32 | edge),
+                (top, outer, POLLIN as u32 | edge),
+            ] {
+                let mut event = events.to_le_bytes().to_vec();
+                event.extend_from_slice(&[0; 8]);
+                e.put(ARG, &event);
+                assert_eq!(e.call(233, [ep as u64, 1, fd as u64, ARG, 0, 0]), 0);
+            }
+            assert_eq!(wait(&mut e, inner), POLLOUT as u32);
+            for from in [inner, outer, top, outer] {
+                assert_eq!(wait(&mut e, from), 0);
+                let (_, t) = e.get_termios(s);
+                e.set_flags(s, t.iflag, t.oflag, t.lflag ^ ECHO);
+                let mut poll = (inner as i32).to_le_bytes().to_vec();
+                poll.extend_from_slice(&[POLLIN as u8, 0, 0, 0]);
+                e.put(ARG, &poll);
+                assert_eq!(e.call(7, [ARG, 1, 0, 0, 0, 0]), 1);
+                if from != inner {
+                    assert_eq!(wait(&mut e, from), POLLIN as u32);
+                }
+                assert_eq!(wait(&mut e, inner), POLLOUT as u32);
+                assert_eq!(wait(&mut e, inner), 0);
+            }
+        }
+    }
+}
+
 /// An epoll lists two masters in the order their slaves first wrote to
 /// them, as Linux's ready list does, not by descriptor.
 #[test]
@@ -2408,4 +2457,181 @@ fn an_epoll_lists_masters_in_the_order_their_slaves_first_wrote() {
     assert_eq!(e.call(EPOLL_WAIT, [ep as u64, BUF, 4, 0, 0, 0]), 2);
     let data = |at: usize| u64::from_le_bytes(e.get(BUF + at as u64, 8).try_into().unwrap());
     assert_eq!((data(4), data(16)), (2, 1));
+}
+
+/// A smaller `VMIN` makes the bytes that wait enough for a poll, and wakes
+/// nobody; an epoll finds it all the same.
+#[test]
+fn an_epoll_finds_a_slave_readable_at_a_smaller_vmin() {
+    let mut e = Env::new();
+    let (m, s) = e.openpty();
+    let (_, mut t) = e.get_termios(s);
+    (t.iflag, t.oflag, t.lflag) = (0, 0, 0);
+    (t.cc[VMIN], t.cc[VTIME]) = (5, 0);
+    e.set_termios(s, &t);
+    let ep = e.call(291, [0; 6]) as u64;
+    let mut event = (POLLIN as u32).to_le_bytes().to_vec();
+    event.extend_from_slice(&1u64.to_le_bytes());
+    e.put(ARG, &event);
+    assert_eq!(e.call(233, [ep, 1, s as u64, ARG, 0, 0]), 0);
+    e.write(m, b"123");
+    assert_eq!(e.call(232, [ep, BUF, 4, 0, 0, 0]), 0);
+    t.cc[VMIN] = 3;
+    e.set_termios(s, &t);
+    assert_eq!(e.call(232, [ep, BUF, 4, 0, 0, 0]), 1);
+}
+
+/// What each call on a terminal tells an epoll of either side: what
+/// edge-triggered waits for `EPOLLIN`, `EPOLLOUT` and `EPOLLPRI` find, two
+/// digits each, of the master and of the master in packet mode, and then of
+/// the slave likewise, as Linux 7.4 answered `epoll-tell.c`'s `calls`. Any of
+/// them moves the hub too, which an epoll of the epoll looks at.
+#[test]
+fn every_call_on_a_terminal_tells_as_linux_does() {
+    const ET: u32 = 1 << 31;
+    // One side cannot be watched as it closes or before it opens, and four
+    // differ (`docs/guide/limitations.md`).
+    const NONE: u32 = u32::MAX;
+    const ROWS: [[u32; 4]; 34] = [
+        [0x000400, 0x000400, 0x010000, 0x010000],
+        [0x000400, 0x000400, 0x010000, 0x010000],
+        [0x010400, 0x010400, 0x010000, 0x010000],
+        [0x010000, 0x010000, 0x000400, 0x000400],
+        [0, 0, 0x000400, 0],
+        [0x000400, 0x000400, 0, 0],
+        [0, 0x010000, 0, 0],
+        [0, 0x010000, 0x000400, 0x000400],
+        [0, 0, 0, 0],
+        [0x000400, 0x000400, 0, 0],
+        [0x010000, 0x010000, 0x000400, 0x000400],
+        [0x010000, 0x010000, 0x000400, 0x000400],
+        [0x000400, 0x000400, 0x010000, 0x010000],
+        [0x000400, 0x000400, 0x010000, 0x010000],
+        [0x000400, 0x010402, 0, 0],
+        [0, 0x010402, 0, 0],
+        [0x000400, 0x010402, 0, 0],
+        [0, 0, 0x000400, 0x000400],
+        [0, 0, 0, 0],
+        [0, 0, 0x000400, 0x000400],
+        [0x010000, 0x010000, 0, 0],
+        [0, 0, 0x010000, 0x010000],
+        [0, 0, 0x000400, 0x000400],
+        [0, 0x010402, 0, 0],
+        [NONE, 0x010000, 0x000400, 0x000400],
+        [0x101410, 0x111412, NONE, NONE],
+        [NONE, NONE, 0x191c18, 0x191c18],
+        [NONE, 0x000400, 0x191c18, 0x191c18],
+        [0x191c18, 0x191c18, NONE, NONE],
+        [0, 0, NONE, NONE],
+        [0x000400, 0x010402, 0, 0],
+        [0, 0x010402, 0x000400, 0x000400],
+        [0x000400, 0x010400, 0, 0],
+        [0x000400, 0x010400, 0x000400, 0x000400],
+    ];
+    let modes = |e: &mut Env, s: i64, request: u64, iflag: u32, lflag: u32| {
+        let (_, mut t) = e.get_termios(s);
+        (t.iflag, t.oflag, t.lflag) = (iflag, 0, lflag);
+        assert_eq!(e.set_termios_with(s, request, &t), 0);
+    };
+    for (call, row) in (1u64..).zip(ROWS) {
+        for (at, expected) in row.into_iter().enumerate() {
+            if expected == NONE {
+                continue;
+            }
+            let label = format!("{call} {at}");
+            let mut e = Env::new();
+            let (m, s) = e.openpty();
+            let number = e.ioctl_int(m, TIOCGPTN, -1).1;
+            e.ioctl_int(m, TIOCPKT, (at % 2) as i32);
+            let iflag = if call == 24 || call > 32 { IXON } else { 0 };
+            let lflag = match call {
+                1 => ICANON,
+                3 | 25 => ECHO,
+                31 => ISIG,
+                _ => 0,
+            };
+            modes(&mut e, s, TCSETS, iflag, lflag);
+            match call {
+                5 | 18 => _ = e.write(s, b"a"),
+                6 | 15 | 31 | 32 => _ = e.write(m, b"a"),
+                8 | 24 | 25 => {
+                    e.ioctl(s, TCXONC, 0);
+                    if call == 25 {
+                        e.write(m, b"a");
+                    }
+                }
+                10 => _ = e.ioctl(m, TCXONC, 0),
+                30 => e.close(s),
+                34 => _ = e.write(m, b"\x13"),
+                _ => {}
+            }
+            let watched = if at < 2 { m } else { s };
+            let epolls = [POLLIN, POLLOUT, POLLPRI].map(|events| {
+                let ep = e.call(291, [0; 6]);
+                let mut event = (events as u32 | ET).to_le_bytes().to_vec();
+                event.extend_from_slice(&[0; 8]);
+                e.put(ARG, &event);
+                assert_eq!(e.call(233, [ep as u64, 1, watched as u64, ARG, 0, 0]), 0);
+                while e.call(232, [ep as u64, BUF, 4, 0, 0, 0]) > 0 {}
+                ep
+            });
+            let hub = Arc::clone(&e.k.files.readiness);
+            let before = hub.token.value();
+            match call {
+                1 => _ = e.write(m, b"a\n"),
+                2 | 3 => _ = e.write(m, b"a"),
+                4 => _ = e.write(s, b"a"),
+                5 => _ = e.read(m, 64),
+                6 => _ = e.read(s, 64),
+                7 => _ = e.ioctl(s, TCXONC, 0),
+                8 | 25 => _ = e.ioctl(s, TCXONC, 1),
+                9 => _ = e.ioctl(m, TCXONC, 0),
+                10 => _ = e.ioctl(m, TCXONC, 1),
+                11 | 12 => _ = e.ioctl(s, TCXONC, call - 9),
+                13 | 14 => _ = e.ioctl(m, TCXONC, call - 11),
+                15..=17 => _ = e.ioctl(s, TCFLSH, call - 15),
+                18..=20 => _ = e.ioctl(m, TCFLSH, call - 18),
+                21 | 22 => {
+                    e.put(ARG, b"a");
+                    e.ioctl(if call == 21 { m } else { s }, TIOCSTI, ARG);
+                }
+                23 | 24 => modes(&mut e, s, TCSETS, 0, 0),
+                26 => e.close(s),
+                27 => e.close(m),
+                28 => _ = e.ioctl(s, TIOCVHANGUP, 0),
+                29 => _ = e.ioctl(m, TIOCVHANGUP, 0),
+                30 => _ = e.open(&format!("/dev/pts/{number}"), O_RDWR | O_NOCTTY),
+                31 => _ = e.write(m, b"\x03"),
+                32 => modes(&mut e, s, TCSETSF, 0, 0),
+                33 => _ = e.write(m, b"\x13"),
+                _ => _ = e.write(m, b"\x11"),
+            }
+            // An open ends the master's hang-up, which wakes nobody but
+            // which a wait that looks at every file sees.
+            if expected != 0 || call == 30 {
+                assert_ne!(hub.token.value(), before, "{label}");
+            }
+            let found = epolls.into_iter().fold(0, |found, ep| {
+                let events = e.call(232, [ep as u64, BUF, 4, 0, 0, 0]);
+                let bits = if events > 0 { e.int(BUF) as u32 } else { 0 };
+                found << 8 | bits
+            });
+            assert_eq!(found, expected, "{label}: {found:06x} {expected:06x}");
+        }
+    }
+}
+
+/// A read of the slave's file itself, as an io_uring's, tells of the room it
+/// makes like the call does.
+#[test]
+fn a_read_of_the_slave_s_file_tells() {
+    let mut e = Env::new();
+    let (m, s) = e.openpty();
+    e.set_flags(s, 0, 0, 0);
+    e.write(m, b"a");
+    let file = Arc::clone(&e.k.files.descriptor(s as u64).unwrap().file);
+    let hub = Arc::clone(&e.k.files.readiness);
+    let before = hub.token.value();
+    assert_eq!(file.read(&mut [0; 4]), Ok(1));
+    assert_ne!(hub.token.value(), before);
 }

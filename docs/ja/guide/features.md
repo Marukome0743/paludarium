@@ -718,7 +718,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   準備できていないものをリストから外します（`__ep_eventpoll_poll`）。eventfd、パイプ、`AF_UNIX`
   ソケット（listen 中のものは接続が来たとき）、疑似端末、signalfd（Linux の `signalfd_notify` と同じく、追加したスレッドのシグナル処理を共有する
   プロセスへのシグナルごとに起きます）、timerfd（満了した時刻に）、TCP と UDP のソケット（Linux のソケットのコールバックと同じく、
-  データ、接続、空き、接続が開いたこと、エラーが来たときに。epoll がホストとの接続を見ている間は、ホストから来たバイトを、
+  データ、接続、空き、接続が開いたこと、エラーが来たときと、送ったデータグラムが送信バッファから出たときに。epoll がホストとの接続を見ている間は、ホストから来たバイトを、
   ゲストのバッファにまだ空きがなくても、timerfd の満了と同じく、着いた時刻に置きます。Linux のホストではホストのネットワークスタックが受け取った時刻、ほかではエミュレータに着いた時刻です）、`/proc/sys/kernel` の `hostname`・`domainname` は、前にポーリングされてから、epoll が待つことのために最初に起こしたときの
   場所に入り、そのあと起こしても、`EPOLL_CTL_MOD` で変えても動きません。shutdown、close、エラー、シグナル、`termios` の
   変更は待つものすべてを起こすので、エッジトリガーで出力だけを待つ場合も、ファイルをもう一度報告します。slave 自身の `write` も同じです。
@@ -7975,7 +7975,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   待っているリアルタイムシグナルも数え、すでに保留されている標準のシグナルや、
   ブロックされずに無視されるシグナルは数えません。入れ子の PID 名前空間の init が、
   ハンドラがないのでブロックされていなければ捨てるシグナル（`SIGNAL_UNKILLABLE`）も
-  数えません。マスクが変わるのもエッジです。
+  数えません。一つの signalfd のマスクを変えると、プロセスのすべての signalfd の
+  エッジになります。シグナルかマスクの変更が、一つの epoll で待つ signalfd を複数起こすときは、最後に加えたものが
+  先に並びます。
   `CLONE_THREAD` なしの `CLONE_SIGHAND` でシグナルの動作を共有するプロセスは、このエッジも
   共有します。`signalfd_notify` が起こす `sighand_struct` の `signalfd_wqh` は、それらの
   プロセスのどのシグナルファイルも待つものだからです。もう一方のプロセスにシグナルが積まれる
@@ -8607,7 +8609,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     `EINPROGRESS` を返し、そのあとソケットが書き込めるようになり、`SO_ERROR` が結果を
     1 回だけ返します。2 回目の呼び出しは `EALREADY`、接続したあとは 0、その次からは
     `EISCONN` です。失敗した接続はその誤りを返し、`SO_ERROR` が取ったあとは
-    `ECONNABORTED` です。IPv6 のソケットは、IPv4 のアドレスに `::ffff:a.b.c.d` として
+    `ECONNABORTED` です。`shutdown` したあとは、接続を解除するまで `EINVAL` です。IPv6 のソケットは、IPv4 のアドレスに `::ffff:a.b.c.d` として
     届きます。
   - **方針が許さない行き先**は `ENETUNREACH` です。ただし 53 番ポートは DNS の代わりに
     届き（下を参照）、ゲストのソケットが待ち受けていないループバックのアドレスは
@@ -8618,7 +8620,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     `MSG_NOSIGNAL` とともに使えます。書き込みはすべて送るまで続きます。相手が
     リセットした接続は、その誤りを 1 回返し、そのあとは入力の終わりです。接続したことの
     ないソケットや、`shutdown(SHUT_WR)` のあとの送信は `EPIPE` で、`SIGPIPE` も
-    送ります。接続したことのないソケットの受信は `ENOTCONN` です。
+    送ります。接続したことのないソケットの受信は `ENOTCONN`、読み込みを閉じたあとなら
+    入力の終わりです。
   - **準備状態**：`poll`、`select`、`epoll` は Linux の `tcp_poll` と同じものを
     見ます。接続する前は切断と書き込み可能、接続している間は何もなし、データか入力の
     終わりがあれば `POLLIN`（終わりなら `POLLRDHUP` も）、送信のバッファの空きが
@@ -8637,7 +8640,11 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     送らずに残る分の 2 倍が低水位より小さくなってから来ます（`sk_stream_write_space`）。この `SIGIO` は、
     書き込みか poll が空きのないことを見つけたあとにだけ来ます。送るたびに、そのことは忘れられます。
     `tcp_sendmsg_locked` が `SOCKWQ_ASYNC_NOSPACE` を消すからです。
-  - **`shutdown`**、`getsockname`（接続したあとはホストのアドレスとポート）、
+  - **接続のないソケットの `shutdown`** は `ENOTCONN` ですが、待っている人を起こし、
+    覚えられます。読み込みを閉じると、ソケットは入力の終わりとして読めます
+    （`POLLIN`、`POLLRDHUP`）。あとの接続は同じように閉じた状態で始まり、`bind` した
+    ソケットなら `INET_DIAG_SHUTDOWN` がそれを示します。
+  - **接続の `shutdown`**、`getsockname`（接続したあとはホストのアドレスとポート）、
     `getpeername`、`bind`、`FIONREAD`／`SIOCINQ`、`SIOCOUTQ`。
   - **オプション**：`SO_TYPE`、`SO_DOMAIN`、`SO_PROTOCOL`、`SO_ERROR`、
     `SO_ACCEPTCONN`、`SO_KEEPALIVE`、`SO_REUSEADDR`、`SO_REUSEPORT`、`SO_SNDBUF`、

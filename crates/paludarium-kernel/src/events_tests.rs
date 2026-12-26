@@ -356,6 +356,10 @@ struct TestHost {
     /// The state of the random bytes' generator, once a test has them
     /// differ from draw to draw; unset, every byte is 0.
     random: Mutex<Option<u64>>,
+    /// Whether a wait sleeps in real time until a change wakes it, and how
+    /// many were not woken in the longest a test gives it.
+    sleeps: AtomicBool,
+    lost: AtomicU64,
 }
 impl Host for TestHost {
     fn connect(
@@ -437,6 +441,12 @@ impl Host for TestHost {
             .take();
         if let Some(action) = action {
             action();
+        }
+        if self.sleeps.load(Ordering::SeqCst) {
+            if !paludarium_host::testing::sleep_once(token, expected, 20_000_000_000) {
+                self.lost.fetch_add(1, Ordering::SeqCst);
+            }
+            return Ok(WaitOutcome::Complete);
         }
         if token.value() != expected {
             return Ok(WaitOutcome::Complete);
@@ -10338,6 +10348,39 @@ fn an_epoll_lists_a_signal_file_at_the_signal_that_woke_it() {
     assert_eq!((f.data(), second), (2, 1));
 }
 
+/// The signal files of a process stand in one queue, as on Linux
+/// (`signalfd_wqh`): a signal, or a new mask of one, wakes them all, the one
+/// added last first, and an edge-triggered epoll reports each whose own
+/// signals are pending again.
+#[test]
+fn a_new_mask_of_one_signal_file_wakes_them_all_the_last_first() {
+    const IN: u32 = 1;
+    const ET: u32 = 1 << 31;
+    const SIGUSR1: u64 = 10;
+    let mut f = Fixture::new();
+    let set = 1u64 << (SIGUSR1 - 1);
+    f.mem.write_u64(GuestAddr(DATA + 128), set).unwrap();
+    assert_eq!(f.ret(14, [0, DATA + 128, 0, 8, 0, 0]), 0); // SIG_BLOCK
+    let [a, b] = [(); 2].map(|()| f.ret(289, [-1i64 as u64, DATA + 128, 8, 0, 0, 0]));
+    let e = f.epoll();
+    assert_eq!(f.add(e, a, IN | ET, 1), 0);
+    assert_eq!(f.add(e, b, IN | ET, 2), 0);
+    assert_eq!(f.poll(e, 0), 0);
+    let pid = f.ret(39, [0; 6]);
+    assert_eq!(f.ret(62, [pid, SIGUSR1, 0, 0, 0, 0]), 0);
+    let second = |f: &Fixture| f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
+    assert_eq!(f.poll(e, 0), 2);
+    assert_eq!((f.data(), second(&f)), (2, 1));
+    assert_eq!(f.poll(e, 0), 0);
+    let hub = Arc::clone(&f.kernel.files.readiness);
+    let before = hub.token.value();
+    assert_eq!(f.ret(289, [a, DATA + 128, 8, 0, 0, 0]), a);
+    assert_ne!(hub.token.value(), before);
+    assert_eq!(f.poll(e, 0), 2);
+    assert_eq!((f.data(), second(&f)), (2, 1));
+    assert_eq!(f.poll(e, 0), 0);
+}
+
 /// A signal file's mask changed through `signalfd4` wakes it, as Linux
 /// wakes `signalfd_wqh`, and a later signal leaves it where the first one
 /// put it.
@@ -10916,14 +10959,26 @@ fn an_expiry_before_a_timer_is_watched_does_not_place_it() {
 /// asked for, is reported failed once, edge-triggered.
 #[test]
 fn a_failure_beside_a_poll_is_reported_once() {
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     const ET: u32 = 1 << 31;
     const TURNS: usize = 6_000;
-    /// Waits in a tight loop, so that the two threads meet closely, but gives
-    /// its processor up when that takes long.
-    fn until(done: impl Fn() -> bool) {
+    /// Tells the other thread as this one ends, by a panic too, so that the
+    /// test fails and does not wait for ever.
+    struct Ends<'a>(&'a AtomicBool);
+    impl Drop for Ends<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let ended = AtomicBool::new(false);
+    // Waits in a tight loop, so that the two threads meet closely, but gives
+    // its processor up when that takes long. False once the other has ended.
+    let until = |steps: &AtomicUsize, at_least: usize| {
         let mut turns = 0;
-        while !done() {
+        while steps.load(Ordering::SeqCst) < at_least {
+            if ended.load(Ordering::SeqCst) {
+                return steps.load(Ordering::SeqCst) >= at_least;
+            }
             turns += 1;
             if turns < 2_000 {
                 std::hint::spin_loop();
@@ -10931,26 +10986,34 @@ fn a_failure_beside_a_poll_is_reported_once() {
                 std::thread::yield_now();
             }
         }
-    }
+        true
+    };
     let mut f = network_fixture(&["192.0.2.1:80"]);
     inet_address(&f, DATA + 0x100, [192, 0, 2, 1], 80);
     // The turn that has begun, and the stream to fail in it, at a later point
     // of the poll in each turn.
     let begun = AtomicUsize::new(0);
+    // How many failures have come, their wake-ups included.
+    let failed = AtomicUsize::new(0);
     let failing: std::sync::Mutex<Option<Arc<paludarium_host::net::Stream>>> = Default::default();
-    let twice = std::thread::scope(|scope| {
+    let wrong = std::thread::scope(|scope| {
         scope.spawn(|| {
+            let _ends = Ends(&ended);
             for turn in 1..=TURNS {
-                until(|| begun.load(Ordering::SeqCst) >= 2 * turn - 1);
+                if !until(&begun, 2 * turn - 1) {
+                    return;
+                }
                 let stream = failing.lock().unwrap().take().unwrap();
                 begun.fetch_add(1, Ordering::SeqCst);
                 for _ in 0..turn % 256 {
                     std::hint::spin_loop();
                 }
                 stream.fail(Errno(104));
+                failed.fetch_add(1, Ordering::SeqCst);
             }
         });
-        let mut twice = 0;
+        let _ends = Ends(&ended);
+        let mut wrong = Vec::new();
         for turn in 1..=TURNS {
             let fd = f.ret(41, [2, 0x801, 0, 0, 0, 0]);
             assert_eq!(f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]) as i64, -115);
@@ -10965,21 +11028,25 @@ fn a_failure_beside_a_poll_is_reported_once() {
             stream.connected(None);
             *failing.lock().unwrap() = Some(Arc::clone(&stream));
             begun.fetch_add(1, Ordering::SeqCst);
-            until(|| begun.load(Ordering::SeqCst) >= 2 * turn);
+            assert!(until(&begun, 2 * turn));
             let mut told = epoll.collect(4).len();
-            until(|| stream.phase() != paludarium_host::net::Phase::Open);
-            // The wake-up comes just after that.
+            // Its wake-up has come too: what is not told now never is.
+            assert!(until(&failed, turn));
             for _ in 0..3 {
-                std::thread::yield_now();
                 told += epoll.collect(4).len();
             }
-            twice += usize::from(told > 1);
+            if told != 1 {
+                wrong.push((turn, told));
+            }
             assert_eq!(f.ret(3, [e, 0, 0, 0, 0, 0]), 0);
             assert_eq!(f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
         }
-        twice
+        wrong
     });
-    assert_eq!(twice, 0, "of {TURNS} were reported twice");
+    assert!(
+        wrong.is_empty(),
+        "of {TURNS}, by turn and how often each was told: {wrong:?}"
+    );
 }
 
 /// Room to write that the emulator notices before it takes in bytes that came
@@ -11486,19 +11553,1053 @@ fn a_wait_beside_a_wake_up_reports_a_socket_once() {
                 let told = reports(what, mask, early);
                 crate::inet::BEFORE_WAKE.set(None);
                 let once = told.each_ref().map(Vec::len);
-                // An urgent byte wakes twice, as it comes and as one. A wait
-                // between the two tells of the first alone, but its thread
-                // may come to run only after both.
-                let twice = usize::from(what == "tcp urgent" && early) * (mask & 1) as usize;
-                for (once, expected) in once.into_iter().zip(expected) {
-                    assert!(
-                        (expected..=expected + twice).contains(&once),
-                        "{what} {mask:#x}, early {early}: {told:x?}"
-                    );
-                }
+                assert_eq!(once, expected, "{what} {mask:#x}, early {early}: {told:x?}");
                 turned.set(turned.get() + 1);
             }
         }
     }
     assert_eq!(turned.get(), TOLD.len() * 8);
+}
+
+/// The changes of an internet socket that wake nobody, which an epoll must
+/// find all the same: `State::check` fails at the wait after one that did
+/// not ask for a look, and so does the count.
+#[test]
+fn an_epoll_finds_what_a_socket_s_own_calls_change() {
+    const IN: u32 = 1;
+    const RDHUP: u32 = 0x2000;
+    const ET: u32 = 1 << 31;
+    let mut f = network_fixture(&[]);
+    let address = DATA + 0x100;
+    // `shutdown(SHUT_RD)` of a UDP socket, though it is not connected.
+    let udp = f.ret(41, [2, 2 | 0x800, 0, 0, 0, 0]);
+    let e = f.epoll();
+    assert_eq!(f.add(e, udp, IN, 1), 0);
+    assert_eq!(f.poll(e, 0), 0);
+    assert_eq!(
+        f.ret(48, [udp, 0, 0, 0, 0, 0]),
+        Errno(107).to_syscall_return()
+    );
+    assert_eq!(f.poll(e, 0), 1);
+    // And of a TCP connection.
+    let (listener, port) = loopback_listener(&mut f, 8);
+    let client = loopback_client(&mut f, port);
+    let e = f.epoll();
+    assert_eq!(f.add(e, client, IN | RDHUP, 2), 0);
+    assert_eq!(f.poll(e, 0), 0);
+    assert_eq!(f.ret(48, [client, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(f.poll(e, 0), 1);
+    // A connection refused as it starts.
+    let refused = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+    let e = f.epoll();
+    assert_eq!(f.add(e, refused, IN | ET, 3), 0);
+    // Hung up until it connects.
+    assert_eq!(f.poll(e, 0), 1);
+    assert_eq!(f.poll(e, 0), 0);
+    inet_address(&f, address, [127, 0, 0, 1], 9);
+    assert_eq!(
+        f.ret(42, [refused, address, 16, 0, 0, 0]),
+        Errno(115).to_syscall_return()
+    );
+    assert_eq!(f.poll(e, 0), 1);
+    // The error `recvmmsg` keeps for later, after a message: the second
+    // entry's iovec cannot be read.
+    let udp = f.ret(41, [2, 2 | 0x800, 0, 0, 0, 0]);
+    inet_address(&f, address, [127, 0, 0, 1], 7051);
+    assert_eq!(f.ret(49, [udp, address, 16, 0, 0, 0]), 0);
+    let e = f.epoll();
+    assert_eq!(f.add(e, udp, RDHUP, 4), 0);
+    for _ in 0..2 {
+        assert_eq!(f.ret(44, [udp, DATA, 1, 0, address, 16]), 1);
+    }
+    let entries = DATA + 0x800;
+    f.mem.write(GuestAddr(entries), &[0; 128]).unwrap();
+    for (entry, iovec) in [(entries, DATA + 0x900), (entries + 64, 8)] {
+        f.mem.write_u64(GuestAddr(entry + 16), iovec).unwrap();
+        f.mem.write_u64(GuestAddr(entry + 24), 1).unwrap();
+    }
+    f.mem
+        .write_u64(GuestAddr(DATA + 0x900), DATA + 0xa00)
+        .unwrap();
+    f.mem.write_u64(GuestAddr(DATA + 0x908), 8).unwrap();
+    assert_eq!(f.poll(e, 0), 0);
+    assert_eq!(f.ret(299, [udp, entries, 2, 0x40, 0, 0]), 1);
+    assert_eq!(f.poll(e, 0), 1);
+    assert_eq!(f.ret(3, [listener, 0, 0, 0, 0, 0]), 0);
+}
+
+/// A name's lookup numbers its answer as it starts, before that comes.
+#[test]
+fn an_epoll_finds_a_query_that_waits_for_its_answer() {
+    let mut f = network_fixture(&["example.com:443"]);
+    let udp = f.ret(41, [2, 2 | 0x800, 0, 0, 0, 0]);
+    let e = f.epoll();
+    assert_eq!(f.add(e, udp, 1, 1), 0);
+    assert_eq!(f.poll(e, 0), 0);
+    inet_address(&f, DATA + 0x100, [10, 0, 0, 1], 53);
+    let len = dns_query(&f, DATA + 0x200, "example.com", 1);
+    assert_eq!(
+        f.ret(44, [udp, DATA + 0x200, len, 0, DATA + 0x100, 16]),
+        len
+    );
+    assert_eq!(f.poll(e, 0), 0);
+    let (_, lookup) = f.host.lookups.lock().unwrap()[0].clone();
+    lookup.finish(Ok(vec!["192.0.2.5".parse().unwrap()]));
+    assert_eq!(f.poll(e, 0), 1);
+}
+
+/// Stamps an io_uring command took and put back are waiting again, though
+/// a wait in between found none.
+#[test]
+fn an_epoll_finds_the_stamps_put_back() {
+    let mut f = network_fixture(&[]);
+    // A stamp of no time is not taken.
+    f.host.now.store(SECOND, Ordering::SeqCst);
+    let udp = f.ret(41, [2, 2 | 0x800, 0, 0, 0, 0]);
+    // `SOF_TIMESTAMPING_TX_SOFTWARE`, `SOFTWARE` and `OPT_TSONLY`.
+    f.mem
+        .write(GuestAddr(DATA + 0x200), &2066u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(54, [udp, 1, 37, DATA + 0x200, 4, 0]), 0);
+    let e = f.epoll();
+    assert_eq!(f.add(e, udp, 0, 1), 0);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 7052);
+    let to = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    assert_eq!(f.ret(49, [to, DATA + 0x100, 16, 0, 0, 0]), 0);
+    assert_eq!(f.ret(44, [udp, DATA, 1, 0, DATA + 0x100, 16]), 1);
+    assert_eq!(f.poll(e, 0), 1);
+    let file = Arc::clone(&f.kernel.files.descriptor(udp).unwrap().file);
+    let socket = crate::inet::of(&file).unwrap();
+    let taken = socket.take_tx_stamps();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(f.poll(e, 0), 0);
+    socket.put_back(taken);
+    assert_eq!(f.poll(e, 0), 1);
+}
+
+/// A TCP socket that waits for room below its low-water mark: a new mark,
+/// its own or its namespace's, and bytes that go out, which the peer never
+/// gets, are no wake-up, but an epoll finds them.
+#[test]
+fn an_epoll_finds_room_below_the_low_water_mark() {
+    const OUT: u32 = 4;
+    let mut f = network_fixture(&[]);
+    let option = |f: &mut Fixture, fd: u64, name: u64, value: i32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x200), &value.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [fd, 6, name, DATA + 0x200, 4, 0]), 0);
+    };
+    let namespace = |f: &mut Fixture, value: &[u8]| {
+        f.mem
+            .write(
+                GuestAddr(DATA + 0x400),
+                b"/proc/sys/net/ipv4/tcp_notsent_lowat\0",
+            )
+            .unwrap();
+        let fd = f.ret(257, [-100i64 as u64, DATA + 0x400, 1, 0, 0, 0]);
+        f.mem.write(GuestAddr(DATA + 0x500), value).unwrap();
+        let len = value.len() as u64;
+        assert_eq!(f.ret(1, [fd, DATA + 0x500, len, 0, 0, 0]), len);
+        assert_eq!(f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
+    };
+    let (listener, port) = loopback_listener(&mut f, 8);
+    let client = loopback_client(&mut f, port);
+    let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+    // Corked, 100 bytes wait to be sent.
+    option(&mut f, client, 3, 1);
+    option(&mut f, client, 25, 50);
+    assert_eq!(f.ret(44, [client, DATA, 40, 0x40, 0, 0]), 40);
+    assert_eq!(f.ret(44, [client, DATA, 60, 0x40, 0, 0]), 60);
+    let e = f.epoll();
+    assert_eq!(f.add(e, client, OUT, 1), 0);
+    assert_eq!(f.poll(e, 0), 0);
+    option(&mut f, client, 25, 1000);
+    assert_eq!(f.poll(e, 0), 1);
+    // The namespace's.
+    namespace(&mut f, b"50");
+    option(&mut f, client, 25, 0);
+    assert_eq!(f.poll(e, 0), 0);
+    namespace(&mut f, b"1000");
+    assert_eq!(f.poll(e, 0), 1);
+    // The server's filter drops all, and a write fills the segment, which
+    // goes: nothing is unsent, and nothing has come.
+    let info = tcp_info(&mut f, client, 232).1;
+    let segment = u64::from(u32::from_le_bytes(info[16..20].try_into().unwrap()));
+    assert!(segment > 1000, "{segment}");
+    classic_filter(&mut f, server, &[(0x06, 0, 0, 0)]);
+    option(&mut f, client, 25, 150);
+    assert_eq!(f.poll(e, 0), 0);
+    let mut iovecs = Vec::new();
+    let mut left = segment - 100;
+    while left > 0 {
+        let piece = left.min(4096);
+        iovecs.extend_from_slice(&(DATA + 0x1000).to_le_bytes());
+        iovecs.extend_from_slice(&piece.to_le_bytes());
+        left -= piece;
+    }
+    f.mem.write(GuestAddr(DATA + 0x2000), &iovecs).unwrap();
+    let count = iovecs.len() as u64 / 16;
+    assert_eq!(
+        f.ret(20, [client, DATA + 0x2000, count, 0, 0, 0]),
+        segment - 100
+    );
+    assert_eq!(f.poll(e, 0), 1);
+}
+
+/// Bytes that reach the peer and leave too little room to wake a writer
+/// still move what an epoll compares.
+#[test]
+fn an_epoll_finds_bytes_that_go_and_leave_too_little_room() {
+    let mut f = network_fixture(&[]);
+    let (listener, port) = loopback_listener(&mut f, 8);
+    let set = |f: &mut Fixture, fd: u64, level: u64, name: u64, value: i32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x200), &value.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [fd, level, name, DATA + 0x200, 4, 0]), 0);
+    };
+    set(&mut f, listener, 1, 8, 2304);
+    let client = loopback_client(&mut f, port);
+    let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+    set(&mut f, client, 6, 1, 1);
+    for _ in 0..4 {
+        assert_eq!(f.ret(44, [client, DATA + 0x1000, 4096, 0x40, 0, 0]), 4096);
+    }
+    set(&mut f, client, 6, 25, 1000);
+    let e = f.epoll();
+    assert_eq!(f.add(e, client, 4, 1), 0);
+    assert_eq!(f.poll(e, 0), 0);
+    let departures = |f: &Fixture| {
+        let file = Arc::clone(&f.kernel.files.descriptor(client).unwrap().file);
+        file.readiness().unwrap().2
+    };
+    let before = departures(&f);
+    for _ in 0..8 {
+        assert!((f.ret(0, [server, DATA + 0x3000, 512, 0, 0, 0]) as i64) > 0);
+        if departures(&f) != before {
+            break;
+        }
+    }
+    assert_ne!(departures(&f), before);
+    assert_eq!(f.poll(e, 0), 0);
+}
+
+/// A handshake tried again at its time is found by a wait then, though no
+/// system call of its socket ran it, and by one on an epoll that watches
+/// that epoll.
+#[test]
+fn an_epoll_runs_what_is_due_before_it_looks() {
+    for nested in [false, true] {
+        let mut f = network_fixture(&[]);
+        let (listener, port) = loopback_listener(&mut f, 0);
+        let _first = loopback_client(&mut f, port);
+        let waiting = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+        assert_eq!(
+            f.ret(42, [waiting, DATA + 0x100, 16, 0, 0, 0]),
+            Errno(115).to_syscall_return()
+        );
+        let inner = f.epoll();
+        assert_eq!(f.add(inner, waiting, 4, 1), 0);
+        let e = if nested {
+            let outer = f.epoll();
+            assert_eq!(f.add(outer, inner, 1, 2), 0);
+            outer
+        } else {
+            inner
+        };
+        assert!((f.ret(43, [listener, 0, 0, 0, 0, 0]) as i64) >= 0);
+        assert_eq!(f.poll(e, 0), 0);
+        f.host.now.store(SECOND, Ordering::SeqCst);
+        assert_eq!(f.poll(e, 0), 1, "{nested}");
+    }
+}
+/// What is due runs too before a `poll` of the epoll itself looks.
+#[test]
+fn an_epoll_that_is_polled_runs_what_is_due_before_it_looks() {
+    let mut f = network_fixture(&[]);
+    let (listener, port) = loopback_listener(&mut f, 0);
+    let _first = loopback_client(&mut f, port);
+    let waiting = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+    assert_eq!(
+        f.ret(42, [waiting, DATA + 0x100, 16, 0, 0, 0]),
+        Errno(115).to_syscall_return()
+    );
+    let e = f.epoll();
+    assert_eq!(f.add(e, waiting, 4, 1), 0);
+    assert!((f.ret(43, [listener, 0, 0, 0, 0, 0]) as i64) >= 0);
+    let mut pollfd = (e as i32).to_le_bytes().to_vec();
+    pollfd.extend([1, 0, 0, 0]);
+    f.mem.write(GuestAddr(DATA + 0x300), &pollfd).unwrap();
+    assert_eq!(f.ret(7, [DATA + 0x300, 1, 0, 0, 0, 0]), 0);
+    f.host.now.store(SECOND, Ordering::SeqCst);
+    assert_eq!(f.ret(7, [DATA + 0x300, 1, 0, 0, 0, 0]), 1);
+}
+/// Bytes the host took from a connection that is still not writable are no
+/// wake-up, but the epoll hears of them, as [`FileHandle::tells_every_change`]
+/// says: its check beside each wait would find the change untold.
+#[test]
+fn an_epoll_hears_of_room_that_wakes_no_writer() {
+    let mut f = network_fixture(&["127.0.0.1"]);
+    let fd = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 80);
+    assert_eq!(
+        f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]),
+        Errno(115).to_syscall_return()
+    );
+    let stream = f.host.streams.lock().unwrap()[0].clone();
+    stream.connected(None);
+    f.mem
+        .write(GuestAddr(DATA + 0x200), &1000u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(54, [fd, 6, 25, DATA + 0x200, 4, 0]), 0);
+    assert_eq!(f.ret(1, [fd, DATA + 0x1000, 2000, 0, 0, 0]), 2000);
+    let e = f.epoll();
+    assert_eq!(f.add(e, fd, 4, 1), 0);
+    assert_eq!(f.poll(e, 0), 0);
+    // 1,200 bytes are left, then 400.
+    assert_eq!(stream.take(800).len(), 800);
+    assert_eq!(f.poll(e, 0), 0);
+    assert_eq!(stream.take(800).len(), 800);
+    assert_eq!(f.poll(e, 0), 1);
+}
+
+/// A datagram that leaves its socket's send buffer wakes a wait for output,
+/// wherever it goes, and one that waits for more or is refused does not.
+#[test]
+fn an_epoll_hears_of_a_datagram_that_left() {
+    const OUT: u32 = 4;
+    const ET: u32 = 1 << 31;
+    let mut f = network_fixture(&[]);
+    let to = DATA + 0x100;
+    let udp = f.ret(41, [2, 2 | 0x800, 0, 0, 0, 0]);
+    let taker = f.ret(41, [2, 2 | 0x800, 0, 0, 0, 0]);
+    inet_address(&f, to, [127, 0, 0, 1], 7051);
+    assert_eq!(f.ret(49, [taker, to, 16, 0, 0, 0]), 0);
+    let e = f.epoll();
+    assert_eq!(f.add(e, udp, OUT | ET, 1), 0);
+    assert_eq!(f.poll(e, 0), 1);
+    // To a socket, and to a port nobody has.
+    for port in [7051, 9] {
+        inet_address(&f, to, [127, 0, 0, 1], port);
+        assert_eq!(f.poll(e, 0), 0, "{port}");
+        assert_eq!(f.ret(44, [udp, DATA, 1, 0, to, 16]), 1);
+        assert_eq!(f.poll(e, 0), 1, "{port}");
+    }
+    // `MSG_MORE` keeps it until the next send.
+    inet_address(&f, to, [127, 0, 0, 1], 7051);
+    assert_eq!(f.ret(44, [udp, DATA, 1, 0x8000, to, 16]), 1);
+    assert_eq!(f.poll(e, 0), 0);
+    assert_eq!(f.ret(44, [udp, DATA, 1, 0, to, 16]), 1);
+    assert_eq!(f.poll(e, 0), 1);
+    // Too long to go.
+    assert_eq!(
+        f.ret(44, [udp, DATA, 65_508, 0, to, 16]),
+        Errno(90).to_syscall_return()
+    );
+    assert_eq!(f.poll(e, 0), 0);
+    // One that waits is dropped as more than it can take comes, and leaves
+    // the send buffer too.
+    assert_eq!(f.ret(44, [udp, DATA, 1, 0x8000, to, 16]), 1);
+    assert_eq!(f.poll(e, 0), 0);
+    assert_eq!(
+        f.ret(44, [udp, DATA, 65_508, 0x8000, to, 16]),
+        Errno(90).to_syscall_return()
+    );
+    assert_eq!(f.poll(e, 0), 1);
+}
+/// A TCP socket that was refused and then shut down takes no `connect` until
+/// it is disconnected.
+#[test]
+fn a_refused_socket_that_was_shut_down_connects_again_once_disconnected() {
+    let mut f = network_fixture(&[]);
+    let to = DATA + 0x100;
+    inet_address(&f, to, [127, 0, 0, 1], 9);
+    let tcp = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+    let connect = |f: &mut Fixture| f.ret(42, [tcp, to, 16, 0, 0, 0]);
+    assert_eq!(connect(&mut f), Errno(115).to_syscall_return());
+    assert_eq!(
+        f.ret(48, [tcp, 1, 0, 0, 0, 0]),
+        Errno(107).to_syscall_return()
+    );
+    for _ in 0..2 {
+        assert_eq!(connect(&mut f), Errno(22).to_syscall_return());
+    }
+    f.mem.write(GuestAddr(to), &[0; 16]).unwrap();
+    assert_eq!(connect(&mut f), 0);
+    inet_address(&f, to, [127, 0, 0, 1], 9);
+    assert_eq!(connect(&mut f), Errno(115).to_syscall_return());
+    // Its error, which nobody read, stays as it is disconnected, for what
+    // asks first: `SO_ERROR`, a read or a send.
+    for (first, then) in [(55, 0), (0, 107), (44, 32)] {
+        f.mem.write(GuestAddr(to), &[0; 16]).unwrap();
+        assert_eq!(connect(&mut f), 0);
+        if first == 55 {
+            assert_eq!(int_option(&mut f, tcp, 1, 4), (0, 111));
+            assert_eq!(int_option(&mut f, tcp, 1, 4), (0, then));
+        } else {
+            let ask = [tcp, DATA, 1, if first == 44 { 0x4000 } else { 0 }, 0, 0];
+            assert_eq!(f.ret(first, ask), Errno(111).to_syscall_return());
+            assert_eq!(f.ret(first, ask), Errno(then).to_syscall_return());
+        }
+        inet_address(&f, to, [127, 0, 0, 1], 9);
+        assert_eq!(connect(&mut f), Errno(115).to_syscall_return());
+    }
+}
+/// A connection that fails as its socket is disconnected leaves its error to
+/// read: `ECONNRESET`, or what it failed with if that comes before the
+/// disconnect looks at how it stands.
+#[test]
+fn an_error_that_comes_as_a_socket_is_disconnected_stays() {
+    for opened in [false, true] {
+        for meanwhile in [false, true] {
+            let mut f = network_fixture(&["127.0.0.1"]);
+            let to = DATA + 0x100;
+            inet_address(&f, to, [127, 0, 0, 1], 9);
+            let tcp = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+            assert_eq!(
+                f.ret(42, [tcp, to, 16, 0, 0, 0]),
+                Errno(115).to_syscall_return()
+            );
+            let stream = f.host.streams.lock().unwrap()[0].clone();
+            if opened {
+                stream.connected(Some("127.0.0.1:40001".parse().unwrap()));
+            }
+            if meanwhile {
+                crate::inet::BEFORE_PHASE.set(Some(Box::new(move || stream.fail(Errno(111)))));
+            }
+            f.mem.write(GuestAddr(to), &[0; 16]).unwrap();
+            assert_eq!(f.ret(42, [tcp, to, 16, 0, 0, 0]), 0);
+            let error = if meanwhile { 111 } else { 104 };
+            let label = format!("opened {opened}, meanwhile {meanwhile}");
+            assert_eq!(int_option(&mut f, tcp, 1, 4), (0, error), "{label}");
+            assert_eq!(int_option(&mut f, tcp, 1, 4), (0, 0), "{label}");
+        }
+    }
+}
+/// `shutdown` of a TCP socket that was never connected is `ENOTCONN`, yet it
+/// marks the socket, which shows it, and wakes every wait.
+#[test]
+fn an_epoll_hears_of_a_shutdown_with_no_connection() {
+    const ET: u32 = 1 << 31;
+    for (how, shows) in [(0, 0x2011), (1, 0x10), (2, 0x2011)] {
+        let mut f = network_fixture(&[]);
+        let tcp = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+        let e = f.epoll();
+        assert_eq!(f.add(e, tcp, 0x2001 | ET, 1), 0);
+        assert_eq!(f.poll(e, 0), 1);
+        assert_eq!(read_u32(&f, DATA + 64), 0x10);
+        assert_eq!(f.poll(e, 0), 0);
+        assert_eq!(
+            f.ret(48, [tcp, how, 0, 0, 0, 0]),
+            Errno(107).to_syscall_return()
+        );
+        assert_eq!(f.poll(e, 0), 1, "{how}");
+        assert_eq!(read_u32(&f, DATA + 64), shows, "{how}");
+    }
+    // A listener that stops hangs up.
+    let mut f = network_fixture(&[]);
+    let (listener, _) = loopback_listener(&mut f, 8);
+    let e = f.epoll();
+    assert_eq!(f.add(e, listener, 1 | ET, 1), 0);
+    assert_eq!(f.poll(e, 0), 0);
+    assert_eq!(f.ret(48, [listener, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(f.poll(e, 0), 1);
+    assert_eq!(read_u32(&f, DATA + 64), 0x10);
+}
+/// A datagram is in its socket's send buffer from when its bytes are copied,
+/// and however it leaves, sent, dropped on its way or by an error of the
+/// call, each wait for output hears of it once: an epoll, one that watches
+/// that epoll, and a thread that waits with neither
+/// ([`crate::events::ReadinessHub::token`]). One that was never copied, or
+/// that `connect` takes back, tells nothing.
+#[test]
+fn every_way_a_datagram_leaves_its_send_buffer_tells() {
+    const ET: u32 = 1 << 31;
+    const MORE: u64 = 0x8000;
+    const BIG: u64 = 0x80_0000;
+    /// What a step does: a send of so many bytes with flags, one whose bytes
+    /// cannot be read, a segment size first, the end of `UDP_CORK`,
+    /// `connect` to `AF_UNSPEC`, and `shutdown` of its output.
+    enum Step {
+        Send(u64, u64),
+        Fault(u64),
+        Segments(i32, u64, u64),
+        Uncork,
+        UncorkSegments,
+        Disconnect,
+        Shutdown,
+    }
+    use Step::*;
+    let errno = |e: i32| Errno(e).to_syscall_return();
+    /// A name, and each step with what it gives and whether it tells.
+    type Row = (&'static str, Vec<(Step, u64, bool)>);
+    let rows: Vec<Row> = vec![
+        ("sent", vec![(Send(3, 0), 3, true)]),
+        ("not read", vec![(Fault(0), errno(14), true)]),
+        ("not read, kept", vec![(Fault(MORE), errno(14), true)]),
+        (
+            "segments",
+            vec![(Segments(60_000, 60_001, 0), 60_001, true)],
+        ),
+        ("one segment", vec![(Segments(1, 1, 0), 1, true)]),
+        (
+            "too many segments",
+            vec![(Segments(1, 200, 0), errno(22), true)],
+        ),
+        (
+            "too many segments, kept",
+            vec![
+                (Segments(1, 200, MORE), 200, false),
+                (Send(1, 0), errno(22), true),
+            ],
+        ),
+        (
+            "kept",
+            vec![(Send(3, MORE), 3, false), (Send(1, 0), 1, true)],
+        ),
+        (
+            "kept, more not read",
+            vec![(Send(3, MORE), 3, false), (Fault(0), errno(14), true)],
+        ),
+        (
+            "kept, more too long",
+            vec![
+                (Send(3, MORE), 3, false),
+                (Send(65_535, MORE), errno(90), true),
+            ],
+        ),
+        (
+            "kept, uncorked",
+            vec![(Send(3, MORE), 3, false), (Uncork, 0, true)],
+        ),
+        (
+            "too many segments, uncorked",
+            vec![
+                (Segments(1, 200, MORE), 200, false),
+                (UncorkSegments, 0, true),
+            ],
+        ),
+        (
+            "kept, disconnected",
+            vec![(Send(3, MORE), 3, false), (Disconnect, 0, false)],
+        ),
+        (
+            "kept, shut down",
+            vec![(Send(3, MORE), 3, false), (Shutdown, errno(107), true)],
+        ),
+    ];
+    // To a socket, a port nobody has, and a route that rejects, whose error
+    // the socket asks for or not.
+    for (v6, whither) in [
+        (false, "taken"),
+        (false, "unused"),
+        (true, "taken"),
+        (true, "unused"),
+        (true, "rejected"),
+        (true, "rejected, asked"),
+    ] {
+        let mut t = Waiting::new(v6);
+        t.f.mem
+            .map(
+                Some(GuestAddr(BIG)),
+                0x10000,
+                Prot::READ_WRITE,
+                MappingKind::Anonymous,
+            )
+            .unwrap();
+        if whither.starts_with("rejected") {
+            // Through `lo`, to an address the machine has not.
+            t.route_by(None, true);
+        }
+        let family = u64::from(t.family());
+        let ip = match (whither, v6) {
+            ("taken" | "unused", false) => vec![127, 0, 0, 1],
+            ("taken" | "unused", true) => core::net::Ipv6Addr::LOCALHOST.octets().to_vec(),
+            _ => t.far(),
+        };
+        if whither == "taken" {
+            let taker = t.f.ret(41, [family, 2, 0, 0, 0, 0]);
+            let size = t.name_of(&ip);
+            assert_eq!(t.f.ret(49, [taker, DATA + 0x200, size, 0, 0, 0]), 0);
+        }
+        for (name, steps) in &rows {
+            let told = |t: &mut Waiting, e: u64| {
+                let n = t.f.poll(e, 0);
+                (n, t.f.poll(e, 0))
+            };
+            let fd = t.f.ret(41, [family, 2 | 0x800, 0, 0, 0, 0]);
+            let option = |t: &mut Waiting, level: u64, name: u64, value: i32| {
+                let at = GuestAddr(DATA + 0x300);
+                t.f.mem.write(at, &value.to_le_bytes()).unwrap();
+                assert_eq!(t.f.ret(54, [fd, level, name, DATA + 0x300, 4, 0]), 0);
+            };
+            if whither == "rejected, asked" {
+                option(&mut t, 41, 25, 1);
+            }
+            let (e, outer) = (t.f.epoll(), t.f.epoll());
+            assert_eq!(t.f.add(e, fd, 4 | ET, 1), 0);
+            assert_eq!(t.f.add(outer, e, 1 | ET, 2), 0);
+            told(&mut t, outer);
+            told(&mut t, e);
+            told(&mut t, outer);
+            for (n, (step, gives, tells)) in steps.iter().enumerate() {
+                let size = t.name_of(&ip);
+                let to = DATA + 0x200;
+                let hub = Arc::clone(&t.f.kernel.files.readiness);
+                let before = hub.token.value();
+                let r = match *step {
+                    Send(len, flags) => t.f.ret(44, [fd, BIG, len, flags, to, size]),
+                    Fault(flags) => t.f.ret(44, [fd, 8, 3, flags, to, size]),
+                    Segments(each, len, flags) => {
+                        option(&mut t, 17, 103, each);
+                        t.f.ret(44, [fd, BIG, len, flags, to, size])
+                    }
+                    Uncork | UncorkSegments => {
+                        option(&mut t, 17, 1, 1);
+                        option(&mut t, 17, 1, 0);
+                        0
+                    }
+                    Disconnect => {
+                        t.f.mem.write(GuestAddr(to), &[0; 16]).unwrap();
+                        t.f.ret(42, [fd, to, 16, 0, 0, 0])
+                    }
+                    Shutdown => t.f.ret(48, [fd, 1, 0, 0, 0, 0]),
+                };
+                let row = format!("{v6} {whither}, {name}, {n}");
+                assert_eq!(r, *gives, "{row}");
+                let heard = (u64::from(*tells), 0);
+                assert!(!tells || hub.token.value() != before, "{row}");
+                assert_eq!(told(&mut t, outer), heard, "{row}, nested");
+                assert_eq!(told(&mut t, e), heard, "{row}");
+                told(&mut t, outer);
+            }
+            for fd in [fd, e, outer] {
+                assert_eq!(t.f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
+            }
+        }
+    }
+}
+/// One that waits for its neighbour stays in the send buffer until it goes
+/// to it, is dropped for one that came later, or the neighbour gives up.
+#[test]
+fn a_datagram_that_waits_for_its_neighbour_tells_as_it_leaves() {
+    const ET: u32 = 1 << 31;
+    for v6 in [false, true] {
+        let mut t = Waiting::new(v6);
+        let fd = t.f.ret(41, [u64::from(t.family()), 2 | 0x800, 0, 0, 0, 0]);
+        let e = t.f.epoll();
+        assert_eq!(t.f.add(e, fd, 4 | ET, 1), 0);
+        assert_eq!(t.f.poll(e, 0), 1);
+        let send = |t: &mut Waiting, last: u8| {
+            let size = t.name(last);
+            assert_eq!(t.f.ret(44, [fd, DATA, 1, 0, DATA + 0x200, size]), 1);
+        };
+        let hub = Arc::clone(&t.f.kernel.files.readiness);
+        // It gives up.
+        send(&mut t, 9);
+        t.at(2_999);
+        assert_eq!(t.f.poll(e, 0), 0, "{v6}");
+        let before = hub.token.value();
+        t.at(3_000);
+        assert_ne!(hub.token.value(), before, "{v6}");
+        assert_eq!(t.f.poll(e, 0), 1, "{v6}");
+        // It is found.
+        send(&mut t, 8);
+        assert_eq!(t.f.poll(e, 0), 0, "{v6}");
+        let before = hub.token.value();
+        t.resolves(fd, 8, true);
+        assert_ne!(hub.token.value(), before, "{v6}");
+        assert_eq!(t.f.poll(e, 0), 1, "{v6}");
+        assert_eq!(t.f.poll(e, 0), 0, "{v6}");
+        // Kept for more (`MSG_MORE`), it is there before it waits.
+        for (flags, len) in [(0x8000, 1), (0, 1)] {
+            let size = t.name(7);
+            let r = t.f.ret(44, [fd, DATA, len, flags, DATA + 0x200, size]);
+            assert_eq!(r, len);
+            assert_eq!(t.f.poll(e, 0), 0, "{v6} {flags}");
+        }
+        t.resolves(fd, 7, true);
+        assert_eq!(t.f.poll(e, 0), 1, "{v6}");
+        assert_eq!(t.f.poll(e, 0), 0, "{v6}");
+    }
+}
+/// So it is of an IPv4 datagram a route takes to `lo`, whoever it is for: it
+/// leaves its sender before it comes to its receiver.
+#[test]
+fn a_datagram_a_route_takes_to_lo_leaves_before_it_comes() {
+    const ET: u32 = 1 << 31;
+    for sender_first in [false, true] {
+        let mut t = Waiting::new(false);
+        t.route_by(None, true);
+        let family = u64::from(t.family());
+        let [from, to] = [(); 2].map(|()| t.f.ret(41, [family, 2 | 0x800, 0, 0, 0, 0]));
+        let size = t.name_of(&[0; 4]);
+        assert_eq!(t.f.ret(49, [to, DATA + 0x200, size, 0, 0, 0]), 0);
+        let e = t.f.epoll();
+        let mut watched = [(from, 4 | ET, 1), (to, 1 | ET, 2)];
+        if !sender_first {
+            watched.reverse();
+        }
+        for (fd, mask, data) in watched {
+            assert_eq!(t.f.add(e, fd, mask, data), 0);
+        }
+        assert_eq!(t.f.poll(e, 0), 1);
+        let far = t.far();
+        let size = t.name_of(&far);
+        assert_eq!(t.f.ret(44, [from, DATA, 1, 0, DATA + 0x200, size]), 1);
+        assert_eq!(t.f.poll(e, 0), 2, "{sender_first}");
+        let second = t.f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
+        assert_eq!((t.f.data(), second), (1, 2), "{sender_first}");
+    }
+}
+/// The stub that asks the host for names takes a datagram, or a part of one
+/// kept for more, out of the send buffer like any other, and so does an
+/// error.
+#[test]
+fn a_query_tells_as_it_leaves() {
+    const OUT: u32 = 4;
+    const ET: u32 = 1 << 31;
+    let mut f = network_fixture(&["example.com:443"]);
+    let udp = f.ret(41, [2, 2 | 0x800, 0, 0, 0, 0]);
+    let e = f.epoll();
+    assert_eq!(f.add(e, udp, OUT | ET, 1), 0);
+    assert_eq!(f.poll(e, 0), 1);
+    let to = DATA + 0x100;
+    inet_address(&f, to, [10, 0, 0, 1], 53);
+    let len = dns_query(&f, DATA + 0x200, "example.com", 1);
+    let query = DATA + 0x200;
+    let efault = Errno::EFAULT.to_syscall_return();
+    for (n, (at, len, flags, gives, tells)) in [
+        (query, len, 0, len, 1),
+        (query, 5, 0x8000, 5, 0),
+        (query + 5, len - 5, 0, len - 5, 1),
+        (8, 5, 0, efault, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(f.ret(44, [udp, at, len, flags, to, 16]), gives, "{n}");
+        assert_eq!(f.poll(e, 0), tells, "{n}");
+        assert_eq!(f.poll(e, 0), 0, "{n}");
+    }
+}
+/// A datagram leaves its sender before it comes to its receiver, so an
+/// epoll lists them so, whichever it watched first.
+#[test]
+fn a_datagram_leaves_before_it_comes() {
+    const ET: u32 = 1 << 31;
+    for (v6, last) in [(false, 1), (true, 1), (false, 255), (false, 224)] {
+        for sender_first in [false, true] {
+            let mut f = network_fixture(&[]);
+            let family = if v6 { 10 } else { 2 };
+            let [from, to] = [(); 2].map(|()| f.ret(41, [family, 2 | 0x800, 0, 0, 0, 0]));
+            let address = |f: &Fixture, ip: &[u8]| {
+                if let Ok(ip) = <[u8; 4]>::try_from(ip) {
+                    inet_address(f, DATA + 0x100, ip, 7071);
+                    16
+                } else {
+                    let mut name = [0; 28];
+                    name[0] = 10;
+                    name[2..4].copy_from_slice(&7071u16.to_be_bytes());
+                    name[8..24].copy_from_slice(ip);
+                    f.mem.write(GuestAddr(DATA + 0x100), &name).unwrap();
+                    28
+                }
+            };
+            let any: &[u8] = if v6 { &[0; 16] } else { &[0; 4] };
+            let size = address(&f, any);
+            assert_eq!(f.ret(49, [to, DATA + 0x100, size, 0, 0, 0]), 0);
+            f.mem
+                .write(GuestAddr(DATA + 0x200), &1u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(f.ret(54, [from, 1, 6, DATA + 0x200, 4, 0]), 0);
+            if last == 224 {
+                // `IP_ADD_MEMBERSHIP` and `IP_MULTICAST_IF`, both `lo`.
+                let group = [224, 0, 0, 1, 127, 0, 0, 1];
+                f.mem.write(GuestAddr(DATA + 0x200), &group).unwrap();
+                assert_eq!(f.ret(54, [to, 0, 35, DATA + 0x200, 8, 0]), 0);
+                assert_eq!(f.ret(54, [from, 0, 32, DATA + 0x204, 4, 0]), 0);
+            }
+            let e = f.epoll();
+            let mut watched = [(from, 4 | ET, 1), (to, 1 | ET, 2)];
+            if !sender_first {
+                watched.reverse();
+            }
+            for (fd, mask, data) in watched {
+                assert_eq!(f.add(e, fd, mask, data), 0);
+            }
+            assert_eq!(f.poll(e, 0), 1);
+            let ip = match (v6, last) {
+                (true, _) => core::net::Ipv6Addr::LOCALHOST.octets().to_vec(),
+                (_, 255) => vec![127, 255, 255, 255],
+                (_, 224) => vec![224, 0, 0, 1],
+                _ => vec![127, 0, 0, 1],
+            };
+            let size = address(&f, &ip);
+            for (flags, count) in [(0, 2), (0x8000, 0), (0, 2)] {
+                let row = format!("{v6} {last} {sender_first} {flags}");
+                let r = f.ret(44, [from, DATA, 1, flags, DATA + 0x100, size]);
+                assert_eq!(r, 1, "{row}");
+                assert_eq!(f.poll(e, 0), count, "{row}");
+                if count == 2 {
+                    let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
+                    assert_eq!((f.data(), second), (1, 2), "{row}");
+                }
+            }
+        }
+    }
+}
+/// A new mask of a file's bits in an epoll (`EPOLL_CTL_MOD`) leaves the file
+/// its place among those a wake-up tells of; added again, it is the last.
+#[test]
+fn a_file_an_epoll_watches_anew_keeps_its_place() {
+    const SIGUSR1: u64 = 10;
+    /// Operations on the files by number, and the order they are told in.
+    type Row = (&'static [(u64, usize)], [u64; 3]);
+    let steps: [Row; 6] = [
+        (&[], [3, 2, 1]),
+        (&[(3, 0)], [3, 2, 1]),
+        (&[(3, 1)], [3, 2, 1]),
+        (&[(3, 2), (3, 0), (3, 1)], [3, 2, 1]),
+        (&[(2, 0), (1, 0)], [1, 3, 2]),
+        (&[(0, 0), (3, 0)], [3, 2, 1]),
+    ];
+    for (quiet, (steps, order)) in [false, true]
+        .into_iter()
+        .flat_map(|quiet| steps.map(|row| (quiet, row)))
+    {
+        let mut f = Fixture::new();
+        let set = 1u64 << (SIGUSR1 - 1);
+        f.mem.write_u64(GuestAddr(DATA + 128), set).unwrap();
+        assert_eq!(f.ret(14, [0, DATA + 128, 0, 8, 0, 0]), 0);
+        let files = [(); 3].map(|()| f.ret(289, [-1i64 as u64, DATA + 128, 8, 0, 0, 0]));
+        let e = f.epoll();
+        for (file, data) in files.into_iter().zip(1..) {
+            assert_eq!(f.add(e, file, 1, data), 0);
+        }
+        if quiet {
+            assert_eq!(f.poll(e, 0), 0);
+        }
+        for &(op, n) in steps {
+            // 0 is a new mask with no bit in it.
+            let mut event = u32::from(op != 0).to_le_bytes().to_vec();
+            event.extend((n as u64 + 1).to_le_bytes());
+            f.mem.write(GuestAddr(DATA), &event).unwrap();
+            let op = if op == 0 { 3 } else { op };
+            assert_eq!(f.ret(233, [e, op, files[n], DATA, 0, 0]), 0);
+        }
+        let pid = f.ret(39, [0; 6]);
+        assert_eq!(f.ret(62, [pid, SIGUSR1, 0, 0, 0, 0]), 0);
+        assert_eq!(f.poll(e, 0), 3);
+        let came = [0, 1, 2].map(|n| f.mem.read_u64(GuestAddr(DATA + 68 + 12 * n)).unwrap());
+        assert_eq!(came, order, "{quiet} {steps:?}");
+    }
+}
+/// A setting of `/proc/sys` wakes nobody: an epoll that watches another
+/// whose file is ready still, and heard of it, hears nothing more.
+#[test]
+fn a_setting_tells_no_epoll_of_an_epoll_again() {
+    let mut f = network_fixture(&[]);
+    let (inner, outer, ready) = (f.epoll(), f.epoll(), f.ret(290, [1, 0, 0, 0, 0, 0]));
+    assert_eq!(f.add(inner, ready, 1, 1), 0);
+    assert_eq!(f.add(outer, inner, 1 | 1 << 31, 2), 0);
+    let path = b"/proc/sys/net/ipv4/tcp_notsent_lowat\0";
+    f.mem.write(GuestAddr(DATA + 0x400), path).unwrap();
+    let setting = f.ret(257, [-100i64 as u64, DATA + 0x400, 1, 0, 0, 0]);
+    assert_eq!(f.poll(outer, 0), 1);
+    assert_eq!(f.poll(outer, 0), 0);
+    f.mem.write(GuestAddr(DATA + 0x500), b"1000").unwrap();
+    assert_eq!(f.ret(1, [setting, DATA + 0x500, 4, 0, 0, 0]), 4);
+    assert_eq!(f.poll(outer, 0), 0);
+    assert_eq!(f.poll(inner, 0), 1);
+}
+/// A TCP send looks at its socket before it reads its bytes: refused, or
+/// shut down before there was a connection, it fails with that, though they
+/// cannot be read.
+#[test]
+fn a_send_with_no_stream_fails_before_it_reads_its_bytes() {
+    let (pipe, refused) = (Errno(32), Errno(111));
+    for (how, first_refused, connects) in [
+        (Some(1), false, false),
+        (Some(2), false, false),
+        (None, true, false),
+        (Some(1), true, false),
+        (Some(1), false, true),
+        (Some(2), true, true),
+    ] {
+        for at in [8, DATA] {
+            let mut f = network_fixture(&[]);
+            let (_, port) = loopback_listener(&mut f, 8);
+            let fd = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+            let to = DATA + 0x100;
+            if first_refused {
+                inet_address(&f, to, [127, 0, 0, 1], 9);
+                let r = f.ret(42, [fd, to, 16, 0, 0, 0]);
+                assert_eq!(r, Errno(115).to_syscall_return());
+                f.mem.write(GuestAddr(to), &[0; 16]).unwrap();
+                assert_eq!(f.ret(42, [fd, to, 16, 0, 0, 0]), 0);
+            }
+            if let Some(how) = how {
+                let r = f.ret(48, [fd, how, 0, 0, 0, 0]);
+                assert_eq!(r, Errno(107).to_syscall_return());
+            }
+            if connects {
+                inet_address(&f, to, [127, 0, 0, 1], port);
+                let r = f.ret(42, [fd, to, 16, 0, 0, 0]);
+                assert_eq!(r, Errno(115).to_syscall_return());
+            }
+            let row = format!("{how:?} {first_refused} {connects} {at:#x}");
+            let mut send = || f.ret(44, [fd, at, 3, 0x4040, 0, 0]);
+            let pending = first_refused && !connects;
+            let first = if pending { refused } else { pipe };
+            assert_eq!(send(), first.to_syscall_return(), "{row}");
+            assert_eq!(send(), pipe.to_syscall_return(), "{row}");
+        }
+    }
+}
+/// `INET_DIAG_SHUTDOWN` of a bound socket that was shut down with no
+/// connection shows both its marks, until it is disconnected.
+#[test]
+fn sock_diag_shows_the_shutdown_of_a_bound_socket() {
+    for how in 0..4u64 {
+        let mut f = network_fixture(&[]);
+        let diag = f.ret(41, [16, 3, 4, 0, 0, 0]);
+        let fd = f.ret(41, [2, 1, 0, 0, 0, 0]);
+        let to = DATA + 0x100;
+        inet_address(&f, to, [127, 0, 0, 1], 7061);
+        assert_eq!(f.ret(49, [fd, to, 16, 0, 0, 0]), 0);
+        if how < 3 {
+            let r = f.ret(48, [fd, how, 0, 0, 0, 0]);
+            assert_eq!(r, Errno(107).to_syscall_return());
+        }
+        let shows = |f: &mut Fixture| {
+            let any = ([0; 4], 0);
+            let request = inet_diag_request((2, 6, 1 << 7, u32::MAX), any, any);
+            let len = netlink_request(f, DATA, 20, 0x301, 7, &request);
+            assert_eq!(f.ret(44, [diag, DATA, len, 0, 0, 0]), len);
+            let replies = netlink_replies(f, diag);
+            let row = &replies.iter().find(|r| r.0 == 20).unwrap().4;
+            // `INET_DIAG_SHUTDOWN`, one byte, after the `inet_diag_msg`.
+            let at = (72..row.len())
+                .step_by(4)
+                .find(|&n| row[n..n + 4] == [5, 0, 8, 0]);
+            row[at.unwrap() + 4]
+        };
+        assert_eq!(shows(&mut f), ((how + 1) & 3) as u8, "{how}");
+    }
+}
+
+/// A change beside a wait ends it, wherever in the wait it comes: after the
+/// wait looked and before it sleeps, in the middle of going to sleep, once it
+/// sleeps, or with the wait going to sleep in the middle of the change. Of a
+/// `poll`, and of an epoll, one of an epoll too, whose interest is level- or
+/// edge-triggered or for once.
+///
+/// A change that looked at who sleeps before it moved the number would fail
+/// each row of `changing` but the three of a datagram that leaves: its arrival
+/// tells right after, and ends the wait. With that telling taken out, these
+/// three fail too.
+#[cfg(debug_assertions)]
+#[test]
+fn a_change_beside_a_wait_is_not_lost() {
+    use paludarium_host::testing::between;
+    const ET: u32 = 1 << 31;
+    const ONCE: u32 = 1 << 30;
+    let long_enough = || std::thread::sleep(std::time::Duration::from_millis(20));
+    // What waits: a `poll`, or an epoll with a mask beside the event, in as
+    // many epolls more.
+    let waits = [
+        ("poll", None, 0),
+        ("level", Some(0), 0),
+        ("edge", Some(ET), 0),
+        ("once", Some(ONCE), 0),
+        ("level in an epoll", Some(0), 1),
+        ("edge in an epoll", Some(ET), 1),
+        ("once in an epoll", Some(ONCE), 1),
+        ("edge in two epolls", Some(ET), 2),
+    ];
+    let mut rows = 0;
+    for source in ["eventfd", "datagram that comes", "datagram that leaves"] {
+        for (name, mask, outer) in waits {
+            // There is always room for a datagram, so only an edge waits.
+            let leaves = source == "datagram that leaves";
+            if leaves && mask != Some(ET) {
+                continue;
+            }
+            for moment in ["looked", "going to sleep", "asleep", "changing"] {
+                let label = format!("{source}, {name}, {moment}");
+                let mut f = network_fixture(&[]);
+                let (watched, changes) = if source == "eventfd" {
+                    let e = f.event(0);
+                    (e, e)
+                } else {
+                    let [from, to] = [(); 2].map(|()| f.ret(41, [2, 2 | 0x800, 0, 0, 0, 0]));
+                    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 7072);
+                    assert_eq!(f.ret(49, [to, DATA + 0x100, 16, 0, 0, 0]), 0);
+                    assert_eq!(f.ret(42, [from, DATA + 0x100, 16, 0, 0, 0]), 0);
+                    (if leaves { from } else { to }, from)
+                };
+                let events = if leaves { 4 } else { 1 };
+                let mut waited = watched;
+                if let Some(mask) = mask {
+                    waited = f.epoll();
+                    assert_eq!(f.add(waited, watched, events | mask, 1), 0);
+                    assert_eq!(f.poll(waited, 0), u64::from(leaves), "{label}");
+                    for _ in 0..outer {
+                        let inner = std::mem::replace(&mut waited, f.epoll());
+                        assert_eq!(f.add(waited, inner, 1, 1), 0);
+                    }
+                }
+                let file = f.kernel.files.descriptor(changes).unwrap().file;
+                let change = move || assert_eq!(file.write(&1u64.to_ne_bytes()), Ok(8));
+                let hub = Arc::clone(&f.kernel.files.readiness);
+                f.host.sleeps.store(true, Ordering::SeqCst);
+                *f.host.action.lock().unwrap() = Some(match moment {
+                    "looked" => Box::new(change),
+                    "going to sleep" => Box::new(move || {
+                        between(Box::new(move || {
+                            std::thread::spawn(change).join().unwrap();
+                        }));
+                    }),
+                    "asleep" => Box::new(move || {
+                        std::thread::spawn(move || {
+                            while hub.token.sleepers() == 0 {
+                                std::thread::yield_now();
+                            }
+                            long_enough();
+                            change();
+                        });
+                    }),
+                    _ => Box::new(move || {
+                        let (tell, told) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            between(Box::new(move || {
+                                tell.send(()).unwrap();
+                                // Time to go to sleep, or to go on instead.
+                                for _ in 0..5 {
+                                    long_enough();
+                                }
+                            }));
+                            change();
+                        });
+                        told.recv().unwrap();
+                    }),
+                });
+                let found = if mask.is_some() {
+                    f.poll(waited, 1_000)
+                } else {
+                    let entry = watched | u64::from(events) << 32;
+                    f.mem.write_u64(GuestAddr(DATA + 64), entry).unwrap();
+                    f.ret(7, [DATA + 64, 1, 1_000, 0, 0, 0])
+                };
+                assert_eq!(found, 1, "{label}");
+                assert_eq!(f.host.lost.load(Ordering::SeqCst), 0, "{label}: lost");
+                rows += 1;
+            }
+        }
+    }
+    assert_eq!(rows, (8 + 8 + 3) * 4);
 }

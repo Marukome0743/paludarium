@@ -212,6 +212,9 @@ pub struct FirstWakes {
     queue: Option<(Arc<WokenQueue>, WaiterKey)>,
     /// It asked, and its waiter has not begun to look since.
     queued: AtomicBool,
+    /// The address of the one whose place it takes ([`Self::instead_of`]),
+    /// or 0.
+    instead: usize,
 }
 /// What a waiter calls itself on its [`WokenQueue`].
 pub type WaiterKey = (u32, usize);
@@ -223,10 +226,15 @@ pub type WaiterKey = (u32, usize);
 #[derive(Default)]
 pub struct WokenQueue(Mutex<Vec<WaiterKey>>);
 impl WokenQueue {
-    /// Those that asked since the last call. Each asks no more until its
-    /// waiter calls [`FirstWakes::looking`].
-    pub fn take(&self) -> Vec<WaiterKey> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    /// Puts those that asked since the last call in `asked`, which is empty
+    /// and the room of which the next ones go in. Each asks no more until
+    /// its waiter calls [`FirstWakes::looking`].
+    pub fn take(&self, asked: &mut Vec<WaiterKey>) {
+        asked.clear();
+        std::mem::swap(
+            &mut *self.0.lock().unwrap_or_else(PoisonError::into_inner),
+            asked,
+        );
     }
     /// Once there are more than `most`, leaves each of those that `watches`
     /// still knows once: a waiter that takes another's place asks anew,
@@ -254,6 +262,15 @@ impl FirstWakes {
         Self {
             queue: Some((Arc::clone(queue), key)),
             ..Self::of(events)
+        }
+    }
+    /// Takes the place of `old` among those the file tells
+    /// ([`WakeWatchers`]), as `old` waits for something else from now on.
+    /// `old` lives until this one is there.
+    pub fn instead_of(self, old: &Arc<Self>) -> Self {
+        Self {
+            instead: Arc::as_ptr(old) as usize,
+            ..self
         }
     }
     /// The waiter is about to look at the file. It says so before it looks,
@@ -325,8 +342,16 @@ impl WakeWatchers {
     pub fn add_ways(&self, waiter: &Arc<FirstWakes>, ways: u32) {
         let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
         waiters.retain(|(w, _)| w.strong_count() != 0);
-        waiters.push((Arc::downgrade(waiter), ways));
+        let after = waiters
+            .iter()
+            .position(|(w, _)| w.as_ptr() as usize == waiter.instead)
+            .map_or(waiters.len(), |at| at + 1);
+        waiters.insert(after, (Arc::downgrade(waiter), ways));
         self.any.store(true, Ordering::SeqCst);
+    }
+    /// Whether anybody may watch the file.
+    pub fn watched(&self) -> bool {
+        self.any.load(Ordering::SeqCst)
     }
     /// What a poll of the file gives may have changed though the file woke
     /// nobody: each waiter looks at it again, which is no wake-up and has no
@@ -354,6 +379,29 @@ impl WakeWatchers {
     /// each waits for.
     pub fn woke_all(&self) {
         self.woke(wake_key::ALL);
+    }
+    /// As [`Self::woke_all`], where the waiters stand in one queue that Linux
+    /// adds each to the front of and wakes from there: the one added last
+    /// hears first, so an epoll lists it first.
+    pub fn woke_all_newest_first(&self) {
+        if !self.any.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
+        waiters.retain(|(w, _)| w.strong_count() != 0);
+        for w in waiters.iter().rev().filter_map(|(w, _)| w.upgrade()) {
+            let mut first = w.first();
+            if first.contains(&0) {
+                let at = wake_stamp().max(1);
+                for first in first.iter_mut().filter(|first| **first == 0) {
+                    *first = at;
+                }
+                w.heard.store(true, Ordering::SeqCst);
+            }
+            drop(first);
+            w.ask();
+        }
+        self.any.store(!waiters.is_empty(), Ordering::SeqCst);
     }
     /// As [`Self::woke`], for a wake-up stamped by `stamp`, which runs only
     /// for a waiter that has not heard yet: a timer's expiry, noticed after

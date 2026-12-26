@@ -2766,11 +2766,7 @@ still follow 7.0 and are moving to master
   and UDP sockets, and the `hostname` and `domainname` files of
   `/proc/sys/kernel`. Another file that woke since the epoll last looked
   goes on the list as the epoll finds it, after those, in descriptor
-  order, where Linux lists it as it wakes; this is being implemented. So
-  is what two sockets do not wake an edge-triggered interest for yet: a
-  UDP socket for the datagram it sent leaving its send buffer
-  (`EPOLLOUT`), and a TCP socket that was never connected for its
-  `shutdown`, which on Linux also makes it readable for `SHUT_RD`. A
+  order, where Linux lists it as it wakes; this is being implemented. A
   connection to the host wakes for its bytes on a Linux host when the
   host's network stack received the last of the segments the emulator read
   at once, where Linux wakes at the first; on macOS and Windows, when the
@@ -2789,13 +2785,6 @@ still follow 7.0 and are moving to master
   segment the guest read came. On a Linux host and in WebAssembly, this is
   being implemented too; macOS and Windows hosts have an entry of their
   own below.
-- **Signal files that wait together on an epoll**: on Linux the signal files
-  of a process share one wait queue. Setting the mask of one with `signalfd4`
-  wakes them all, so an edge-triggered interest in another one is reported
-  again while a signal of its own mask is pending; here only the file whose
-  mask was set is. And when one signal, or such a call, wakes several, Linux
-  lists the one added to the epoll last first, where the emulator lists them
-  in descriptor order. This is being implemented.
 - **`POLLRDNORM` and `POLLWRNORM` of pipes and sockets**: `poll` and
   epoll give `POLLIN` and `POLLOUT` alone for a pipe, an `AF_UNIX`, a
   TCP or a UDP socket, where Linux sets `POLLRDNORM` and `POLLWRNORM` beside
@@ -2806,6 +2795,10 @@ still follow 7.0 and are moving to master
   socket down between the two, or a wait found the socket ready to write and
   left it on the list, the socket keeps the place that gave it, after files
   that woke in the meantime, where Linux lists it before them.
+- **An epoll that watches another with `EPOLLET`**: while the other has a
+  ready file, the outer one reports it again as an unrelated file changes,
+  such as an eventfd that is written, where Linux reports it only as a file
+  of the other wakes.
 - **`EPOLLEXCLUSIVE`**: `epoll_ctl` takes the flag and ignores it: an event
   wakes every epoll that watches the file, where Linux wakes at least one
   of them, and the combinations and operations Linux refuses with `EINVAL`
@@ -3374,7 +3367,15 @@ still follow 7.0 and are moving to master
   a write, and `O_ASYNC` signals once for each write (or echo) where Linux
   signals once for each piece its work queue passes on, which a queued
   `F_SETSIG` signal counts; each side holds up to Linux's default flip
-  buffer of 640 KiB, without Linux's memory accounting behind it. There is
+  buffer of 640 KiB, without Linux's memory accounting behind it. Once that
+  is full, a flush of the slave's own output (`TCOFLUSH`, `TCIOFLUSH`)
+  leaves it full, where Linux makes room; and as the slave's termios turns
+  `ECHO` on, a wait for the master's output is told of room and nothing is
+  echoed of what waited, where Linux echoes it and tells only a wait for
+  input. As `TCOON` starts the slave's stopped output, the echoes it held go
+  out at once, where Linux still holds them; and a `TIOCVHANGUP`
+  of either side tells an edge-triggered wait for the other's output, which
+  Linux does not (of the slave, unless the master is in packet mode). There is
   no `/dev/console`, so a `TIOCCONS` redirect is never written to, and
   `vhangup` does nothing when the controlling terminal is the host's, which
   Linux would hang up. The host's own terminal is not one of
