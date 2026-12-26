@@ -147,7 +147,6 @@ mark="paludarium: $lockup_case starts"
 echo "$mark" | sudo -n tee /dev/kmsg > /dev/null
 say "perf_throttle started"
 started=$SECONDS
-binary="$(awk '$1 == "diff_processes" { print $2 }' tests.list)"
 (cd crates/paludarium-harness && PALUDARIUM_GUESTS_BUILT=1 timeout -k 10 200 "$root/$binary" \
   --exact "$lockup_case" --nocapture < /dev/null) > /vm/logs/perf_throttle.log 2>&1
 status=$?
