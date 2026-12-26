@@ -2456,7 +2456,9 @@ fn read_events(
     nowait: bool,
 ) -> Result<usize, Errno> {
     let info_mode = group.flags & INFO_MODES;
+    let mut slept = false;
     loop {
+        crate::waits::woken_for(c.host, group, crate::waits::READABLE, &mut slept);
         let ticket = c.files.readiness.token.value();
         let mut error = None;
         loop {
@@ -2514,6 +2516,7 @@ fn read_events(
             return Err(Errno(4));
         }
         crate::events::wait(c, ticket, None)?;
+        slept = true;
     }
 }
 
