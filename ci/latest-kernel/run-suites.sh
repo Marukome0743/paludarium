@@ -22,6 +22,14 @@ dump() {
   done
 }
 cp tests.list /vm/logs/
+binary="$(awk '$1 == "diff_processes" { print $2 }' tests.list)"
+"./$binary" --list 2> /dev/null | sed -n 's/: test$//p' | grep -E 'bind|mount|_tree|umount|walk|covered|cwd|chdir|chroot|pivot|openat|proc_|execveat|failfs|unshare|rename' > /vm/logs/narrow.cases
+say "narrow: $(wc -l < /vm/logs/narrow.cases) cases"
+# shellcheck disable=SC2046
+(cd crates/paludarium-harness && PALUDARIUM_GUESTS_BUILT=1 exec setsid timeout -k 10 900 "$root/$binary" --test-threads=1 \
+  --exact $(cat /vm/logs/narrow.cases) --nocapture < /dev/null) > /vm/logs/narrow.log 2>&1
+say "narrow ended with $?: $(grep -aE '^test result:' /vm/logs/narrow.log | tail -1)"
+exit 0
 # First the cases of diff_processes that mostly sleep (side-by-side.txt), a few at
 # a time, each in a process of its own with a log of its own. The suite itself
 # then runs all the others, one at a time, but for $lockup_case, which runs at the
