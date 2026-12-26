@@ -157,10 +157,12 @@ pub struct GeneratedAt {
     /// own, and what the kernel keeps of it.
     pub instance: u64,
     pub kept: Option<Kept>,
-    /// The mount it is on: its ID, its flags ([`mount_flags`]), whether it
-    /// or its superblock is read-only, and whether it is one the kernel itself has its files
-    /// on from start-up ([`GeneratedSource::shallow`]).
+    /// The mount it is on: its ID, its unique ID, its flags
+    /// ([`mount_flags`]), whether it or its superblock is read-only, and
+    /// whether it is one the kernel itself has its files on from start-up
+    /// ([`GeneratedSource::shallow`]).
     pub mount: u64,
+    pub unique: u64,
     pub flags: u32,
     pub read_only: ReadOnly,
     pub kernel_own: bool,
@@ -996,6 +998,7 @@ impl NamespacedFs {
                 instance: fs.0.instance,
                 kept: fs.0.kept.clone(),
                 mount: e.id(),
+                unique: e.token.unique,
                 flags: e.flags,
                 read_only: e.read_only(),
                 kernel_own: fs.0.shallow,

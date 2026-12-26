@@ -257,8 +257,12 @@ static void between_namespaces(void) {
         {"by its place", ".", O_PATH, 'p'},
         {"in the working directory", ".", O_PATH, 'c'},
     };
+    /* By a path from the root, as a folder from before is in the old namespace. */
+    char here[200], bound[210];
+    check("here", !getcwd(here, sizeof here));
+    snprintf(bound, sizeof bound, "%s/m", here);
     for (size_t i = 0; i < 2 * sizeof opens / sizeof *opens; i++) {
-        const char *at = i % 2 ? "m" : "/proc";
+        const char *at = i % 2 ? bound : "/proc";
         size_t k = i / 2;
         int in[2], out[2], got[2] = {-1, -1}, status = 0;
         char c = 0;
@@ -266,9 +270,9 @@ static void between_namespaces(void) {
         fflush(stdout);
         pid_t pid = fork();
         if (pid == 0) {
-            char path[64];
+            char path[240];
             snprintf(path, sizeof path, "%s/%s", at, opens[k].first);
-            int home = open(".", O_PATH), first = open(path, opens[k].flags), fd = -1;
+            int first = open(path, opens[k].flags), fd = -1;
             close(in[1]);
             if (opens[k].then == 'c') check("chdir", chdir(at));
             check("unshare", first < 0 || unshare(CLONE_NEWNS));
@@ -286,7 +290,7 @@ static void between_namespaces(void) {
             } else {
                 fd = open("self/comm", O_WRONLY);
             }
-            check("open", fd < 0 || close(first) || fchdir(home));
+            check("open", fd < 0 || close(first) || chdir("/"));
             fflush(stdout);
             got[0] = remount(at, MS_RDONLY);
             if (write(out[1], got, sizeof *got) < 0 || read(in[0], &c, 1) != 1) _exit(1);
@@ -297,7 +301,7 @@ static void between_namespaces(void) {
         }
         close(in[0]);
         close(out[1]);
-        printf("%s, %s:", at, opens[k].name);
+        printf("%s, %s:", i % 2 ? "m" : at, opens[k].name);
         for (int round = 0; round < 2; round++) {
             if (pid < 0 || read(out[0], got, sizeof *got) != sizeof *got) printf(" (gone)");
             got[1] = remount(at, MS_RDONLY);
