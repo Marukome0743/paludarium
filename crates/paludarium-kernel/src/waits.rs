@@ -130,13 +130,18 @@ pub(crate) fn moves() -> Result<(), Errno> {
     if held() { Err(WAKES) } else { Ok(()) }
 }
 
-/// Makes one attempt as [`Slept::attempt`] holds it.
-#[cfg(test)]
+/// Makes one attempt as [`Slept::attempt`] holds it, which holds no later
+/// one of the thread, also if this one panics.
 pub(crate) fn hold<T>(attempt: impl FnOnce() -> T) -> T {
+    struct Over;
+    impl Drop for Over {
+        fn drop(&mut self) {
+            HELD.with(|held| held.set(false));
+        }
+    }
+    let _over = Over;
     HELD.with(|held| held.set(true));
-    let result = attempt();
-    HELD.with(|held| held.set(false));
-    result
+    attempt()
 }
 
 /// Whether a system call has slept since its last wake-up that counted.
@@ -164,10 +169,7 @@ impl Slept {
         if !self.counts() {
             return attempt();
         }
-        HELD.with(|held| held.set(true));
-        let result = attempt();
-        HELD.with(|held| held.set(false));
-        match result {
+        match hold(&mut attempt) {
             Err(WAKES) => {
                 self.over(host);
                 attempt()
