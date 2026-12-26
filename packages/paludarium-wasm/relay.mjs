@@ -16,6 +16,8 @@ import { PROTOCOL, VERSION, WINDOW, ENETUNREACH, canonicalIp, errnoOf, joinAddre
 
 /** The largest message a client may send; the coordinator sends at most 64 KiB at a time. */
 const MESSAGE = 1024 * 1024;
+/** The most frames that wait for a client while more of its own are taken: twice as many as while the peer's are. */
+const FRAMES = 256;
 /** How long a connection may wait for its request. */
 const REQUEST_TIMEOUT = 10_000;
 /** How long a ticket lets a client connect to an address a name resolved to: the kernel's 10 minutes, and its 60-second lookup cache. */
@@ -148,17 +150,30 @@ export function createRelay({ allow, origins, secret = randomBytes(32), maxConne
   return relay;
 }
 
+/** Bytes that wait, in one buffer however small the pieces they come in: each kept apart would take many times its size. */
+class Gathered {
+  length = 0;
+  #buffer = Buffer.alloc(0);
+  add(bytes) {
+    const length = this.length + bytes.length;
+    if (length > this.#buffer.length) { const longer = Buffer.allocUnsafeSlow(Math.max(length, 2 * this.length)); this.#buffer.copy(longer, 0, 0, this.length); this.#buffer = longer; }
+    bytes.copy(this.#buffer, this.length); this.length = length;
+  }
+  /** All of them, which wait no more. */
+  take() { const bytes = this.#buffer.subarray(0, this.length); this.#buffer = Buffer.alloc(0); this.length = 0; return bytes; }
+}
+
 /** One WebSocket: a lookup, or a connection. */
 class Peer {
   constructor(relay, socket, head, peers) {
-    Object.assign(this, { relay, socket, peers, buffer: Buffer.from(head ?? []), fragments: null, state: "request", tcp: null, outstanding: 0, received: 0, written: 0, closed: false, failed: false });
+    Object.assign(this, { relay, socket, peers, buffer: Buffer.from(head ?? []), fragments: null, state: "request", tcp: null, outstanding: 0, uploads: new Gathered(), writing: false, ending: false, waiting: 0, held: false, ended: false, received: 0, written: 0, closed: false, failed: false });
     socket.setNoDelay(true);
     socket.on("data", chunk => this.receive(chunk));
     socket.on("error", () => this.gone());
     // A WebSocket counts toward maxConnections until its socket closes, the 5 seconds after a close frame too.
     socket.on("close", () => { peers.delete(this); this.gone(); });
     // An HTTP server's sockets are half-open: a client that ended gets the relay's end too.
-    socket.on("end", () => socket.end());
+    socket.on("end", () => { this.ended = true; if (!this.held) socket.end(); });
     this.timer = setTimeout(() => this.close(1008), REQUEST_TIMEOUT);
     if (this.buffer.length) this.receive(Buffer.alloc(0));
   }
@@ -166,7 +181,7 @@ class Peer {
     // After a framing error nothing more of the client's is read: not even its close frame, which cannot be found.
     if (this.garbled) return;
     this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
-    while (!this.socket.destroyed) {
+    while (!this.socket.destroyed && !this.held) {
       const bytes = this.buffer;
       if (bytes.length < 2) return;
       const fin = (bytes[0] & 0x80) !== 0, opcode = bytes[0] & 15;
@@ -194,12 +209,12 @@ class Peer {
     }
     if (opcode === 0) {
       if (!this.fragments) return this.close(1002);
-      this.fragments.parts.push(payload); this.fragments.size += payload.length;
-      if (this.fragments.size > MESSAGE) return this.close(1009);
+      if (this.fragments.parts.length + payload.length > MESSAGE) return this.close(1009);
+      this.fragments.parts.add(payload);
       if (!fin) return;
-      ({ opcode } = this.fragments); payload = Buffer.concat(this.fragments.parts); this.fragments = null;
+      ({ opcode } = this.fragments); payload = this.fragments.parts.take(); this.fragments = null;
     } else if (this.fragments || (opcode !== 1 && opcode !== 2)) return this.close(1002);
-    else if (!fin) { this.fragments = { opcode, parts: [payload], size: payload.length }; return; }
+    else if (!fin) { this.fragments = { opcode, parts: new Gathered() }; this.fragments.parts.add(payload); return; }
     if (opcode === 1) this.message(payload.toString());
     else if (this.state === "open") this.upload(payload);
     else if (this.state !== "done") this.close(1008);
@@ -217,24 +232,40 @@ class Peer {
     // What the client sends after the connection closed, before it saw that, is dropped.
     if (this.state === "done") return;
     if (this.state !== "open") return this.close(1008);
-    if (message?.op === "end") this.tcp.end();
+    if (message?.op === "end") { this.ending = true; this.flush(); }
     else if (message?.op === "nodelay") this.tcp.setNoDelay(message.on === true);
     else if (message?.op === "credit" && Number.isSafeInteger(message.bytes) && message.bytes >= 0) {
       this.outstanding = Math.max(0, this.outstanding - message.bytes);
-      if (this.outstanding < WINDOW) this.tcp.resume();
+      this.download();
     } else this.close(1008);
+  }
+  /** Reads from the peer while the client has credit left and reads what the relay sends. */
+  download() {
+    if (!this.tcp || this.closed) return;
+    if (this.outstanding < WINDOW && this.waiting < FRAMES / 2 && !this.socket.writableNeedDrain) this.tcp.resume(); else this.tcp.pause();
   }
   /**
    * Writes the client's bytes to the peer, and credits them back once
-   * written. The WebSocket is never paused, so that its credit messages are
-   * always read: a client that sends more than its window is closed instead.
+   * written. Its messages are still read meanwhile, so that its credit
+   * comes: a client that sends more than its window is closed instead.
    */
   upload(payload) {
+    if (!payload.length) return;
+    if (this.ending) return this.close(1008);
     this.received += payload.length;
     if (this.received > WINDOW + MESSAGE) return this.close(1008);
-    this.tcp.write(payload, () => {
-      this.received -= payload.length; this.written += payload.length;
-      if (!this.closed && (this.written >= WINDOW / 4 || this.tcp.writableLength === 0)) { this.json({ op: "credit", bytes: this.written }); this.written = 0; }
+    this.uploads.add(payload); this.flush();
+  }
+  /** Writes what waits for the peer, a write at a time, and the client's end after the last. */
+  flush() {
+    if (this.writing) return;
+    if (!this.uploads.length) { if (this.ending) this.tcp.end(); return; }
+    const bytes = this.uploads.take();
+    this.writing = true;
+    this.tcp.write(bytes, () => {
+      this.writing = false; this.received -= bytes.length; this.written += bytes.length;
+      if (!this.closed && (this.written >= WINDOW / 4 || !this.uploads.length)) { this.json({ op: "credit", bytes: this.written }); this.written = 0; }
+      this.flush();
     });
   }
   async resolve(name) {
@@ -259,20 +290,36 @@ class Peer {
     tcp.on("data", chunk => {
       if (this.closed) return;
       this.outstanding += chunk.length;
-      if (!this.send(2, chunk)) { tcp.pause(); this.socket.once("drain", () => { if (this.outstanding < WINDOW) tcp.resume(); }); }
-      if (this.outstanding >= WINDOW) tcp.pause();
+      this.send(2, chunk); this.download();
     });
     tcp.on("end", () => { if (!this.closed) this.json({ op: "end" }); });
     tcp.on("error", cause => { if (!this.closed && !this.failed) { this.failed = true; this.json({ op: "failed", errno: errnoOf(cause) }); } });
     tcp.on("close", () => { this.state = "done"; this.linger(30_000); });
   }
+  /**
+   * Sends a frame. Once more than FRAMES of them wait for the client, nothing
+   * more is taken from it until it has read them. Those with the peer's bytes
+   * stop well before that (`download`), at the socket's own mark too, so that
+   * they alone do not hold a client up.
+   */
   send(opcode, payload) {
     const length = payload.length, header = Buffer.alloc(length < 126 ? 2 : length < 65536 ? 4 : 10);
     header[0] = 0x80 | opcode;
     if (length < 126) header[1] = length;
     else if (length < 65536) { header[1] = 126; header.writeUInt16BE(length, 2); }
     else { header[1] = 127; header.writeBigUInt64BE(BigInt(length), 2); }
-    return this.socket.write(Buffer.concat([header, payload]));
+    this.waiting++;
+    this.socket.write(Buffer.concat([header, payload]), () => { if (--this.waiting === 0) this.caughtUp(); });
+    if (this.waiting > FRAMES && !this.held) { this.held = true; this.socket.pause(); this.download(); }
+  }
+  /** The client has read what waited for it: goes on with the peer, and with the client's own frames. */
+  caughtUp() {
+    const held = this.held;
+    this.held = false; this.download();
+    if (!held) return;
+    this.socket.resume(); this.receive(Buffer.alloc(0));
+    // Its end may have come before the frames kept here were taken.
+    if (this.ended && !this.held) this.socket.end();
   }
   json(value) { this.send(1, Buffer.from(JSON.stringify(value))); }
   /**
@@ -301,7 +348,7 @@ class Peer {
   gone() {
     this.closed = true; clearTimeout(this.timer); clearTimeout(this.lingering);
     const tcp = this.tcp;
-    if (tcp && !tcp.destroyed) { tcp.end(); tcp.resume(); setTimeout(() => tcp.destroy(), 30_000).unref(); }
+    if (tcp && !tcp.destroyed) { this.ending = true; this.flush(); tcp.resume(); setTimeout(() => tcp.destroy(), 30_000).unref(); }
   }
 }
 
