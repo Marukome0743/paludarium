@@ -9,7 +9,7 @@
 //! that a walk asks the host about a spelling only for a file that is one of
 //! them.
 use crate::{FileSystem, normalize_path};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -20,14 +20,9 @@ struct Directory {
     /// apart, or the host gives no number.
     numbers: HashMap<Vec<u8>, Option<u64>>,
     named: HashMap<u64, Vec<Vec<u8>>>,
-    /// The files among them that a mount from start-up is below: the lower
-    /// file system finds it by the names it was given alone.
-    fixed: HashSet<u64>,
 }
 /// Why a path is among the [`Names`].
 enum Named {
-    /// It is above a mount from start-up.
-    Fixed,
     /// A mount is there.
     Place,
     /// A bind mount shows it.
@@ -62,12 +57,6 @@ impl Names {
     pub(crate) fn add_shown(&mut self, old: &Self, fs: &dyn FileSystem, base: &[u8], path: &[u8]) {
         self.add_all(old, fs, base, path, &Named::Shown);
     }
-    /// [`Self::add`] of the names above a mount from start-up, before any
-    /// others: each spelling of one leads where it did without other mounts,
-    /// so none is taken for another.
-    pub(crate) fn fix(&mut self, old: &Self, fs: &dyn FileSystem, base: &[u8], path: &[u8]) {
-        self.add_all(old, fs, base, path, &Named::Fixed);
-    }
     fn add_all(&mut self, old: &Self, fs: &dyn FileSystem, base: &[u8], path: &[u8], why: &Named) {
         let mut at = base.to_vec();
         for name in below(base, path) {
@@ -91,9 +80,6 @@ impl Names {
                 names.numbers.insert(name.to_vec(), number);
                 if let Some(number) = number {
                     names.named.entry(number).or_default().push(name.to_vec());
-                    if matches!(why, Named::Fixed) {
-                        names.fixed.insert(number);
-                    }
                 }
             }
             at = next;
@@ -134,7 +120,7 @@ impl Names {
     ) -> Option<Vec<u8>> {
         let (directory, name) = split(path)?;
         let names = self.directory(base, directory)?;
-        if names.numbers.contains_key(name) || names.fixed.contains(&number) {
+        if names.numbers.contains_key(name) {
             return None;
         }
         let others = names.named.get(&number)?;
