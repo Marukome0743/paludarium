@@ -721,10 +721,14 @@ impl UnixSocket {
         validate(address)?;
         let file: Arc<dyn FileHandle> = self.this.upgrade().ok_or(Errno::EBADF)? as _;
         let wait = crate::sockets::deadline(c, &file, false)?;
+        let mut slept = crate::waits::Slept::default();
         loop {
             let ticket = c.files.readiness.token.value();
-            let listener = find(c, &self.names, address, self.end.kind())?;
-            match listener.take(self, c) {
+            // Another may have the name by the time it has woken.
+            let taken = slept.attempt(c.host, || {
+                find(c, &self.names, address, self.end.kind())?.take(self, c)
+            });
+            match taken {
                 Ok(()) => return Ok(0),
                 Err(e) if e == Errno::EAGAIN => {
                     if nowait || self.flags() & NONBLOCK != 0 {
@@ -734,6 +738,7 @@ impl UnixSocket {
                         return Err(e);
                     };
                     crate::events::wait(c, ticket, deadline)?;
+                    slept.waited();
                 }
                 Err(e) => return Err(e),
             }
@@ -779,6 +784,7 @@ impl UnixSocket {
         if listen.queue.len() > listen.backlog {
             return Err(Errno::EAGAIN);
         }
+        crate::waits::moves()?;
         if theirs.peer.is_some() {
             return Err(EISCONN);
         }
@@ -1076,15 +1082,17 @@ impl UnixSocket {
     fn accept(&self, c: &mut Context<'_>, nowait: bool) -> Result<Arc<Self>, Errno> {
         let file: Arc<dyn FileHandle> = self.this.upgrade().ok_or(Errno::EBADF)? as _;
         let wait = crate::sockets::deadline(c, &file, true)?;
-        let mut slept = false;
+        let mut slept = crate::waits::Slept::default();
         loop {
-            crate::waits::woken_for(c.host, self, crate::waits::READABLE, &mut slept);
             let ticket = c.files.readiness.token.value();
-            let child = {
+            let child = slept.attempt(c.host, || {
                 let mut s = self.lock();
                 let listen = s.listen.as_mut().ok_or(Errno::EINVAL)?;
-                listen.queue.pop_front()
-            };
+                if !listen.queue.is_empty() {
+                    crate::waits::moves()?;
+                }
+                Ok(listen.queue.pop_front())
+            })?;
             if let Some(child) = child {
                 // A connect waiting for room may now find it.
                 self.hub.changed();
@@ -1101,7 +1109,7 @@ impl UnixSocket {
                 return Err(Errno::EAGAIN);
             };
             crate::events::wait(c, ticket, deadline)?;
-            slept = true;
+            slept.waited();
         }
     }
 }

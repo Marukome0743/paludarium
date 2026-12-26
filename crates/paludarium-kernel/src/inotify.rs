@@ -1642,11 +1642,16 @@ fn read_events(
     writable: usize,
     nowait: bool,
 ) -> Result<usize, Errno> {
-    let mut slept = false;
+    let mut slept = crate::waits::Slept::default();
     loop {
-        crate::waits::woken_for(c.host, instance, crate::waits::READABLE, &mut slept);
         let ticket = c.files.readiness.token.value();
-        let mut queue = instance.queue();
+        let mut queue = slept.attempt(c.host, || {
+            let queue = instance.queue();
+            if !queue.events.is_empty() {
+                crate::waits::moves()?;
+            }
+            Ok(queue)
+        })?;
         let mut short = false;
         let mut faulted = false;
         while let Some(size) = queue.events.front().map(Event::len) {
@@ -1687,7 +1692,7 @@ fn read_events(
             return Err(Errno(4));
         }
         crate::events::wait(c, ticket, None)?;
-        slept = true;
+        slept.waited();
     }
 }
 

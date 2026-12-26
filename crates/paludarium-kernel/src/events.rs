@@ -310,6 +310,7 @@ impl FileHandle for EventCounter {
         if s.value == 0 {
             return Err(Errno::EAGAIN);
         }
+        crate::waits::moves()?;
         let value = if self.semaphore {
             s.value -= 1;
             1
@@ -338,6 +339,7 @@ impl FileHandle for EventCounter {
             .checked_add(value)
             .filter(|v| *v != u64::MAX)
             .ok_or(Errno::EAGAIN)?;
+        crate::waits::moves()?;
         // Linux eventfd wakes its poll callbacks for a successful write even
         // when the counter was already readable; ET consumes each callback.
         s.input_epoch = s.input_epoch.wrapping_add(1);
