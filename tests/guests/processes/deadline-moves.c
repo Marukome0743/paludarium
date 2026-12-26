@@ -310,7 +310,7 @@ static void sleeps(pid_t pid) {
    machine that stood still. */
 #define LONG 45000000
 /* What a row's process ends with to be measured again: this machine looked, or
-   made the event, too late for the row to tell anything; or its call was over
+   made the event, too late for the row to tell anything; or a call was over
    late, or not at all, which it is measured again for twice at most. */
 enum { TOLD, CUT, LATE, STALLED };
 /* One row, in a process of its own: `stalls` times its call was over late. */
@@ -402,7 +402,7 @@ static int row(const struct kind *kind, int beyond, int stalls, int last) {
    then, and wait for one more.
 
    Not here, as the emulator does not always do as Linux: the task lying down
-   first, and files that wake all that wait. */
+   first or alone, and files that wake all that wait. */
 static int two(const struct kind *kind, int stalls, int last) {
     int start_task[2], start_other[2];
     char c;
@@ -460,7 +460,7 @@ static int two(const struct kind *kind, int stalls, int last) {
         if (last) cut("a look in time", __LINE__);
         return LATE;
     }
-    if (over[1] < 0 && stalls < 2 && !last) return STALLED;
+    if ((!soon || took < 0 || took >= LONG) && stalls < 2 && !last) return STALLED;
     static const char *const who[] = {"no one", "the other", "the task"};
     printf("%s, another first: waits=%d", kind->name, waits);
     printf(" soon=%s by the next period=%s", who[soon], who[then]);

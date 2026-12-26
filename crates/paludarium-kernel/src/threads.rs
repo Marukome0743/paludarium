@@ -2498,8 +2498,8 @@ impl ThreadGroup {
     }
     /// The attributes of thread `tid`, a deadline task whose wait has ended,
     /// before its wake-up is counted: [`Self::deadline_sleeps_on`] gives them
-    /// back. None where its runtime is used up, or its attributes were set as
-    /// it slept: what is counted then is not the wake-up alone.
+    /// back. None where its runtime is used up, or its attributes were set
+    /// since the wait ended: what is counted then is not the wake-up alone.
     pub(crate) fn deadline_asleep(&self, tid: u32) -> Option<crate::scheduling::Sched> {
         let sched = self.sched(tid);
         (sched.deadline_policy()
@@ -2507,8 +2507,8 @@ impl ThreadGroup {
             && matches!(sched.dl.wake, Wake::Waited | Wake::Set))
         .then_some(sched)
     }
-    /// The wake-up of thread `tid` counted since `was` was none, as another
-    /// task took what it was for: the thread has the deadline and runtime it
+    /// The wake-up of thread `tid` counted since `was` is taken to be none, as
+    /// another task took what it was for: the thread has the deadline and runtime it
     /// slept with, less no CPU time, and a wake-up still to count. Whether
     /// that is so: not if its attributes have been set since.
     pub(crate) fn deadline_sleeps_on(&self, tid: u32, was: &crate::scheduling::Sched) -> bool {
