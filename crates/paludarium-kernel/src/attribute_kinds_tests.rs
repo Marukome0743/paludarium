@@ -233,10 +233,10 @@ fn an_empty_path_from_the_working_directory_is_that_directory() {
     assert_eq!(e.call(280, [cwd, empty, OUT, 0x1000, 0]), -1);
     assert_eq!(e.call(280, [cwd, empty, 0, 0x1000, 0]), -13);
 }
-/// `cwd` and `root` of a process lead to a directory of whatever file
-/// system, whose attributes they are.
+/// `cwd` and `root` of a process lead to a directory whose file system has
+/// attributes, though they are not reached by the link yet: none is changed.
 #[test]
-fn the_links_of_a_process_to_a_directory_show_its_attributes() {
+fn the_links_of_a_process_to_a_directory_are_not_procfs_s() {
     let mut e = Env::new();
     assert_eq!(e.on(80, "/tmp/m", [0, 0]), 0);
     let get = |e: &mut Env, path: &str, name: &str| {
@@ -254,10 +254,8 @@ fn the_links_of_a_process_to_a_directory_show_its_attributes() {
         }
     }
     let (path, name) = (e.put(0, "/proc/self/cwd"), e.put(1, "user.t"));
-    assert_eq!(e.call(188, [path, name, name, 3, 0]), 0);
-    for path in ["/proc/self/cwd", "/proc/self/cwd/", "/tmp/m"] {
-        assert_eq!(get(&mut e, path, "user.t"), 3, "{path}");
-    }
+    assert_eq!(e.call(188, [path, name, name, 3, 0]), -95);
+    assert_eq!(get(&mut e, "/tmp/m", "user.t"), -61);
 }
 /// A setting's file asks the network namespace it was opened in, by its
 /// link too.
@@ -268,6 +266,8 @@ fn an_open_setting_keeps_who_may_write_it() {
     let fd = e.on(2, "/proc/sys/net/ipv4/ip_forward", [0, 0]);
     assert!(fd >= 0, "{fd}");
     assert_eq!(e.call(105, [NOBODY.into(), 0, 0, 0, 0]), 0);
+    // PR_SET_DUMPABLE, for its own `uid_map`.
+    assert_eq!(e.call(157, [4, 1, 0, 0, 0]), 0);
     assert_eq!(e.call(272, [0x5000_0000, 0, 0, 0, 0]), 0);
     let link = format!("/proc/self/fd/{fd}");
     let (path, name) = (e.put(0, &link), e.put(1, "plain"));
@@ -275,5 +275,20 @@ fn an_open_setting_keeps_who_may_write_it() {
     assert_eq!(e.call(190, [fd, name, name, 3, 0]), -13);
     assert_eq!(e.call(188, [path, name, name, 3, 0]), -13);
     assert_eq!(e.call(280, [fd, 0, 0, 0, 0]), -13);
-    assert_eq!(e.call(280, [-100i64 as u64, path, 0, 0, 0]), -13);
+    let cwd = -100i64 as u64;
+    assert_eq!(e.call(280, [cwd, path, 0, 0, 0]), -13);
+    // Nor is the caller its owner once it is root in its own namespace.
+    let map = e.on(2, "/proc/self/uid_map", [1, 0]) as u64;
+    let text = e.put(2, "0 65534 1");
+    assert_eq!(e.call(1, [map, text, 9, 0, 0]), 9);
+    let times: Vec<u8> = [1u64, 5, 2, 6]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    e.m.write(GuestAddr(OUT), &times).unwrap();
+    let path = e.put(0, &link);
+    for [fd, path] in [[fd, 0], [cwd, path]] {
+        assert_eq!(e.call(280, [fd, path, 0, 0, 0]), -13);
+        assert_eq!(e.call(280, [fd, path, OUT, 0, 0]), -1);
+    }
 }

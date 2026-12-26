@@ -80,28 +80,30 @@ impl Target {
         let (path, found) = super::lookup_linked(c, dir, raw, follow)?;
         // A link in `/proc/self/fd` leads to the descriptor's file, whatever
         // its access, as an `O_PATH` one has none; one of `/proc` by the
-        // descriptor, as its path may name another file by now.
-        if follow
-            && let Some(d) = super::linked_descriptor(c, &path)?
-            && super::in_proc(&d.path)
-            && !d.file.as_any().is_some_and(|v| v.is::<super::LinkPath>())
-        {
+        // descriptor, as its path may name another file by now. The link is
+        // looked up once: the proc file system its file is in may have no
+        // `self` for the caller.
+        let link = if follow {
+            super::linked_descriptor(c, &path)?
+        } else {
+            None
+        };
+        if let Some(d) = link {
             super::enter_own(&d);
-            // An `fd` whose task is gone has an inode still, though no `stat`.
-            let stat = super::descriptor_stat(c, &d).or_else(|_| d.file.stat())?;
-            return Ok(Self::File { d, stat });
-        }
-        match super::followed(c, &path, follow)? {
-            Some(Followed::Path { path, follow }) => return Self::found(c, path, follow, None),
-            Some(Followed::File(d)) => {
-                let stat = d.file.stat()?;
+            if super::in_proc(&d.path)
+                && !d.file.as_any().is_some_and(|v| v.is::<super::LinkPath>())
+            {
+                // An `fd` whose task is gone has an inode still, though no `stat`.
+                let stat = super::descriptor_stat(c, &d).or_else(|_| d.file.stat())?;
                 return Ok(Self::File { d, stat });
             }
-            None => {}
-        }
-        // `cwd` and `root` lead to a directory of whatever file system.
-        if follow && let Some(Ok(directory)) = super::magic_link_directory(c, &path) {
-            return Self::found(c, directory, follow, None);
+            return match super::descriptor_followed(c.files, d)? {
+                Followed::Path { path, follow } => Self::found(c, path, follow, None),
+                Followed::File(d) => {
+                    let stat = d.file.stat()?;
+                    Ok(Self::File { d, stat })
+                }
+            };
         }
         Self::found(c, path, follow, found.file)
     }
@@ -237,8 +239,11 @@ impl Target {
                     && (d.keeps.is_some() || d.file.mount_statfs().is_some());
                 super::own_file_system(c, d, mounted, stat.mode)
             }
-            // The link of a mapping, followed to its file, is not procfs's.
-            Self::Generated { path, follow, .. } if *follow && super::mapped_file(c, path) => None,
+            // What such a link leads to is not procfs's, though its
+            // attributes are not reached by the link yet.
+            Self::Generated { path, follow, .. } if *follow && super::leads_elsewhere(c, path) => {
+                None
+            }
             Self::Generated { path, .. } => super::own_file_system_at(path),
         };
         match own {

@@ -3357,10 +3357,19 @@ fn jumped_to(target: Vec<u8>) -> Result<Vec<u8>, Errno> {
     }
     Ok(target)
 }
-/// Whether `path` is the link of a mapping in a process's `map_files`.
-fn mapped_file(c: &Context<'_>, path: &[u8]) -> bool {
-    task_path(c, path)
-        .is_some_and(|path| matches!(path.entry, crate::proc::TaskEntry::MappedFile(..)))
+/// Whether `path` is a link of a process that leads to a file of whatever
+/// file system by no descriptor: `cwd`, `root` or one of `map_files`.
+fn leads_elsewhere(c: &Context<'_>, path: &[u8]) -> bool {
+    use crate::proc::{OwnEntry, TaskEntry};
+    match own_entry(c, path) {
+        Some(entry) => matches!(entry, OwnEntry::Cwd | OwnEntry::Root),
+        None => task_path(c, path).is_some_and(|path| {
+            matches!(
+                path.entry,
+                TaskEntry::Cwd | TaskEntry::Root | TaskEntry::MappedFile(..)
+            )
+        }),
+    }
 }
 /// The directory magic link `path` leads to, for [`through_magic_links`],
 /// or `None` when `path` is not one.
@@ -3991,7 +4000,11 @@ fn change_generated_file(
     paludarium_vfs::normalize_path(p)?;
     // A slash after a link's name goes on to the directory it leads to.
     let follow = follow || p.ends_with(b"/");
-    let (stat, ..) = generated_stat(c, p, follow)?.ok_or(Errno::ENOENT)?;
+    // An open file tells whose it is, of the namespaces it was opened in.
+    let stat = match opened {
+        Some(d) => descriptor_stat(c, d)?,
+        None => generated_stat(c, p, follow)?.ok_or(Errno::ENOENT)?.0,
+    };
     let creds = &c.process.credentials;
     let want_write = || match opened {
         Some(d) => crate::permissions::want_write_opened(c.files, d),
@@ -5655,14 +5668,48 @@ fn utimensat(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     }
     set_times_at(c, a, atime, mtime, (touch, set))
 }
+/// What `utimensat` changes: the file of a descriptor, or the one at a path,
+/// with what the walk to it found.
+enum Timed {
+    Descriptor(Descriptor),
+    Path(Vec<u8>, crate::permissions::Found),
+}
+/// What `utimensat` with the arguments `a` changes, once its flags are ones
+/// it knows. The path is read once, as another thread may change it. A null
+/// one with a descriptor is `futimens`, which takes the descriptor as `fdget`
+/// does, as an `O_PATH` one is not; an empty one with `AT_EMPTY_PATH` takes it
+/// as a path, or the working directory for `AT_FDCWD`.
+fn timed(c: &Context<'_>, a: [u64; 6]) -> Result<Timed, Errno> {
+    if a[3] & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let from_cwd = a[0] as i32 == -100;
+    if a[1] == 0 && !from_cwd {
+        if a[3] != 0 {
+            return Err(Errno::EINVAL);
+        }
+        return opened_descriptor(c, a[0]).map(Timed::Descriptor);
+    }
+    let raw = path(c, a[1])?;
+    if raw.is_empty() && a[3] & AT_EMPTY_PATH != 0 {
+        if !from_cwd {
+            return c.files.descriptor(a[0]).map(Timed::Descriptor);
+        }
+        let cwd = c.files.cwd_reached()?;
+        let stat = path_stat(c, &cwd, true)?;
+        return Ok(Timed::Path(cwd, crate::permissions::Found::of(stat)));
+    }
+    let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
+    lookup_linked(c, a[0], raw, follow).map(|(path, found)| Timed::Path(path, found))
+}
 /// What `utimensat` with the arguments `a` tells of before a time that is
 /// none: its flags, and the descriptor or the file it does not find.
 fn times_refused(c: &Context<'_>, a: [u64; 6]) -> Result<(), Errno> {
-    if times_of_descriptor(c, a)? {
-        return times_descriptor(c, a).map(|_| ());
-    }
     let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
-    let (p, _) = times_path(c, a, follow)?;
+    let p = match timed(c, a)? {
+        Timed::Descriptor(_) => return Ok(()),
+        Timed::Path(p, _) => p,
+    };
     if follow && linked_descriptor(c, &p)?.is_some() {
         return Ok(());
     }
@@ -5670,45 +5717,6 @@ fn times_refused(c: &Context<'_>, a: [u64; 6]) -> Result<(), Errno> {
         Some(Followed::Path { path, follow }) => path_stat(c, &path, follow).map(|_| ()),
         Some(Followed::File(_)) => Ok(()),
         None => path_stat(c, &p, follow).map(|_| ()),
-    }
-}
-/// The path `utimensat` with the arguments `a` changes, and what the walk to
-/// it found: the working directory for an empty one from it.
-fn times_path(
-    c: &Context<'_>,
-    a: [u64; 6],
-    follow: bool,
-) -> Result<(Vec<u8>, crate::permissions::Found), Errno> {
-    let raw = path(c, a[1])?;
-    if !raw.is_empty() || a[3] & AT_EMPTY_PATH == 0 {
-        return lookup_linked(c, a[0], raw, follow);
-    }
-    let cwd = c.files.cwd_reached()?;
-    let stat = path_stat(c, &cwd, true)?;
-    Ok((cwd, crate::permissions::Found::of(stat)))
-}
-/// Whether `utimensat` with the arguments `a` changes the file of the
-/// descriptor `a[0]`, once its flags are ones it knows.
-fn times_of_descriptor(c: &Context<'_>, a: [u64; 6]) -> Result<bool, Errno> {
-    if a[3] & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
-        return Err(Errno::EINVAL);
-    }
-    // A null path with a descriptor is futimens.
-    if a[1] == 0 && a[0] as i32 != -100 {
-        if a[3] != 0 {
-            return Err(Errno::EINVAL);
-        }
-        return Ok(true);
-    }
-    Ok(a[3] & AT_EMPTY_PATH != 0 && path(c, a[1])?.is_empty() && a[0] as i32 != -100)
-}
-/// That descriptor: `futimens` takes it as `fdget` does, which an `O_PATH`
-/// one is not; `AT_EMPTY_PATH` takes it as a path.
-fn times_descriptor(c: &Context<'_>, a: [u64; 6]) -> Result<Descriptor, Errno> {
-    if a[1] == 0 {
-        opened_descriptor(c, a[0])
-    } else {
-        c.files.descriptor(a[0])
     }
 }
 /// Linux's `do_utimes`: the times of the file `a[1]` names from `a[0]`
@@ -5720,18 +5728,19 @@ fn set_times_at(
     mtime: Option<i128>,
     (touch, set): (bool, bool),
 ) -> Result<u64, Errno> {
-    if times_of_descriptor(c, a)? {
-        let d = times_descriptor(c, a)?;
-        if let Some(changed) = change_open(c, &d, Change::Times { touch, set, mtime }) {
-            return changed;
-        }
-        crate::permissions::want_write_opened(c.files, &d)?;
-        let stat = d.file.stat()?;
-        opened_times(c, &d, &stat, (touch, set))?;
-        return set_descriptor_times(c, &d, &stat, atime, mtime).map(|()| 0);
-    }
     let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
-    let (p, found) = times_path(c, a, follow)?;
+    let (p, found) = match timed(c, a)? {
+        Timed::Path(path, found) => (path, found),
+        Timed::Descriptor(d) => {
+            if let Some(changed) = change_open(c, &d, Change::Times { touch, set, mtime }) {
+                return changed;
+            }
+            crate::permissions::want_write_opened(c.files, &d)?;
+            let stat = d.file.stat()?;
+            opened_times(c, &d, &stat, (touch, set))?;
+            return set_descriptor_times(c, &d, &stat, atime, mtime).map(|()| 0);
+        }
+    };
     match reached_to_change(c, &p, follow, false)? {
         Some(Followed::Path { path, follow }) => {
             let change = Change::Times { touch, set, mtime };

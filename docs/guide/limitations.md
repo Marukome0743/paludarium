@@ -2370,6 +2370,9 @@ still follow 7.0 and are moving to master
   elsewhere, where Linux's holds the superblock itself (in progress). Not
   supported either is an idmapped mount (`mount_setattr`'s and `open_tree_attr`'s
   `MOUNT_ATTR_IDMAP`, after the checks of its user namespace's descriptor).
+  The extended attributes of what a `cwd`, `root` or `map_files` link of `/proc`
+  leads to are not reached by the link itself: reading one finds none, and a
+  change is `EOPNOTSUPP`, where Linux takes those of the file (in progress).
   `fspick` through a link of `/proc` into another mount namespace
   (`/proc/PID/cwd`) is `EINVAL`, where Linux gives a context of that mount's
   superblock; this is being implemented.

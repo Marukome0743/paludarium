@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -332,22 +333,16 @@ static int apart(int (*f)(void)) {
 }
 static int nobodys(void) { return setgid(65534) || setuid(65534); }
 
-/* A file by the two links of a process that lead to a directory. */
+/* The links of a process to a directory, which has no attribute of these names. */
 static int directories(void) {
     static const char *const links[] = {"/proc/self/cwd", "/proc/thread-self/cwd", "/proc/self/root"};
-    if (syscall(SYS_setxattr, ".", "user.here", "abc", 3, 0)) printf("here: %d\n", -errno);
     for (unsigned i = 0; i < COUNT(links); i++) {
         struct file f = {.name = links[i], .fd = -1};
         snprintf(f.path, sizeof f.path, "%s", links[i]);
         printf("%s:", links[i]);
-        say("here", i < 2 ? get(&f, BY_PATH, "user.here") : 0);
         for (unsigned n = 0; n < COUNT(names); n++) say(names[n], get(&f, BY_PATH, names[n]));
-        if (i < 2) say("set", set(&f, BY_PATH, "user.here", "abcd", 0));
         printf("\n");
     }
-    say("here", (int)syscall(SYS_getxattr, ".", "user.here", NULL, 0));
-    say("drop", told(syscall(SYS_removexattr, ".", "user.here")));
-    printf("\n");
     return 0;
 }
 
@@ -418,13 +413,36 @@ static int first_init(void) {
     }
     int status;
     int failed = waitpid(init, &status, 0) != init || status;
-    return umount2("proc", MNT_DETACH) || rmdir("proc") || failed;
+    /* A link of that proc, in which the caller has no number, by a link of its own. */
+    struct file f = {.name = "a link of the other proc", .fd = open("proc/self", O_PATH | O_NOFOLLOW)};
+    failed |= f.fd < 0;
+    snprintf(f.link, sizeof f.link, "/proc/self/fd/%d", f.fd);
+    printf("%s:", f.name);
+    for (unsigned n = 0; n < COUNT(names); n++) {
+        say(names[n], get(&f, BY_LINK, names[n]));
+        say("set", set(&f, BY_LINK, names[n], "abc", 0));
+    }
+    printf("\n");
+    close(f.fd);
+    failed |= umount2("proc", MNT_DETACH);
+    return rmdir("proc") || failed;
 }
 /* A setting of the network namespace it was opened in, for one who has another. */
 static int setting(void) {
     int fd = unshare(CLONE_NEWNET) ? -1 : open("/proc/sys/net/ipv4/ip_forward", O_RDONLY);
-    if (fd < 0 || nobodys() || unshare(CLONE_NEWUSER | CLONE_NEWNET)) return 1;
+    /* The open file alone does not keep its namespace, whose files would soon be gone (ENOENT). */
+    int kept = open("/proc/self/ns/net", O_RDONLY);
+    if (fd < 0 || kept < 0 || nobodys() || prctl(PR_SET_DUMPABLE, 1) || unshare(CLONE_NEWUSER | CLONE_NEWNET))
+        return 1;
     whose("setting", fd);
+    /* Root there, which the owner of the file is not. */
+    int map = open("/proc/self/uid_map", O_WRONLY);
+    if (write(map, "0 65534 1", 9) != 9) return 2;
+    whose("setting as root", fd);
+    const struct timespec given[2] = {{SECONDS + 1, 5}, {SECONDS + 2, 6}};
+    printf("setting as root:");
+    say("given", do_times(fd, NULL, given, 0));
+    printf("\n");
     return 0;
 }
 
