@@ -200,6 +200,71 @@ fn a_request_looks_its_path_up_anew_after_the_one_before() {
         }
     }
 }
+/// An open's name is copied as the request is taken, before a descriptor is
+/// looked for: what is wrong with it comes before a full table.
+#[test]
+fn a_request_tells_of_its_name_before_a_full_table() {
+    // Each alone, as one refused as it is taken ends the submission.
+    for (name, expected) in [
+        (None, -14),
+        (Some("a".repeat(4100)), -36),
+        (Some("/tmp/a/name".into()), -24),
+        (Some("/tmp/absent/name".into()), -24),
+    ] {
+        let mut e = two_directories().0;
+        let next = e.on(OPEN, "/tmp/a/name", [0, 0]) as u64;
+        assert_eq!(e.call(CLOSE, [next, 0, 0, 0, 0]), 0);
+        let at = name.map_or(1, |name| {
+            let at = e.put(0, "") + 0x6000;
+            e.m.write(GuestAddr(at), &[name.as_bytes(), &[0]].concat())
+                .unwrap();
+            at
+        });
+        // Room for the ring alone.
+        let limit = e.put(5, "");
+        let both = [(next + 1).to_le_bytes(); 2].concat();
+        e.m.write(GuestAddr(limit), &both).unwrap();
+        assert_eq!(e.call(160, [7, limit, 0, 0, 0]), 0);
+        assert_eq!(ring(&mut e, &[(18, at, 0, 0)]), [expected]);
+    }
+}
+/// The working directory and the mount it is on, of one moment, while another
+/// thread's `pivot_root` moves both.
+#[test]
+fn a_call_reads_the_working_directory_with_its_own_mount() {
+    let mut e = two_directories().0;
+    let other = e.k.files.for_clone(true, true).unwrap();
+    let files = &mut e.k.files;
+    let machine = files.machine_fs();
+    let places = [&b"/tmp/m"[..], b"/tmp/m/in"].map(|at| (at.to_vec(), machine.mount_unique(at)));
+    assert_ne!(places[0].1, places[1].1);
+    let relocate = |files: &Files, at: usize| {
+        let _moving = files.caches.moving_paths();
+        let pivot = super::Relocation::Pivot;
+        files
+            .view()
+            .relocate(&files.caches, b"/".to_vec(), &places[at].0, pivot);
+    };
+    relocate(files, 0);
+    let over = AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        let (over, relocate) = (&over, &relocate);
+        threads.spawn(move || {
+            while !over.load(Ordering::Relaxed) {
+                relocate(&other, 1);
+                relocate(&other, 0);
+            }
+        });
+        let mut mixed = 0;
+        for _ in 0..20_000 {
+            files.call_begins();
+            mixed += usize::from(!places.contains(&files.cwd_place().unwrap()));
+        }
+        over.store(true, Ordering::Relaxed);
+        assert_eq!(mixed, 0);
+    });
+    files.call_ends();
+}
 /// The results of requests given in one `io_uring_enter`, in order, each its
 /// operation, `addr`, `addr2` and `len`, from the working directory.
 fn ring(e: &mut Env, requests: &[(u8, u64, u64, i32)]) -> Vec<i32> {

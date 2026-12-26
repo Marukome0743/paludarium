@@ -739,6 +739,8 @@ pub(crate) struct FilesView {
     root_pin: std::sync::Weak<Mutex<Option<paludarium_vfs::MountPin>>>,
     left: std::sync::Weak<Mutex<Lefts>>,
     on: std::sync::Weak<Mutex<OnMounts>>,
+    /// Held while the working directory changes with what goes with it.
+    entering: std::sync::Weak<Mutex<()>>,
     home: std::sync::Weak<Mutex<Option<crate::page_cache::Hold>>>,
     space: std::sync::Weak<Mutex<Space>>,
     umask: std::sync::Weak<AtomicU32>,
@@ -929,13 +931,17 @@ impl FilesView {
         cwd: &[u8],
         how: Relocation,
     ) {
-        let (Some(space), Some(root_cell), Some(cwd_cell)) = (
+        let (Some(space), Some(root_cell), Some(cwd_cell), Some(entering)) = (
             self.space.upgrade(),
             self.root.upgrade(),
             self.cwd.upgrade(),
+            self.entering.upgrade(),
         ) else {
             return;
         };
+        // A call of another thread reads the working directory and the mount
+        // it is on together ([`Files::current_cwd`]).
+        let _entering = entering.lock().unwrap_or_else(PoisonError::into_inner);
         let machine = Arc::clone(&space.lock().unwrap_or_else(PoisonError::into_inner).machine);
         let fs = if root == b"/" {
             Arc::clone(&machine)
@@ -1231,6 +1237,7 @@ impl Files {
             root_pin: Arc::downgrade(&self.root_pin),
             left: Arc::downgrade(&self.left),
             on: Arc::downgrade(&self.on),
+            entering: Arc::downgrade(&self.entering),
             home: Arc::downgrade(&self.home),
             space: Arc::downgrade(&self.space),
             umask: Arc::downgrade(&self.umask),
@@ -1309,10 +1316,8 @@ impl Files {
             return cwd.clone();
         }
         let cwd = {
-            // `pivot_root` sets one after the other; a call that moves paths
-            // itself holds the lock already.
-            let _setting = self.caches.try_setting_path();
-            // Locked as [`Self::enter_directory`] locks them.
+            // All of one moment: what changes them holds this lock, a
+            // `pivot_root` too ([`FilesView::relocate`]).
             let _entering = self.entering();
             let left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
             let path = self.cwd.lock().unwrap_or_else(PoisonError::into_inner);
