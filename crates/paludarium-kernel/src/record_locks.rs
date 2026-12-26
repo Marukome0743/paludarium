@@ -590,8 +590,11 @@ impl Locks {
     }
     /// The `flock` lock description `file` has, and the process that set it.
     fn flock_of(&self, file: &Arc<dyn FileHandle>) -> Option<(Kind, u32)> {
-        let this = Arc::downgrade(file);
         let flocks = self.flocks.lock().unwrap_or_else(PoisonError::into_inner);
+        if flocks.is_empty() {
+            return None;
+        }
+        let this = Arc::downgrade(file);
         flocks
             .iter()
             .find(|l| Weak::ptr_eq(&l.file, &this))
@@ -634,42 +637,53 @@ pub(crate) fn key(c: &Context<'_>, d: &Descriptor) -> Result<Key, Errno> {
     Ok((crate::files::descriptor_device(c, d), d.file.stat()?.inode))
 }
 
-/// The `lock:` lines `/proc/self/fdinfo` has for descriptor `d`, as Linux's
-/// `show_fd_locks`: the description's `flock` lock, then the record locks
-/// set through it that this process or the description owns, in the file's
-/// list, then its lease, numbered from 1 across them. The processes have
-/// their numbers in the proc file system read, 0 for one outside it.
-pub(crate) fn fdinfo(
-    c: &Context<'_>,
-    d: &Descriptor,
-    fs: &dyn paludarium_vfs::FileSystem,
-    table: u64,
-) -> Vec<u8> {
-    let Ok(inode) = d.file.stat().map(|stat| stat.inode) else {
-        return Vec::new();
-    };
-    let key = (crate::files::descriptor_device_in(fs, d), inode);
-    let space = crate::proc_mounts::space(c);
-    let locks = c.processes.locks();
-    let mut shown = Vec::new();
-    if let Some((kind, pid)) = locks.flock_of(&d.file) {
-        shown.push(Status::flock(key, kind, space.number(pid) as i32));
+/// What the `lock:` lines of an `fdinfo` are made from.
+pub(crate) struct Shown<'a> {
+    pub locks: &'a Locks,
+    pub caches: &'a crate::page_cache::PageCaches,
+    /// The PID namespace whose numbers the owners have.
+    pub space: &'a crate::namespaces::Namespace,
+}
+impl Shown<'_> {
+    /// The `lock:` lines `/proc/self/fdinfo` has for the description of
+    /// `file`, as Linux's `show_fd_locks`: the description's `flock` lock, then the record locks
+    /// set through it that this process or the description owns, in the file's
+    /// list, then its lease, numbered from 1 across them. The processes have
+    /// their numbers in the proc file system read, 0 for one outside it.
+    /// They go at the end of `out`. `key` gives the file's key, and is asked
+    /// only when there is a lock that may be the file's.
+    pub(crate) fn fdinfo(
+        &self,
+        out: &mut Vec<u8>,
+        file: &Arc<dyn FileHandle>,
+        table: u64,
+        key: impl FnOnce() -> Option<Key>,
+    ) {
+        let Self { locks, space, .. } = *self;
+        let flock = locks.flock_of(file);
+        let lease = crate::leases::of(self.caches, file);
+        let mut shown = Vec::new();
+        let any = flock.is_some() || !locks.records().is_empty();
+        if any && let Some(key) = key() {
+            shown.extend(
+                flock.map(|(kind, pid)| Status::flock(key, kind, space.number(pid) as i32)),
+            );
+            let this = Arc::downgrade(file);
+            let ours = Owner::Files(table);
+            if let Some(list) = locks.records().get(&key) {
+                let listed = list.iter().filter(|l| {
+                    l.live()
+                        && l.file.as_ref().is_some_and(|f| Weak::ptr_eq(f, &this))
+                        && (l.owner.same(&ours) || l.owner.same(&Owner::Description(this.clone())))
+                });
+                shown.extend(listed.map(|l| l.status(key, space)));
+            }
+        }
+        shown.extend(lease.map(|l| l.status(space)));
+        for (id, status) in (1..).zip(shown) {
+            out.extend_from_slice(format!("lock:\t{}", status.line(id, 0)).as_bytes());
+        }
     }
-    let this = Arc::downgrade(&d.file);
-    let ours = Owner::Files(table);
-    if let Some(list) = locks.records().get(&key) {
-        let listed = list.iter().filter(|l| {
-            l.live()
-                && l.file.as_ref().is_some_and(|f| Weak::ptr_eq(f, &this))
-                && (l.owner.same(&ours) || l.owner.same(&Owner::Description(this.clone())))
-        });
-        shown.extend(listed.map(|l| l.status(key, &space)));
-    }
-    shown.extend(crate::leases::of(&c.files.caches, &d.file).map(|l| l.status(&space)));
-    let lines = (1..).zip(shown);
-    lines
-        .flat_map(|(id, status)| format!("lock:\t{}", status.line(id, 0)).into_bytes())
-        .collect()
 }
 
 /// `/proc/locks`, as Linux's `locks_show` prints the locks there are when a

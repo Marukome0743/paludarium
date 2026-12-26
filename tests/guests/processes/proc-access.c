@@ -12,6 +12,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -46,6 +47,15 @@ enum { N = sizeof names / sizeof *names, H = sizeof held / sizeof *held };
 enum { R = sizeof readers / sizeof *readers, M = sizeof mounts / sizeof *mounts };
 
 static long failed(long r) { return r < 0 ? -(long)errno : 0; }
+/* Waits for a reader; the guest stops when there is none to wait for. */
+static void ended(int reader) {
+    int status;
+    if (reader < 0 || waitpid(reader, &status, 0) != reader) {
+        printf("no reader: %d\n", errno);
+        exit(1);
+    }
+    if (status) printf("  ended with %#x\n", status);
+}
 static void ids(int real, int effective, int groups) {
     if (setgroups(0, NULL) || (groups && setresgid(real, effective, effective)) ||
         setresuid(real, effective, real && effective ? effective : 0))
@@ -132,9 +142,7 @@ static void by_capabilities(int pid) {
                         fflush(stdout);
                         _exit(0);
                     }
-                    int status;
-                    waitpid(reader, &status, 0);
-                    if (status) printf("  ended with %#x\n", status);
+                    ended(reader);
                 }
 }
 int main(void) {
@@ -213,9 +221,7 @@ int main(void) {
                     fflush(stdout);
                     _exit(0);
                 }
-                int status;
-                waitpid(reader, &status, 0);
-                if (status) printf("  ended with %#x\n", status);
+                ended(reader);
             }
         close(down[1]);
         waitpid(pid, NULL, 0);

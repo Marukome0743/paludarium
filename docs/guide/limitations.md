@@ -489,7 +489,13 @@ still follow 7.0 and are moving to master
   what each is practically never gives the same), and a listing gives those
   `stat` does. A file of a process and one of `/proc/sys` keep their number,
   where Linux gives them another once nothing uses them and it has let go of
-  their inodes, as a write to `/proc/sys/vm/drop_caches` makes it.
+  their inodes, as a write to `/proc/sys/vm/drop_caches` makes it. As on
+  Linux, once a lookup found the number of an open `fdinfo` closed, the
+  `fdinfo` of that number used again is a new file with another inode number.
+  Two answers differ from Linux's and are being implemented: a `maps` opened
+  before its process was reaped reads as empty, where Linux's read is
+  `ESRCH`; and the directory of a process has 2 links (`st_nlink`), where
+  Linux counts the directories in it.
   A thread shows another process what it published at its last system call
   or signal check, so a mask changed only for the length of a call
   (`rt_sigsuspend`, `ppoll`) is seen
@@ -542,19 +548,15 @@ still follow 7.0 and are moving to master
   Linux's, and are being implemented. To write `/proc/<pid>` itself is
   `EPERM` on Linux, where here its mode decides. The process's own `fd` and
   `map_files` let it do anything on Linux, where here a mode or an owner may
-  refuse it (`EACCES`). `..` after another task's `fd`, `fdinfo` or `map_files`,
-  and a name looked up from a descriptor of one, is `EACCES` on Linux for who
-  may not look in it, where here the first is found and the second `ENOENT`.
+  refuse it (`EACCES`). `..` after another task's `fd`, `fdinfo` or
+  `map_files`, and a name looked up from a descriptor of one, is `EACCES` on
+  Linux for who may not look in it, where here the first is found and the
+  second `ENOENT`.
   In another `proc` mount than `/proc`, `cwd/` and `root/` of `self`, and
   what is below a descriptor of a directory of `/proc` in `fd`, are
   `ENOENT`, where Linux finds them. A task that `hidepid=4` hides is always
   `ENOENT`, where Linux gives `EPERM` once someone who may see it has looked
   it up.
-- **An `fdinfo` file held open**: it goes on showing what it did when it was
-  opened. Linux makes its text at each read: with the position and the flags
-  the descriptor has then, those of another file once the number is another's,
-  and `ENOENT` once the number is closed or the process has ended. This is
-  being implemented.
 - **The mount of a program, in part**: a call by `/proc/<pid>/exe` reaches the
   program's own file, but asks a mount found by the program's path, where
   Linux asks the one it was run from. So once a mount covers that path, or the
@@ -3399,6 +3401,12 @@ still follow 7.0 and are moving to master
   shows only a regular file's or a directory's type, with size, owner and
   time 0, and no position (`lseek`, `pread64` and `pwrite64` are `ESPIPE`,
   and an offset for it in `splice` is `EINVAL`).
+- **A standard stream given with `O_PATH`**: being implemented. A guest whose
+  parent opened one so, such as standard input on `/dev/null`, is not told:
+  reads of it give 0 bytes, a wrong `lseek` its own error (`EINVAL`, `ENXIO`),
+  `pread64` and `pwrite64` `ESPIPE`, and `ftruncate` and `copy_file_range`
+  `EINVAL`, where Linux gives `EBADF` to them all. A valid `lseek` and a
+  `write` are `EBADF`, as on Linux.
 - **When a connection's bytes came, on macOS and Windows**: neither host
   tells the emulator when a TCP connection's bytes came to its network
   stack, so their time is when the thread that reads the connection got

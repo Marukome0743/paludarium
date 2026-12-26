@@ -942,6 +942,10 @@ mod linux {
         // Only master has fchroot (20370a5f5d9b), which needs
         // CAP_SYS_CHROOT; one child refuses it as nobody.
         fchroot => ("fchroot", "fchroot", root, latest),
+        // An ended task's files are root's.
+        fdinfo_reads => ("fdinfo-reads", "fdinfo-reads", root),
+        // Gives a new process the number of one that ended.
+        fdinfo_table => ("fdinfo-table", "fdinfo-table", root),
         fsize_signal => ("fsize-signal", "fsize-signal"),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         // Only master has fsmount's FSMOUNT_NAMESPACE (0209e31659d6).
@@ -1197,6 +1201,7 @@ mod linux {
         nproc_namespace => ("nproc-namespace", "nproc", root),
         // Becomes users of its own, whose tasks it counts.
         nproc_tasks => ("nproc-tasks", "nproc", root),
+        null_position => ("null-position", "null-position"),
         // Only master has O_EMPTYPATH; makes a root and binds /proc into it.
         open_emptypath_chroot => ("open-emptypath-chroot", "open-emptypath-chroot", root, latest),
         // Only master has O_EMPTYPATH, for openat, openat2 and io_uring's opens.

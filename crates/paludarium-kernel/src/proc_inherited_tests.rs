@@ -776,3 +776,390 @@ fn access_asks_a_tasks_directories_of_the_real_user() {
         }
     }
 }
+/// `fdinfo/<n>` is made at each read, of the file its number is then: this
+/// process's and another's that shares the table.
+#[test]
+fn an_fdinfo_held_open_tells_of_its_number_as_it_is() {
+    const CLOSE: u64 = 3;
+    let mut e = Env::new();
+    let shown = open(&mut e, "/proc/version", 0);
+    let path = format!("/proc/self/fdinfo/{shown}");
+    let own = open(&mut e, &path, 0);
+    let (mut other, pid) = sharing(&mut e);
+    let others = open(&mut other, &path, 0);
+    let read = |e: &mut Env, fd| {
+        let length = e.call(PREAD, [fd, OUT, ROOM, 0, 0]);
+        if length < 0 {
+            return Err(length);
+        }
+        let text = text(e, length);
+        let mut lines = text.lines().take(2).map(str::to_owned);
+        Ok((lines.next().unwrap(), lines.next().unwrap()))
+    };
+    let of = |pos: &str, flags: &str| Ok((format!("pos:\t{pos}"), format!("flags:\t{flags}")));
+    assert_eq!(e.call(LSEEK, [shown, 7, 0, 0, 0]), 7);
+    for fd in [own, others] {
+        assert_eq!(read(&mut e, fd), of("7", "0100000"));
+    }
+    assert_eq!(e.call(CLOSE, [shown, 0, 0, 0, 0]), 0);
+    // Its file is there still for an open by the link to it, and has its
+    // name until a lookup finds the number closed.
+    let reopens = |e: &mut Env, fd, end: &str| {
+        let again = open(e, &format!("/proc/self/fd/{fd}"), 0);
+        for fd in [fd, again] {
+            assert!(link(e, fd).ends_with(end), "{fd}");
+        }
+        assert_eq!(e.call(CLOSE, [again, 0, 0, 0, 0]), 0);
+    };
+    let name = format!("fdinfo/{shown}");
+    let gone = format!("{name} (deleted)");
+    for (fd, by) in [(own, "self".to_owned()), (others, pid.to_string())] {
+        assert_eq!(read(&mut e, fd), Err(-2));
+        reopens(&mut e, fd, &name);
+        assert_eq!(e.on(OPEN, &format!("/proc/{by}/{name}"), [0, 0]), -2);
+        reopens(&mut e, fd, &gone);
+    }
+    assert_eq!(open(&mut e, "/dev/null", 1), shown);
+    let new = open(&mut e, &path, 0);
+    reopens(&mut e, new, &name);
+    for fd in [own, others] {
+        assert_eq!(read(&mut e, fd), of("0", "0100001"));
+        reopens(&mut e, fd, &gone);
+    }
+    end(&mut other);
+    assert_eq!(read(&mut e, others), Err(-2));
+    assert_eq!(e.call(WAIT4, [pid as u64, 0, 0, 0, 0]), pid);
+    assert_eq!(read(&mut e, others), Err(-2));
+    assert_eq!(read(&mut e, own), of("0", "0100001"));
+}
+/// An `fdinfo` held open and read again shows each change at once, as one
+/// opened now does: whatever of its number, the description and the file's own
+/// kind changed, nothing of an earlier read is left.
+#[test]
+fn a_read_again_of_an_fdinfo_shows_each_change() {
+    const READ: u64 = 0;
+    const WRITE: u64 = 1;
+    const DUP2: u64 = 33;
+    const FCNTL: u64 = 72;
+    const FLOCK: u64 = 73;
+    const EPOLL_CTL: u64 = 233;
+    const INOTIFY_ADD_WATCH: u64 = 254;
+    const TIMERFD_SETTIME: u64 = 286;
+    const SIGNALFD4: u64 = 289;
+    const SCRATCH: u64 = OUT + 0x1000;
+    const SHOWN: u64 = 50;
+    let mut e = Env::new();
+    let put = |e: &Env, words: &[u64]| {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        e.m.write(GuestAddr(SCRATCH), &bytes).unwrap();
+        SCRATCH
+    };
+    let first = open(&mut e, "/tmp/m/f", 0);
+    assert_eq!(e.call(DUP2, [first, SHOWN, 0, 0, 0]), SHOWN as i64);
+    let path = format!("/proc/self/fdinfo/{SHOWN}");
+    let held = open(&mut e, &path, 0);
+    // What is there now, by both; the time a timer has left goes on.
+    let now = |e: &mut Env| {
+        let fresh = open(e, &path, 0);
+        let [by_held, by_fresh] = [held, fresh].map(|fd| {
+            let length = e.call(PREAD, [fd, OUT, ROOM, 0, 0]);
+            let text = text(e, length);
+            let lines = text.lines().filter(|line| !line.starts_with("it_value"));
+            lines.map(|line| format!("{line}\n")).collect::<String>()
+        });
+        assert_eq!(e.call(CLOSE, [fresh, 0, 0, 0, 0]), 0);
+        assert_eq!(by_held, by_fresh);
+        by_held
+    };
+    let mut before = now(&mut e);
+    let mut changed = |e: &mut Env, what: &str, result: i64| {
+        assert!(result >= 0, "{what}: {result}");
+        let after = now(e);
+        assert_ne!(after, before, "{what}");
+        before = after;
+    };
+    let done = e.call(LSEEK, [SHOWN, 7, 0, 0, 0]);
+    changed(&mut e, "the position", done);
+    let done = e.call(LSEEK, [first, 9, 0, 0, 0]);
+    changed(&mut e, "the position by a dup", done);
+    let done = e.call(FCNTL, [SHOWN, 4, 0o4000, 0, 0]);
+    changed(&mut e, "F_SETFL", done);
+    let done = e.call(FCNTL, [SHOWN, 2, 1, 0, 0]);
+    changed(&mut e, "F_SETFD", done);
+    for (what, kind) in [("LOCK_SH", 1), ("LOCK_EX", 2), ("LOCK_UN", 8)] {
+        let done = e.call(FLOCK, [SHOWN, kind, 0, 0, 0]);
+        changed(&mut e, what, done);
+    }
+    // F_SETLK and F_OFD_SETLK of a read lock, then none (F_UNLCK).
+    for (what, command) in [("F_SETLK", 6), ("F_OFD_SETLK", 37)] {
+        for kind in [0, 2] {
+            let lock = put(&e, &[kind, 1, 5, 0]);
+            let done = e.call(FCNTL, [SHOWN, command, lock, 0, 0]);
+            changed(&mut e, what, done);
+        }
+    }
+    for kind in [0, 2] {
+        let done = e.call(FCNTL, [SHOWN, 1024, kind, 0, 0]);
+        changed(&mut e, "F_SETLEASE", done);
+    }
+    // Other files under the number: the same file opened again, and those
+    // of each kind that has lines of its own, which change.
+    let mut under = |e: &mut Env, what: &str, fd: i64| {
+        assert!(fd >= 0, "{what}: {fd}");
+        let done = e.call(DUP2, [fd as u64, SHOWN, 0, 0, 0]);
+        changed(e, what, done);
+        assert_eq!(e.call(CLOSE, [fd as u64, 0, 0, 0, 0]), 0);
+        match what {
+            "an eventfd" => {
+                let more = put(e, &[3]);
+                let done = e.call(WRITE, [SHOWN, more, 8, 0, 0]);
+                changed(e, "its count", done);
+            }
+            "a timerfd" => {
+                let time = put(e, &[5, 0, 1000, 0]);
+                let done = e.call(TIMERFD_SETTIME, [SHOWN, 0, time, 0, 0]);
+                changed(e, "its interval", done);
+            }
+            "a signalfd" => {
+                let mask = put(e, &[0x800]);
+                let done = e.call(SIGNALFD4, [SHOWN, mask, 8, 0, 0]);
+                changed(e, "its mask", done);
+            }
+            "an epoll" => {
+                let event = put(e, &[1, 0]);
+                let done = e.call(EPOLL_CTL, [SHOWN, 1, 60, event, 0]);
+                changed(e, "its interest", done);
+                let event = put(e, &[4, 0]);
+                let done = e.call(EPOLL_CTL, [SHOWN, 3, 60, event, 0]);
+                changed(e, "its events", done);
+            }
+            "an inotify" => {
+                let name = e.put(0, "/tmp/m/d");
+                let done = e.call(INOTIFY_ADD_WATCH, [SHOWN, name, 2, 0, 0]);
+                changed(e, "its watch", done);
+            }
+            _ => {}
+        }
+    };
+    let watched = e.call(290, [1, 0, 0, 0, 0]);
+    assert_eq!(e.call(DUP2, [watched as u64, 60, 0, 0, 0]), 60);
+    let again = open(&mut e, "/tmp/m/f", 1) as i64;
+    under(&mut e, "the file again", again);
+    let other = open(&mut e, "/tmp/m/d/g", 1) as i64;
+    under(&mut e, "another file", other);
+    let made = e.call(290, [1, 0, 0, 0, 0]);
+    under(&mut e, "an eventfd", made);
+    let made = e.call(283, [1, 0, 0, 0, 0]);
+    under(&mut e, "a timerfd", made);
+    let mask = put(&e, &[0x200]);
+    let made = e.call(SIGNALFD4, [u64::MAX, mask, 8, 0, 0]);
+    under(&mut e, "a signalfd", made);
+    let made = e.call(291, [0; 5]);
+    under(&mut e, "an epoll", made);
+    let made = e.call(294, [0; 5]);
+    under(&mut e, "an inotify", made);
+    // Itself under the number: where it is as the text is made.
+    assert_eq!(e.call(DUP2, [held, SHOWN, 0, 0, 0]), SHOWN as i64);
+    let pos = |e: &mut Env, length: i64| text(e, length).lines().next().unwrap().to_string();
+    let length = e.call(READ, [held, OUT, ROOM, 0, 0]);
+    assert_eq!(pos(&mut e, length), "pos:\t0");
+    let again = e.call(PREAD, [held, OUT, ROOM, 0, 0]);
+    assert_eq!(pos(&mut e, again), format!("pos:\t{length}"));
+    assert_eq!(e.call(LSEEK, [held, 0, 1, 0, 0]), length);
+    assert_eq!(e.call(CLOSE, [SHOWN, 0, 0, 0, 0]), 0);
+    assert_eq!(e.call(PREAD, [held, OUT, ROOM, 0, 0]), -2);
+}
+/// An `fdinfo` whose number was closed, and found so, has another inode when
+/// the number is used again: by name, in a listing and for an open file.
+#[test]
+fn a_number_used_again_has_another_inode() {
+    let mut e = Env::new();
+    let inode = |e: &mut Env, call, at: u64| {
+        assert_eq!(e.call(call, [at, OUT, 0, 0, 0]), 0);
+        e.m.read_u64(GuestAddr(OUT + 8)).unwrap()
+    };
+    let shown = open(&mut e, "/tmp/m/f", 0);
+    let path = format!("/proc/self/fdinfo/{shown}");
+    let listed = |e: &mut Env| {
+        let directory = open(e, "/proc/self/fdinfo", 0);
+        let length = e.call(GETDENTS64, [directory, OUT, ROOM, 0, 0]);
+        assert!(length > 0, "{length}");
+        let mut bytes = vec![0; length as usize];
+        e.m.read(GuestAddr(OUT), &mut bytes).unwrap();
+        assert_eq!(e.call(CLOSE, [directory, 0, 0, 0, 0]), 0);
+        let mut left = &bytes[..];
+        while !left.is_empty() {
+            let size = usize::from(u16::from_le_bytes([left[16], left[17]]));
+            let name = left[19..size].split(|&b| b == 0).next().unwrap();
+            if name == shown.to_string().as_bytes() {
+                return u64::from_le_bytes(left[..8].try_into().unwrap());
+            }
+            left = &left[size..];
+        }
+        panic!("not listed");
+    };
+    let mut seen = Vec::new();
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let fd = open(&mut e, &path, 0);
+        let own = inode(&mut e, FSTAT, fd);
+        assert!(!seen.contains(&own), "{own} again");
+        let name = e.put(0, &path);
+        assert_eq!(inode(&mut e, STAT, name), own);
+        assert_eq!(listed(&mut e), own);
+        seen.push(own);
+        held.push(fd);
+        assert_eq!(e.call(CLOSE, [shown, 0, 0, 0, 0]), 0);
+        assert_eq!(e.on(STAT, &path, [OUT, 0]), -2);
+        assert_eq!(open(&mut e, "/tmp/m/f", 0), shown);
+        // The open files keep theirs.
+        for (&fd, &own) in held.iter().zip(&seen) {
+            assert_eq!(inode(&mut e, FSTAT, fd), own);
+        }
+    }
+}
+/// `/proc/self/fd` and `fdinfo` are the first thread's: a thread with a
+/// table of its own finds there what that one has open, and its own in
+/// `/proc/thread-self`.
+#[test]
+fn a_thread_with_its_own_table_finds_the_first_ones_in_self() {
+    const UNSHARE: u64 = 272;
+    let mut e = Env::new();
+    let first = open(&mut e, "/tmp/m/f", 0);
+    assert!(e.call(CLONE, [0x1_0f00, 0, 0, 0, 0]) > 0);
+    let (k, t) = e.k.take_child().unwrap();
+    let m = std::sync::Arc::clone(&e.m);
+    let mut thread = Env { k, t, m };
+    assert_eq!(thread.call(UNSHARE, [0x400, 0, 0, 0, 0]), 0);
+    assert_eq!(thread.call(CLOSE, [first, 0, 0, 0, 0]), 0);
+    let own = open(&mut thread, "/dev/null", 0);
+    let own = thread.call(DUP, [own, 0, 0, 0, 0]) as u64;
+    assert_ne!(own, first);
+    for (directory, n, there) in [
+        ("self", first, true),
+        ("self", own, false),
+        ("thread-self", own, true),
+    ] {
+        let expected = if there { 0 } else { -2 };
+        let info = format!("/proc/{directory}/fdinfo/{n}");
+        let link = format!("/proc/{directory}/fd/{n}");
+        assert_eq!(thread.on(STAT, &info, [OUT, 0]), expected, "{info}");
+        assert_eq!(thread.on(LSTAT, &link, [OUT, 0]), expected, "{link}");
+        for (path, flags) in [(&info, 0), (&info, PATH_ONLY), (&link, 0)] {
+            let fd = thread.on(OPEN, path, [flags, 0]);
+            assert_eq!(fd >= 0, there, "{path} {flags:#o}: {fd}");
+            if there {
+                assert_eq!(thread.call(CLOSE, [fd as u64, 0, 0, 0, 0]), 0);
+            } else {
+                assert_eq!(fd, -2, "{path} {flags:#o}");
+            }
+        }
+    }
+}
+/// An `fdinfo` of a closed number of another process is not found with
+/// `O_PATH` either.
+#[test]
+fn another_ones_missing_fdinfo_is_not_found_by_o_path() {
+    let mut e = Env::new();
+    let (_other, pid) = child(&mut e);
+    for flags in [0, PATH_ONLY] {
+        for path in ["self".to_owned(), pid.to_string()] {
+            let missing = format!("/proc/{path}/fdinfo/99");
+            assert_eq!(e.on(OPEN, &missing, [flags, 0]), -2, "{missing} {flags:#o}");
+        }
+    }
+}
+/// A process of the number of the one an open file was of is not its task:
+/// it does not open again by its link.
+#[test]
+fn an_open_again_is_not_of_the_next_one_of_the_number() {
+    const CLONE3: u64 = 435;
+    for flags in [0, PATH_ONLY] {
+        let mut e = Env::new();
+        let (mut other, pid) = sharing(&mut e);
+        let held = open(&mut e, &format!("/proc/{pid}/fdinfo/0"), flags);
+        end(&mut other);
+        assert_eq!(e.call(WAIT4, [pid as u64, 0, 0, 0, 0]), pid);
+        // struct clone_args, then `set_tid`'s one number.
+        let mut words = [0u64; 12];
+        (words[0], words[4], words[8], words[9]) = (0x400, 17, OUT + 88, 1);
+        words[11] = pid as u64;
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        e.m.write(GuestAddr(OUT), &bytes).unwrap();
+        assert_eq!(e.call(CLONE3, [OUT, 88, 0, 0, 0]), pid);
+        let link = format!("/proc/self/fd/{held}");
+        assert_eq!(e.on(OPEN, &link, [0, 0]), -3, "{flags:#o}");
+        open(&mut e, &format!("/proc/{pid}/fdinfo/0"), 0);
+    }
+}
+/// A reaped process whose number a group or a session still has is gone for
+/// its files as any other is: they open no more by their links, and what is
+/// open reads nothing.
+#[test]
+fn a_reaped_one_whose_number_is_a_groups_is_gone() {
+    const READ: u64 = 0;
+    const SETPGID: u64 = 109;
+    const SETSID: u64 = 112;
+    for of in ["nothing", "a group", "a session"] {
+        let mut e = Env::new();
+        let (mut other, pid) = sharing(&mut e);
+        let number = pid as u64;
+        let left = match of {
+            "a group" => {
+                assert_eq!(e.call(SETPGID, [number, number, 0, 0, 0]), 0);
+                let (left, second) = sharing(&mut e);
+                assert_eq!(e.call(SETPGID, [second as u64, number, 0, 0, 0]), 0);
+                Some(left)
+            }
+            "a session" => {
+                assert_eq!(other.call(SETSID, [0; 5]), pid);
+                let (mut left, _) = sharing(&mut other);
+                assert_eq!(left.call(SETPGID, [0; 5]), 0);
+                Some(left)
+            }
+            _ => None,
+        };
+        let held = ["fdinfo/0", "comm", "environ", "fd"]
+            .map(|name| open(&mut e, &format!("/proc/{pid}/{name}"), 0));
+        end(&mut other);
+        assert_eq!(e.call(WAIT4, [number, 0, 0, 0, 0]), pid);
+        assert_eq!(e.k.processes.task_ref(pid as u32).is_free(), left.is_none());
+        let [info, comm, environ, directory] = held;
+        for fd in [info, environ] {
+            let link = format!("/proc/self/fd/{fd}");
+            assert_eq!(e.on(OPEN, &link, [0, 0]), -3, "{of} {fd}");
+        }
+        assert_eq!(e.call(READ, [info, OUT, 64, 0, 0]), -2, "{of}");
+        assert_eq!(e.call(READ, [comm, OUT, 64, 0, 0]), -3, "{of}");
+        assert_eq!(e.call(GETDENTS64, [directory, OUT, ROOM, 0, 0]), -2, "{of}");
+    }
+}
+/// What tells a name that came back from the one before goes with its mount.
+#[test]
+fn a_mount_that_is_gone_leaves_no_count_of_its_names() {
+    const UMOUNT2: u64 = 166;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/p", [0o755, 0]), 0);
+    let shown = open(&mut e, "/tmp/m/f", 0);
+    let path = format!("/tmp/p/self/fdinfo/{shown}");
+    let inode = |e: &mut Env| {
+        assert_eq!(e.on(STAT, &path, [OUT, 0]), 0);
+        e.m.read_u64(GuestAddr(OUT + 8)).unwrap()
+    };
+    let mut first = None;
+    for round in 0..8 {
+        let (kind, at) = (e.put(4, "proc"), e.put(5, "/tmp/p"));
+        assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+        let before = inode(&mut e);
+        // None is another mount's, though its device may have the number.
+        assert_eq!(*first.get_or_insert(before), before, "{round}");
+        let held = open(&mut e, &path, 0);
+        assert_eq!(e.call(CLOSE, [shown, 0, 0, 0, 0]), 0);
+        assert_eq!(e.on(STAT, &path, [OUT, 0]), -2);
+        assert_eq!(open(&mut e, "/tmp/m/f", 0), shown);
+        assert_ne!(inode(&mut e), before, "{round}");
+        assert_eq!(e.k.processes.proc_owners().kept(), 1, "{round}");
+        assert_eq!(e.call(CLOSE, [held, 0, 0, 0, 0]), 0);
+        assert_eq!(e.on(UMOUNT2, "/tmp/p", [0, 0]), 0);
+    }
+}

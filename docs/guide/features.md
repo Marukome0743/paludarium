@@ -7298,7 +7298,9 @@ kernel.
     and IPv6 is ready only with `disable_ipv6` off.
 
 - `/proc/self/fdinfo` (0555) has a file (0444, of size 0) for each open
-  descriptor, as Linux's `seq_show` writes it: `pos`, the description's
+  descriptor, which one held open makes again at each read from its start, of
+  the file its number is then (`ENOENT` once the number is closed or the
+  process has ended), as Linux's `seq_show` writes it: `pos`, the description's
   position (0 for a pipe or socket), `flags` in octal (`F_GETFL`'s, and
   `O_CLOEXEC` for the descriptor), `mnt_id`, the ID `statx` gives, and `ino`,
   the inode `fstat` gives. An inotify instance's adds a line for each watch,

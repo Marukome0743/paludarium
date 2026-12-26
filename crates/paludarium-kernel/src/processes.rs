@@ -336,6 +336,10 @@ pub(crate) struct TaskRef {
 }
 #[cfg(test)]
 impl TaskRef {
+    /// Whether nothing had the ID when it was asked for.
+    pub(crate) fn is_free(self) -> bool {
+        self.serial == 0
+    }
     /// ID `id` as its `serial`th handing out.
     pub(crate) const fn test(id: u32, serial: u64) -> Self {
         Self { id, serial }
@@ -1897,6 +1901,12 @@ impl Processes {
         };
         Some(group.open_descriptors(tid))
     }
+    /// The group of process `pid`; none for a zombie.
+    pub(crate) fn living_group(&self, pid: u32) -> Option<Arc<ThreadGroup>> {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = entries.get(&pid)?;
+        entry.status.is_none().then(|| Arc::clone(&entry.group))
+    }
     /// The parent of process `pid`, 0 for none.
     pub(crate) fn parent_of(&self, pid: u32) -> u32 {
         self.parent(pid)
@@ -2774,7 +2784,32 @@ impl Processes {
     }
     /// Whether `task`'s ID is still in use from that handing out.
     pub(crate) fn refers(&self, task: TaskRef) -> bool {
-        task.serial != 0 && self.serials().by_id.get(&task.id) == Some(&task.serial)
+        self.refers_to_all([task, task])
+    }
+    /// Whether both of `tasks` do ([`Self::refers`]), a thread and its process
+    /// or one task twice.
+    pub(crate) fn refers_to_all(&self, tasks: [TaskRef; 2]) -> bool {
+        let serials = self.serials();
+        let there =
+            |task: TaskRef| task.serial != 0 && serials.by_id.get(&task.id) == Some(&task.serial);
+        there(tasks[0]) && (tasks[0] == tasks[1] || there(tasks[1]))
+    }
+    /// Whether `process` and `thread`, which is it or one of its threads, are
+    /// tasks still, a zombie too: of a reaped one, whose ID a group or a
+    /// session may have still ([`Self::refers`]), a file in `/proc` finds
+    /// none (`get_pid_task`).
+    pub(crate) fn has_tasks(&self, [process, thread]: [TaskRef; 2]) -> bool {
+        if !self.refers_to_all([process, thread]) {
+            return false;
+        }
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let there = |id| process_of(&entries, id).is_some() || self.traces.holds_thread_exit(id);
+        there(process.id)
+            && (process == thread
+                || entries
+                    .get(&process.id)
+                    .is_some_and(|entry| entry.group.has_member(thread.id))
+                || there(thread.id))
     }
     /// What pidfs keeps of `task` for its pidfds (Linux's `pid->attr`),
     /// shared by them all: made with the first and kept while the ID is in
@@ -2873,9 +2908,10 @@ impl Processes {
         // `allocate` or `set_tid` hands the ID out again while they are
         // still there.
         let mut serials = self.serials();
-        let mut kept = Vec::new();
+        let (mut kept, mut gone) = (Vec::new(), Vec::new());
         for &id in ids {
             if let Some(serial) = serials.by_id.remove(&id) {
+                gone.push(TaskRef { id, serial });
                 kept.extend(serials.attrs.remove(&serial));
             }
             if let Some(space) = serials.spaces.remove(&id) {
@@ -2885,6 +2921,7 @@ impl Processes {
         // What pidfs kept goes after the lock, as its namespace may end.
         drop(serials);
         drop(kept);
+        self.proc_owners.forget(&gone);
     }
     /// Frees the ID of thread `tid`, which a tracer held as an exit it had
     /// not waited for, once it lets it go, unless it is a process's.
