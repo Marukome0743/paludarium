@@ -476,6 +476,85 @@ pub(crate) struct Queue {
     count: Arc<AtomicUsize>,
     charges: Arc<Charges>,
     charged: (Vec<(Account, u64)>, u64),
+    heard: Heard,
+}
+
+/// Whom what is done with a queue, or with the root of its file system, is
+/// told to: the watches on it and, where that file system is mounted, on
+/// `/dev/mqueue`.
+struct Heard {
+    caches: Arc<crate::page_cache::PageCaches>,
+    device: u64,
+    mounted: bool,
+}
+
+impl Heard {
+    fn new(c: &Context<'_>, queues: &Queues) -> Self {
+        Self {
+            caches: Arc::clone(&c.files.caches),
+            device: c.files.fs().device_at(b"/dev/mqueue", true),
+            mounted: Arc::ptr_eq(&queues.0, &c.processes.mqueue_mount.0),
+        }
+    }
+    /// The root as the directory of the queue `name`, if it is mounted.
+    fn directory<'a>(&self, name: &'a [u8]) -> Option<((u64, u64), &'a [u8])> {
+        self.mounted
+            .then_some(((self.device, MOUNTED_ROOT_INODE), name))
+    }
+    /// The queue `name` was made (`fsnotify_create`).
+    fn made(&self, name: &[u8]) {
+        if self.caches.notify.watching() {
+            self.caches.notify.made_name(self.directory(name));
+        }
+    }
+    /// A change of the root (`fsnotify_change`).
+    fn root_changed(&self, stat: impl FnOnce() -> FileStat, mask: u32) {
+        let notify = &self.caches.notify;
+        if mask != 0 && !crate::inotify::kept_change(mask) && notify.watching() {
+            notify.made_event(None, (self.device, &stat()), false, mask, (false, false));
+        }
+    }
+}
+
+/// What tells the watches of an open queue of its open, reads and last close
+/// (`fsnotify_file`), as its open file description goes.
+struct Opened {
+    queue: Arc<Queue>,
+    writing: bool,
+}
+impl crate::made_events::Tell for Opened {
+    fn tell(&self, mask: u32) {
+        self.queue.tell(mask, true);
+    }
+    fn tell_change(&self, mask: u32) {
+        self.queue.tell(mask, false);
+    }
+}
+impl Drop for Opened {
+    fn drop(&mut self) {
+        self.queue.tell(
+            if self.writing {
+                crate::inotify::CLOSE_WRITE
+            } else {
+                crate::inotify::CLOSE_NOWRITE
+            },
+            true,
+        );
+    }
+}
+/// Tells the watches of the open of the queue `file` is, then of its
+/// `O_TRUNC`, and gives what tells them the rest. None for another file.
+pub(crate) fn opened(file: &dyn FileHandle) -> Option<Arc<dyn crate::made_events::Tell>> {
+    let file = file.as_any()?.downcast_ref::<QueueFile>()?;
+    file.queue.tell(crate::inotify::OPEN, true);
+    let truncated = file.truncated.swap(0, Ordering::SeqCst);
+    if truncated != 0 {
+        file.queue.tell(truncated, false);
+    }
+    Some(Arc::new(Opened {
+        queue: Arc::clone(&file.queue),
+        writing: file.writable(),
+    }))
 }
 
 impl Drop for Queue {
@@ -490,12 +569,31 @@ impl Drop for Queue {
         }
         self.count.fetch_sub(1, Ordering::SeqCst);
         self.charges.release(&self.charged.0, self.charged.1);
+        // An unlinked one ends here, not one whose namespace goes.
+        let notify = &self.heard.caches.notify;
+        if !*self.linked.get_mut() && notify.watching() {
+            notify.made_gone((self.heard.device, &self.stat()));
+        }
     }
 }
 
 impl Queue {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Tells the queue's watches, and by its name those of its directory, of
+    /// `mask`: something done with an open file of it, or a change of it.
+    fn tell(&self, mask: u32, opened: bool) {
+        let notify = &self.heard.caches.notify;
+        if notify.watching() {
+            notify.made_event(
+                self.heard.directory(&self.name),
+                (self.heard.device, &self.stat()),
+                false,
+                mask,
+                (opened, !self.linked.load(Ordering::SeqCst)),
+            );
+        }
     }
     fn changed(&self, state: &mut State) {
         state.epoch = state.epoch.wrapping_add(1);
@@ -587,6 +685,9 @@ pub(crate) struct QueueFile {
     /// Whether it was opened with `O_LARGEFILE`, as `open` gives every file
     /// on x86-64 and `mq_open` does not.
     largefile: bool,
+    /// The events of the change its open's `O_TRUNC` made, which are told
+    /// after the open.
+    truncated: AtomicU32,
 }
 
 impl QueueFile {
@@ -697,7 +798,14 @@ impl FileHandle for QueueFile {
             return Err(Errno(27)); // EFBIG
         }
         self.queue.size.store(size, Ordering::SeqCst);
+        self.notify_change(crate::inotify::MODIFY);
         Ok(())
+    }
+    /// One made as a part of several is told with them.
+    fn notify_change(&self, mask: u32) {
+        if mask != 0 && !crate::inotify::kept_change(mask) {
+            self.queue.tell(mask, false);
+        }
     }
     fn flock(&self, _: u32) -> Result<(), Errno> {
         Ok(())
@@ -716,19 +824,22 @@ impl FileHandle for QueueFile {
             space: Arc::clone(&self.space),
             mounted: self.mounted,
             largefile: true,
+            truncated: AtomicU32::new(0),
         }))
     }
     /// `utimensat` and `futimens` set the modification time, to the second
     /// as `notify_change` truncates it; the access time is not kept.
-    fn set_times(&self, _atime: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+    fn set_times(&self, atime: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
         if let Some(mtime) = mtime {
             self.queue.mtime.store(to_second(mtime), Ordering::SeqCst);
         }
+        self.notify_change(times_mask(atime, mtime));
         Ok(())
     }
     /// `fchmod` and `fchown` change the queue's file, as on Linux.
     fn set_mode(&self, mode: u32) -> Result<(), Errno> {
         self.queue.mode.store(mode & 0o7777, Ordering::SeqCst);
+        self.notify_change(crate::inotify::ATTRIB);
         Ok(())
     }
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
@@ -737,6 +848,9 @@ impl FileHandle for QueueFile {
         }
         if let Some(gid) = gid {
             self.queue.gid.store(gid, Ordering::SeqCst);
+        }
+        if uid.is_some() || gid.is_some() {
+            self.notify_change(crate::inotify::ATTRIB);
         }
         Ok(())
     }
@@ -852,8 +966,9 @@ fn mq_open(c: &mut Context<'_>, at: u64, flags: u32, mode: u32, attr: u64) -> Re
         space: c.pid_space(),
         mounted: b"",
         largefile: false,
+        truncated: AtomicU32::new(0),
     });
-    c.files.fill_opened(fd, file, Vec::new(), true);
+    c.files.fill_queue(fd, file);
     Ok(u64::from(fd))
 }
 
@@ -902,6 +1017,8 @@ fn open_in(
     let queue = Arc::new(create(c, queues, name, mode, attr)?);
     names.insert(name.to_vec(), Arc::clone(&queue));
     queues.0.stamp(now(c));
+    drop(names);
+    queue.heard.made(name);
     Ok(queue)
 }
 
@@ -968,6 +1085,7 @@ fn create(
         count: Arc::clone(count),
         charges,
         charged: (accounts, bytes),
+        heard: Heard::new(c, queues),
     })
 }
 
@@ -1004,6 +1122,14 @@ fn unlink_in(c: &Context<'_>, queues: &Queues, name: &[u8]) -> Result<u64, Errno
     if let Some(queue) = names.remove(name) {
         queue.linked.store(false, Ordering::SeqCst);
         queues.0.stamp(now(c));
+        drop(names);
+        let heard = &queue.heard;
+        if heard.caches.notify.watching() {
+            heard
+                .caches
+                .notify
+                .made_unlinked(heard.directory(name), (heard.device, &queue.stat()));
+        }
     }
     Ok(0)
 }
@@ -1050,6 +1176,7 @@ pub(crate) struct MountedRoot {
     position: Mutex<u64>,
     /// What `F_SETFL` set on it ([`crate::files::StatusFlags`]).
     status: crate::files::StatusFlags,
+    heard: Heard,
 }
 
 impl MountedRoot {
@@ -1059,6 +1186,7 @@ impl MountedRoot {
         Self {
             position_lock: Mutex::default(),
             status: Default::default(),
+            heard: Heard::new(c, &queues),
             queues,
             position: Mutex::new(0),
         }
@@ -1124,6 +1252,7 @@ impl FileHandle for MountedRoot {
     }
     fn set_mode(&self, mode: u32) -> Result<(), Errno> {
         self.queues.0.mode.store(mode & 0o7777, Ordering::SeqCst);
+        self.notify_change(crate::inotify::ATTRIB);
         Ok(())
     }
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
@@ -1133,14 +1262,26 @@ impl FileHandle for MountedRoot {
         if let Some(gid) = gid {
             self.queues.0.root.1.store(gid, Ordering::SeqCst);
         }
-        Ok(())
-    }
-    fn set_times(&self, _atime: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
-        if let Some(mtime) = mtime {
-            self.queues.0.stamp(to_second(mtime));
+        if uid.is_some() || gid.is_some() {
+            self.notify_change(crate::inotify::ATTRIB);
         }
         Ok(())
     }
+    fn set_times(&self, atime: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        if let Some(mtime) = mtime {
+            self.queues.0.stamp(to_second(mtime));
+        }
+        self.notify_change(times_mask(atime, mtime));
+        Ok(())
+    }
+    fn notify_change(&self, mask: u32) {
+        self.heard.root_changed(|| self.queues.0.stat(), mask);
+    }
+}
+
+/// The events of a change of these times.
+fn times_mask(atime: Option<i128>, mtime: Option<i128>) -> u32 {
+    crate::inotify::Notifier::times_mask(atime.is_some(), mtime.is_some())
 }
 
 /// A time in nanoseconds to the second, as `notify_change` truncates the
@@ -1172,11 +1313,22 @@ pub(crate) fn reopened(
     crate::permissions::permission(&c.process.credentials, &queue.stat(), mask)?;
     let reopened = file.reopen(flags)?;
     if flags & O_TRUNC != 0 {
-        queue.size.store(0, Ordering::SeqCst);
-        queue.mtime.store(now(c), Ordering::SeqCst);
-        crate::permissions::remove_set_ids(&c.process.credentials, &*reopened);
+        empty(c, &reopened);
     }
     Ok(reopened)
+}
+/// Truncates the queue `file` was just opened at to nothing, as its
+/// `O_TRUNC` asks (`handle_truncate`), dropping its set-ID bits: one change,
+/// told after the open.
+fn empty(c: &Context<'_>, file: &Arc<dyn FileHandle>) {
+    let open = as_queue(file);
+    let ((), told) = crate::inotify::as_one_change(|| {
+        open.queue.size.store(0, Ordering::SeqCst);
+        open.queue.mtime.store(now(c), Ordering::SeqCst);
+        open.notify_change(crate::inotify::MODIFY);
+        crate::permissions::remove_set_ids(&c.process.credentials, &**file);
+    });
+    open.truncated.store(told, Ordering::SeqCst);
 }
 const MOUNTED_ROOT_INODE: u64 = 1;
 
@@ -1212,6 +1364,7 @@ pub(crate) fn mounted_file(c: &Context<'_>, name: &[u8]) -> Result<Arc<dyn FileH
         space: c.pid_space(),
         mounted: b"/dev/mqueue",
         largefile: true,
+        truncated: AtomicU32::new(0),
     }))
 }
 
@@ -1305,12 +1458,10 @@ pub(crate) fn open_mounted(
         space: c.pid_space(),
         mounted: b"/dev/mqueue",
         largefile: true,
+        truncated: AtomicU32::new(0),
     });
     if truncates {
-        let queue = &as_queue(&file).queue;
-        queue.size.store(0, Ordering::SeqCst);
-        queue.mtime.store(now(c), Ordering::SeqCst);
-        crate::permissions::remove_set_ids(&c.process.credentials, &*file);
+        empty(c, &file);
     }
     Ok(file)
 }
