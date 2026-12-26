@@ -110,7 +110,11 @@ struct Env {
 
 impl Env {
     fn new() -> Self {
-        let k = Kernel::new(Arc::new(paludarium_host::testing::RecordingHost::new()));
+        Self::on(Arc::new(paludarium_host::testing::RecordingHost::new()))
+    }
+
+    fn on(host: Arc<paludarium_host::testing::RecordingHost>) -> Self {
+        let k = Kernel::new(host);
         k.enter_thread(1);
         let t = Thread::new(
             1,
@@ -389,6 +393,39 @@ fn signalfd_leaves_out_an_immutable_actions_signal() {
             "  signo 10 errno 0 code 0 pid-match 1 uid-match 1 status 0 int 0 tid 0 overrun 0",
         ]
     );
+}
+
+/// A signal of a timer's earlier setting, which taking drops, is none that a
+/// read's wake-up could count for: the attempt finds nothing.
+#[test]
+fn a_held_read_passes_over_a_signal_of_an_earlier_setting() {
+    const TIMER_CREATE: u64 = 222;
+    const TIMER_SETTIME: u64 = 223;
+    let host = Arc::new(paludarium_host::testing::RecordingHost::new());
+    let mut e = Env::on(Arc::clone(&host));
+    e.set(&[14]);
+    e.block();
+    let fd = e.signalfd(-1, SFD_NONBLOCK);
+    assert!(fd >= 0, "{fd}");
+    assert_eq!(e.call(TIMER_CREATE, [1, 0, INFO, 0, 0, 0]), 0);
+    let timer = u64::from(e.word(INFO));
+    let arm = |e: &mut Env, seconds: u64| {
+        let spec = [0, 0, seconds, 0].map(u64::to_le_bytes).concat();
+        e.put(INFO, &spec);
+        assert_eq!(e.call(TIMER_SETTIME, [timer, 0, INFO, 0, 0, 0]), 0);
+    };
+    let read = [fd as u64, BUFFER, RECORD as u64, 0, 0, 0];
+    arm(&mut e, 1);
+    host.set_clock(paludarium_host::ClockId::Monotonic, 2_000_000_000);
+    // The timer goes off as a call ends.
+    e.call(GETPID, [0; 6]);
+    assert_eq!(e.pending(14), 1);
+    let held = crate::waits::hold(|| e.call(READ, read));
+    assert_eq!(held, crate::waits::WAKES.to_syscall_return() as i64);
+    arm(&mut e, 3600);
+    let held = crate::waits::hold(|| e.call(READ, read));
+    assert_eq!(held, -11);
+    assert_eq!(e.call(READ, read), -11);
 }
 
 /// A read of a signal file, an eventfd or a timerfd whose copy meets a page
