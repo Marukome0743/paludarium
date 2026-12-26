@@ -12209,6 +12209,9 @@ mod set_tid {
         .unwrap();
         let fd = syscall(&mut k, &mut t, &m, 2, [DATA + 256, 0, 0, 0, 0, 0]);
         assert!(fd < 1024, "{}", fd as i64);
+        // The working directory too, which the later process takes over.
+        let entered = syscall(&mut k, &mut t, &m, 81, [fd, 0, 0, 0, 0, 0]);
+        assert_eq!(entered, 0);
         let memory = child.take_spawn_memory().unwrap();
         finish(&mut child, &mut thread, &memory, ExitStatus::Exited(0));
         let waited = syscall(&mut k, &mut t, &m, 61, [u64::from(next), 0, 0, 0, 0, 0]);
@@ -12227,6 +12230,14 @@ mod set_tid {
             Errno::EACCES.to_syscall_return()
         );
         assert_eq!(syscall(&mut later, &mut thread, &m, 280, now(own)), 0);
+        for (name, flags) in [(&b".\0"[..], 0), (b"\0", 0x1000)] {
+            m.write(GuestAddr(DATA + 256), name).unwrap();
+            let named = [-100i64 as u64, DATA + 256, 0, flags, 0, 0];
+            assert_eq!(
+                syscall(&mut later, &mut thread, &m, 280, named),
+                Errno::EACCES.to_syscall_return()
+            );
+        }
     }
 }
 mod user_namespaces {

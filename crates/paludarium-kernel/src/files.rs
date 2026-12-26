@@ -5376,7 +5376,11 @@ fn kernels_permission(
             .as_any()
             .and_then(crate::proc::task_inode)
             .is_some_and(|inode| inode.is_of(pid, c.processes)),
-        None => dentry(c, path).is_some_and(|(of, ..)| of == pid),
+        // Nor is the working directory's, once that task is gone.
+        None => {
+            dentry(c, path).is_some_and(|(of, ..)| of == pid)
+                && !(c.files.cwd_task_gone() && c.files.cwd_reached().is_ok_and(|cwd| cwd == path))
+        }
     };
     if descriptors && own() {
         return Ok(());

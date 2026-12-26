@@ -375,6 +375,8 @@ static int reused(void) {
     int fd = open(path, O_RDONLY | O_DIRECTORY);
     if (fd < 0) return 2;
     whose("a child's", fd);
+    /* The working directory of the later process too. */
+    if (fchdir(fd)) return 3;
     close(hold[1]);
     waitpid(child, NULL, 0);
     unsigned long args[11] = {[4] = SIGCHLD, [8] = (unsigned long)&child, [9] = 1};
@@ -383,6 +385,10 @@ static int reused(void) {
     if (!next) {
         if (getpid() != child || nobodys()) _exit(3);
         whose("an earlier one's", fd);
+        printf("an earlier one's, entered:");
+        say("now", do_times(AT_FDCWD, ".", NULL, 0));
+        say("empty", do_times(AT_FDCWD, "", NULL, AT_EMPTY_PATH));
+        printf("\n");
         int own = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
         whose("its own", own);
         fflush(stdout);
