@@ -5248,8 +5248,16 @@ impl InetSocket {
             s.eof_read |= ends && stream.readiness().read_closed;
             return Ok(Received::bytes(0));
         }
-        if queued > 0 {
-            crate::waits::moves()?;
+        if crate::waits::held() {
+            // More may come at any time, but for a stream that has ended:
+            // what this finds there, or not, is the attempt's answer.
+            let ended = stream.readiness().read_closed;
+            if stream.queued().0 > 0 {
+                return Err(crate::waits::WAKES);
+            }
+            if !ended {
+                return Err(Errno::EAGAIN);
+            }
         }
         // At least a byte, so that nothing queued yet still waits.
         let buf = buf.sized(queued.max(1))?;
@@ -5431,12 +5439,18 @@ impl InetSocket {
         // `SOCKWQ_ASYNC_NOSPACE`.
         let was_open = stream.phase() == Phase::Open;
         // Whether some of them go now, before anything of the send is done.
-        if crate::waits::held()
-            && was_open
-            && self.lowat_takes(&s, bytes.len()) > 0
-            && stream.check_write().is_ok()
-        {
-            return Err(crate::waits::WAKES);
+        // Room may come at any time: what this finds is the attempt's answer,
+        // but for an error, which stays.
+        if crate::waits::held() && !bytes.is_empty() {
+            match stream.check_write() {
+                Ok(()) if self.lowat_takes(&s, bytes.len()) > 0 => {
+                    return Err(crate::waits::WAKES);
+                }
+                Ok(()) | Err(Errno::EAGAIN) => {
+                    return Err(self.refused_send(&mut s, &stream, Errno::EAGAIN, was_open));
+                }
+                Err(_) => {}
+            }
         }
         if let Some((link, side)) = Self::joined(&s) {
             if ask.keyed {

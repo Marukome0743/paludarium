@@ -3750,6 +3750,16 @@ impl ThreadGroup {
             current
         })
     }
+    /// Whether `signal`, still pending, would be delivered if it were taken
+    /// ([`Self::delivers`]).
+    pub(crate) fn would_deliver(&self, signal: &signals::PendingSignal) -> bool {
+        signal.timer.is_none_or(|timer| {
+            self.timers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_current(&timer)
+        })
+    }
     /// The signals pending for the whole process, in the order they came
     /// (Linux's `shared_pending` list).
     pub(crate) fn process_pending_signals(&self) -> Vec<crate::signals::PendingSignal> {

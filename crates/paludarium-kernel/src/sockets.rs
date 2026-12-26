@@ -5798,6 +5798,12 @@ impl SocketPairEnd {
                 ..Received::default()
             });
         }
+        // Before anything goes, also the descriptors of the places below,
+        // whose files may take this lock as they close.
+        let skip = usize::try_from(own.peek_offset).unwrap_or(0);
+        if own.bytes.len() > if peek { skip } else { 0 } {
+            crate::waits::moves()?;
+        }
         // The empty places out-of-band bytes were taken from go first.
         let mut discarded = Passed::new();
         if !peek {
@@ -5820,10 +5826,6 @@ impl SocketPairEnd {
             } else {
                 Err(Errno::EAGAIN)
             };
-        }
-        let skip = usize::try_from(own.peek_offset).unwrap_or(0);
-        if !peek || skip < own.bytes.len() {
-            crate::waits::moves()?;
         }
         if peek {
             let received = Self::peek_stream(own, buf, skip, inline, glue, room);
@@ -7665,6 +7667,29 @@ mod events_tests {
         // A read moves it back by the whole message.
         assert_eq!(b.receive(&mut buf[..1], true, false).unwrap().length, 3);
         assert_eq!(peek_offset(&b), 2);
+    }
+    /// An attempt that ends for a wake-up to count drops nothing: a file
+    /// closed under the pair's lock may take that lock again.
+    #[test]
+    fn a_held_read_keeps_what_came_with_a_byte_taken() {
+        let [a, b] = pair();
+        let [file, _other] = pair();
+        let gone = Arc::downgrade(&file);
+        let file: Arc<dyn FileHandle> = file;
+        let mut passed = vec![crate::files::Descriptor::unnamed(file, false)];
+        assert_eq!(
+            a.send_out_of_band(b'x', &mut passed, &Sender::default()),
+            Ok(1)
+        );
+        assert!(passed.is_empty());
+        let mut buf = [0; 4];
+        assert_eq!(b.receive_out_of_band(&mut buf, false).unwrap().count, 1);
+        send(&a, b"ab");
+        let read = crate::waits::hold(|| b.receive(&mut buf, false, false));
+        assert_eq!(read.err(), Some(crate::waits::WAKES));
+        assert!(gone.upgrade().is_some());
+        assert_eq!(b.receive(&mut buf, false, false).unwrap().count, 2);
+        assert!(gone.upgrade().is_none());
     }
     #[test]
     fn a_stream_keeps_its_out_of_band_byte_at_the_mark() {
