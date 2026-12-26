@@ -391,6 +391,37 @@ fn signalfd_leaves_out_an_immutable_actions_signal() {
     );
 }
 
+/// A signal of a timer's earlier setting, which taking drops, is none that a
+/// read's wake-up could count for: the attempt finds nothing.
+#[test]
+fn a_held_read_passes_over_a_signal_of_an_earlier_setting() {
+    const TIMER_CREATE: u64 = 222;
+    const TIMER_SETTIME: u64 = 223;
+    const TIMER_ABSTIME: u64 = 1;
+    let mut e = Env::new();
+    e.set(&[14]);
+    e.block();
+    let fd = e.signalfd(-1, SFD_NONBLOCK);
+    assert!(fd >= 0, "{fd}");
+    assert_eq!(e.call(TIMER_CREATE, [1, 0, INFO, 0, 0, 0]), 0);
+    let timer = u64::from(e.word(INFO));
+    let arm = |e: &mut Env, flags: u64, seconds: u64, nanoseconds: u64| {
+        let spec = [0, 0, seconds, nanoseconds].map(u64::to_le_bytes).concat();
+        e.put(INFO, &spec);
+        assert_eq!(e.call(TIMER_SETTIME, [timer, flags, INFO, 0, 0, 0]), 0);
+    };
+    let read = [fd as u64, BUFFER, RECORD as u64, 0, 0, 0];
+    // One that expired long ago sends its signal at once.
+    arm(&mut e, TIMER_ABSTIME, 0, 1);
+    assert_eq!(e.pending(14), 1);
+    let held = crate::waits::hold(|| e.call(READ, read));
+    assert_eq!(held, crate::waits::WAKES.to_syscall_return() as i64);
+    arm(&mut e, 0, 3600, 0);
+    let held = crate::waits::hold(|| e.call(READ, read));
+    assert_eq!(held, -11);
+    assert_eq!(e.call(READ, read), -11);
+}
+
 /// A read of a signal file, an eventfd or a timerfd whose copy meets a page
 /// the guest cannot write takes what it reads first, as Linux's
 /// `signalfd_read_iter`, `eventfd_read` and `timerfd_read_iter` do: the
