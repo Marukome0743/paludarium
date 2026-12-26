@@ -56395,6 +56395,40 @@ int main(int argc, char **argv) {
         errno = 0;
         n = recv(sv[1], buf, 8, 0);
         printf("  recv=%ld errno=%d\n", n, n < 0 ? errno : 0);
+        /* The same of a stream's connect to a listener with no room, and of
+           TCP's receive and send. */
+        struct sockaddr_un at = {.sun_family = AF_UNIX};
+        snprintf(at.sun_path + 1, sizeof at.sun_path - 1, "socket-timeouts-%d", (int)getpid());
+        struct sockaddr_in to = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        socklen_t length = sizeof to;
+        int listener = socket(AF_UNIX, SOCK_STREAM, 0), first = socket(AF_UNIX, SOCK_STREAM, 0);
+        int late = socket(AF_UNIX, SOCK_STREAM, 0), tcp = socket(AF_INET, SOCK_STREAM, 0);
+        int one = socket(AF_INET, SOCK_STREAM, 0);
+        if (bind(listener, (void *)&at, sizeof at) || listen(listener, 0) || connect(first, (void *)&at, sizeof at) ||
+            bind(tcp, (void *)&to, sizeof to) || listen(tcp, 1) || getsockname(tcp, (void *)&to, &length) ||
+            connect(one, (void *)&to, sizeof to))
+            return 81;
+        TIMEO_SET(late, SO_SNDTIMEO, 2, 0, 16);
+        TIMEO_SET(one, SO_RCVTIMEO, 2, 0, 16);
+        TIMEO_SET(one, SO_SNDTIMEO, 2, 0, 16);
+        for (int call = 0; call < 3; call++) {
+            static const char *const says[] = {"connect", "TCP recv", "TCP send"};
+            static char lots[1 << 20];
+            if (call == 2)
+                while (send(one, lots, sizeof lots, MSG_DONTWAIT) > 0)
+                    ;
+            setitimer(ITIMER_REAL, &it, NULL);
+            errno = 0;
+            n = call == 0   ? connect(late, (void *)&at, sizeof at)
+                : call == 1 ? recv(one, buf, 8, 0)
+                            : send(one, lots, sizeof lots, 0);
+            printf("  %s=%ld errno=%d\n", says[call], n, n < 0 ? errno : 0);
+        }
+        close(listener);
+        close(first);
+        close(late);
+        close(tcp);
+        close(one);
         signal(SIGALRM, SIG_DFL);
         puts("send");
         TIMEO_SET(sv[0], SO_SNDTIMEO, 0, 200000, 16);
