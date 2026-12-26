@@ -177,8 +177,9 @@ pub struct MountPoint {
 }
 impl MountPoint {
     /// The `index`th mount that exists from start-up, at `path`: its ID is
-    /// 21 on, its parent the first one's (the first one's parent 1), its
-    /// device minor `index + 1`, and its type its source.
+    /// 21 on, its device minor `index + 1`, and its type its source. Its
+    /// parent is the first one, the first one's 1: one that is on another is
+    /// given that after this.
     #[must_use]
     pub fn boot(index: usize, path: Vec<u8>, kind: &'static str) -> Self {
         Self {

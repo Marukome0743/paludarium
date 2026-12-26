@@ -868,6 +868,34 @@ impl Model {
         }
     }
 }
+/// Has the caller go on in another mount namespace of the same mounts at the
+/// same places, or in its own once each mount was moved and moved back.
+fn into_namespace(e: &mut Env, how: &str) {
+    const PIVOT_ROOT: u64 = 155;
+    const UNSHARE: u64 = 272;
+    const SETNS: u64 = 308;
+    const OPEN_TREE: u64 = 428;
+    const NEWNS: u64 = 0x2_0000;
+    match how {
+        "a copy" => assert_eq!(e.call(UNSHARE, [NEWNS, 0, 0, 0, 0]), 0),
+        "pivoted" => {
+            assert_eq!(e.on(MKDIR, "/new", [0o755, 0]), 0);
+            let (at, kind) = (e.put(1, "/new"), e.put(2, "tmpfs"));
+            assert_eq!(e.call(MOUNT, [at, at, kind, 0, 0]), 0);
+            assert_eq!(e.on(MKDIR, "/new/old", [0o755, 0]), 0);
+            assert_eq!(e.two(PIVOT_ROOT, "/new", "/new/old"), 0);
+            assert_eq!(e.two(PIVOT_ROOT, "/old", "/old/new"), 0);
+        }
+        "of a tree" => {
+            // OPEN_TREE_NAMESPACE | AT_RECURSIVE
+            let at = e.put(0, "/");
+            let made = e.call(OPEN_TREE, [HERE, at, 0x8002, 0, 0]);
+            assert!(made >= 0, "{made}");
+            assert_eq!(e.call(SETNS, [made as u64, NEWNS, 0, 0, 0]), 0);
+        }
+        _ => {}
+    }
+}
 /// What each directory of the walks below holds.
 const FOLDERS: [&str; 11] = [
     "",
@@ -926,7 +954,10 @@ fn a_walk_that_crosses_no_mount_goes_as_on_a_tree_of_mounts() {
     let least = ["", "/dir"];
     let mut wrong = Vec::new();
     let mut walks = 0;
-    for kind in ["none", "start-up", "tmpfs", "bind"] {
+    // How the mounts of the caller's namespace came to be in it.
+    let namespaces = ["the first", "a copy", "pivoted", "of a tree"];
+    let kinds = ["none", "start-up", "tmpfs", "bind"];
+    for (namespace, kind) in (namespaces.iter()).flat_map(|n| kinds.map(|kind| (*n, kind))) {
         for below in [false, true] {
             for cover in ["none", "itself", "bind", "tmpfs", "two"] {
                 for on_cover in [false, true] {
@@ -973,6 +1004,7 @@ fn a_walk_that_crosses_no_mount_goes_as_on_a_tree_of_mounts() {
                             }
                         }
                     }
+                    into_namespace(&mut e, namespace);
                     let held = usize::from(kind != "none");
                     if kind != "none" {
                         model.0.push(("/m", 0));
@@ -1062,7 +1094,7 @@ fn a_walk_that_crosses_no_mount_goes_as_on_a_tree_of_mounts() {
                                         let listed =
                                             hidden && path.starts_with("child") && got == -18;
                                         if got.min(0) != if reaches { 0 } else { -18 } && !listed {
-                                            wrong.push(format!("{kind}, below {below}, {cover} on it, on that {on_cover}: {path} with {resolve} from {start} opened {when} by {by}: {got}, not {reaches}"));
+                                            wrong.push(format!("{namespace}: {kind}, below {below}, {cover} on it, on that {on_cover}: {path} with {resolve} from {start} opened {when} by {by}: {got}, not {reaches}"));
                                         }
                                     }
                                 }
