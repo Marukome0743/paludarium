@@ -660,3 +660,180 @@ fn a_directory_there_is_not_made_on_a_read_only_mount() {
         }
     }
 }
+
+/// An open to write of a file of `/proc` goes by one mount, the one its walk
+/// ends on: that alone tells whether it may write, and that alone stays
+/// writable then, whichever way the open came and whichever other mounts of the
+/// file system are read-only or covered.
+#[test]
+fn one_mount_tells_whether_an_open_may_write_and_counts_it() {
+    const OPENAT: u64 = 257;
+    const CLONE_NEWNS: u64 = 0x2_0000;
+    const CWD: &str = "";
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum On {
+        /// The mount that the first descriptor is on.
+        First,
+        /// The one at its place in the caller's namespace.
+        Place,
+        /// The caller's `/proc`.
+        Proc,
+    }
+    use On::{First, Place, Proc};
+    // What is opened before, the name then, the `RESOLVE_*` flags, and the
+    // mount it ends on.
+    let ways = [
+        // Of the folder.
+        (".", "self/comm", 0, First),
+        (".", "./self//comm", 0, First),
+        (".", "self/../self/comm", 0, First),
+        (".", "thread-self/comm", 0, First),
+        (".", "self/task/../comm", 0, First),
+        (".", "self/comm", 1, First),
+        (".", "self/comm", 2, First),
+        (".", "self/comm", 8, First),
+        (".", "self/comm", 16, First),
+        (".", "/self/comm", 16, First),
+        (".", "../self/comm", 16, First),
+        (".", "/../self/../self/comm", 16, First),
+        // Of one below the mount's root.
+        ("self", "comm", 0, First),
+        ("self", "../self/comm", 0, First),
+        ("self", "/comm", 16, First),
+        ("self", "../comm", 16, First),
+        ("self/task", "../../self/comm", 0, First),
+        // By a link of a process's directory to another mount.
+        (".", "self/root/proc/self/comm", 0, Proc),
+        ("self", "root/proc/self/comm", 0, Proc),
+        // By a descriptor's link.
+        ("self/comm", "/proc/self/fd/N", 0, First),
+        // By a path, whatever the folder is.
+        (".", "/proc/self/comm", 0, Proc),
+        (".", "AT/self/comm", 0, Place),
+        (CWD, "/proc/self/comm", 0, Proc),
+        (CWD, "AT/self/comm", 0, Place),
+        (CWD, "AT/self/comm", 2, Place),
+        // After `chroot`.
+        (CWD, "/self/comm", 0, Place),
+    ];
+    let mut wrong = Vec::new();
+    for at in ["/proc", "/tmp/p"] {
+        for (first, name, resolve, on) in ways {
+            // Which mounts are read-only when it is opened, one bit for each.
+            for case in 0..(2 * 2 * 8) {
+                let (own, covered, only) = (case & 1 != 0, case & 2 != 0, case >> 2);
+                // What covers the place is what a path finds there.
+                if covered && on != First {
+                    continue;
+                }
+                let label =
+                    format!("{at} {first} {name} {resolve} own {own} covered {covered} {only:b}");
+                let mut e = Env::new();
+                assert_eq!(e.on(MKDIR, "/tmp/p", [0o755, 0]), 0);
+                assert_eq!(e.bind("/proc", "/tmp/p"), 0);
+                let before = e.k.files.namespaced();
+                let id = before.mount_id(at.as_bytes());
+                let fd = (first != CWD).then(|| {
+                    let folder = if first.ends_with("comm") { 0 } else { 0o200000 };
+                    opened(&mut e, &format!("{at}/{first}"), folder)
+                });
+                if own {
+                    assert_eq!(e.call(UNSHARE, [CLONE_NEWNS, 0, 0, 0, 0]), 0);
+                }
+                let after = e.k.files.namespaced();
+                let mounts = [
+                    (&before, id),
+                    (&after, after.mount_id(at.as_bytes())),
+                    (&after, after.mount_id(b"/proc")),
+                ];
+                let on = mounts[on as usize].1;
+                if name == "/self/comm" && first == CWD {
+                    assert_eq!(e.on(CHROOT, at, [0, 0]), 0);
+                }
+                if covered {
+                    let (at, kind) = (e.put(0, at), e.put(1, "proc"));
+                    assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+                }
+                let mut shut = Vec::new();
+                for (bit, (ns, id)) in mounts.iter().enumerate() {
+                    if only & 1 << bit != 0 {
+                        ns.reconfigure_mount(*id, mount_flags::READONLY).unwrap();
+                        shut.push(*id);
+                    }
+                }
+                let name = name.replace("AT", at);
+                let name = name.replace('N', &fd.unwrap_or_default().to_string());
+                let path = e.put(0, &name);
+                let dir = fd.unwrap_or((-100i64) as u64);
+                let got = if resolve == 0 {
+                    e.call(OPENAT, [dir, path, 1, 0, 0])
+                } else {
+                    let how = e.put(3, "");
+                    for (i, word) in [1u64, 0, resolve].into_iter().enumerate() {
+                        let to = paludarium_types::GuestAddr(how + 8 * i as u64);
+                        e.m.write(to, &word.to_le_bytes()).unwrap();
+                    }
+                    e.call(OPENAT2, [dir, path, how, 24, 0])
+                };
+                if shut.contains(&on) {
+                    if got != EROFS {
+                        wrong.push(format!("{label}: {got}, not EROFS"));
+                    }
+                    continue;
+                }
+                if got < 0 {
+                    wrong.push(format!("{label}: {got}"));
+                    continue;
+                }
+                for (ns, id) in mounts {
+                    let busy = ns.reconfigure_mount(id, mount_flags::READONLY).is_err();
+                    if busy != (id == on) {
+                        wrong.push(format!("{label}: mount {id} busy {busy}, on {on}"));
+                    }
+                }
+            }
+        }
+    }
+    let shown = &wrong[..wrong.len().min(40)];
+    assert!(wrong.is_empty(), "{} wrong: {shown:#?}", wrong.len());
+}
+
+/// An open that may make a file on a read-only mount tells what its walk fails
+/// with first: `EROFS` is for a last name alone that is not there.
+#[test]
+fn a_walk_that_fails_comes_before_the_read_only_mount() {
+    const CREAT: u64 = 0o101;
+    let (mut e, _folder) = start_up("walk-first");
+    assert_eq!(e.on(MKDIR, "/m", [0o755, 0]), 0);
+    let (at, kind) = (e.put(0, "/m"), e.put(1, "tmpfs"));
+    assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+    for mount in ["/data", "/m"] {
+        let fd = opened(&mut e, &format!("{mount}/file"), CREAT);
+        close(&mut e, fd);
+        for (name, target) in [
+            ("loop", "loop"),
+            ("to-absent", "absent/child"),
+            ("to-new", "new"),
+            ("to-file", "file/child"),
+        ] {
+            let (target, name) = (e.put(0, target), e.put(1, &format!("{mount}/{name}")));
+            assert_eq!(e.call(SYMLINK, [target, name, 0, 0, 0]), 0);
+        }
+        assert_eq!(read_only(&mut e, mount, false), 0);
+        for (name, error) in [
+            ("new", -30),
+            ("absent/child", -2),
+            ("absent/child/deep", -2),
+            ("file/child", -20),
+            ("loop", -40),
+            ("to-new", -30),
+            ("to-absent", -2),
+            ("to-file", -20),
+            ("absent/../new", -2),
+            ("./new", -30),
+        ] {
+            let got = e.on(OPEN, &format!("{mount}/{name}"), [CREAT, 0o600]);
+            assert_eq!(got, error, "{mount}/{name}");
+        }
+    }
+}

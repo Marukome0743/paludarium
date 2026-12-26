@@ -110,7 +110,7 @@ static void old_root(const char *name, const char *path, int flags, int when) {
         check("proc", mount("/proc", "m/proc", NULL, MS_BIND | MS_REC, NULL));
         check("pivot_root", (int)syscall(SYS_pivot_root, "m", "m/old") || chdir("/"));
         if (path && when == 2) {
-            char late[80];
+            char late[128];
             snprintf(late, sizeof late, "/old%s", path);
             fd = open(late, flags);
         }
@@ -128,8 +128,14 @@ static void old_root(const char *name, const char *path, int flags, int when) {
 }
 static void old_roots(void) {
     /* On the root itself: /tmp may be a mount of its own. */
-    static const char file[] = "/mount-in-use-kept", to[] = "/mount-in-use-to";
+    char own[] = "/mount-in-use-XXXXXX", file[64], to[64];
     old_root("nothing", NULL, 0, 0);
+    if (!mkdtemp(own)) {
+        printf("no folder on the root: %d\n", errno);
+        return;
+    }
+    snprintf(file, sizeof file, "%s/kept", own);
+    snprintf(to, sizeof to, "%s/to", own);
     check("file", mknod(file, S_IFREG | 0644, 0) || symlink(file, to));
     for (int when = 0; when < 3; when++) {
         old_root("a file", file, O_RDONLY, when);
@@ -137,7 +143,7 @@ static void old_roots(void) {
         old_root("a folder", "/", O_RDONLY | O_DIRECTORY, when);
         old_root("a symbolic link", to, O_PATH | O_NOFOLLOW, when);
     }
-    check("remove", unlink(file) || unlink(to));
+    check("remove", unlink(file) || unlink(to) || rmdir(own));
 }
 /* A program from the mount, which runs until it is told to end. */
 static void program(void) {
@@ -316,6 +322,92 @@ static void between_namespaces(void) {
         check("umount", umount2("m", 0));
     }
 }
+/* The one mount that a walk ends on tells whether an open may write, and
+ * counts it: the old namespace's for a walk from a folder of that, the new
+ * one's for a path, whichever of the two is read-only. */
+static void one_mount(void) {
+    static const struct { const char *folder, *name; unsigned long long resolve; } ways[] = {
+        {".", "self/comm", 0}, {".", "self/../self/comm", 0}, {".", "self/comm", RESOLVE_NO_MAGICLINKS},
+        {".", "self/comm", RESOLVE_BENEATH}, {".", "self/comm", RESOLVE_IN_ROOT}, {".", "/self/comm", RESOLVE_IN_ROOT},
+        {".", "../self/comm", RESOLVE_IN_ROOT}, {"self", "../self/comm", 0}, {"self", "/comm", RESOLVE_IN_ROOT},
+        {".", "self/root/proc/self/comm", 0}, {".", "/proc/self/comm", 0}, {"self/comm", NULL, 0},
+    };
+    static const char *const only[] = {"none", "old", "own"};
+    char here[200], bound[210];
+    check("here", !getcwd(here, sizeof here));
+    snprintf(bound, sizeof bound, "%s/m", here);
+    for (size_t i = 0; i < 6 * sizeof ways / sizeof *ways; i++) {
+        const char *at = i % 2 ? bound : "/proc";
+        size_t shut = i / 2 % 3, k = i / 6;
+        int in[2], out[2], got[2] = {-1, -1}, status = 0;
+        char c = 0;
+        check("bind", mount("/proc", "m", NULL, MS_BIND, NULL) || pipe(in) || pipe(out));
+        check("old", remount(at, shut == 1 ? MS_RDONLY : 0));
+        fflush(stdout);
+        pid_t pid = fork();
+        if (pid == 0) {
+            char path[240];
+            snprintf(path, sizeof path, "%s/%s", at, ways[k].folder);
+            int first = open(path, O_RDONLY);
+            close(in[1]);
+            check("unshare", first < 0 || unshare(CLONE_NEWNS) || remount(at, shut == 2 ? MS_RDONLY : 0));
+            struct open_how how = {.flags = O_WRONLY, .resolve = ways[k].resolve};
+            snprintf(path, sizeof path, "/proc/self/fd/%d", first);
+            int fd = (int)syscall(SYS_openat2, first, ways[k].name ? ways[k].name : path, &how, sizeof how);
+            got[0] = fd < 0 ? errno : 0;
+            got[1] = remount(at, MS_RDONLY);
+            fflush(stdout);
+            if (write(out[1], got, sizeof got) < 0 || read(in[0], &c, 1) != 1) _exit(1);
+            _exit(0);
+        }
+        close(in[0]);
+        close(out[1]);
+        if (pid < 0 || read(out[0], got, sizeof got) != sizeof got) printf("(gone) ");
+        printf("%s from %s, %s %#llx, read-only %s: open %d", i % 2 ? "m" : at, ways[k].folder,
+               ways[k].name ? ways[k].name : "its link", ways[k].resolve, only[shut], got[0]);
+        printf(", own %d, old %d\n", got[1], remount(at, MS_RDONLY));
+        if (write(in[1], &c, 1) != 1) printf("(left)\n");
+        if (pid < 0 || waitpid(pid, &status, 0) != pid || status) printf("a child ended with %#x\n", (unsigned)status);
+        close(in[1]);
+        close(out[0]);
+        check("again", remount(at, 0) || umount2("m", 0));
+    }
+}
+/* What a walk fails with before the last name of a file to make comes before
+ * the read-only mount. */
+static void walks_that_fail(void) {
+    static const char *const names[] = {"new", "absent/child", "absent/a/b", "file/child", "loop", "to-new", "to-absent"};
+    char own[] = "/mount-in-use-XXXXXX";
+    int made = mkdtemp(own) != NULL, status = 0;
+    if (!made) printf("no folder on the root: %d\n", errno);
+    for (int i = 0; i < 2; i++) {
+        const char *at = i ? own : "m";
+        if (i ? !made : mount("t", "m", "tmpfs", 0, NULL)) continue;
+        fflush(stdout);
+        pid_t pid = fork();
+        if (pid == 0) {
+            check("names", unshare(CLONE_NEWNS) || chdir(at) || mknod("file", S_IFREG | 0644, 0));
+            check("links", symlink("loop", "loop") || symlink("new", "to-new") || symlink("absent/child", "to-absent"));
+            /* Of the root itself, by the path that leads to its mount. */
+            check("read-only", remount(i ? "/" : "../m", MS_RDONLY));
+            printf("made on %s:", i ? "the root" : "m");
+            for (size_t k = 0; k < sizeof names / sizeof *names; k++) {
+                int fd = open(names[k], O_WRONLY | O_CREAT, 0600);
+                printf(" %s %d", names[k], fd < 0 ? errno : 0);
+            }
+            int fd = open("/mount-in-use-absent/child", O_WRONLY | O_CREAT, 0600);
+            printf(", by a path %d\n", fd < 0 ? errno : 0);
+            fflush(stdout);
+            check("writable", remount(i ? "/" : "../m", 0));
+            check("clear", unlink("file") || unlink("loop") || unlink("to-new") || unlink("to-absent"));
+            fflush(stdout);
+            _exit(0);
+        }
+        if (pid < 0 || waitpid(pid, &status, 0) != pid || status) printf("a child ended with %#x\n", (unsigned)status);
+        if (!i) check("umount", umount2("m", 0));
+    }
+    if (made) check("remove", rmdir(own));
+}
 /* Until the process sleeps, as in an open that waits. */
 static void until_it_waits(pid_t pid) {
     char path[40], line[256];
@@ -398,6 +490,8 @@ int main(void) {
     of_proc();
     from_cwd();
     between_namespaces();
+    one_mount();
+    walks_that_fail();
     waiting_fifos();
     old_roots();
     if (unlink("to-f") || unlink("to-new") || rmdir("m") || chdir("/") || rmdir(dir)) printf("left something: %d\n", errno);
