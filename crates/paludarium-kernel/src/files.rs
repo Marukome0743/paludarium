@@ -961,7 +961,8 @@ impl FilesView {
             .then(|| machine.mount_unique(&root))
             .flatten();
         if let Some(pin) = self.root_pin.upgrade().filter(|_| !stays && !failfs_root) {
-            *pin.lock().unwrap_or_else(PoisonError::into_inner) = machine.mount_pin(&root);
+            *pin.lock().unwrap_or_else(PoisonError::into_inner) =
+                machine.held_mount(&root, true).map(|mount| mount.pin());
         }
         if !failfs_root {
             *root_cell.lock().unwrap_or_else(PoisonError::into_inner) =
@@ -1615,7 +1616,7 @@ impl Files {
     /// keep to one.
     pub(crate) fn set_root(&self, path: Vec<u8>) -> Result<(), Errno> {
         let machine = self.machine_fs();
-        let pin = machine.mount_pin(&path);
+        let pin = machine.held_mount(&path, true).map(|mount| mount.pin());
         self.on.lock().unwrap_or_else(PoisonError::into_inner).root = machine.mount_unique(&path);
         let root = if path == b"/" {
             None
@@ -14096,6 +14097,9 @@ pub(crate) fn open_with(
     let mut searched = None;
     // The mount that a walk in a mounted proc file system ended on.
     let mut came = None;
+    // Whether it went by the files' own paths on a bind mount of the kernel's,
+    // which it ended on then.
+    let mut on_bind = false;
     // The walk of `openat2` with `RESOLVE_*` flags, which ends at a path
     // the rest of the open takes as it is.
     let (dir, raw, p) = if let Some(reached) = reached {
@@ -14111,19 +14115,34 @@ pub(crate) fn open_with(
         (dir, raw, p)
     } else {
         // Its end, a place too, leads to the generated file as above.
-        let (p, view, named) =
-            none_free_first(c, reserve, resolve_scoped(c, dir, &raw, flags, resolve))?;
+        let Walked {
+            path: p,
+            view,
+            named,
+            bound,
+        } = none_free_first(c, reserve, resolve_scoped(c, dir, &raw, flags, resolve))?;
         // One in a mounted proc file system is its own path there already.
         let p = if let Some(view) = view {
             shown = view.ended_at(c.files, &p);
             came = Some(view.keeps);
             p
-        } else if let Some((file, place)) = generated_place(c, &p, flags & O_NOFOLLOW == 0) {
-            shown = Some(place);
-            file
         } else {
-            shown = None;
-            p
+            let place = generated_place(c, &p, flags & O_NOFOLLOW == 0);
+            // The walk went by the files' own paths, unless a mount on one led
+            // it elsewhere.
+            let bound = bound.filter(|_| place.as_ref().is_none_or(|(_, place)| *place == p));
+            if let Some(at) = bound {
+                shown = at.ended_at(c.files, &p);
+                came = Some(at.keeps);
+                on_bind = true;
+                p
+            } else if let Some((file, place)) = place {
+                shown = Some(place);
+                file
+            } else {
+                shown = None;
+                p
+            }
         };
         // A slash after the last name still asks for a directory. After `.`
         // or `..` there is one already, and no name it could be after.
@@ -14151,7 +14170,7 @@ pub(crate) fn open_with(
         .transpose()?;
     // Nothing returns until these are put back.
     let earlier = searched.map(|at| c.files.jumps.replace(vec![(raw.clone(), Some(at))]));
-    if came.is_some() {
+    if came.is_some() && !on_bind {
         crate::proc_mounts::begin_own_paths();
     }
     let made = generated_names::open_create(c, &raw, &p, flags);
@@ -14261,18 +14280,25 @@ pub(crate) fn open_with(
     crate::proc_mounts::end_own_paths();
     // Taken after a failed open too, which keeps no mount in use.
     let reopened = REOPENED.take();
+    let opened = opened.and_then(|((file, path), landlock)| {
+        // An open by a descriptor's link is at the place that descriptor
+        // was opened through, on the mount it keeps.
+        let (shown, keeps) = reopened.unwrap_or_else(|| {
+            let keeps = match came {
+                Some(keeps) => keeps.filter(|_| stays_on_mount(&p, flags)),
+                None => mount_opened(c, &p, shown.as_deref(), flags).map(Arc::new),
+            };
+            (shown, keeps)
+        });
+        // One opened again for writing, whose descriptor kept none.
+        let own = || shown.is_none().then(|| mount_opened(c, &path, None, flags));
+        let keeps = keeps.or_else(|| own().flatten().map(Arc::new));
+        let keeps = keeps.map(|pin| kept_for(&*file, pin, flags)).transpose()?;
+        Ok(((file, path), landlock, shown, keeps))
+    });
     match opened {
-        Ok(((file, path), landlock)) => {
+        Ok(((file, path), landlock, shown, keeps)) => {
             let cloexec = flags & 0x80000 != 0;
-            // An open by a descriptor's link is at the place that descriptor
-            // was opened through, on the mount it keeps.
-            let (shown, keeps) = reopened.unwrap_or_else(|| {
-                let keeps = match came {
-                    Some(keeps) => keeps.filter(|_| stays_on_mount(&p, flags)),
-                    None => mount_opened(c, &p, shown.as_deref(), flags).map(Arc::new),
-                };
-                (shown, keeps)
-            });
             Ok((
                 fd,
                 Descriptor {
@@ -14742,6 +14768,16 @@ enum WalkFrom {
     Cwd(Box<Cwd>),
     Descriptor(Box<Descriptor>),
 }
+/// Where [`resolve_scoped`] ended.
+struct Walked {
+    path: Vec<u8>,
+    view: ProcView,
+    /// Whether it came there by its name.
+    named: bool,
+    /// The bind mount of the kernel's own files that it is on, whose mount
+    /// [`InProc::keeps`] says.
+    bound: Option<InProc>,
+}
 /// The proc file system a walk is in, none for what is seen at `/proc`.
 type ProcView = Option<InProc>;
 /// One that is mounted, which a walk came into by a descriptor of a file in it
@@ -14775,6 +14811,18 @@ impl InProc {
             from: file.clone(),
         };
         Some((file, here))
+    }
+    /// For descriptor `d` of a file on a bind mount of the kernel's own `/proc`
+    /// or `/dev`, that mount.
+    fn bound(files: &Files, d: &Descriptor) -> Option<Self> {
+        let keeps = d.keeps.clone()?;
+        let root = files.namespaced().generated_root_on(keeps.unique())?;
+        Some(Self {
+            view: None,
+            keeps: Some(keeps),
+            root: Some(Arc::new(root)),
+            from: d.path.clone(),
+        })
     }
     /// That of the working directory `cwd`, on the mount whose unique ID is
     /// `on`, with its path there.
@@ -14940,7 +14988,7 @@ fn resolve_scoped(
     raw: &[u8],
     flags: u32,
     resolve: u64,
-) -> Result<(Vec<u8>, ProcView, bool), Errno> {
+) -> Result<Walked, Errno> {
     const O_NOFOLLOW: u32 = 0o400000;
     let join = crate::permissions::joined_names;
     let split = |p: &[u8]| -> Vec<Vec<u8>> {
@@ -14970,8 +15018,15 @@ fn resolve_scoped(
         start = file;
         view
     });
+    // A bind mount of the kernel's own files that it starts on, by a
+    // descriptor's own path: it is on that while it is below the mount's root.
+    let mut bound = match &from {
+        WalkFrom::Descriptor(d) if view.is_none() => InProc::bound(c.files, d),
+        _ => None,
+    };
     if raw.first() == Some(&b'/') && !scoped {
         view = None;
+        bound = None;
     }
     InProc::see(&view);
     // In a mounted proc file system `leave` tells, and an absolute path starts
@@ -15040,6 +15095,7 @@ fn resolve_scoped(
         }
         named = !matches!(&part[..], b"." | b"..");
         let here = join(&parts);
+        bound = bound.filter(|at| at.place(&here).is_some());
         // Before the name is looked up in it, `.` and `..` too.
         let mut known = found.take();
         // A name goes on only from a directory that is there: any other is
@@ -15215,6 +15271,7 @@ fn resolve_scoped(
             parts = split(&target.ok_or(Errno::ENOTDIR)?);
             named = false;
             view = landed;
+            bound = None;
             InProc::see(&view);
             continue;
         }
@@ -15264,6 +15321,7 @@ fn resolve_scoped(
                 (root, view) = first.clone();
             } else {
                 view = None;
+                bound = None;
             }
             parts = root.clone();
             InProc::see(&view);
@@ -15276,7 +15334,13 @@ fn resolve_scoped(
     if link_slash || crate::permissions::slash_after_name(raw) {
         p.push(b'/');
     }
-    Ok((p, view, named))
+    let bound = bound.filter(|at| at.place(&p).is_some());
+    Ok(Walked {
+        path: p,
+        view,
+        named,
+        bound,
+    })
 }
 /// Whether the link the kernel makes at `path`, which a walk in `view` came to,
 /// is on a mount that lets none follow it (`nosymfollow`).
@@ -16231,21 +16295,46 @@ fn stays_on_mount(p: &[u8], flags: u32) -> bool {
     const O_NOFOLLOW: u32 = 0o400000;
     flags & O_NOFOLLOW != 0 || !crate::proc::leads_out(p)
 }
+/// Whether an open with `flags` of a regular file keeps its mount writable.
+fn keeps_writable(flags: u32) -> bool {
+    flags & O_PATH == 0 && paludarium_host::fs::lets_write(flags)
+}
+/// What an open with `flags` of the kernel's `file` holds of the mount `pin`
+/// is on: a regular one open for writing keeps it from becoming read-only too
+/// (`file_get_write_access`), whether the descriptor it was opened again
+/// by does or not.
+fn kept_for(
+    file: &dyn FileHandle,
+    pin: Arc<paludarium_vfs::MountPin>,
+    flags: u32,
+) -> Result<Arc<paludarium_vfs::MountPin>, Errno> {
+    let writes = keeps_writable(flags) && file.stat()?.mode & 0o170000 == 0o100000;
+    let mount = pin.mount();
+    #[cfg(test)]
+    if writes {
+        crate::page_cache::before_writer();
+    }
+    Ok(Arc::new(if writes { mount.writer()? } else { mount.pin() }))
+}
 /// The mount that the file an open of `p` with `flags` gave keeps in use:
-/// the one that shows `p` at `shown`, for a file the kernel makes. A link of
-/// a process's directory leads away from it, unless a bind mount of the file
-/// it leads to is at `shown`.
+/// the one that shows `p` at `shown`, for a file the kernel makes. With none it
+/// is on the kernel's own, which nothing takes away: only an open for writing
+/// is told of it, to keep it writable. A link of a process's directory leads
+/// away from it, unless a bind mount of the file it leads to is at `shown`.
 fn mount_opened(
     c: &Context<'_>,
     p: &[u8],
     shown: Option<&[u8]>,
     flags: u32,
 ) -> Option<paludarium_vfs::MountPin> {
-    let place = shown?;
+    let Some(place) = shown else {
+        let writes = keeps_writable(flags) && Generated::of(p).kernels();
+        let (_, base, _) = generated_mount(p).filter(|_| writes && stays_on_mount(p, flags))?;
+        return Some(c.files.namespaced().kernels_own(base)?.pin());
+    };
     let there = stays_on_mount(p, flags) || c.files.fs().mount_root(place) == place;
-    there
-        .then(|| c.files.namespaced().mount_pin(place))
-        .flatten()
+    let mount = there.then(|| c.files.namespaced().held_mount(place, true));
+    mount.flatten().map(|mount| mount.pin())
 }
 /// Opening `/proc/self/fd/<n>`: a new handle on the file descriptor `n`
 /// holds, as Linux opens the link's file again. A file with a path is opened
