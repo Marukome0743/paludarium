@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -210,6 +211,172 @@ static void of_proc(void) {
         check("umount", umount2("m", 0));
     }
 }
+/* A mount alone made read-only, or writable again. */
+static int remount(const char *at, unsigned long flags) {
+    return mount(NULL, at, NULL, MS_REMOUNT | MS_BIND | flags, NULL) ? errno : 0;
+}
+/* By a walk from the working directory in a bind mount of /proc. */
+static void from_cwd(void) {
+    static const struct { const char *in, *name; int flags; } files[] = {
+        {"m", "uptime", O_RDONLY}, {"m", "self/stat", O_RDONLY}, {"m", "self/comm", O_WRONLY}, {"m", "self/comm", O_RDWR},
+        {"m/self", "comm", O_WRONLY}, {"m/self", "../self/comm", O_WRONLY},
+    };
+    static const struct { const char *name; unsigned long long resolve; } walks[] = {
+        {"plain", 0}, {"no xdev", RESOLVE_NO_XDEV}, {"no magic links", RESOLVE_NO_MAGICLINKS},
+        {"beneath", RESOLVE_BENEATH}, {"in root", RESOLVE_IN_ROOT},
+    };
+    int home = open(".", O_RDONLY | O_DIRECTORY);
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+        printf("in %s, %s %d:", files[i].in, files[i].name, files[i].flags);
+        for (size_t j = 0; j < sizeof walks / sizeof *walks; j++) {
+            struct open_how how = {.flags = (unsigned)files[i].flags, .resolve = walks[j].resolve};
+            check("bind", mount("/proc", "m", NULL, MS_BIND, NULL) || chdir(files[i].in));
+            int fd = (int)syscall(SYS_openat2, AT_FDCWD, files[i].name, &how, sizeof how);
+            if (fd < 0) printf(" (%d)", errno);
+            check("home", fchdir(home));
+            int only = remount("m", MS_RDONLY), off = umount2("m", 0) ? errno : 0;
+            if (fd >= 0) close(fd);
+            int closed = off && umount2("m", 0) ? errno : 0;
+            printf(" %s %d,%d,%d", walks[j].name, only, off, closed);
+        }
+        puts("");
+    }
+    close(home);
+}
+/* Which mount a file of /proc is on that a process opens for writing by a
+ * descriptor from before it had a mount namespace of its own: the one of the
+ * old namespace, which its parent is in, or the copy in the new one. */
+static void between_namespaces(void) {
+    static const struct { const char *name, *first; int flags; char then; } opens[] = {
+        {"read, by its link", "self/comm", O_RDONLY, 'l'},
+        {"a path, by its link", "self/comm", O_PATH, 'l'},
+        {"written, by its link", "self/comm", O_WRONLY, 'l'},
+        {"from its folder", ".", O_RDONLY | O_DIRECTORY, 'f'},
+        {"from its folder as a path", ".", O_PATH, 'f'},
+        {"from its folder, no xdev", ".", O_RDONLY | O_DIRECTORY, 'x'},
+        {"by its place", ".", O_PATH, 'p'},
+        {"in the working directory", ".", O_PATH, 'c'},
+    };
+    for (size_t i = 0; i < 2 * sizeof opens / sizeof *opens; i++) {
+        const char *at = i % 2 ? "m" : "/proc";
+        size_t k = i / 2;
+        int in[2], out[2], got[2] = {-1, -1}, status = 0;
+        char c = 0;
+        check("bind", mount("/proc", "m", NULL, MS_BIND, NULL) || pipe(in) || pipe(out));
+        fflush(stdout);
+        pid_t pid = fork();
+        if (pid == 0) {
+            char path[64];
+            snprintf(path, sizeof path, "%s/%s", at, opens[k].first);
+            int home = open(".", O_PATH), first = open(path, opens[k].flags), fd = -1;
+            close(in[1]);
+            if (opens[k].then == 'c') check("chdir", chdir(at));
+            check("unshare", first < 0 || unshare(CLONE_NEWNS));
+            if (opens[k].then == 'l') {
+                snprintf(path, sizeof path, "/proc/self/fd/%d", first);
+                fd = open(path, O_WRONLY);
+            } else if (opens[k].then == 'f') {
+                fd = openat(first, "self/comm", O_WRONLY);
+            } else if (opens[k].then == 'x') {
+                struct open_how how = {.flags = O_WRONLY, .resolve = RESOLVE_NO_XDEV};
+                fd = (int)syscall(SYS_openat2, first, "self/comm", &how, sizeof how);
+            } else if (opens[k].then == 'p') {
+                snprintf(path, sizeof path, "%s/self/comm", at);
+                fd = open(path, O_WRONLY);
+            } else {
+                fd = open("self/comm", O_WRONLY);
+            }
+            check("open", fd < 0 || close(first) || fchdir(home));
+            fflush(stdout);
+            got[0] = remount(at, MS_RDONLY);
+            if (write(out[1], got, sizeof *got) < 0 || read(in[0], &c, 1) != 1) _exit(1);
+            close(fd);
+            got[0] = remount(at, MS_RDONLY);
+            if (write(out[1], got, sizeof *got) < 0 || read(in[0], &c, 1) != 1) _exit(1);
+            _exit(0);
+        }
+        close(in[0]);
+        close(out[1]);
+        printf("%s, %s:", at, opens[k].name);
+        for (int round = 0; round < 2; round++) {
+            if (pid < 0 || read(out[0], got, sizeof *got) != sizeof *got) printf(" (gone)");
+            got[1] = remount(at, MS_RDONLY);
+            printf(" %s own %d, old %d", round ? "closed" : "open", got[0], got[1]);
+            if (remount(at, 0)) printf(" (%d)", errno);
+            if (write(in[1], &c, 1) != 1) printf(" (left)");
+        }
+        puts("");
+        if (pid < 0 || waitpid(pid, &status, 0) != pid || status) printf("a child ended with %#x\n", (unsigned)status);
+        close(in[1]);
+        close(out[0]);
+        check("umount", umount2("m", 0));
+    }
+}
+/* Until the process sleeps, as in an open that waits. */
+static void until_it_waits(pid_t pid) {
+    char path[40], line[256];
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    for (int i = 0, asleep = 0; i < 2000 && asleep < 20; i++) {
+        int fd = open(path, O_RDONLY);
+        ssize_t n = read(fd, line, sizeof line - 1);
+        close(fd);
+        line[n > 0 ? n : 0] = 0;
+        char *end = strrchr(line, ')');
+        asleep = end && end[1] && end[2] == 'S' ? asleep + 1 : 0;
+        usleep(1000);
+    }
+}
+/* An open of a FIFO that waits for the other end holds the FIFO the name led
+ * to, whatever becomes of the name. */
+static void waiting_fifos(void) {
+    static const struct { const char *name; int removed, replaced, opened; } waits[] = {
+        {"waits", 0, 0, 0},           {"waits, removed", 1, 0, 0},       {"waits, replaced", 1, 1, 0},
+        {"open", 0, 0, 1},            {"open, removed as it waited", 1, 0, 1}, {"open, replaced as it waited", 1, 1, 1},
+    };
+    for (size_t i = 0; i < 2 * sizeof waits / sizeof *waits; i++) {
+        int flags = i % 2 ? O_WRONLY : O_RDONLY, ready[2], gate[2], other = -1, status = 0;
+        size_t k = i / 2;
+        char c = 0;
+        check("tmpfs", mount("t", "m", "tmpfs", 0, NULL) || mkfifo("m/fifo", 0644) || link("m/fifo", "m/other"));
+        check("pipes", pipe(ready) || pipe(gate));
+        fflush(stdout);
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(gate[1]);
+            int fd = open("m/fifo", flags);
+            if (write(ready[1], &c, 1) != 1 || fd < 0 || read(gate[0], &c, 1) != 1) _exit(1);
+            close(fd);
+            if (write(ready[1], &c, 1) != 1 || read(gate[0], &c, 1) != 1) _exit(1);
+            _exit(0);
+        }
+        close(ready[1]);
+        close(gate[0]);
+        until_it_waits(pid);
+        if (waits[k].removed) check("remove", unlink("m/fifo"));
+        if (waits[k].replaced) check("replace", mkfifo("m/fifo", 0600));
+        if (waits[k].opened) {
+            other = open("m/other", flags == O_RDONLY ? O_WRONLY : O_RDONLY);
+            check("the other end", other < 0 || read(ready[0], &c, 1) != 1 || close(other));
+        }
+        /* The removed one has no name left then. */
+        check("other name", unlink("m/other"));
+        int whole = mount(NULL, "m", NULL, MS_REMOUNT | MS_RDONLY, NULL) ? errno : 0;
+        int off = umount2("m", 0) ? errno : 0;
+        if (waits[k].opened) {
+            check("let go", write(gate[1], &c, 1) != 1 || read(ready[0], &c, 1) != 1);
+            int then = mount(NULL, "m", NULL, MS_REMOUNT | MS_RDONLY, NULL) ? errno : 0;
+            printf("a fifo %d %s: read-only %d, umount %d, closed %d", flags, waits[k].name, whole, off, then);
+            check("end", write(gate[1], &c, 1) != 1);
+        } else {
+            printf("a fifo %d %s: read-only %d, umount %d", flags, waits[k].name, whole, off);
+            check("kill", kill(pid, SIGKILL));
+        }
+        if (pid < 0 || waitpid(pid, &status, 0) != pid || (waits[k].opened && status)) printf(" (%#x)", (unsigned)status);
+        printf(", over %d\n", off && umount2("m", 0) ? errno : 0);
+        close(ready[0]);
+        close(gate[1]);
+    }
+}
 
 int main(void) {
     char c, dir[] = "/tmp/mount-in-use-XXXXXX";
@@ -225,6 +392,9 @@ int main(void) {
     for (size_t i = 0; i < sizeof ways / sizeof *ways; i++) in_use(&ways[i]);
     program();
     of_proc();
+    from_cwd();
+    between_namespaces();
+    waiting_fifos();
     old_roots();
     if (unlink("to-f") || unlink("to-new") || rmdir("m") || chdir("/") || rmdir(dir)) printf("left something: %d\n", errno);
     puts("done");
