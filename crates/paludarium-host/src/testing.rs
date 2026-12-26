@@ -20,8 +20,15 @@ pub struct CpuSteps {
     reads: std::sync::atomic::AtomicU64,
     /// How far each reading moves it on, in nanoseconds.
     each: u64,
+    /// The CPU time each wait until a time uses, in nanoseconds.
+    waits: std::sync::atomic::AtomicU64,
 }
 impl CpuSteps {
+    /// Each wait until a time uses `ns` of CPU time from now on, as a real one
+    /// uses some to start and to end.
+    pub fn use_in_waits(&self, ns: u64) {
+        self.waits.store(ns, std::sync::atomic::Ordering::SeqCst);
+    }
     fn look(&self) -> u64 {
         use std::sync::atomic::Ordering::SeqCst;
         self.reads.fetch_add(1, SeqCst);
@@ -690,6 +697,9 @@ impl Host for RecordingHost {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = remaining;
+        if let Some(steps) = &self.lock().cpu_steps {
+            steps.advance(steps.waits.load(std::sync::atomic::Ordering::SeqCst));
+        }
         self.jump(clock, deadline, cancel)
     }
     /// A bounded wait gives other threads [`GRACE`] of real time to change

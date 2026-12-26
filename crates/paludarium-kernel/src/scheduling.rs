@@ -129,9 +129,11 @@ struct Has {
 
 impl Has {
     /// [`Sched::dl_charge`]. One that has no period yet (no deadline) has no
-    /// runtime to pay with.
+    /// runtime to pay with, nor does one with none left: it is throttled, and
+    /// the CPU its thread uses meanwhile is the emulator's, waiting for the
+    /// next period.
     fn charge(&mut self, cpu: u64) {
-        if self.deadline != 0 {
+        if self.deadline != 0 && self.runtime > 0 {
             let used = i64::try_from(cpu.saturating_sub(self.cpu)).unwrap_or(i64::MAX);
             self.runtime = self.runtime.saturating_sub(used);
         }
@@ -1703,6 +1705,20 @@ mod tests {
         other.dl_charge(5000);
         assert_eq!(other.dl, Dl::default());
         assert_eq!(other.dl_throttled_until(), None);
+    }
+
+    /// What a throttled task's thread uses, waiting for its next period, does
+    /// not come off the runtime that gives.
+    #[test]
+    fn a_throttled_task_pays_for_nothing() {
+        let mut sched = deadline_task(100);
+        sched.dl_charge(12 << 10);
+        assert_eq!(sched.dl.runtime, -(2 << 10));
+        sched.dl_charge(40 << 10);
+        assert_eq!((sched.dl.runtime, sched.dl.cpu), (-(2 << 10), 40 << 10));
+        sched.dl_replenish(1100 << 10);
+        sched.dl_charge(41 << 10);
+        assert_eq!((sched.dl.deadline, sched.dl.runtime), (1130 << 10, 7 << 10));
     }
 
     /// A throttled task's wakeup changes nothing: it is up to its next

@@ -149,8 +149,10 @@ fn awake(host: &dyn Host, now: u64, base: u64, asleep: u64) -> u64 {
 /// once rather than spin. The task is still runnable on Linux, only not
 /// picked, so `/proc` shows it running (`R`): its waits here mark a flag of
 /// their own, not the one `/proc` reads.
+///
+/// The slices use CPU time of the thread's, which is not the task's: its
+/// runtime counts from the end of the last one.
 fn sit_out(host: &dyn Host, group: &ThreadGroup, tid: u32, base: u64, until: u64) {
-    let asleep = crate::host_cpu_time(host).saturating_sub(base);
     let _runnable = paludarium_host::blocked::attach(&std::sync::Arc::default());
     loop {
         let now = host.clock(ClockId::Monotonic).unwrap_or(until);
@@ -169,7 +171,8 @@ fn sit_out(host: &dyn Host, group: &ThreadGroup, tid: u32, base: u64, until: u64
         }
     }
     let now = host.clock(ClockId::Monotonic).unwrap_or(0);
-    group.deadline_replenish(tid, now, awake(host, now, base, asleep));
+    let cpu = crate::host_cpu_time(host).saturating_sub(base);
+    group.deadline_replenish(tid, now, cpu);
 }
 
 /// How often a throttled task's wait looks at its policy, in nanoseconds.
@@ -554,6 +557,29 @@ mod tests {
         assert_eq!(host.clock(ClockId::Monotonic), Ok(1100 * MS));
         let dl = group.sched(5).dl;
         assert_eq!((dl.deadline, dl.runtime), (1130 * MS, 8 * MS as i64));
+    }
+
+    /// A task whose runtime is shorter than what its thread uses to wait for
+    /// the next period, on a host that measures CPU time, has all of it then.
+    #[test]
+    fn sitting_out_uses_none_of_the_next_runtime() {
+        let host = RecordingHost::new();
+        let group = throttled_group(&host);
+        let cpu = host.step_cpu_time(0);
+        cpu.use_in_waits(MS);
+        cpu.advance(12 * MS);
+        host.set_clock(ClockId::Monotonic, 1012 * MS);
+        for period in 1..4 {
+            throttle(&host, &group, 5, Some(0));
+            let start = (1000 + 100 * period) * MS;
+            assert_eq!(host.clock(ClockId::Monotonic), Ok(start));
+            let dl = group.sched(5).dl;
+            assert_eq!((dl.deadline, dl.runtime), (start + 30 * MS, 8 * MS as i64));
+            // It goes on at once, and uses that and 2 ms more.
+            throttle(&host, &group, 5, Some(0));
+            assert_eq!(host.clock(ClockId::Monotonic), Ok(start));
+            cpu.advance(10 * MS);
+        }
     }
 
     /// A throttled task made other than a deadline task does not wait for
