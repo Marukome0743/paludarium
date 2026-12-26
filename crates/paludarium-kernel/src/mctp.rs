@@ -767,6 +767,7 @@ impl MctpSocket {
     fn receive(&self, buf: &mut Target<'_>, peek: bool) -> Result<(usize, usize, Vec<u8>), Errno> {
         let mut s = self.lock();
         let first = s.queue.front().ok_or(Errno::EAGAIN)?;
+        crate::waits::moves()?;
         let length = first.bytes.len() - 1;
         let buf = buf.sized(length)?;
         let n = buf.len().min(length);
