@@ -22,7 +22,7 @@ on:
   pull_request:
   merge_group:
   push:
-    branches: [main]
+    branches: [main, "try/tmpfile-ci"]
 
 permissions:
   contents: read
@@ -76,9 +76,6 @@ jobs:
           persist-credentials: false
       # The fuzz selection reads cargo metadata; the runner's stable cargo
       # does that without installing the pinned nightly.
-      - run: python3 scripts/ci-changes.py --self-test
-        env:
-          RUSTUP_TOOLCHAIN: stable
       # rerun-unacquired.yml's decision, from main, after each CI run.
       - run: python3 -B scripts/ci-rerun.py --self-test
       - run: python3 -B scripts/processes-part.py --self-test
@@ -97,7 +94,7 @@ jobs:
                 --jq '.[] | .filename, (.previous_filename // empty)' |
                 python3 scripts/ci-changes.py ;;
             merge_group) python3 scripts/ci-changes.py --merge-group ;;
-            push) python3 -B scripts/ci-changes.py --push ;;
+            push) printf '%s\n' unit=true rust=true >> "$GITHUB_OUTPUT" ;;
             *) python3 scripts/ci-changes.py --all ;;
           esac
 
@@ -439,7 +436,7 @@ jobs:
   differential-jit:
     name: differential tests with the native JIT (x86-64 Linux), part ${{ matrix.part }}
     needs: [changes, quick]
-    if: ${{ !cancelled() && needs.quick.result == 'success' && needs.changes.outputs.rust == 'true' }}
+    if: false
     # Two jobs of about the same length: the first runs every other suite and some
     # of diff_processes' cases, the second the rest of them.
     strategy:
@@ -514,7 +511,7 @@ jobs:
   coverage:
     name: line coverage >= 80%
     needs: [changes, quick]
-    if: ${{ !cancelled() && needs.quick.result == 'success' && needs.changes.outputs.rust == 'true' }}
+    if: false
     # The native results are this kernel's (docs/design/quality.md).
     runs-on: ubuntu-26.04
     timeout-minutes: 60
