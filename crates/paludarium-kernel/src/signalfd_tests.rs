@@ -395,11 +395,12 @@ fn signalfd_leaves_out_an_immutable_actions_signal() {
     );
 }
 
-/// A signal of a timer's earlier setting, which taking drops, is none that a
-/// read's wake-up could count for: the attempt finds nothing. It drops it all
-/// the same, or the next of that number would join it and be lost.
+/// A signal of a timer's earlier setting woke the reader as it came: its
+/// wake-up counts, and the signal stays until the reader runs, which drops
+/// it. One of its number sent before that joins it and goes with it, and one
+/// sent later is read, as on Linux 7.4 (`deadline-moves`).
 #[test]
-fn a_held_read_passes_over_a_signal_of_an_earlier_setting() {
+fn a_held_read_counts_a_signal_of_an_earlier_setting() {
     const TIMER_CREATE: u64 = 222;
     const TIMER_SETTIME: u64 = 223;
     let host = Arc::new(paludarium_host::testing::RecordingHost::new());
@@ -425,7 +426,10 @@ fn a_held_read_passes_over_a_signal_of_an_earlier_setting() {
     assert_eq!(held, crate::waits::WAKES.to_syscall_return() as i64);
     arm(&mut e, 3600);
     let held = crate::waits::hold(|| e.call(READ, read));
-    assert_eq!(held, -11);
+    assert_eq!(held, crate::waits::WAKES.to_syscall_return() as i64);
+    e.kill_self(14);
+    assert_eq!(e.call(READ, read), -11);
+    assert_eq!(e.pending(14), 0);
     e.kill_self(14);
     e.records(fd, 1);
     assert_eq!(
