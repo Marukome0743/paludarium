@@ -553,6 +553,17 @@ impl HeldMount {
         }
         Self(copy)
     }
+    /// The kernel's own mount of its file system, numbered `id`, which is in no
+    /// namespace and has no flags of its own (`kern_mount`): the superblock
+    /// alone makes it read-only.
+    #[must_use]
+    pub fn internal(&self, id: u64) -> Self {
+        let token = self.0.token();
+        let (holds, state) = (token.holds.clone(), Arc::clone(&token.state));
+        let unique = UNIQUE_OFFSET | id;
+        let numbers = &token.numbers;
+        Self(Token::numbered(id, unique, numbers, holds, state))
+    }
     /// What an open file on it holds while it lasts.
     #[must_use]
     pub fn pin(&self) -> MountPin {

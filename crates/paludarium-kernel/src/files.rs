@@ -2040,17 +2040,7 @@ impl Files {
         fds.insert(n, d);
         self.unreserve(n);
     }
-    /// [`Self::fill`] with a description opened as `path`.
-    pub(crate) fn fill_opened(
-        &self,
-        n: u32,
-        file: Arc<dyn FileHandle>,
-        path: Vec<u8>,
-        cloexec: bool,
-    ) {
-        self.fill_shown(n, file, (path, None), cloexec);
-    }
-    /// [`Self::fill_opened`] of a file the kernel generates at `path`, opened
+    /// [`Self::fill`] with a file the kernel generates at `path`, opened
     /// through another mount at the place `shown`, if any.
     pub(crate) fn fill_shown(
         &self,
@@ -10405,6 +10395,9 @@ impl Internal {
         minor & 0xff | (minor & !0xff) << 12
     }
 }
+/// The number of the `mqueue` filesystem's internal mount (`mq_mnt`), after
+/// those of [`Internal`].
+pub(crate) const MQUEUE_MOUNT: u64 = Internal::ALL.len() as u64 + 1;
 /// The number of the inode Linux's `anon_inode_getfile` and
 /// `anon_inode_getfd` share among all the files they make (eventfds,
 /// epolls, timerfds, signalfds, inotify and fanotify instances, perf
