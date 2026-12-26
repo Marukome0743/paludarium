@@ -1963,6 +1963,9 @@ pub struct NamespacedFs {
     lower: Arc<dyn FileSystem>,
     /// The same from `root`, which the calls of a table of boot mounts go to.
     view: Arc<dyn FileSystem>,
+    /// The same for the paths where a walk of `view` ended
+    /// ([`FileSystem::settled`]).
+    settled: Option<Arc<dyn FileSystem>>,
     table: Arc<MountTable>,
     root: Vec<u8>,
     /// Whether the root is failfs's, where no link's absolute target is
@@ -2020,6 +2023,7 @@ impl NamespacedFs {
     pub fn new(lower: Arc<dyn FileSystem>, table: Arc<MountTable>) -> Self {
         Self {
             view: Arc::clone(&lower),
+            settled: lower.settled(),
             lower_devices: GENERATED_PLACES
                 .iter()
                 .any(|place| lower.metadata(place, false).is_ok()),
@@ -2164,15 +2168,6 @@ impl NamespacedFs {
             out => Some(out),
         }
     }
-    /// What a change by `path` that goes straight through holds of the boot
-    /// mount it is made on ([`HeldMount::writer`]).
-    fn boot_writer(&self, entries: &[Entry], path: &[u8], follow: bool) -> Result<MountPin, Errno> {
-        // Where a last link leads, with several to choose from.
-        let several = entries.iter().filter(|e| !e.runtime()).nth(1).is_some();
-        let end = several.then(|| self.view.walk_end(path, follow)).flatten();
-        let end = end.as_ref().map_or(path, |(end, _)| end);
-        self.writer_on(&entries[self.table.boot_index(entries, end)])
-    }
     /// What a change at `loc` holds of the mount there, until it is made: one
     /// walk tells both whether it may be, and where.
     fn writer(&self, entries: &[Entry], loc: &Loc) -> Result<MountPin, Errno> {
@@ -2194,21 +2189,56 @@ impl NamespacedFs {
             })
     }
     /// [`Self::quick`] for a change of `path`, on a mount held writable
-    /// meanwhile. One that is read-only is left to the walk, which tells what
-    /// else is wrong first.
+    /// meanwhile: `call` is given the filesystem and the path to make it by.
+    /// One on a read-only mount is left to the walk, which tells what else is
+    /// wrong first.
     fn quick_change<T>(
         &self,
         path: &[u8],
         follow: bool,
-        call: impl FnOnce() -> Result<T, Errno>,
+        call: impl FnOnce(&dyn FileSystem, &[u8]) -> Result<T, Errno>,
     ) -> Option<Result<T, Errno>> {
-        if !self.fast_for(path) {
+        self.quick_change_of([path], 0, follow, |fs, [path]| call(fs, path))
+    }
+    /// [`Self::quick_change`] of `paths`, whose mount is that of the one at
+    /// `held`.
+    fn quick_change_of<T, const N: usize>(
+        &self,
+        paths: [&[u8]; N],
+        held: usize,
+        follow: bool,
+        call: impl FnOnce(&dyn FileSystem, [&[u8]; N]) -> Result<T, Errno>,
+    ) -> Option<Result<T, Errno>> {
+        if !paths.iter().all(|path| self.fast_for(path)) {
             return None;
         }
+        let entries = self.table.snapshot();
+        // With several mounts to choose from, one walk tells the mount, and
+        // the change is made where it ended.
+        let several = entries.iter().filter(|e| !e.runtime()).nth(1).is_some();
+        let end = |path| Some(self.view.walk_end(path, follow)?.0);
+        let ends = if several {
+            paths.map(end)
+        } else {
+            [const { None }; N]
+        };
+        let on = ends[held].as_deref().unwrap_or(paths[held]);
         let _writes = self
-            .boot_writer(&self.table.snapshot(), path, follow)
+            .writer_on(&entries[self.table.boot_index(&entries, on)])
             .ok()?;
-        self.quick(&[path], call)
+        // A slash after the name asks for a directory, which the end does not
+        // tell.
+        let slashed = paths.iter().any(|path| path.last() == Some(&b'/'));
+        let settled = self.settled.as_deref().filter(|_| !slashed);
+        if let Some(fs) = settled
+            && ends.iter().all(Option::is_some)
+        {
+            let ends = ends
+                .each_ref()
+                .map(|end| end.as_deref().unwrap_or_default());
+            return self.quick(&paths, || call(fs, ends));
+        }
+        self.quick(&paths, || call(&*self.view, paths))
     }
     /// The index of the mount numbered `id` that `mount` made, none for a
     /// boot one.
@@ -5128,6 +5158,7 @@ impl FileSystem for NamespacedFs {
             table: Arc::clone(&self.table),
             root: root.to_vec(),
             failfs: false,
+            settled: self.settled.clone(),
             lower_devices: self.lower_devices,
             types: Vec::new(),
             below: None,
@@ -5141,6 +5172,7 @@ impl FileSystem for NamespacedFs {
             table: Arc::clone(&self.table),
             root: b"/".to_vec(),
             failfs: true,
+            settled: self.settled.clone(),
             lower_devices: self.lower_devices,
             types: Vec::new(),
             below: None,
@@ -5159,6 +5191,7 @@ impl FileSystem for NamespacedFs {
             table: Arc::clone(&self.table),
             root: self.root.clone(),
             failfs: self.failfs,
+            settled: self.settled.clone(),
             lower_devices: self.lower_devices,
             types: self.types.clone(),
             below: Some(below),
@@ -5172,6 +5205,7 @@ impl FileSystem for NamespacedFs {
             table: Arc::clone(&self.table),
             root: self.root.clone(),
             failfs: self.failfs,
+            settled: self.settled.clone(),
             lower_devices: self.lower_devices,
             types: self.types.clone(),
             below: self.below.clone(),
@@ -5565,7 +5599,7 @@ impl HostFs for NamespacedFs {
         told.then_some((loc.path, !noted.missing))
     }
     fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
-        if let Some(out) = self.quick_change(path, false, || self.view.mkdir(path, mode)) {
+        if let Some(out) = self.quick_change(path, false, |fs, path| fs.mkdir(path, mode)) {
             return out;
         }
         let entries = self.table.snapshot();
@@ -5575,7 +5609,7 @@ impl HostFs for NamespacedFs {
         fs.mkdir(&at, mode)
     }
     fn make_socket(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
-        if let Some(out) = self.quick_change(path, false, || self.view.make_socket(path, mode)) {
+        if let Some(out) = self.quick_change(path, false, |fs, path| fs.make_socket(path, mode)) {
             return out;
         }
         let entries = self.table.snapshot();
@@ -5585,7 +5619,7 @@ impl HostFs for NamespacedFs {
         fs.make_socket(&at, mode)
     }
     fn tmpfile(&self, dir: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
-        if let Some(out) = self.quick_change(dir, true, || self.view.tmpfile(dir, flags, mode)) {
+        if let Some(out) = self.quick_change(dir, true, |fs, dir| fs.tmpfile(dir, flags, mode)) {
             return out;
         }
         let entries = self.table.snapshot();
@@ -5595,7 +5629,7 @@ impl HostFs for NamespacedFs {
         fs.tmpfile(&at, flags, mode)
     }
     fn link_file(&self, file: &dyn FileHandle, new: &[u8]) -> Result<(), Errno> {
-        if let Some(out) = self.quick_change(new, false, || self.view.link_file(file, new)) {
+        if let Some(out) = self.quick_change(new, false, |fs, new| fs.link_file(file, new)) {
             return out.inspect(|_| self.spellings().named());
         }
         let entries = self.table.snapshot();
@@ -5606,7 +5640,7 @@ impl HostFs for NamespacedFs {
             .inspect(|_| self.spellings().named())
     }
     fn make_fifo(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
-        if let Some(out) = self.quick_change(path, false, || self.view.make_fifo(path, mode)) {
+        if let Some(out) = self.quick_change(path, false, |fs, path| fs.make_fifo(path, mode)) {
             return out;
         }
         let entries = self.table.snapshot();
@@ -5622,7 +5656,7 @@ impl HostFs for NamespacedFs {
         let losing = (self.fast_for(path))
             .then(|| self.losing_elsewhere(path))
             .flatten();
-        if let Some(out) = self.quick_change(path, false, || self.view.unlink(path, directory)) {
+        if let Some(out) = self.quick_change(path, false, |fs, path| fs.unlink(path, directory)) {
             return out.inspect(|()| self.lost(losing));
         }
         let entries = self.table.snapshot();
@@ -5639,9 +5673,8 @@ impl HostFs for NamespacedFs {
         fs.unlink(&at, directory).inspect(|()| self.lost(losing))
     }
     fn link(&self, old: &[u8], new: &[u8]) -> Result<(), Errno> {
-        if self.fast_for(old)
-            && let Some(out) = self.quick_change(new, false, || self.view.link(old, new))
-        {
+        let straight = |fs: &dyn FileSystem, [old, new]: [&[u8]; 2]| fs.link(old, new);
+        if let Some(out) = self.quick_change_of([old, new], 1, false, straight) {
             return out.inspect(|()| self.spellings().named());
         }
         let entries = self.table.snapshot();
@@ -5656,7 +5689,7 @@ impl HostFs for NamespacedFs {
         fs.link(&a, &b).inspect(|()| self.spellings().named())
     }
     fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
-        if let Some(out) = self.quick_change(path, false, || self.view.symlink(target, path)) {
+        if let Some(out) = self.quick_change(path, false, |fs, path| fs.symlink(target, path)) {
             return out;
         }
         validate(target)?;
@@ -5711,8 +5744,9 @@ impl HostFs for NamespacedFs {
                 .then(|| self.losing_elsewhere(new))
                 .flatten();
             // Another mount for `new` is `EXDEV`.
-            let straight = || self.view.rename_with(old, new, flags);
-            if let Some(out) = self.quick_change(old, false, straight) {
+            let straight =
+                |fs: &dyn FileSystem, [old, new]: [&[u8]; 2]| fs.rename_with(old, new, flags);
+            if let Some(out) = self.quick_change_of([old, new], 0, false, straight) {
                 out?;
                 self.lost_by_rename(losing, &*self.view, old);
                 self.spellings().named();
@@ -5822,10 +5856,10 @@ impl HostFs for NamespacedFs {
         follow: bool,
         f: &mut dyn FnMut(&mut paludarium_host::Xattrs),
     ) -> Result<(), Errno> {
-        if self.fast_found(path, follow)
-            && let Ok(_writes) = self.boot_writer(&self.table.snapshot(), path, follow)
-        {
-            return self.view.with_xattrs(path, follow, f);
+        if let Some(out) = self.quick_change(path, follow, |fs, path| {
+            fs.with_xattrs(path, follow, &mut *f)
+        }) {
+            return out;
         }
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, follow, false, true)?;
@@ -5853,10 +5887,10 @@ impl HostFs for NamespacedFs {
         follow: bool,
         f: &mut dyn FnMut(&mut u32),
     ) -> Result<(), Errno> {
-        if self.fast_found(path, follow)
-            && let Ok(_writes) = self.boot_writer(&self.table.snapshot(), path, follow)
-        {
-            return self.view.with_attributes(path, follow, f);
+        if let Some(out) = self.quick_change(path, follow, |fs, path| {
+            fs.with_attributes(path, follow, &mut *f)
+        }) {
+            return out;
         }
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, follow, false, true)?;
@@ -5865,7 +5899,7 @@ impl HostFs for NamespacedFs {
         fs.with_attributes(&at, false, f)
     }
     fn set_mode(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
-        if let Some(out) = self.quick_change(path, true, || self.view.set_mode(path, mode)) {
+        if let Some(out) = self.quick_change(path, true, |fs, path| fs.set_mode(path, mode)) {
             return out;
         }
         let entries = self.table.snapshot();
@@ -5881,9 +5915,9 @@ impl HostFs for NamespacedFs {
         uid: Option<u32>,
         gid: Option<u32>,
     ) -> Result<(), Errno> {
-        if let Some(out) =
-            self.quick_change(path, follow, || self.view.set_owner(path, follow, uid, gid))
-        {
+        if let Some(out) = self.quick_change(path, follow, |fs, path| {
+            fs.set_owner(path, follow, uid, gid)
+        }) {
             return out;
         }
         let entries = self.table.snapshot();
@@ -5899,8 +5933,8 @@ impl HostFs for NamespacedFs {
         atime: Option<i128>,
         mtime: Option<i128>,
     ) -> Result<(), Errno> {
-        if let Some(out) = self.quick_change(path, follow, || {
-            self.view.set_times(path, follow, atime, mtime)
+        if let Some(out) = self.quick_change(path, follow, |fs, path| {
+            fs.set_times(path, follow, atime, mtime)
         }) {
             return out;
         }

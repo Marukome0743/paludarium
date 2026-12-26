@@ -246,6 +246,12 @@ pub trait FileSystem: HostFs {
     fn failfs_rooted(&self) -> Option<Arc<dyn FileSystem>> {
         None
     }
+    /// This filesystem for paths that [`HostFs::walk_end`] gave, which it
+    /// takes as they are, with no walk of its own: a call is then where the
+    /// caller found it to be. `None` when it cannot be.
+    fn settled(&self) -> Option<Arc<dyn FileSystem>> {
+        None
+    }
     /// This filesystem without its mounts below the mount point `point`,
     /// so each shows the directory it covers, as a bind mount of that
     /// mount without `MS_REC` shows it: `None` when it has no mounts.
