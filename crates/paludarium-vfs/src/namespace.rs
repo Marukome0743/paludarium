@@ -472,6 +472,11 @@ impl HeldMount {
     pub fn id(&self) -> u64 {
         self.0.token().id
     }
+    /// Its unique ID, which no other mount ever has.
+    #[must_use]
+    pub fn unique(&self) -> u64 {
+        self.0.token().unique
+    }
     /// A number that the mounts of one file system have in common, copies in
     /// another namespace too, and no others while this one is held.
     #[must_use]
@@ -1952,6 +1957,35 @@ pub struct NamespacedFs {
     /// What the kernel told of the types of its own files
     /// ([`Self::telling`]).
     types: Vec<(Vec<u8>, bool)>,
+    /// The directory that paths into it start in, below what covers it
+    /// ([`FileSystem::below`]).
+    below: Option<Below>,
+}
+/// A directory by its mount, which something may cover.
+#[derive(Clone)]
+struct Below {
+    /// The mount's unique ID.
+    on: u64,
+    path: Vec<u8>,
+}
+impl Below {
+    /// What is left of `path` from the directory: none if it does not start
+    /// there.
+    fn rest<'a>(&self, path: &'a [u8]) -> Option<&'a [u8]> {
+        if self.path == b"/" {
+            return Some(path);
+        }
+        let rest = path.strip_prefix(&self.path[..])?;
+        (rest.is_empty() || rest[0] == b'/').then_some(rest)
+    }
+    fn found(&self, entries: &[Entry]) -> Option<Loc> {
+        let i = (entries.iter())
+            .position(|e| e.token.unique == self.on && within(&self.path, &e.point))?;
+        Some(Loc {
+            at: entries[i].runtime().then_some(i),
+            path: self.path.clone(),
+        })
+    }
 }
 /// Where the kernel's own files are, the only places mounts from start-up
 /// other than the lower filesystem's are, and the names of them.
@@ -1974,6 +2008,7 @@ impl NamespacedFs {
             root: b"/".to_vec(),
             failfs: false,
             types: Vec::new(),
+            below: None,
         }
     }
     #[must_use]
@@ -1981,7 +2016,7 @@ impl NamespacedFs {
         &self.table
     }
     fn fast(&self) -> bool {
-        self.table.boot_only.load(Ordering::SeqCst)
+        self.below.is_none() && self.table.boot_only.load(Ordering::SeqCst)
     }
     /// Whether a call on `path` goes straight through, where every mount
     /// follows links: with boot mounts alone, or with mounts only in
@@ -1994,7 +2029,7 @@ impl NamespacedFs {
         if self.fast() {
             return true;
         }
-        if !self.table.devices_only.load(Ordering::SeqCst) {
+        if self.below.is_some() || !self.table.devices_only.load(Ordering::SeqCst) {
             return false;
         }
         if self.root != b"/" {
@@ -2470,6 +2505,13 @@ impl NamespacedFs {
         let trailing = path.last() == Some(&b'/');
         let mut queue = Pending::new(path);
         let mut current = Self::start(entries);
+        // Below what covers the directory it starts in.
+        if let Some(below) = &self.below
+            && let Some(rest) = below.rest(path)
+        {
+            current = below.found(entries).ok_or(Errno::ENOENT)?;
+            queue = Pending::new(rest);
+        }
         // Its root as the walk spells it.
         let names = self.names();
         let respelled = names.is_some() && self.root != b"/";
@@ -2525,6 +2567,14 @@ impl NamespacedFs {
                     }
                     current.path = parent_path(&current.path);
                 }
+                // Only the start is below a cover (`step_into`).
+                if self.below.is_some() && !tree_root {
+                    let on = current.at;
+                    current = self.cross(entries, current);
+                    noted.left |= current.at != on
+                        || !(self.below.as_ref())
+                            .is_some_and(|below| within(&current.path, &below.path));
+                }
                 continue;
             }
             if last == Last::Made && slashed && queue.is_empty() {
@@ -2573,6 +2623,7 @@ impl NamespacedFs {
                         return Err(Errno::EOPNOTSUPP);
                     }
                     current = self.root_loc(entries);
+                    noted.left = true;
                 }
                 slashed |= queue.is_empty() && target.last() == Some(&b'/');
                 for component in target.split(|b| *b == b'/').filter(|p| !p.is_empty()).rev() {
@@ -5003,6 +5054,7 @@ impl FileSystem for NamespacedFs {
             failfs: false,
             lower_devices: self.lower_devices,
             types: Vec::new(),
+            below: None,
         }))
     }
     fn failfs_rooted(&self) -> Option<Arc<dyn FileSystem>> {
@@ -5014,7 +5066,40 @@ impl FileSystem for NamespacedFs {
             failfs: true,
             lower_devices: self.lower_devices,
             types: Vec::new(),
+            below: None,
         }))
+    }
+    fn below(&self, mount: &HeldMount, start: &[u8]) -> Option<Arc<dyn FileSystem>> {
+        let below = Below {
+            on: mount.unique(),
+            path: start.to_vec(),
+        };
+        below.found(&self.table.snapshot())?;
+        Some(Arc::new(Self {
+            lower: Arc::clone(&self.lower),
+            view: Arc::clone(&self.view),
+            table: Arc::clone(&self.table),
+            root: self.root.clone(),
+            failfs: self.failfs,
+            lower_devices: self.lower_devices,
+            types: self.types.clone(),
+            below: Some(below),
+        }))
+    }
+    fn above(&self, mount: &HeldMount, place: &[u8]) -> Option<(HeldMount, Vec<u8>)> {
+        let entries = self.table.snapshot();
+        let mut on = entries
+            .iter()
+            .find(|e| e.token.unique == mount.unique() && within(place, &e.point))?;
+        while on.point == place {
+            let under = Self::by_id(&entries, on.parent)?;
+            if under.id() == on.id() {
+                return None;
+            }
+            on = under;
+        }
+        let on = HeldMount(Arc::clone(&on.token) as Arc<dyn Pinned>);
+        Some((on, parent_path(place)))
     }
     fn mounts(&self) -> Vec<MountPoint> {
         self.swept();
@@ -5351,6 +5436,9 @@ struct Noted {
     climbed: bool,
     /// It would have gone up from a link of the kernel's there.
     up_from_link: bool,
+    /// It went out of the directory it started in ([`NamespacedFs::below`]), or
+    /// by a link to the root.
+    left: bool,
 }
 impl HostFs for NamespacedFs {
     fn root(&self) -> &[u8] {
@@ -5376,7 +5464,10 @@ impl HostFs for NamespacedFs {
             .ok()?;
         // The kernel's own links there (`/proc/self/cwd`) are not followed
         // here, so a `..` after one goes elsewhere.
-        (!noted.climbed).then_some((loc.path, !noted.missing))
+        // Nor is a path told that would lead below the cover, for a file that
+        // the walk found on it.
+        let told = !noted.climbed && !(self.below.is_some() && noted.left);
+        told.then_some((loc.path, !noted.missing))
     }
     fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
         if let Some(out) = self.quick(&[path], || self.view.mkdir(path, mode)) {
