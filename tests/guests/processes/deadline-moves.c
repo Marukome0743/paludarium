@@ -403,7 +403,7 @@ static int row(const struct kind *kind, int beyond, int stalls, int last) {
 
    Not here, as the emulator does not always do as Linux: the task lying down
    first or alone, and files that wake all that wait. */
-static int two(const struct kind *kind, int stalls, int last) {
+static int two(const struct kind *kind, int thief, int stalls, int last) {
     int start_task[2], start_other[2];
     char c;
     kind->make();
@@ -431,9 +431,11 @@ static int two(const struct kind *kind, int stalls, int last) {
     task = pid;
     sleeps(pid), sleeps(other_one);
     NEED(set_deadline(pid));
-    NEED(write(start_other[1], "x", 1) == 1);
-    usleep(4000);
-    sleeps(other_one);
+    if (!thief) {
+        NEED(write(start_other[1], "x", 1) == 1);
+        usleep(4000);
+        sleeps(other_one);
+    }
     int64_t began = now();
     NEED(write(start_task[1], "x", 1) == 1);
     while (over[0] < 0) usleep(500);
@@ -445,6 +447,7 @@ static int two(const struct kind *kind, int stalls, int last) {
     kind->event();
     sleep_until(start + 40000000);
     int64_t looked = now();
+    if (thief) kind->call(), over[2] = now();
     int soon = over[2] >= 0 ? 1 : over[1] >= 0 ? 2 : 0;
     sleep_until(start + PERIOD + 12000000);
     int then = over[2] >= 0 ? 1 : over[1] >= 0 ? 2 : 0;
@@ -462,7 +465,7 @@ static int two(const struct kind *kind, int stalls, int last) {
     }
     if ((!soon || took < 0 || took >= LONG) && stalls < 2 && !last) return STALLED;
     static const char *const who[] = {"no one", "the other", "the task"};
-    printf("%s, another first: waits=%d", kind->name, waits);
+    printf("%s, %s: waits=%d", kind->name, thief ? "THIEF" : "another first", waits);
     printf(" soon=%s by the next period=%s", who[soon], who[then]);
     printf(" the second %s\n", took < 0 ? "stays" : took < LONG ? "goes at once" : "goes a period later");
     fflush(stdout);
@@ -485,9 +488,9 @@ int main(int argc, char **argv) {
     NEED(over != MAP_FAILED);
     int again = 60;
     size_t rows = sizeof kinds / sizeof *kinds;
-    for (size_t i = 0; i < rows; i++)
+    for (size_t i = 0; i < rows * (1 + both); i++)
         for (int stalls = 0;;) {
-            const struct kind *kind = &kinds[i];
+            const struct kind *kind = &kinds[i % rows];
             if (both && strcmp(kind->name, "pipe read") && strcmp(kind->name, "pipe write") &&
                 strcmp(kind->name, "unix accept"))
                 break;
@@ -498,7 +501,7 @@ int main(int argc, char **argv) {
             NEED(pid >= 0);
             if (!pid) {
                 prctl(PR_SET_PDEATHSIG, SIGKILL);
-                _exit(both ? two(kind, stalls, last) : row(kind, later, stalls, last));
+                _exit(both ? two(kind, i >= rows, stalls, last) : row(kind, later, stalls, last));
             }
             NEED(waitpid(pid, &status, 0) == pid);
             NEED(WIFEXITED(status) && WEXITSTATUS(status) != CUT);
