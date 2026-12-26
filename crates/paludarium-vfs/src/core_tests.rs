@@ -83,6 +83,12 @@ fn a_covered_place_has_a_name_of_its_own() {
     assert_eq!(normal(b"/../../.."), b"/");
     assert_eq!(uncovered(name(b"")), b"/m/sub");
     assert_eq!(uncovered(name(b"/a/")), b"/m/sub/a/");
+    // It is as long as the place, not as it is written.
+    for (length, fits) in [(4090, true), (4091, false)] {
+        let path = name(&[&b"/"[..], &b"a/".repeat(length)[..length - 1]].concat()[..length - 1]);
+        assert_eq!(uncovered(path.clone()).len(), 6 + length - 1);
+        assert_eq!(normalize_path(&path).is_ok(), fits, "{length}");
+    }
     assert_eq!(uncovered(covered_name(7, b"/")), b"/");
     assert_eq!(
         uncovered([&covered_name(7, b"/")[..], b"/a"].concat()),

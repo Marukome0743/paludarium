@@ -3332,6 +3332,16 @@ still follow 7.0 and are moving to master
   moment find the file that the mount covers, where Linux leads to the mount or
   to nothing. Once the rename has returned, each lookup finds the mount.
   Fixing this is planned.
+- **A folder that is covered**: a name looked up from a working directory or a
+  directory's descriptor is found there although something was mounted on the
+  directory since, as on Linux. Two cases still go by the path, and so find
+  what covers it. One is a process's root: after `chroot(".")` in a covered
+  directory `/name` is a name in the covering mount, where Linux finds the
+  directory's own. The other is a step back to a directory that is covered only
+  by a mount on one above it: `chdir("..")`, and a `..` in `openat2` with
+  `RESOLVE_BENEATH` or `RESOLVE_IN_ROOT`, lead to the covering mount's directory
+  of that path, where Linux stays in the covered one. This is being
+  implemented.
 - **A host directory that cannot be listed, on macOS**: in a directory of a
   mounted host directory that the user may search but not read (such as mode
   `0300`), each call on a name in it gives `EACCES` on a macOS host

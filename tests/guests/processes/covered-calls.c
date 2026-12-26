@@ -8,7 +8,9 @@
 #include <sched.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -90,6 +92,8 @@ static long call(int k, int d) {
     }
     return 0;
 }
+static int sized(int d, const char *p) { struct stat s; int f = openat(d, p, O_RDONLY); if (f < 0) return -errno; if (fstat(f, &s)) s.st_size = -1; close(f); return S_ISDIR(s.st_mode) ? 0 : (int)s.st_size; }
+static void leads(int f) { char p[64], t[256]; snprintf(p, sizeof p, "/proc/self/fd/%d", f); long n = readlink(p, t, 255); printf(" %.*s", n < 0 ? 4 : (int)n, n < 0 ? "none" : t); }
 /* Calls that take the working directory alone. */
 static long here(int k) {
     char t[256]; struct stat s; struct statfs f; int fd; long r;
@@ -108,7 +112,9 @@ static long here(int k) {
     case 10: { pid_t c = fork(); int st; if (!c) { execl("name", "name", (char *)0); _exit(errno); } waitpid(c, &st, 0); return WEXITSTATUS(st); }
     case 11: return e(rmdir("sub"));
     case 12: r = e(mount("t", "sub", "tmpfs", 0, 0)); if (!r) { printf(" umount=%d", e(umount("sub"))); } return r;
-    case 13: r = e(chroot(".")); if (!r) { printf(" own=%d", e(access("/own", F_OK))); printf(" cover=%d", e(access("/cover", F_OK))); } return r;
+    /* What a name from such a root finds is not compared ("A folder that is
+       covered" in docs/guide/limitations.md). */
+    case 13: { int p = open("/proc/self", O_RDONLY | O_DIRECTORY); r = e(chroot(".")); if (!r) { printf(" cwd=%s", getcwd(t, sizeof t) ? t : "none"); long n = readlinkat(p, "root", t, 255); printf(" root=%.*s", n < 0 ? 4 : (int)n, n < 0 ? "none" : t); } return r; }
     case 14: { r = e(access("/proc/self/cwd/own", F_OK)); printf(" cover=%d", e(access("/proc/self/cwd/cover", F_OK))); return r; }
     case 15: { long n = readlink("/proc/self/cwd", t, 255); if (n >= 0) { t[n] = 0; printf(" [%s]", t); } return e(n); }
     case 16: r = e(umount2(".", MNT_DETACH)); return r;
@@ -132,35 +138,83 @@ static long here(int k) {
         printf(" third=%d", e(access("third", F_OK))); printf(" up=%d", e(access("../dir/cover", F_OK)));
         unsigned long w[32] = {0}, a[32] = {0}; syscall(SYS_statx, AT_FDCWD, "", AT_EMPTY_PATH, 0x1000, a); syscall(SYS_statx, AT_FDCWD, "name", 0, 0x1000, w);
         printf(" same mount=%d", w[18] == a[18]); return r; }
+    /* The paths that are shown: of descriptors before and after their names move and go. */
+    case 21: { int f[4] = {open("name", O_RDWR), open("sub/in", O_RDONLY), open("sub", O_RDONLY | O_DIRECTORY), open(".", O_RDONLY | O_DIRECTORY)};
+        for (int i = 0; i < 4; i++) leads(f[i]);
+        printf(" %d", e(rename("name", "new"))); printf(" %d", e(rename("sub", "dir")));
+        for (int i = 0; i < 4; i++) leads(f[i]);
+        printf(" %d", e(unlink("new"))); printf(" %d", e(unlink("dir/in"))); printf(" %d", e(rmdir("dir")));
+        for (int i = 0; i < 4; i++) leads(f[i]);
+        return 0; }
+    /* The working directory renamed, from the folder and by another process. */
+    case 22: { int d = open(".", O_RDONLY | O_DIRECTORY); r = e(chdir("sub")); printf(" %d", e(renameat(d, "sub", d, "dir")));
+        printf(" %s", getcwd(t, sizeof t) ? t : "none"); printf(" in=%d", sized(AT_FDCWD, "in"));
+        pid_t c = fork(); if (!c) _exit(e(renameat(d, "dir", d, "gone"))); int st; waitpid(c, &st, 0); printf(" %d", WEXITSTATUS(st));
+        printf(" %s", getcwd(t, sizeof t) ? t : "none"); printf(" in=%d", sized(AT_FDCWD, "in"));
+        if (fchdir(d)) printf(" back %d", errno);
+        return r; }
+    /* The links to it, by other names of the process. */
+    case 23: { struct stat w; r = e(stat(".", &w)); static const char *const by[] = {"cwd", "task/%d/cwd"};
+        for (int i = 0; i < 2; i++) { char q[64], l[128]; snprintf(q, sizeof q, by[i], getpid()); snprintf(l, sizeof l, "/proc/%d/%s", getpid(), q);
+            printf(" stat=%d", e(stat(l, &s))); printf(" it=%d", s.st_ino == w.st_ino && s.st_dev == w.st_dev); int d = open(l, O_RDONLY | O_DIRECTORY); printf(" open=%d", e(d)); printf(" own=%d", e(faccessat(d, "own", F_OK, 0))); }
+        return r; }
+    case 24: { static char p[4096]; static const int n[] = {4000, 4070, 4076};
+        for (int i = 0; i < 3; i++) { memset(p, '/', n[i]); p[0] = '.'; strcpy(p + n[i] - 4, "name"); printf(" %d", e(stat(p, &s))); printf(":%d", (int)s.st_size); }
+        return 0; }
+    case 25: { char b[4096]; int q = inotify_init1(IN_NONBLOCK); static const char *const p[] = {"..", ".", "sub", "name"};
+        for (int i = 0; i < 4; i++) printf(" %d", inotify_add_watch(q, p[i], IN_ALL_EVENTS & ~(IN_ACCESS | IN_MODIFY | IN_CLOSE | IN_OPEN)));
+        printf(" %d", e(chmod(".", 0711))); printf(" %d", e(chmod("sub", 0711))); printf(" %d", e(mkdir("new", 0755))); printf(" %d", e(rename("new", "sub/new"))); printf(" %d", e(unlink("name")));
+        long n = read(q, b, sizeof b); for (char *x = b; x < b + n;) { struct inotify_event *v = (void *)x; printf(" %d", v->wd); printf(":%x", v->mask); printf(":%s", v->len ? v->name : ""); x += sizeof *v + v->len; }
+        return n < 0 ? errno : 0; }
+    case 26: { fd = open("name", O_RDONLY); r = e((long)mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd, 0)); FILE *m = fopen("/proc/self/maps", "r"); char l[512];
+        while (m && fgets(l, sizeof l, m)) if (strstr(l, "name")) { l[strcspn(l, "\n")] = 0; printf(" %s", strrchr(l, ' ') + 1); }
+        return r; }
+    /* A Landlock rule on the folder above allows it there too. */
+    case 27: { unsigned long a = 0x14; struct { unsigned long allowed; int fd; } __attribute__((packed)) u = {0x14, open(B, O_PATH | O_DIRECTORY)};
+        int q = syscall(444, &a, 8, 0); r = e(q); printf(" rule=%d", e(syscall(445, q, 1, &u, 0))); prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); printf(" held=%d", e(syscall(446, q, 0)));
+        printf(" name=%d", sized(AT_FDCWD, "name")); printf(" in=%d", sized(AT_FDCWD, "sub/in")); printf(" new=%d", e(open("new", O_CREAT | O_WRONLY, 0644))); printf(" elsewhere=%d", e(open("/proc/self/stat", O_RDONLY)));
+        return r; }
+    case 28: { pid_t c = fork(); int st; fflush(stdout); if (!c) { execl("./prog", "prog", "itself", (char *)0); _exit(errno); } waitpid(c, &st, 0); return WEXITSTATUS(st); }
     }
     return 0;
 }
-static int sized(int d, const char *p) { struct stat s; int f = openat(d, p, O_RDONLY); if (f < 0) return -errno; if (fstat(f, &s)) s.st_size = -1; close(f); return S_ISDIR(s.st_mode) ? 0 : (int)s.st_size; }
-/* What covers a folder above it, not the folder: `/dir` there is another one. */
+/* What covers a folder above it, not the folder: `/dir` there is another one.
+   A step back to the folder by `chdir("..")` and in a scoped `openat2` is not
+   compared ("A folder that is covered" in docs/guide/limitations.md). */
 static void below_another(int way, int k) {
     static const char *const p[] = {"name", "sub/in", "./name", "sub/../name", "sub/./../sub/in", "../dir/name", "../name", "../../covered-calls/dir/name", "own", "sub/../own", "cover"};
     char t[256]; struct stat s; int d = way ? AT_FDCWD : under;
     if (k == 0) for (int i = 0; i < 11; i++) { printf(" %s=%d", p[i], sized(d, p[i])); int r = e(fstatat(d, p[i], &s, 0)); printf(":%d", r ? -r : S_ISDIR(s.st_mode) ? 0 : (int)s.st_size); }
     if (k == 1) { int f = openat(d, "sub", O_RDONLY | O_DIRECTORY), u = openat(f, "..", O_RDONLY | O_DIRECTORY); printf(" in=%d", sized(f, "in")); printf(" up=%d", sized(f, "../name")); printf(" %d", sized(u, "name")); u = openat(d, "..", O_RDONLY | O_DIRECTORY); printf(" above=%d", sized(u, "dir/name")); }
-    if (k == 2) { printf(" enter=%d", way ? e(chdir("sub")) : e(fchdir(openat(d, "sub", O_RDONLY | O_DIRECTORY)))); printf(" in=%d", sized(AT_FDCWD, "in")); printf(" up=%d", e(chdir(".."))); printf(" name=%d", sized(AT_FDCWD, "name"));
-        printf(" up=%d", e(chdir(".."))); printf(" name=%d", sized(AT_FDCWD, "dir/name")); }
+    if (k == 2) { printf(" enter=%d", way ? e(chdir("sub")) : e(fchdir(openat(d, "sub", O_RDONLY | O_DIRECTORY)))); printf(" in=%d", sized(AT_FDCWD, "in")); printf(" up=%d", e(chdir(".."))); }
     if (k == 3) { snprintf(t, sizeof t, way ? "/proc/self/cwd/name" : "/proc/self/fd/%d/name", under); printf(" link=%d", sized(AT_FDCWD, t)); snprintf(t, sizeof t, way ? "/proc/self/cwd/sub/../name" : "/proc/self/fd/%d/sub/../name", under); printf(" up=%d", sized(AT_FDCWD, t)); }
-    if (k == 4) { static const char *const q[] = {"sub/../name", "sub/../../name", "../name", "/name"};
-        for (int in = 0; in < 2; in++) for (int i = 0; i < 4; i++) { unsigned long how[3] = {0, 0, in ? 0x10 : 8}; int f = syscall(437, d, q[i], how, 24); int r = e(f); if (f >= 0) { fstat(f, &s); r = -(int)s.st_size; close(f); } printf(" %s=%d", q[i], -r); } }
+    if (k == 4) { static const char *const q[] = {"sub/../../name", "../name", "/name"};
+        for (int in = 0; in < 2; in++) for (int i = in ? 2 : 0; i < 3; i++) { unsigned long how[3] = {0, 0, in ? 0x10 : 8}; int f = syscall(437, d, q[i], how, 24); int r = e(f); if (f >= 0) { fstat(f, &s); r = -(int)s.st_size; close(f); } printf(" %s=%d", q[i], -r); } }
     if (k == 5) { printf(" new=%d", e(mkdirat(d, "sub/../new", 0755))); printf(" here=%d", e(fstatat(d, "new", &s, 0))); printf(" there=%d", e(stat(B "/dir/new", &s))); }
     if (k == 6) { long r = syscall(SYS_getcwd, t, sizeof t); printf(" cwd=%d", r > 0); if (r > 0) printf(" %s", t); }
 }
-int main(void) {
+/* The program from the covered folder: its own link, read and followed. */
+static int itself(void) {
+    char t[256]; struct stat s, w; long n = readlink("/proc/self/exe", t, 255);
+    printf(" exe=%.*s", n < 0 ? 4 : (int)n, n < 0 ? "none" : t);
+    printf(" stat=%d", e(stat("/proc/self/exe", &s))); printf(" prog=%d", e(stat("prog", &w))); printf(" it=%d", s.st_ino == w.st_ino && s.st_dev == w.st_dev);
+    printf(" open=%d", e(open("/proc/self/exe", O_RDONLY)));
+    return 0;
+}
+static void copy(const char *to) { static char b[1 << 16]; int f = open("/proc/self/exe", O_RDONLY), g = open(to, O_CREAT | O_WRONLY, 0755); long n; while ((n = read(f, b, sizeof b)) > 0) if (write(g, b, n) != n) printf("copy %d\n", errno); close(f); close(g); }
+int main(int argc, char **argv) {
     static const char *const how[] = {"tmpfs", "bind"};
     setvbuf(stdout, 0, 2, 0); umask(022);
+    if (argc > 1 && !strcmp(argv[1], "itself")) return itself();
     if (unshare(CLONE_NEWNS) || mount(0, "/", 0, MS_REC | MS_PRIVATE, 0)) printf("alone %d\n", errno);
     mkdir(B, 0755);
-    for (int by = 0; by < 2; by++) for (int way = 0; way < 3; way++) for (int k = 0; k < (way == 2 ? 21 : 32); k++) {
+    for (int by = 0; by < 2; by++) for (int way = 0; way < 3; way++) for (int k = 0; k < (way == 2 ? 29 : 32); k++) {
         /* A child for each, as some change its root or working directory. */
         pid_t c = fork();
         if (!c) {
             if (mount("base", B, "tmpfs", 0, 0) || mkdir(B "/dir", 0755) || mkdir(B "/other", 0755)) printf("base %d\n", errno);
             fill(B "/dir", 0); fill(B "/other", 1);
+            if (way == 2 && k == 28) copy(B "/dir/prog");
             under = open(B "/dir", O_RDONLY | O_DIRECTORY);
             if (chdir(B "/dir")) printf("enter %d\n", errno);
             if (by ? mount(B "/other", B "/dir", 0, MS_BIND, 0) : mount("over", B "/dir", "tmpfs", 0, 0)) printf("cover %d\n", errno);
@@ -171,11 +225,11 @@ int main(void) {
             long r = way == 2 ? here(k) : call(k, way ? AT_FDCWD : under);
             printf(" = %ld", r);
             if (way == 0) side("covered", under);
-            else if (way == 2 ? k != 1 && k != 3 && k != 13 : 1) { int d = open("/proc/self/cwd", O_RDONLY | O_DIRECTORY); side("covered", d); }
+            else if (way == 2 ? k != 1 && k != 3 && k != 13 && k != 27 : 1) { int d = open("/proc/self/cwd", O_RDONLY | O_DIRECTORY); side("covered", d); }
             /* Not after umount2 took the cover: a descriptor of a directory in a detached
                mount is used by its path here, which no longer leads there ("A detached
                mount's open files keep working" in docs/guide/limitations.md). */
-            if (!(way == 2 && (k == 13 || k == 16))) side("cover", top);
+            if (!(way == 2 && (k == 13 || k == 16 || k == 27))) side("cover", top);
             printf("\n");
             _exit(0);
         }

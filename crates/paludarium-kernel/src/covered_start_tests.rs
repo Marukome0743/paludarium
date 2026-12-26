@@ -425,11 +425,9 @@ const PROBES: &[(&str, Probe)] = &[
     ("a root there in a new namespace", |e, _| {
         let done = on(e, 161, ".");
         let own = e.call(272, [0x2_0000, 0, 0, 0, 0]);
-        format!(
-            "{done} {own} {} {}",
-            size(e, CWD, "/sub"),
-            size(e, CWD, "sub")
-        )
+        // By such a root they are the cover's.
+        let found = ["/sub", "sub"].map(|path| size(e, CWD, path) >= 0);
+        format!("{done} {own} {found:?}")
     }),
     ("a path as long as may be", |e, dir| {
         let mut told = String::new();

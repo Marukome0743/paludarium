@@ -2454,7 +2454,7 @@ pub(super) fn stat(
                     super::descriptor_block_size(c, &d),
                 ));
             }
-            let target = link(task, entry).ok_or(Errno::ENOENT)??;
+            let target = link_followed(c, task, entry).ok_or(Errno::ENOENT)??;
             let stat = c.files.fs().metadata(&target, true)?;
             return Ok((stat, device(c, &target), BLOCK_SIZE));
         }

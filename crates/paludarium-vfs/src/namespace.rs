@@ -5105,6 +5105,9 @@ impl FileSystem for NamespacedFs {
         let loc = self.locate(&entries, path, true);
         loc.at.map(|i| MountPin::new(&entries[i].token, false))
     }
+    fn name_below_cover(&self, on: u64, place: &[u8]) -> Option<Vec<u8>> {
+        self.below_cover(on, place)
+    }
     fn mount_unique(&self, path: &[u8]) -> Option<u64> {
         let entries = self.table.snapshot();
         if self.fast_found(path, true) {

@@ -1137,8 +1137,22 @@ impl Files {
                 let space = space.lock().unwrap_or_else(PoisonError::into_inner);
                 (Arc::clone(&space.machine), Arc::clone(&space.namespaced))
             };
-            let mut moves = Vec::new();
+            let (_, on) = view.on_mounts();
+            let (mut moves, mut below_cover) = (Vec::new(), Vec::new());
             for (from, to, at, places) in &names {
+                if paludarium_vfs::is_covered(from) {
+                    // No path leads there: a working directory is told by the
+                    // mount it is on.
+                    if let Some((place, to)) = places {
+                        let showings = namespaced.showings(place, to).into_iter();
+                        below_cover.extend(
+                            showings
+                                .filter(|s| s.mounts.takes(on) && below(&cwd, &s.path).is_some())
+                                .map(|s| (s.path, s.shown)),
+                        );
+                    }
+                    continue;
+                }
                 if Arc::ptr_eq(namespaced.table(), ours.table()) {
                     moves.push((from.to_vec(), paludarium_vfs::Shown::At(to.to_vec())));
                 }
@@ -1165,8 +1179,8 @@ impl Files {
                 .chain(roots.map(|root| &root[..]))
                 .collect();
             moves.retain(|(from, _)| paths.iter().any(|p| below(p, from).is_some()));
-            if !moves.is_empty() {
-                views.push((view, moves));
+            if !(moves.is_empty() && below_cover.is_empty()) {
+                views.push((view, moves, below_cover));
             }
         }
         Renaming { views }
@@ -1437,8 +1451,9 @@ impl Files {
     }
     /// Makes the directory at the resolved `path` the root, for every task
     /// that shares it (`set_fs_root`); `EINVAL` where the filesystem cannot
-    /// keep to one.
+    /// keep to one. One that is covered is by its path what covers it.
     pub(crate) fn set_root(&self, path: Vec<u8>) -> Result<(), Errno> {
+        let path = paludarium_vfs::uncovered(path);
         let machine = self.machine_fs();
         let pin = machine.mount_pin(&path);
         self.on.lock().unwrap_or_else(PoisonError::into_inner).root = machine.mount_unique(&path);
@@ -16308,7 +16323,7 @@ pub(crate) fn landlock_name(c: &Context<'_>, p: &[u8], request: u64) -> Result<(
         return Ok(());
     }
     match landlock_target(c, p, false) {
-        Some(target) => crate::landlock::check(c, crate::landlock::parent(&target), request),
+        Some(target) => crate::landlock::check(c, &crate::landlock::parent(&target), request),
         None => Ok(()),
     }
 }
@@ -17830,17 +17845,22 @@ fn named_target(h: &Holder, d: &Descriptor) -> Result<Vec<u8>, Errno> {
                 name
             }
         }
-        _ => current_path_in(&*h.fs, d, stat.inode).unwrap_or_else(|| {
+        _ if let Some(path) = current_path_in(&*h.fs, d, stat.inode) => {
+            paludarium_vfs::uncovered(path)
+        }
+        _ => {
             // Its name is there still, below a mount that covers it.
+            let named = d.file.dentry_path();
             if stat.links != 0
-                && let Some((path, false)) = d.file.dentry_path()
+                && let Some((path, false)) = named
             {
-                return path;
+                return Ok(path);
             }
-            let mut path = opened_path(d);
+            // The last name it had, whoever renamed it.
+            let mut path = named.map_or_else(|| opened_path(d), |(path, _)| path);
             path.extend_from_slice(b" (deleted)");
             path
-        }),
+        }
     })
 }
 /// Where `p` is after a rename of `old` to `new` moved it, if it is at
@@ -17947,7 +17967,9 @@ fn under(at: &[u8], rest: &[u8]) -> Vec<u8> {
 /// its mount namespace shows them, that move, and what the mount there
 /// shows of where to.
 pub(crate) struct Renaming {
-    views: Vec<(FilesView, Vec<Move>)>,
+    /// What moves the root and the working directory of each, and what moves
+    /// that directory alone, where it is covered.
+    views: Vec<(FilesView, Vec<Move>, Vec<Move>)>,
 }
 /// A path, from the machine's root, that a rename moves, and what a mount
 /// shows of where to.
@@ -18007,7 +18029,7 @@ impl Renaming {
     /// Moves them, once the rename is made: each keeps its holds, as the
     /// files and mounts they are on stay the same.
     pub(crate) fn apply(self) {
-        for (view, moves) in &self.views {
+        for (view, moves, below_cover) in &self.views {
             let (Some(space), Some(root), Some(cwd), Some(left)) = (
                 view.space.upgrade(),
                 view.root.upgrade(),
@@ -18019,7 +18041,9 @@ impl Renaming {
             let mut left = left.lock().unwrap_or_else(PoisonError::into_inner);
             let was_out = left.cwd.is_some();
             let mut cwd = cwd.lock().unwrap_or_else(PoisonError::into_inner);
-            follow(&mut cwd, &mut left.cwd, moves);
+            if !follow(&mut cwd, &mut left.cwd, below_cover) {
+                follow(&mut cwd, &mut left.cwd, moves);
+            }
             // Back in the mount it left, which an `fchdir` to it meanwhile may
             // not have named.
             if was_out
@@ -18094,7 +18118,8 @@ pub(crate) fn mapped_path(c: &Context<'_>, d: &Descriptor) -> Option<Vec<u8>> {
         return Some(memfd.mapped_name());
     }
     let stat = d.file.stat().ok()?;
-    Some(current_path(c.files, d, stat.inode).unwrap_or_else(|| opened_path(d)))
+    let path = current_path(c.files, d, stat.inode).unwrap_or_else(|| opened_path(d));
+    Some(paludarium_vfs::uncovered(path))
 }
 /// The entries of `/proc/self/fd`: `.`, `..` and a link per descriptor, in
 /// order, as Linux lists them.

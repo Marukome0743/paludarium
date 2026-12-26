@@ -38,7 +38,12 @@ fn validate(path: &[u8]) -> Result<(), Errno> {
     if path.is_empty() {
         return Err(Errno::ENOENT);
     }
-    if path.len() >= PATH_MAX {
+    // As long as the place it is of, not as that place is written.
+    let length = match is_covered(path) {
+        true => uncovered(path.to_vec()).len(),
+        false => path.len(),
+    };
+    if length >= PATH_MAX {
         return Err(Errno::ENAMETOOLONG);
     }
     for p in path.split(|b| *b == b'/') {
@@ -401,6 +406,12 @@ pub trait FileSystem: HostFs {
     /// mount a working directory or a root set there is on, as Linux's
     /// `struct path` keeps its mount: none where there are no mounts.
     fn mount_unique(&self, _path: &[u8]) -> Option<u64> {
+        None
+    }
+    /// `place`, on the mount of unique ID `on`, by the name that leads there
+    /// below what covers it now ([`NamespacedFs::below_cover`]): none where
+    /// nothing does.
+    fn name_below_cover(&self, _on: u64, _place: &[u8]) -> Option<Vec<u8>> {
         None
     }
     /// The mount holding `path`, for a file opened there, a last symbolic
