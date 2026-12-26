@@ -436,75 +436,6 @@ static int first_init(void) {
     failed |= umount2("proc", MNT_DETACH);
     return rmdir("proc") || failed;
 }
-/* A setting of the network namespace it was opened in, for one who has another. */
-static int setting(void) {
-    int fd = unshare(CLONE_NEWNET) ? -1 : open("/proc/sys/net/ipv4/ip_forward", O_RDONLY);
-    /* The open file alone does not keep its namespace, whose files would soon be gone (ENOENT). */
-    int kept = open("/proc/self/ns/net", O_RDONLY), directory = open("/proc/sys/net/ipv4", O_RDONLY | O_DIRECTORY);
-    if (fd < 0 || directory < 0 || kept < 0 || nobodys() || prctl(PR_SET_DUMPABLE, 1) || unshare(CLONE_NEWUSER | CLONE_NEWNET))
-        return 1;
-    whose("setting", fd);
-    /* Root there, which the owner of the file is not. */
-    int map = open("/proc/self/uid_map", O_WRONLY);
-    if (write(map, "0 65534 1", 9) != 9) return 2;
-    whose("setting as root", fd);
-    whose("directory as root", directory);
-    const struct timespec given[2] = {{SECONDS + 1, 5}, {SECONDS + 2, 6}};
-    printf("setting as root:");
-    say("given", do_times(fd, NULL, given, 0));
-    printf("\n");
-    return 0;
-}
-
-/* A message of rtnetlink; `body` is of words, as this machine has them. */
-static int link_message(unsigned type, const unsigned *body, unsigned words) {
-    unsigned message[32] = {16 + 4 * words, type, 1, 0}, answer[64] = {0};
-    memcpy(message + 4, body, 4 * words);
-    int fd = socket(AF_NETLINK, SOCK_RAW, 0);
-    int failed = send(fd, message, message[0], 0) != (long)message[0] || recv(fd, answer, sizeof answer, 0) < 20;
-    close(fd);
-    return failed || answer[4];
-}
-/* Settings of a network device that is gone. */
-static int of_device(const char *label, int removes) {
-    enum { NEW = 16 | 0x605 << 16, DELETE = 17 | 5 << 16, NAME = 7 | 3 << 16, VA = 0x6176, VB = 0x6276 };
-    /* A veth `va` whose other end is `vb`. */
-    static const unsigned made[] = {0, 1000, 0, 0, NAME, VA, 48 | 18 << 16, 9 | 1 << 16, 0x68746576, 0,
-                                    32 | 2 << 16, 28 | 1 << 16, 0, 1001, 0, 0, NAME, VB};
-    static const unsigned gone[] = {0, 1000, 0, 0};
-    static const char *const paths[] = {"/proc/sys/net/ipv4/conf/va/forwarding", "/proc/sys/net/ipv4/neigh/va/app_solicit",
-                                        "/proc/sys/net/ipv4/conf/va", "/proc/sys/net/ipv4/neigh/va"};
-    if (unshare(CLONE_NEWNET) || link_message(NEW, made, COUNT(made))) return 1;
-    int fds[COUNT(paths)];
-    for (unsigned i = 0; i < COUNT(paths); i++)
-        if ((fds[i] = open(paths[i], O_RDONLY)) < 0) return 2;
-    /* A device that is not removed lives on in its namespace, which `kept` keeps. */
-    int kept = open("/proc/self/ns/net", O_RDONLY);
-    if (kept < 0 || (removes ? link_message(DELETE, gone, COUNT(gone)) : unshare(CLONE_NEWNET))) return 3;
-    for (int who = 0; who < 2; who++) {
-        if (who && nobodys()) return 4;
-        for (unsigned i = 0; i < COUNT(paths); i++) {
-            const struct timespec given[2] = {{SECONDS + 1, 5}, {SECONDS + 2, 6}};
-            char what[64];
-            snprintf(what, sizeof what, "%s %d %u", label, who, i);
-            whose(what, fds[i]);
-            printf("%s:", what);
-            say("given", do_times(fds[i], NULL, given, 0));
-            say("read", told(syscall(SYS_faccessat2, fds[i], "", R_OK, AT_EMPTY_PATH)));
-            say("write", told(syscall(SYS_faccessat2, fds[i], "", W_OK, AT_EMPTY_PATH)));
-            struct stat now;
-            if (!removes) say("kept", fstat(fds[i], &now) ? -errno : now.st_mtime == SECONDS + 2);
-            printf("\n");
-        }
-    }
-    return 0;
-}
-static int removed(void) {
-    return of_device("removed", 1);
-}
-static int left(void) {
-    return of_device("left", 0);
-}
 
 /* Which of two faults a call tells of. */
 static void both_wrong(void) {
@@ -547,7 +478,7 @@ int main(int argc, char **argv) {
     int missed = first == 3 && remember();
     if (!first) {
         both_wrong();
-        missed |= apart(directories) | apart(reused) | apart(first_init) | apart(setting) | apart(removed) | apart(left);
+        missed |= apart(directories) | apart(reused) | apart(first_init);
     }
     for (unsigned who = 0; who < COUNT(callers); who++)
         for (unsigned part = first; part < end; part++) {

@@ -1986,44 +1986,21 @@ pub(crate) fn permission(
     mode: u64,
 ) -> Result<(), Errno> {
     match setting(c, entry) {
-        None => directory_permission(mode),
+        None if mode & 2 != 0 => Err(Errno::EACCES),
+        None => Ok(()),
         Some((value, writers)) => allows(&value, &writers, credentials, mode),
     }
 }
 
-/// Whether what the open file or directory `file` of `/proc/sys` shows is
-/// gone, asked in the network namespace it was opened in, wherever the caller
-/// is now: `None` for any other file.
-pub(crate) fn opened_gone(file: &dyn FileHandle) -> Option<bool> {
-    let file = file.as_any()?;
-    if let Some(directory) = file.downcast_ref::<crate::proc::OwnDirectory>() {
-        return directory.settings_gone();
-    }
-    let file = file.downcast_ref::<SettingFile>()?;
-    Some(matches!(&file.value, Value::Net(net) if net.gone()))
-}
 /// [`permission`] for the open `file`, by the namespaces it was opened in;
-/// `None` if it is none of `/proc/sys`. Those of a network device go with it
-/// (`ENOENT`).
+/// `None` if it is not a setting.
 pub(crate) fn opened_permission(
     file: &Arc<dyn FileHandle>,
     credentials: &crate::credentials::Credentials,
     mode: u64,
 ) -> Option<Result<(), Errno>> {
-    if opened_gone(&**file)? {
-        return Some(Err(Errno::ENOENT));
-    }
-    let Some(file) = file.as_any()?.downcast_ref::<SettingFile>() else {
-        return Some(directory_permission(mode));
-    };
+    let file = file.as_any()?.downcast_ref::<SettingFile>()?;
     Some(allows(&file.value, &file.writers, credentials, mode))
-}
-/// `proc_sys_permission` of a directory, whose mode is 0555 for root too.
-fn directory_permission(mode: u64) -> Result<(), Errno> {
-    if mode & 2 != 0 {
-        return Err(Errno::EACCES);
-    }
-    Ok(())
 }
 
 fn allows(
@@ -2590,8 +2567,10 @@ pub(crate) fn open(
         if crate::files::opens_to_write(flags) {
             return Err(Errno::EISDIR);
         }
-        let directory = crate::proc::OwnDirectory::opened(flags, stat(c, entry));
-        return Ok(Arc::new(directory.of_settings(directory_gone(c, entry))));
+        return Ok(Arc::new(crate::proc::OwnDirectory::opened(
+            flags,
+            stat(c, entry),
+        )));
     };
     // Mode 0200: `test_perm` gives root the owner's bits, which do not let
     // it read, and everyone else none.
@@ -2856,33 +2835,6 @@ enum Value {
     User(Arc<Ledger>, Arc<Namespace>, Item),
 }
 
-/// What tells whether the directory `entry` that the caller opens is gone:
-/// one of `/proc/sys/net` with its network namespace, which it does not keep,
-/// and one of a device with the device.
-fn directory_gone(c: &Context<'_>, entry: Entry) -> crate::proc::LiveGone {
-    let (network, device) = match entry {
-        Entry::Directory(directory) if directory.net() => {
-            let device = match directory {
-                Directory::Device4(Target::Device(index))
-                | Directory::Device6(Target::Device(index))
-                | Directory::NeighOf(_, Some(index)) => Some(index),
-                _ => None,
-            };
-            (c.network().map(|network| Arc::downgrade(&network)), device)
-        }
-        _ => (None, None),
-    };
-    Arc::new(move || {
-        let Some(network) = &network else {
-            return false;
-        };
-        let Some(network) = network.upgrade() else {
-            return true;
-        };
-        device.is_some_and(|index| network.devices().by_index(index).is_none())
-    })
-}
-
 /// A file of `/proc/sys/net` as opened: of the opener's network
 /// namespace, whose devices have the settings and follow them.
 struct NetFile {
@@ -2893,20 +2845,6 @@ struct NetFile {
 }
 
 impl NetFile {
-    /// Whether it is a setting of a device that is no longer there.
-    fn gone(&self) -> bool {
-        let index = match self.file {
-            Net::Forwarding(Target::Device(index))
-            | Net::RpFilter(Target::Device(index))
-            | Net::DisableIpv6(Target::Device(index))
-            | Net::Forwarding6(Target::Device(index))
-            | Net::AcceptDad(Target::Device(index))
-            | Net::HopLimit(Target::Device(index))
-            | Net::Neigh(_, Some(index), _) => index,
-            _ => return false,
-        };
-        self.network.devices().by_index(index).is_none()
-    }
     /// What a write of `buf` at `position` to one of ICMP's limits sets, as
     /// `parse` reads it: none past the start (`proc_first_pos_non_zero_ignore`).
     fn icmp_parsed(
