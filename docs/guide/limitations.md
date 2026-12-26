@@ -3358,8 +3358,10 @@ still follow 7.0 and are moving to master
     spellings apart for the other mounts in them too. Once another mount goes
     by the same name to the same directory, as a bind mount of `/data/Dir/n`
     where one of `/data/Dir` shows it, `/data/Dir/N` leads into the mount from
-    start-up as well, and no longer once that other mount is gone. On Linux it
-    always does (being implemented).
+    start-up as well, and no longer once that other mount is gone. That is so
+    for a process whose mount namespace has a mount made outside `/proc`,
+    `/dev` and `/sys`; for another, only calls that make, move or remove mounts
+    go by that name. On Linux it always does (being implemented).
 - **A lookup beside a rename above a mount**: while one thread renames a
   directory above a mount, a lookup in another thread by the new path may for a
   moment find the file that the mount covers, where Linux leads to the mount or
