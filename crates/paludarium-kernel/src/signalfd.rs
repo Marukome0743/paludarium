@@ -290,17 +290,9 @@ fn read_signals(
     let mut taken = 0;
     let mut slept = crate::waits::Slept::default();
     while taken < records {
-        // Again each time, as the actions may change while it waits.
-        let immutable = signals::immutable_set(
-            &c.group
-                .shared_actions()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        let mask = file.mask.load(Ordering::SeqCst) & !immutable;
         let ticket = c.files.readiness.token.value();
         let host = c.host;
-        if let Some(signal) = slept.attempt(host, || next(c, mask))? {
+        if let Some(signal) = slept.attempt(host, || next(c, file))? {
             let record = siginfo(&signals::siginfo(c.process, &signal));
             out[taken * RECORD..][..RECORD].copy_from_slice(&record);
             taken += 1;
@@ -322,16 +314,30 @@ fn read_signals(
     Ok(taken * RECORD)
 }
 
-/// [`take`], unless a wake-up is to be counted before one is taken.
-fn next(c: &mut Context<'_>, mask: u64) -> Result<Option<signals::PendingSignal>, Errno> {
+/// [`take`] of a signal `file` selects, unless a wake-up is to be counted
+/// before one is taken.
+fn next(c: &mut Context<'_>, file: &SignalFile) -> Result<Option<signals::PendingSignal>, Errno> {
+    // Again each time, as the actions and the file's mask may change while
+    // it waits.
+    let immutable = signals::immutable_set(
+        &c.group
+            .shared_actions()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let mask = file.mask.load(Ordering::SeqCst) & !immutable;
     if !crate::waits::held() {
         return Ok(take(c, mask));
     }
     c.group.drain_process(c.process);
     c.inbox.drain(c.process);
-    if signals::lowest_in(&c.process.pending, mask).is_some()
-        || c.group.process_pending_set().0 & mask != 0
-    {
+    // Not one that taking would drop, as of a timer set again since.
+    let takes = |signal: &signals::PendingSignal| {
+        (1..=64).contains(&signal.number)
+            && mask >> (signal.number - 1) & 1 != 0
+            && c.group.would_deliver(signal)
+    };
+    if c.process.pending.iter().any(takes) || c.group.process_pending_signals().iter().any(takes) {
         crate::waits::moves()?;
     }
     Ok(None)
