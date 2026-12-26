@@ -10809,6 +10809,30 @@ fn an_async_loopback_socket_signals_room_below_its_low_water_mark() {
     }
     assert!(left < held && left * 2 >= 1000, "{held} {left}");
     assert_eq!(room_signals(&f), 0);
+    // Between half the mark and the mark a write goes in though a poll finds
+    // no room: a wake-up counts before each that does, and before none that
+    // does not.
+    assert_eq!(option(&mut f, client, 6, 25, left as i32 + 1), 0);
+    assert_eq!(readable(&mut f, client) & crate::events::OUT, 0);
+    let file = Arc::clone(&f.kernel.files.descriptor(client).unwrap().file);
+    let mut went = 0;
+    loop {
+        let before = unsent(&mut f, client);
+        let held = crate::waits::hold(|| file.write(&[7; 4096]));
+        assert_eq!(unsent(&mut f, client), before);
+        match file.write(&[7; 4096]) {
+            Ok(_) => assert_eq!(held, Err(crate::waits::WAKES)),
+            full => {
+                assert_eq!((held, full), (full, Err(Errno::EAGAIN)));
+                break;
+            }
+        }
+        went += 1;
+        assert!(went < 64);
+    }
+    assert!(went > 0);
+    assert_eq!(option(&mut f, client, 6, 25, 1000), 0);
+    room_signals(&f);
     // It reads the rest, and the last bytes go.
     let mut read = 0;
     while unsent(&mut f, client) > 0 && read < 64 {

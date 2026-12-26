@@ -2010,6 +2010,7 @@ impl NetlinkSocket {
         let Some(first) = s.queue.front() else {
             return Err(Errno::EAGAIN);
         };
+        crate::waits::moves()?;
         // The caller's length, which `max_recvmsg_len` keeps.
         let asked = target.len();
         let buf = target.sized(first.bytes.len())?;

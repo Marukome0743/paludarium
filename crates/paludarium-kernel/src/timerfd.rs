@@ -533,6 +533,7 @@ impl FileHandle for TimerFile {
         if state.ticks == 0 {
             return Err(Errno::EAGAIN);
         }
+        crate::waits::moves()?;
         buf[..8].copy_from_slice(&state.ticks.to_le_bytes());
         state.ticks = 0;
         state.expired = None;
