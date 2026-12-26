@@ -1,0 +1,43 @@
+# Fork-only trial (not for a PR): what a read or write costs with a deadline
+# task's wake-up counted first.
+name: deadline wake cost
+on:
+  push:
+    branches: ['trial/dl-cost*']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  MAIN: e5840b6db4f2
+  RUSTFLAGS_ALIGNED: -Cllvm-args=-align-all-functions=6 -Cllvm-args=-align-loops=64
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/guest-toolchain
+        with:
+          packages: musl-tools
+      - name: Build
+        run: |
+          lscpu | grep 'Model name'; uname -r
+          mkdir -p bin shared && head -c 1M /dev/urandom > shared/f && musl-gcc -static -O2 -w -o bin/calls .github/dlcost/calls.c
+          git worktree add ../old "$MAIN"
+          for v in "new ." "base ../old"; do set -- $v; (cd $2 && RUSTFLAGS="$RUSTFLAGS_ALIGNED" cargo build --locked --release -p paludarium) && cp $2/target/release/paludarium bin/$1; done
+          cp bin/base bin/same; sha256sum bin/*
+      - name: Cost
+        run: |
+          s=(); for v in base same new; do s+=("$v=taskset -c 1 bin/$v --no-jit --mount $PWD/shared:/m bin/calls"); done
+          export SIZES="getpid=300000 pipe1=100000 pipe4k=80000 unix=60000 dgram=60000 eventfd=100000 file=100000 signalfd=50000 msg=80000 pingpong=10000"
+          python3 .github/dlcost/calls.py 21 "${s[@]}"
