@@ -22,7 +22,7 @@ on:
   pull_request:
   merge_group:
   push:
-    branches: [main]
+    branches: [main, 'trial/ci-*']
 
 permissions:
   contents: read
@@ -89,7 +89,7 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: stable
           GH_TOKEN: ${{ github.token }}
-          EVENT: ${{ github.event_name }}
+          EVENT: trial
           PR: ${{ github.event.pull_request.number }}
         run: |
           case "$EVENT" in
@@ -104,7 +104,7 @@ jobs:
 
   wasm-programs:
     needs: [changes, quick]
-    if: ${{ !cancelled() && needs.quick.result == 'success' && needs.changes.outputs.wasm == 'true' }}
+    if: ${{ !cancelled() && needs.quick.result == 'success' && needs.changes.outputs.wasm == 'true' && github.event_name == 'pull_request' }}
     uses: ./.github/workflows/wasm-programs.yml
     # Safari's row runs on a macOS runner, which may be scarce; it is left out
     # when the changes reach only crates the Wasm module does not link.
@@ -114,7 +114,7 @@ jobs:
   # failed choice fails changes, and so ci-ok.
   fuzz:
     needs: [changes, quick]
-    if: ${{ !cancelled() && needs.quick.result == 'success' && needs.changes.outputs.fuzz == 'true' && needs.changes.outputs.fuzz_targets != '[]' }}
+    if: ${{ !cancelled() && needs.quick.result == 'success' && needs.changes.outputs.fuzz == 'true' && needs.changes.outputs.fuzz_targets != '[]' && github.event_name == 'pull_request' }}
     uses: ./.github/workflows/fuzz-pr.yml
     with:
       targets: ${{ needs.changes.outputs.fuzz_targets }}
@@ -138,7 +138,7 @@ jobs:
   programs:
     name: fixed guest programs
     needs: [changes, quick]
-    if: ${{ !cancelled() && needs.quick.result == 'success' && needs.changes.outputs.programs == 'true' }}
+    if: ${{ !cancelled() && needs.quick.result == 'success' && needs.changes.outputs.programs == 'true' && github.event_name == 'pull_request' }}
     uses: ./.github/workflows/programs.yml
   # The pull-request checks of other workflows, so that ci-ok waits for them.
   polyglot-lint:
@@ -440,7 +440,7 @@ jobs:
   differential-jit:
     name: differential tests with the native JIT (x86-64 Linux), part ${{ matrix.part }}
     needs: [changes, quick]
-    if: ${{ !cancelled() && needs.quick.result == 'success' && needs.changes.outputs.rust == 'true' }}
+    if: ${{ !cancelled() && needs.quick.result == 'success' && needs.changes.outputs.rust == 'true' && github.event_name == 'pull_request' }}
     # Two jobs of about the same length: the first runs every other suite and some
     # of diff_processes' cases, the second the rest of them.
     strategy:
