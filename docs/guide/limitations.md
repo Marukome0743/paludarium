@@ -3325,7 +3325,9 @@ still follow 7.0 and are moving to master
     was made with, and another leads to the host's file under it, which
     `rmdir` or `unlink` can then remove. So it is for a file with several
     links in one directory on hosts other than macOS, as they do not tell
-    which link another spelling is.
+    which link another spelling is. macOS may name the wrong one of them while
+    another program looks at that, where the two spellings differ by more than
+    their case, as `é` in one character or in two.
   - A directory of a Linux host with names that are not ASCII is asked for its
     `+F` flag, and one whose names have no letters is taken to tell them apart.
   - A rename that only changes the case of a name changes the host's file on
@@ -3344,6 +3346,9 @@ still follow 7.0 and are moving to master
     `mountinfo` may leave out the mounts below such a root.
   - A bind mount whose source and place name one directory by two spellings, as
     `/data/Dir` on `/data/DIR/m`, is found by the spelling of its place alone.
+    So is a mount from start-up that spells the directory of another one
+    differently, as `/data/DIR/n` beside `/data/Dir`: its parent in `mountinfo`
+    is then the mount that both are in.
   - A host whose files have no number (inode) tells the spellings apart too, as
     a mount is found by its file's number and by the name the host lists.
     When another program of the host renames a directory, the mounts on it and

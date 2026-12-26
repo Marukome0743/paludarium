@@ -508,6 +508,90 @@ fn a_root_by_another_spelling_is_not_left() {
     assert!(rooted.metadata(b"/data/DIR/../M/mark", false).is_ok());
 }
 
+/// So it does where the mounts from start-up alone name the root's directory,
+/// from the root itself, a link's text and below another mount.
+#[test]
+fn a_root_above_a_start_up_mount_is_not_left_by_another_spelling() {
+    for elsewhere in [false, true] {
+        let (base, host, below) = (MemFs::new(), MemFs::new(), MemFs::new());
+        base.mkdir(b"/tmp", 0o755).unwrap();
+        host.mkdir(b"/Dir", 0o755).unwrap();
+        host.mkdir(b"/Dir/n", 0o755).unwrap();
+        host.open(b"/out", 0o102, 0o644).unwrap();
+        host.open(b"/Dir/in", 0o102, 0o644).unwrap();
+        host.symlink(b"/../out", b"/Dir/link").unwrap();
+        host.symlink(b"/in", b"/Dir/own").unwrap();
+        let mut mounted = MountedFs::new(base);
+        let folding = |files| Arc::new(Folding::new(files, false));
+        mounted.mount(b"/data".to_vec(), folding(host)).unwrap();
+        mounted
+            .mount(b"/data/Dir/n".to_vec(), folding(below))
+            .unwrap();
+        let lower: Arc<dyn FileSystem> = Arc::new(mounted);
+        let fs = NamespacedFs::new(Arc::clone(&lower), MountTable::new(&*lower));
+        if elsewhere {
+            fs.mount(b"/tmp", tmpfs(0)).unwrap();
+        }
+        for root in ["/data/Dir", "/data/DIR"] {
+            let rooted = fs.rooted(root.as_bytes()).unwrap();
+            for (name, there) in [
+                ("../out", false),
+                ("../in", true),
+                ("n/../../out", false),
+                ("N/../../in", true),
+                ("link", false),
+                ("own", true),
+                ("n/../../../data/out", false),
+            ] {
+                let path = format!("{root}/{name}");
+                let found = rooted.metadata(path.as_bytes(), true).is_ok();
+                assert_eq!(found, there, "{elsewhere} {path}");
+            }
+        }
+    }
+}
+
+/// A mount from start-up is found by the spelling it was made with alone once
+/// another file is in the place of its own, whatever is mounted later.
+#[test]
+fn another_file_in_a_start_up_mounts_place_is_told_apart() {
+    for early in [false, true] {
+        let (base, host, below) = (MemFs::new(), MemFs::new(), MemFs::new());
+        base.mkdir(b"/tmp", 0o755).unwrap();
+        host.mkdir(b"/Dir", 0o755).unwrap();
+        host.mkdir(b"/Dir/n", 0o755).unwrap();
+        below.open(b"/there", 0o102, 0o644).unwrap();
+        let host = Arc::new(Folding::new(host, false));
+        let mut mounted = MountedFs::new(base);
+        mounted.mount(b"/data".to_vec(), host.clone()).unwrap();
+        let below = Arc::new(Folding::new(below, false));
+        mounted.mount(b"/data/Dir/n".to_vec(), below).unwrap();
+        let lower: Arc<dyn FileSystem> = Arc::new(mounted);
+        let another = || {
+            host.rename(b"Dir/n", b"Dir/old").unwrap();
+            host.mkdir(b"Dir/n", 0o755).unwrap();
+            host.open(b"Dir/n/another", 0o102, 0o644).unwrap();
+        };
+        if early {
+            another();
+        }
+        let fs = NamespacedFs::new(Arc::clone(&lower), MountTable::new(&*lower));
+        if !early {
+            assert!(is_there(&fs, "/data/Dir/N/there"));
+            another();
+        }
+        for elsewhere in [false, true] {
+            if elsewhere {
+                fs.mount(b"/tmp", tmpfs(0)).unwrap();
+            }
+            let how = format!("{early} {elsewhere}");
+            assert!(is_there(&fs, "/data/DIR/n/there"), "{how}");
+            assert!(is_there(&fs, "/data/Dir/N/another"), "{how}");
+            assert!(!is_there(&fs, "/data/Dir/N/there"), "{how}");
+        }
+    }
+}
+
 /// A name goes with its mount, and no walk asks the host again for one it
 /// knows, or for one that is another file.
 #[test]

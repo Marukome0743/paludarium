@@ -253,6 +253,13 @@ pub trait FileSystem: HostFs {
     fn uncovered(&self, _point: &[u8]) -> Option<Arc<dyn FileSystem>> {
         None
     }
+    /// The number of the file that the last name of `path` had as a mount from
+    /// start-up was put on or below it, for each spelling to lead to that file
+    /// alone: none in it where its directory tells the spellings apart, and
+    /// none at all for any other name.
+    fn named_file(&self, _path: &[u8]) -> Option<Option<u64>> {
+        None
+    }
     /// The mounts, root first, for `/proc/self/mountinfo`.
     fn mounts(&self) -> Vec<MountPoint> {
         vec![MountPoint::boot(0, b"/".to_vec(), "tmpfs")]

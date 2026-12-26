@@ -590,10 +590,15 @@ impl NativeFs {
             None => self.root.try_clone(),
         };
         let how = EVENTS_ONLY | THE_LINK | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let file = rustix::fs::openat(&above.ok()?, p.file_name()?, how, Mode::empty()).ok()?;
-        let mut path = rustix::fs::getpath(&file).ok()?.into_bytes();
-        let name = path.split_off(path.iter().rposition(|&b| b == b'/')? + 1);
-        (!name.is_empty()).then(|| std::ffi::OsString::from_vec(name))
+        let above = above.ok()?;
+        let file = rustix::fs::openat(&above, p.file_name()?, how, Mode::empty()).ok()?;
+        let path = rustix::fs::getpath(&file).ok()?.into_bytes();
+        let end = path.iter().rposition(|&b| b == b'/')?;
+        let name = path[end + 1..].to_vec();
+        // The path of another link, in another directory, tells nothing here.
+        let above = rustix::fs::getpath(&above).ok()?.into_bytes();
+        let here = path[..end] == *above.strip_suffix(b"/").unwrap_or(&above);
+        (here && !name.is_empty()).then(|| std::ffi::OsString::from_vec(name))
     }
     /// [`made`] for the file just made at `p`; one that is gone already
     /// has nothing to drop.
@@ -1489,14 +1494,17 @@ impl HostFs for NativeFs {
             .filter(|other| self.key(other, false) == Ok(key));
         let last = |p: &[u8]| Some(bytes(Path::new(path(p).ok()?.file_name()?)));
         // Of several links to the file, which one it is cannot be told but
-        // by a host that opens it as one of them.
-        if let Some(opened) = opened {
-            let opened = bytes(Path::new(&opened));
+        // on a host that opens it as one of them: by the case alone, and
+        // else by the name it opened.
+        if cfg!(target_os = "macos") {
             let folded = |name: &[u8]| String::from_utf8_lossy(name).to_lowercase();
             let given = folded(&bytes(Path::new(name)));
             let same: Vec<_> = same.filter_map(|one| last(&one)).collect();
             let by_case = same.iter().find(|one| folded(one) == given);
-            return by_case.or(same.iter().find(|one| **one == opened)).cloned();
+            let opened = opened.map(|opened| bytes(Path::new(&opened)));
+            let by_name = same.iter().find(|one| Some(*one) == opened.as_ref());
+            let only = same.first().filter(|_| same.len() == 1);
+            return by_case.or(by_name).or(only).cloned();
         }
         match (same.next(), same.next()) {
             (Some(one), None) => last(&one),
@@ -2245,6 +2253,41 @@ mod files_tests {
             let mut wrong = std::collections::BTreeMap::new();
             for _ in 0..3000 {
                 for (name, listed) in [("ALPHA", Some("alpha")), ("alpha", None), ("beta", None)] {
+                    let told = fs.listed_name(name.as_bytes());
+                    if told.as_deref() != listed.map(str::as_bytes) {
+                        *wrong.entry((name, told)).or_insert(0) += 1;
+                    }
+                }
+            }
+            done.store(true, Ordering::SeqCst);
+            assert!(wrong.is_empty(), "{wrong:?}");
+        });
+    }
+    /// A link of another directory that a program looks at, named as the
+    /// spelling asked about, is not that spelling's own.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_spelling_is_not_of_a_link_of_another_directory() {
+        let x = Fixture::new();
+        let fs = x.fs();
+        fs.mkdir(b"a", 0o700).unwrap();
+        fs.mkdir(b"b", 0o700).unwrap();
+        fs.open(b"a/alpha", 66, 0o600).unwrap();
+        fs.link(b"a/alpha", b"b/ALPHA").unwrap();
+        if fs.metadata(b"a/ALPHA", false).is_err() {
+            return; // On a volume that tells them apart.
+        }
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let fs = x.fs();
+                while !done.load(Ordering::SeqCst) {
+                    let _ = fs.metadata(b"b/ALPHA", false);
+                }
+            });
+            let mut wrong = std::collections::BTreeMap::new();
+            for _ in 0..3000 {
+                for (name, listed) in [("a/ALPHA", Some("alpha")), ("a/alpha", None)] {
                     let told = fs.listed_name(name.as_bytes());
                     if told.as_deref() != listed.map(str::as_bytes) {
                         *wrong.entry((name, told)).or_insert(0) += 1;

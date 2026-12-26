@@ -1868,7 +1868,7 @@ fn generated_place(path: &[u8]) -> bool {
 impl NamespacedFs {
     #[must_use]
     pub fn new(lower: Arc<dyn FileSystem>, table: Arc<MountTable>) -> Self {
-        Self {
+        let new = Self {
             view: Arc::clone(&lower),
             lower_devices: GENERATED_PLACES
                 .iter()
@@ -1878,7 +1878,11 @@ impl NamespacedFs {
             root: b"/".to_vec(),
             failfs: false,
             types: Vec::new(),
-        }
+        };
+        // Those of the mounts from start-up, before a rename or another
+        // program of the host changes which files have them.
+        new.names();
+        new
     }
     #[must_use]
     pub fn table(&self) -> &Arc<MountTable> {

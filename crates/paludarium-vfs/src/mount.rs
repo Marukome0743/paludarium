@@ -166,6 +166,23 @@ impl MountedFs {
         let name = self.names.kept(&*files, on, path, inode)?;
         Some(renamed_last(path, &name))
     }
+    /// The root as a walk that comes to it spells it.
+    fn root_as_walked(&self) -> std::borrow::Cow<'_, [u8]> {
+        if self.names.is_empty() || self.root == b"/" {
+            return std::borrow::Cow::Borrowed(&self.root);
+        }
+        let mut at = Vec::new();
+        for name in self.root.split(|b| *b == b'/').filter(|n| !n.is_empty()) {
+            at.push(b'/');
+            at.extend_from_slice(name);
+            if let Ok(stat) = self.raw_metadata(&at)
+                && let Some(name) = self.respelled(&at, stat.inode)
+            {
+                at = name;
+            }
+        }
+        std::borrow::Cow::Owned(at)
+    }
     fn route<'a>(&'a self, p: &[u8]) -> Result<(usize, &'a dyn HostFs, Vec<u8>), Errno> {
         validate(p)?;
         if !self.private_files.contains(p) {
@@ -249,6 +266,8 @@ impl MountedFs {
         let mut queue = Pending::new(p);
         let mut current = b"/".to_vec();
         let mut links = 0;
+        let own_root = std::cell::OnceCell::new();
+        let own_root = || &**own_root.get_or_init(|| self.root_as_walked());
         // Whether the path, or a last link's text, ends in slashes, however
         // many: they ask for a directory.
         let mut slashed = p.last() == Some(&b'/');
@@ -260,7 +279,7 @@ impl MountedFs {
                 continue;
             }
             if *part == *b".." {
-                if current != b"/" && current != self.root {
+                if current != b"/" && current != *own_root() {
                     let at = current.iter().rposition(|b| *b == b'/').ok_or(Errno::EIO)?;
                     current.truncate(at.max(1));
                 }
@@ -299,7 +318,7 @@ impl MountedFs {
                     if self.failfs {
                         return Err(Errno::EOPNOTSUPP);
                     }
-                    current.clone_from(&self.root);
+                    current = own_root().to_vec();
                 }
                 slashed |= queue.is_empty() && target.last() == Some(&b'/');
                 for component in target.split(|b| *b == b'/').filter(|p| !p.is_empty()).rev() {
@@ -336,6 +355,9 @@ impl FileSystem for MountedFs {
             above: self.above.clone(),
             failfs: true,
         }))
+    }
+    fn named_file(&self, path: &[u8]) -> Option<Option<u64>> {
+        self.names.number(self.mount_above(path)?, path)
     }
     fn uncovered(&self, point: &[u8]) -> Option<Arc<dyn FileSystem>> {
         Some(Arc::new(MountedFs {

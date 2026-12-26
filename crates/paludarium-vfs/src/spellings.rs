@@ -41,8 +41,14 @@ impl Names {
         self.directory(base, directory)
             .is_some_and(|names| names.numbers.contains_key(name))
     }
+    /// The number kept of the file `path`, where it is one of the names.
+    pub(crate) fn number(&self, base: &[u8], path: &[u8]) -> Option<Option<u64>> {
+        let (directory, name) = split(path)?;
+        self.directory(base, directory)?.numbers.get(name).copied()
+    }
     /// Adds each name of `path` below `base`, with the number `old` has for
-    /// its file, or else the one the file has now.
+    /// its file, or `fs` if these are the first, or else the one the file has
+    /// now.
     pub(crate) fn add(&mut self, old: &Self, fs: &dyn FileSystem, base: &[u8], path: &[u8]) {
         self.add_all(old, fs, base, path, false);
     }
@@ -58,9 +64,10 @@ impl Names {
             if !self.has(base, &at, name) {
                 let known = old
                     .directory(base, &at)
-                    .and_then(|names| names.numbers.get(name));
+                    .and_then(|names| names.numbers.get(name).copied())
+                    .or_else(|| (old.at == 0).then(|| fs.named_file(&next))?);
                 let number = match known {
-                    Some(known) => *known,
+                    Some(known) => known,
                     None => number(fs, &next),
                 };
                 // Its directory cannot be asked about without the file.
@@ -199,7 +206,10 @@ impl Spellings {
     /// a rename changed them: they are looked at again.
     pub(crate) fn forget(&self, base: &[u8], paths: [&[u8]; 2]) {
         let mut names = self.names.write().unwrap_or_else(PoisonError::into_inner);
-        let mut new = Names::default();
+        let mut new = Names {
+            at: names.at,
+            ..Names::default()
+        };
         for (of, there) in &names.directories {
             for (at, directory) in there {
                 let gone = |path: &[u8]| {
