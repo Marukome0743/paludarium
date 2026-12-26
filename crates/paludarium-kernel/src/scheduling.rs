@@ -67,6 +67,11 @@ pub(crate) struct Dl {
     pub cpu: u64,
     /// Whether a wake-up is still to be counted.
     pub wake: Wake,
+    /// The task has stopped, throttled, until its next period: from its last
+    /// charge until it goes on, which it tells itself both times. The CPU its
+    /// thread uses meanwhile is the emulator's, to wait. One that has no
+    /// runtime left and has not stopped yet still pays, whoever asks.
+    pub stopped: bool,
 }
 
 /// What is left to count of a deadline task's wake-up. A system call waits
@@ -261,14 +266,20 @@ impl Sched {
             runtime: self.dl_budget(),
             cpu,
             wake: Wake::Counted,
+            stopped: self.dl.stopped,
         };
     }
     /// The CPU time the task has used since it was last brought up to date
     /// (`cpu` now) comes off its runtime, which can go to 0 or below: the
     /// task is then throttled until its next period
-    /// ([`Self::dl_throttled_until`]).
+    /// ([`Self::dl_throttled_until`]). One that has stopped ([`Dl::stopped`])
+    /// uses none.
     pub(crate) fn dl_charge(&mut self, cpu: u64) {
         if !self.deadline_policy() {
+            return;
+        }
+        if self.dl.stopped {
+            self.dl.cpu = self.dl.cpu.max(cpu);
             return;
         }
         let mut has = self.dl.has();
@@ -416,7 +427,7 @@ impl Sched {
         let (look, parts) = seen;
         // What it has if it is awake, by a change before this one.
         let mut awake = None;
-        let deadline_task = was.deadline_policy();
+        let pays = was.deadline_policy() && !was.dl.stopped;
         if let Wake::Changed(last) = &mut was.dl.wake {
             if last.parts != *parts || matches!(look, Look::Asleep) {
                 last.awake = None; // It slept on.
@@ -426,7 +437,7 @@ impl Sched {
                     was.dl.take(has);
                 }
             } else if let Some(has) = &mut last.awake {
-                if deadline_task {
+                if pays {
                     has.charge(cpu);
                 }
                 has.cpu = cpu;
@@ -1703,6 +1714,30 @@ mod tests {
         other.dl_charge(5000);
         assert_eq!(other.dl, Dl::default());
         assert_eq!(other.dl_throttled_until(), None);
+    }
+
+    /// What a task's thread uses, stopped until its next period, does not
+    /// come off the runtime that gives, also when it was given other
+    /// attributes meanwhile. What it uses before it has stopped does, though
+    /// another task's question has counted all its runtime by then.
+    #[test]
+    fn only_a_task_that_has_stopped_pays_for_nothing() {
+        let mut sched = deadline_task(100);
+        sched.dl_charge(12 << 10);
+        assert_eq!(sched.dl.runtime, -(2 << 10));
+        sched.dl_charge(13 << 10);
+        assert_eq!(sched.dl.runtime, -(3 << 10));
+        sched.dl.stopped = true;
+        sched.dl_charge(40 << 10);
+        assert_eq!((sched.dl.runtime, sched.dl.cpu), (-(3 << 10), 40 << 10));
+        let mut renewed = sched;
+        renewed.dl_new_period(1050 << 10, 41 << 10);
+        renewed.dl_charge(50 << 10);
+        assert_eq!((renewed.dl.runtime, renewed.dl.cpu), (10 << 10, 50 << 10));
+        sched.dl_replenish(1100 << 10);
+        sched.dl.stopped = false;
+        sched.dl_charge(41 << 10);
+        assert_eq!((sched.dl.deadline, sched.dl.runtime), (1130 << 10, 6 << 10));
     }
 
     /// A throttled task's wakeup changes nothing: it is up to its next
