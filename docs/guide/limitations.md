@@ -2352,11 +2352,12 @@ still follow 7.0 and are moving to master
   directory in a proc file system that `mount` made on `/proc`. Made at
   another place, such a mount shows there, but not by way of `self` or
   `thread-self` for a file of the caller's, nor once `pivot_root` or a move
-  makes the place `/proc`. `fstatfs` of a file of `/proc` or `/dev` opened while a mount made
-  later shows such files tells the flags of the mount now at the place it was
-  opened at, or of the mount from start-up for one reached by a link of
-  `/dev` (`/dev/fd/.`), where Linux tells those of the mount it was opened on
-  (in progress). A context `fspick` gives cannot reconfigure (`EINVAL`) once
+  makes the place `/proc`. `fstatfs` of a file of `/proc` or `/dev` opened
+  while a mount made later shows such files tells the flags of the mount now at
+  the place it was opened at, or of the mount from start-up for one reached by
+  a link of `/dev` (`/dev/fd/.`), where Linux tells those of the mount it was
+  opened on (in progress). A context `fspick` gives cannot reconfigure
+  (`EINVAL`) once
   the mount it was picked at is unmounted, though its superblock is mounted
   elsewhere, where Linux's holds the superblock itself (in progress). Not
   supported either is an idmapped mount (`mount_setattr`'s and `open_tree_attr`'s
@@ -2462,7 +2463,9 @@ still follow 7.0 and are moving to master
   as its root since `chroot` (`EBUSY` on Linux), and a call of another thread
   that changes a name or an attribute (`unlink`, `mkdir`, `rename`, `chmod`) may
   still do so just after the mount became read-only, where Linux's holds write
-  access to the mount until it is through. Both are being implemented.
+  access to the mount until it is through. An open of a FIFO whose name is
+  replaced just as it is looked up can keep the new file in use and not the FIFO.
+  All three are being implemented.
   A remount of a mount from start-up changes only its superblock's common
   flags: a `hostfs` one takes no option but the common ones
   (`EINVAL`), and the root's tmpfs options are checked but keep nothing.
@@ -2471,12 +2474,12 @@ still follow 7.0 and are moving to master
   `FS_IOC_FSSETXATTR` (also of a file that keeps no flags, before `ENOTTY`)
   ask the mount the file was opened on for `EROFS`, `mmap` asks it for
   `noexec`, and `fstatfs` tells of it, wherever that mount is now, as on
-  Linux. An open
-  file keeps such a mount in use, so `umount2` of it is `EBUSY`. A change of the extended attributes, `truncate`, `access`
-  or an exec by a link in `/proc/self/fd` to a file that still has a name there
-  finds the mount by the path the file was opened at, or by where it now is, so
-  a remount or a mount on that path since the open counts, where Linux's keep
-  the file's own mount.
+  Linux. An open file keeps such a mount in use, so `umount2` of it is `EBUSY`.
+  A change of the extended attributes, `truncate`, `access` or an exec by a
+  link in `/proc/self/fd` to a file that still has a name there finds the mount
+  by the path the file was opened at, or by where it now is, so a remount or a
+  mount on that path since the open counts, where Linux's keep the file's own
+  mount.
   So does an open by such a link of a file in a host folder where the host is
   not Linux, as such a host opens a file again only by its path. An open by the
   link of an `O_PATH` descriptor of a FIFO that was removed, or that no path
@@ -2509,6 +2512,9 @@ still follow 7.0 and are moving to master
   new namespace, where Linux goes on in the mounts of the old one; so `mount`
   changes the new namespace's mount there, where Linux gives `EINVAL`. This is
   being implemented.
+  A name opened from a descriptor of a bind mount of `/proc` that goes on past a
+  link of a process's directory (`self/root/etc/passwd`) gives `ENOENT`, where
+  Linux opens the file it leads to. This is being implemented.
   Where one `--mount` lies inside another, its place shows the outer one's own
   directory after `pivot_root` to another root and back, and in the namespace
   `open_tree` makes with `OPEN_TREE_NAMESPACE | AT_RECURSIVE`, where Linux shows
