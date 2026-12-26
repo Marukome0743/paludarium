@@ -17,8 +17,15 @@ const PLENTY: u64 = 1 << 30;
 enum Kind {
     Unix(u64),
     Udp,
+    Tcp,
 }
-const KINDS: [Kind; 4] = [Kind::Unix(1), Kind::Unix(2), Kind::Unix(5), Kind::Udp];
+const KINDS: [Kind; 5] = [
+    Kind::Unix(1),
+    Kind::Unix(2),
+    Kind::Unix(5),
+    Kind::Udp,
+    Kind::Tcp,
+];
 
 fn limited(allow: &[&str], max: u64) -> (Fixture, Arc<MemoryMeter>) {
     let f = network_fixture(allow);
@@ -39,6 +46,14 @@ fn connected(f: &mut Fixture, kind: Kind) -> (u64, u64) {
             let port = u16::from_be_bytes([name[2], name[3]]);
             inet_address(f, DATA + 0x100, [127, 0, 0, 1], port);
             assert_eq!(f.ret(42, [from, DATA + 0x100, 16, 0, 0, 0]), 0);
+            (from, to)
+        }
+        Kind::Tcp => {
+            let (listener, port) = loopback_listener(f, 5);
+            let from = loopback_client(f, port);
+            let to = f.ret(288, [listener, 0, 0, NONBLOCK, 0, 0]);
+            assert_eq!(f.ret(CLOSE, [listener, 0, 0, 0, 0, 0]), 0);
+            assert_eq!(f.ret(72, [from, 4, NONBLOCK, 0, 0, 0]), 0);
             (from, to)
         }
     }
@@ -2104,4 +2119,789 @@ fn a_send_that_does_not_fit_ends_every_process_that_shares_the_memory() {
         copy.checkpoint(&mut copy_thread, &copy_memory),
         Next::Resume
     );
+}
+
+/// How a connection to `path` came to be, with its sender and receiver.
+fn tcp(path: Path) -> (Fixture, Arc<MemoryMeter>, u64, u64) {
+    let (mut f, meter) = limited(&[], PLENTY);
+    if path == Path::Loopback {
+        let (from, to) = connected(&mut f, Kind::Tcp);
+        return (f, meter, from, to);
+    }
+    let p = PathLost::of(f);
+    let (mut f, from, to) = (p.f, p.client, p.server);
+    enter(&mut f, p.ns_a);
+    for fd in [from, to] {
+        assert_eq!(f.ret(72, [fd, 4, NONBLOCK, 0, 0, 0]), 0);
+    }
+    assert_eq!(meter.used(), 0);
+    (f, meter, from, to)
+}
+/// How the bytes of a TCP send go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sent {
+    Whole,
+    /// Its first ten from an earlier send (`MSG_MORE`).
+    Corked,
+    /// All corked (`TCP_CORK`), and let go once the options changed.
+    Uncorked,
+}
+/// A page, whole ones of which a connection's bytes count as.
+const PAGE: u64 = 4096;
+const TCP_CORK: (u64, u64) = (6, 3);
+/// `SOF_TIMESTAMPING_OPT_TSONLY`, and `_OPT_ID`.
+const ALONE: u32 = 0x800;
+const NUMBERED: u32 = 0x80;
+
+/// Over whatever link and in whatever way the bytes go, and however much room
+/// the memory limit and the receive buffer have: the bytes count first, and
+/// where they do not fit their process ends with nothing changed; then as many
+/// stamps count as there is room for in both, as the options are when they are
+/// made, and those there is none for take nothing, are told of to nobody and
+/// end nobody.
+#[test]
+fn stamps_take_what_their_tcp_bytes_leave() {
+    let mut rows = 0;
+    // Scheduled and sent, or sent and acknowledged, or all, reported.
+    for kinds in [0x112, 0x212, 0x312] {
+        for (path, sent) in [Path::Loopback, Path::Veth]
+            .into_iter()
+            .flat_map(|path| [Sent::Whole, Sent::Corked, Sent::Uncorked].map(|s| (path, s)))
+        {
+            for (before, after) in [(0, 0), (ALONE | NUMBERED, 0), (0, ALONE | NUMBERED)] {
+                if sent != Sent::Uncorked && before != after {
+                    continue;
+                }
+                for flags in [0, ALONE, NUMBERED] {
+                    let before = kinds | before ^ flags;
+                    let after = kinds | after ^ flags;
+                    // What the stamps would take, in order: the frame with its
+                    // headers, and of an acknowledgement the bytes alone.
+                    let size = |headers: usize| {
+                        truesize(if after & ALONE != 0 {
+                            0
+                        } else {
+                            1000 + headers
+                        })
+                    };
+                    let mut sizes = Vec::new();
+                    for (kind, headers, info) in [(0x100, 66, 1), (2, 66, 0), (0x200, 0, 2)] {
+                        if kinds & kind != 0 {
+                            sizes.push((size(headers), info));
+                        }
+                    }
+                    let all: u64 = sizes.iter().map(|(size, _)| size).sum();
+                    let first = sizes[0].0;
+                    for spare in [
+                        -1,
+                        0,
+                        first as i64 - 1,
+                        first as i64,
+                        all as i64 - 1,
+                        all as i64,
+                    ] {
+                        for buffer in [1, 1200, 100_000] {
+                            let row =
+                                format!("{path:?} {sent:?} {before:x} {after:x} {spare} {buffer}");
+                            stamped_tcp((path, sent), (before, after), &sizes, spare, buffer, &row);
+                            rows += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(rows, 3 * 2 * 5 * 3 * 6 * 3);
+}
+fn stamped_tcp(
+    (path, sent): (Path, Sent),
+    (before, after): (u32, u32),
+    sizes: &[(u64, u64)],
+    spare: i64,
+    buffer: u32,
+    row: &str,
+) {
+    let (mut f, meter, from, to) = tcp(path);
+    set(&mut f, from, SO_TIMESTAMPING, before);
+    set(&mut f, from, SO_RCVBUF, buffer);
+    listens(&mut f, &[from, to]);
+    let rest = PLENTY - PAGE.checked_add_signed(spare).unwrap();
+    assert!(meter.take(rest));
+    let mut len = 1000;
+    let mut had = 0;
+    if sent == Sent::Uncorked {
+        set(&mut f, from, TCP_CORK, 1);
+    }
+    if sent == Sent::Corked && spare >= 0 {
+        assert_eq!(f.ret(SENDTO, [from, DATA + 0x1000, 10, 0x8000, 0, 0]), 10);
+        assert_eq!(
+            receive_bytes(&mut f, to, 1000, 0),
+            Errno::EAGAIN.to_syscall_return()
+        );
+        len -= 10;
+        had = PAGE;
+    }
+    assert_eq!(meter.used() - rest, had, "{row}");
+    let reports = |f: &Fixture| internet(f, from, |s| s.error_reports());
+    // Written as another thread would, so that the signals can be read also
+    // where the send would end its process.
+    let went = shared(&f, from).write(&vec![7; len]);
+    let over = socket_memory::take_over();
+    assert_eq!(over, spare < 0, "{row}");
+    if over {
+        assert_eq!(went, Err(Errno::ENOMEM), "{row}");
+        assert_eq!(meter.used() - rest, 0, "{row}");
+        assert_eq!(reports(&f), 0, "{row}");
+        assert_eq!(signalled(&mut f), [], "{row}");
+        assert_eq!(
+            receive_bytes(&mut f, to, 1000, 0),
+            Errno::EAGAIN.to_syscall_return()
+        );
+        return;
+    }
+    assert_eq!(went, Ok(len), "{row}");
+    if sent == Sent::Uncorked {
+        assert_eq!((reports(&f), meter.used() - rest), (0, PAGE), "{row}");
+        set(&mut f, from, SO_TIMESTAMPING, after);
+        set(&mut f, from, TCP_CORK, 0);
+    }
+    // Those there is room for, each on its own.
+    let limit = (2 * u64::from(buffer)).max(2304);
+    let (mut taken, mut left) = (0, spare as u64);
+    let mut stamps = Vec::new();
+    for &(size, info) in sizes {
+        if taken + size < limit && size <= left {
+            taken += size;
+            left -= size;
+            stamps.push((size, info));
+        }
+    }
+    let told: Vec<_> = signalled(&mut f).into_iter().map(|(fd, _)| fd).collect();
+    let errors = told.iter().filter(|&&fd| fd == from).count() as u64;
+    assert_eq!(errors, reports(&f), "{row}");
+    assert!(
+        errors <= stamps.len() as u64 && (errors > 0) == !stamps.is_empty(),
+        "{row}"
+    );
+    assert_eq!(meter.used() - rest, PAGE + taken, "{row}");
+    assert_eq!(internet(&f, from, |s| s.buffered()) as u64, taken, "{row}");
+    // Read, each counts no more, and the bytes are all there.
+    for (size, info) in stamps {
+        let was = meter.used();
+        let (got, told) = stamp_of(&mut f, from);
+        let whole = after & ALONE == 0;
+        let bytes = if whole {
+            1000 + if info == 2 { 0 } else { 66 }
+        } else {
+            0
+        };
+        assert_eq!(got, bytes, "{row}");
+        let key = if after & NUMBERED != 0 { 999 } else { 0 };
+        assert_eq!(told, (info, key), "{row}");
+        assert_eq!(was - meter.used(), size, "{row}");
+    }
+    let none = receive_bytes(&mut f, from, 10, MSG_ERRQUEUE);
+    assert_eq!(none, Errno::EAGAIN.to_syscall_return(), "{row}");
+    assert_eq!(receive_bytes(&mut f, to, 2000, 0), 1000, "{row}");
+    assert_eq!(meter.used(), rest, "{row}");
+}
+/// The next of `fd`'s error queue: how many bytes it holds, and its `ee_info`
+/// and `ee_data`.
+fn stamp_of(f: &mut Fixture, fd: u64) -> (u64, (u64, u64)) {
+    let at = |at| GuestAddr(DATA + 0x100 + at);
+    // A message of one buffer and room for control messages.
+    f.mem.write_u64(at(0), 0).unwrap();
+    f.mem.write_u64(at(8), 0).unwrap();
+    f.mem.write_u64(at(16), DATA + 0x180).unwrap();
+    f.mem.write_u64(at(24), 1).unwrap();
+    f.mem.write_u64(at(32), DATA + 0x200).unwrap();
+    f.mem.write_u64(at(40), 0x200).unwrap();
+    f.mem.write_u64(at(0x80), DATA + 0x2000).unwrap();
+    f.mem.write_u64(at(0x88), 0x1000).unwrap();
+    let got = f.ret(47, [fd, DATA + 0x100, MSG_ERRQUEUE, 0, 0, 0]);
+    let len = f.mem.read_u64(at(40)).unwrap();
+    let mut control = vec![0; len as usize];
+    f.mem.read(GuestAddr(DATA + 0x200), &mut control).unwrap();
+    let word = |at: usize| u64::from(u32::from_le_bytes(control[at..at + 4].try_into().unwrap()));
+    let mut at = 0;
+    loop {
+        // `IP_RECVERR`'s `struct sock_extended_err`.
+        if (word(at + 8), word(at + 12)) == (0, 11) {
+            return (got, (word(at + 16 + 8), word(at + 16 + 12)));
+        }
+        at += (word(at) as usize).next_multiple_of(8);
+    }
+}
+
+/// A stamp that is read leaves its room in the receive buffer, and the size of
+/// that is the one the socket has as the stamp is made.
+#[test]
+fn a_tcp_stamp_finds_the_receive_buffer_as_it_is() {
+    let (mut f, _meter, from, to) = tcp(Path::Loopback);
+    // Sent, reported, without the packet.
+    set(&mut f, from, SO_TIMESTAMPING, 0x812);
+    set(&mut f, from, SO_RCVBUF, 1);
+    // Three do not fit at once, and ten do one after another.
+    for _ in 0..10 {
+        assert_eq!(send(&mut f, from, 100), 100);
+        assert_eq!(receive_bytes(&mut f, to, 100, 0), 100);
+        assert_eq!(stamp_of(&mut f, from), (0, (0, 0)));
+    }
+    // With the packet, one alone is too large, unless the buffer grows first.
+    set(&mut f, from, SO_TIMESTAMPING, 0x12);
+    for (buffer, stamped) in [(1, false), (100_000, true), (1, false)] {
+        set(&mut f, from, TCP_CORK, 1);
+        assert_eq!(send(&mut f, from, 2000), 2000);
+        set(&mut f, from, SO_RCVBUF, buffer);
+        set(&mut f, from, TCP_CORK, 0);
+        assert_eq!(receive_bytes(&mut f, to, 2000, 0), 2000);
+        let got = receive_bytes(&mut f, from, 4000, MSG_ERRQUEUE);
+        let none = Errno::EAGAIN.to_syscall_return();
+        assert_eq!(got, if stamped { 2066 } else { none }, "{buffer}");
+        // The next is corked with the other size.
+        set(&mut f, from, SO_RCVBUF, if stamped { 100_000 } else { 1 });
+    }
+}
+
+/// A connection answered only after its first SYN found the listener's queue
+/// full counts as any other.
+#[test]
+fn a_connection_answered_late_counts_too() {
+    let (mut f, meter) = limited(&[], PLENTY);
+    let (listener, port) = loopback_listener(&mut f, 0);
+    let _first = loopback_client(&mut f, port);
+    let late = f.ret(41, [2, 1 | NONBLOCK, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+    let going = f.ret(42, [late, DATA + 0x100, 16, 0, 0, 0]);
+    assert_eq!(going, Errno(115).to_syscall_return());
+    let early = send(&mut f, late, 1000);
+    assert_eq!(early, Errno::EAGAIN.to_syscall_return());
+    f.ret(43, [listener, 0, 0, 0, 0, 0]);
+    let now = f.host.now.load(Ordering::SeqCst) + 1_100_000_000;
+    f.host.now.store(now, Ordering::SeqCst);
+    let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+    deadlines.run(|| Some(now));
+    // Corked, the bytes stay with the sender, whose stream is the first SYN's.
+    set(&mut f, late, TCP_CORK, 1);
+    assert_eq!(send(&mut f, late, 1000), 1000);
+    assert_eq!(meter.used(), PAGE);
+}
+
+/// So does one whose SYN waited for its neighbour.
+#[test]
+fn a_connection_that_waited_for_its_neighbour_counts_too() {
+    let (f, meter) = limited(&[], PLENTY);
+    let mut t = Waiting::of(f, false);
+    t.datagram(9);
+    t.at(2_600);
+    let fd = t.connect(9, 0);
+    t.at(2_700);
+    t.answers(9);
+    t.datagram(9);
+    t.at(2_700);
+    assert_eq!(t.state(fd), (0, true));
+    let before = meter.used();
+    set(&mut t.f, fd, TCP_CORK, 1);
+    assert_eq!(send(&mut t.f, fd, 1000), 1000);
+    assert_eq!(meter.used(), before + PAGE);
+}
+
+/// Bytes a closed socket had not sent go on, and count until they are read,
+/// but no stamp of them is made: nobody could read it.
+#[test]
+fn a_closed_socket_s_bytes_go_without_their_stamps() {
+    let (mut f, meter, from, to) = tcp(Path::Loopback);
+    set(&mut f, from, SO_TIMESTAMPING, 0x312);
+    set(&mut f, from, TCP_CORK, 1);
+    assert_eq!(send(&mut f, from, 1000), 1000);
+    assert_eq!(meter.used(), PAGE);
+    assert_eq!(f.ret(CLOSE, [from, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(meter.used(), PAGE);
+    assert_eq!(receive_bytes(&mut f, to, 2000, 0), 1000);
+    assert_eq!(meter.used(), 0);
+}
+
+/// What a socket closed unread held counts no more, though its peer's filter
+/// drops the reset, so that the connection stays.
+#[test]
+fn what_nobody_reads_counts_no_more_though_the_reset_is_lost() {
+    let (mut f, meter, from, to) = tcp(Path::Loopback);
+    assert_eq!(send(&mut f, from, 1000), 1000);
+    // `SO_ATTACH_FILTER`: one instruction, `ret 0`.
+    f.mem
+        .write(GuestAddr(DATA + 0x90), &[6, 0, 0, 0, 0, 0, 0, 0])
+        .unwrap();
+    f.mem.write_u64(GuestAddr(DATA + 0x80), 1).unwrap();
+    f.mem
+        .write_u64(GuestAddr(DATA + 0x88), DATA + 0x90)
+        .unwrap();
+    assert_eq!(f.ret(54, [from, 1, 26, DATA + 0x80, 16, 0]), 0);
+    assert_eq!(meter.used(), PAGE);
+    assert_eq!(f.ret(CLOSE, [to, 0, 0, 0, 0, 0]), 0);
+    // Still connected.
+    assert_eq!(readable(&mut f, from) & 0x18, 0);
+    assert_eq!(meter.used(), 0);
+}
+
+/// Whichever way a connection's bytes stand, they count once: with those not
+/// yet sent for want of the receiver's room, which come as it reads.
+#[test]
+fn a_connection_s_bytes_count_once_wherever_they_are() {
+    for path in [Path::Loopback, Path::Veth] {
+        let (mut f, meter, from, to) = tcp(path);
+        set(&mut f, to, SO_RCVBUF, 1);
+        let mut sent = 0;
+        loop {
+            let n = send(&mut f, from, 0x1000);
+            if n as i64 <= 0 {
+                assert_eq!(n, Errno::EAGAIN.to_syscall_return());
+                break;
+            }
+            sent += n;
+            // Whole pages of either side's.
+            assert!(
+                (sent..sent + 2 * PAGE).contains(&meter.used()),
+                "{path:?} {sent}"
+            );
+        }
+        assert!(sent > 100_000, "{path:?} {sent}");
+        let mut now = f.host.now.load(Ordering::SeqCst);
+        while sent > 0 {
+            let n = receive_bytes(&mut f, to, 0x1000, 0);
+            if n as i64 <= 0 {
+                // A window that opened a little waits for a timer.
+                assert_eq!(n, Errno::EAGAIN.to_syscall_return(), "{path:?} {sent}");
+                now += 1_000_000_000;
+                f.host.now.store(now, Ordering::SeqCst);
+                let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+                deadlines.run(|| Some(now));
+                continue;
+            }
+            sent -= n;
+            assert!(
+                (sent..sent + 2 * PAGE).contains(&meter.used()),
+                "{path:?} {sent}"
+            );
+        }
+        assert_eq!(meter.used(), 0, "{path:?}");
+    }
+}
+
+/// A TCP connection to the DNS stub, neither blocking, and a query for
+/// `name` in its frame at `DATA + 0x1000`: how long that is.
+fn asks(f: &mut Fixture, name: &str) -> (u64, u64) {
+    let tcp = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    inet_address(f, DATA + 0x100, [10, 0, 0, 1], 53);
+    assert_eq!(f.ret(42, [tcp, DATA + 0x100, 16, 0, 0, 0]), 0);
+    assert_eq!(f.ret(72, [tcp, 4, NONBLOCK, 0, 0, 0]), 0);
+    let len = dns_query(f, DATA + 0x1002, name, 1);
+    let frame = (len as u16).to_be_bytes();
+    f.mem.write(GuestAddr(DATA + 0x1000), &frame).unwrap();
+    (tcp, len + 2)
+}
+/// All that `fd` has to read now.
+fn drained(f: &mut Fixture, fd: u64) -> u64 {
+    let mut got = 0;
+    loop {
+        let n = receive_bytes(f, fd, 0x1000, 0);
+        if n as i64 <= 0 {
+            return got;
+        }
+        got += n;
+    }
+}
+
+#[test]
+fn a_tcp_query_to_the_dns_stub_counts_until_it_is_answered() {
+    let (mut f, meter) = limited(&["example.com:443"], PLENTY);
+    let (tcp, len) = asks(&mut f, "example.com");
+    // Part of one counts, and so do many whole ones.
+    assert_eq!(send(&mut f, tcp, 1), 1);
+    assert_eq!(meter.used(), PAGE);
+    let rest = [tcp, DATA + 0x1001, len - 1, 0, 0, 0];
+    assert_eq!(f.ret(SENDTO, rest), len - 1);
+    for _ in 1..100 {
+        assert_eq!(send(&mut f, tcp, len), len);
+    }
+    let held = meter.used();
+    assert!(held >= 100 * len, "{held}");
+    // More than it works on at a time waits, and is answered too.
+    for _ in 100..1000 {
+        assert_eq!(send(&mut f, tcp, len), len);
+    }
+    let mut got = 0;
+    let mut ended = 0;
+    loop {
+        let lookups = f.host.lookups.lock().unwrap().clone();
+        if ended == lookups.len() {
+            break;
+        }
+        for (_, lookup) in &lookups[ended..] {
+            lookup.finish(Ok(vec!["192.0.2.5".parse().unwrap()]));
+        }
+        ended = lookups.len();
+        got += drained(&mut f, tcp);
+    }
+    // Each answer is its query and one address of 16 bytes.
+    assert_eq!(got, 1000 * (len + 16));
+    assert_eq!(meter.used(), 0);
+
+    // One that does not fit ends its process.
+    let (mut f, _) = limited(&["example.com:443"], PAGE - 1);
+    let (tcp, len) = asks(&mut f, "example.com");
+    assert!(send_ends(&mut f, tcp, len));
+}
+
+/// A query the client shut its side in the midst of never ends: the stub
+/// keeps nothing of it, and answers those before it.
+#[test]
+fn a_query_that_never_ends_counts_no_more() {
+    for whole in [0, 1, 3] {
+        for part in [1, 2, 5] {
+            let (mut f, meter) = limited(&["example.com:443"], PLENTY);
+            let (tcp, len) = asks(&mut f, "example.com");
+            for _ in 0..whole {
+                assert_eq!(send(&mut f, tcp, len), len);
+            }
+            assert_eq!(send(&mut f, tcp, part), part);
+            let held = meter.used();
+            assert!(held > 0);
+            // shutdown(SHUT_WR).
+            assert_eq!(f.ret(48, [tcp, 1, 0, 0, 0, 0]), 0);
+            for (_, lookup) in f.host.lookups.lock().unwrap().iter() {
+                lookup.finish(Ok(vec!["192.0.2.5".parse().unwrap()]));
+            }
+            assert_eq!(drained(&mut f, tcp), whole * (len + 16));
+            assert_eq!(receive_bytes(&mut f, tcp, 1, 0), 0, "the end of input");
+            assert_eq!(meter.used(), 0, "{whole} {part}");
+        }
+    }
+}
+
+/// The longest message, which the stub takes in more than one piece and which
+/// is no query, does not keep it from the query behind it.
+#[test]
+fn the_longest_message_to_the_dns_stub_leaves_the_next_to_be_answered() {
+    let (mut f, meter) = limited(&["example.com:443"], PLENTY);
+    let (tcp, len) = asks(&mut f, "other.org");
+    let mut bytes = vec![0; len as usize];
+    f.mem.read(GuestAddr(DATA + 0x1000), &mut bytes).unwrap();
+    let mut long = vec![0xff; 2 + 0xffff];
+    long.extend(bytes);
+    let mut left = &long[..];
+    while !left.is_empty() {
+        let n = shared(&f, tcp).write(left).unwrap();
+        left = &left[n..];
+    }
+    // Its answer, NXDOMAIN, is as long as the query.
+    assert_eq!(drained(&mut f, tcp), len);
+    assert_eq!(meter.used(), 0);
+}
+
+/// Answers the memory limit has no room for come all the same, a page at a
+/// time, as they are read; what each connection holds meanwhile past the limit
+/// is no more than that and an answer.
+#[test]
+fn answers_past_the_memory_limit_come_as_they_are_read() {
+    let (mut f, meter) = limited(&["example.com:443"], PLENTY);
+    let addresses = 1000;
+    let mut asked = Vec::new();
+    for _ in 0..20 {
+        let (tcp, len) = asks(&mut f, "example.com");
+        for _ in 0..3 {
+            assert_eq!(send(&mut f, tcp, len), len);
+        }
+        asked.push((tcp, len));
+    }
+    // Nothing more fits.
+    let held = meter.used();
+    let rest = PLENTY - held;
+    assert!(meter.take(rest));
+    for (_, lookup) in f.host.lookups.lock().unwrap().iter() {
+        lookup.finish(Ok(vec!["192.0.2.5".parse().unwrap(); addresses]));
+    }
+    let answer = asked[0].1 + 16 * addresses as u64;
+    let most = 20 * (PAGE + answer.next_multiple_of(PAGE) + PAGE);
+    assert!(meter.used() - rest <= most, "{}", meter.used() - rest);
+    for (tcp, len) in asked {
+        let first = receive_bytes(&mut f, tcp, 0x6000, MSG_PEEK);
+        assert_eq!(first, PAGE);
+        assert_eq!(drained(&mut f, tcp), 3 * (len + 16 * addresses as u64));
+    }
+    assert_eq!(meter.used(), rest);
+}
+
+/// A connection the host fails for want of its own memory tells a send so,
+/// once: that is not the limit, and ends no process.
+#[test]
+fn a_connection_that_fails_with_enomem_ends_no_process() {
+    for open in [false, true] {
+        let (mut f, meter) = limited(&["127.0.0.1"], PLENTY);
+        let fd = f.ret(41, [2, 1 | NONBLOCK, 0, 0, 0, 0]);
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 9);
+        let _ = f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]);
+        let stream = Arc::clone(&f.host.streams.lock().unwrap()[0]);
+        if open {
+            stream.connected(None);
+        }
+        stream.fail(Errno::ENOMEM);
+        // With `MSG_NOSIGNAL`.
+        let sent = [100, 100, 0].map(|len| f.ret(SENDTO, [fd, DATA + 0x1000, len, 0x4000, 0, 0]));
+        let [first, later] = [Errno::ENOMEM, Errno::EPIPE].map(Errno::to_syscall_return);
+        assert_eq!(sent, [first, later, later], "{open}");
+        assert_eq!(meter.used(), 0);
+    }
+}
+
+/// Reads all that comes to `fd` until its end or its error, moving the time
+/// on for the timers it waits for: how much that was.
+fn read_out(f: &mut Fixture, fd: u64) -> u64 {
+    let mut got = 0;
+    for _ in 0..1000 {
+        let n = receive_bytes(f, fd, 0x4000, 0);
+        if n == Errno::EAGAIN.to_syscall_return() {
+            let now = f.host.now.load(Ordering::SeqCst) + 1_000_000_000;
+            f.host.now.store(now, Ordering::SeqCst);
+            let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+            deadlines.run(|| Some(now));
+        } else if n as i64 <= 0 {
+            return got;
+        } else {
+            got += n;
+        }
+    }
+    panic!("no end of input after {got}");
+}
+/// Whatever a socket holds as it lets its connection go, however it does and
+/// however its peer stands: once the peer, which stays open, has read what
+/// comes, nothing counts any more, and no stamp was made since.
+#[test]
+fn a_connection_let_go_leaves_nothing_counted() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Goes {
+        Closed,
+        /// With a zero linger time.
+        Aborted,
+        /// `connect` with `AF_UNSPEC`.
+        Dissolved,
+        ShutThenClosed,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Left {
+        Nothing,
+        Unread,
+        /// Corked.
+        Unsent,
+        Both,
+        /// More than the peer has room for.
+        Full,
+    }
+    let mut rows = 0;
+    for path in [Path::Loopback, Path::Veth] {
+        for goes in [
+            Goes::Closed,
+            Goes::Aborted,
+            Goes::Dissolved,
+            Goes::ShutThenClosed,
+        ] {
+            for left in [
+                Left::Nothing,
+                Left::Unread,
+                Left::Unsent,
+                Left::Both,
+                Left::Full,
+            ] {
+                for (shut, unread) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let row = format!("{path:?} {goes:?} {left:?} {shut} {unread}");
+                    let (mut f, meter, own, peer) = tcp(path);
+                    set(&mut f, own, SO_TIMESTAMPING, 0x312);
+                    if unread {
+                        assert_eq!(send(&mut f, own, 500), 500);
+                    }
+                    if matches!(left, Left::Unread | Left::Both) {
+                        assert_eq!(send(&mut f, peer, 0x1100), 0x1100);
+                    }
+                    if matches!(left, Left::Unsent | Left::Both) {
+                        set(&mut f, own, TCP_CORK, 1);
+                        assert_eq!(send(&mut f, own, 1000), 1000);
+                    }
+                    if left == Left::Full {
+                        set(&mut f, peer, SO_RCVBUF, 1);
+                        while (send(&mut f, own, 0x1000) as i64) > 0 {}
+                    }
+                    if shut {
+                        assert_eq!(f.ret(48, [peer, 1, 0, 0, 0, 0]), 0);
+                    }
+                    if goes == Goes::ShutThenClosed {
+                        assert_eq!(f.ret(48, [own, 1, 0, 0, 0, 0]), 0);
+                    }
+                    let made = crate::inet::STAMPS.get();
+                    match goes {
+                        Goes::Closed | Goes::ShutThenClosed => {
+                            assert_eq!(f.ret(CLOSE, [own, 0, 0, 0, 0, 0]), 0);
+                        }
+                        Goes::Aborted => abort(&mut f, own),
+                        Goes::Dissolved => {
+                            f.mem.write(GuestAddr(DATA + 0x100), &[0; 16]).unwrap();
+                            assert_eq!(f.ret(42, [own, DATA + 0x100, 16, 0, 0, 0]), 0);
+                        }
+                    }
+                    read_out(&mut f, peer);
+                    assert_eq!(meter.used(), 0, "{row}");
+                    assert_eq!(crate::inet::STAMPS.get(), made, "{row}");
+                    assert_eq!(f.ret(CLOSE, [peer, 0, 0, 0, 0, 0]), 0);
+                    assert_eq!(meter.used(), 0, "{row}");
+                    rows += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(rows, 2 * 4 * 5 * 4);
+}
+
+/// The stub takes a query out of its bytes only where the memory limit has
+/// room for what that takes more, but for one, so that it always goes on. The
+/// input ends only behind the last answer, whenever the client shut its side,
+/// with the next query refused and an answer partly given too.
+#[test]
+fn short_queries_past_the_memory_limit_are_worked_on_one_by_one() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Shut {
+        Never,
+        /// With every query waiting.
+        AtOnce,
+        /// With the first answer there, and unread.
+        Answered,
+        /// With part of it read.
+        PartRead,
+    }
+    // The last has one query worked on, and the last piece of its answer goes,
+    // with less left of the pages they count than the next query takes.
+    for (addresses, count) in [(1, 113), (1000, 113), (780, 106)] {
+        for shut in [Shut::Never, Shut::AtOnce, Shut::Answered, Shut::PartRead] {
+            for spare in [0, 700, PAGE, 5 * PAGE] {
+                let row = format!("{addresses} {count} {shut:?} {spare}");
+                let (mut f, meter) = limited(&["*.example.com:443"], PLENTY);
+                let (tcp, len) = asks(&mut f, "q000.example.com");
+                let mut query = vec![0; len as usize];
+                f.mem.read(GuestAddr(DATA + 0x1000), &mut query).unwrap();
+                assert!(count * len <= PAGE);
+                // Each its own name, as those of one name share a lookup.
+                let batch: Vec<u8> = (0..count)
+                    .flat_map(|i| {
+                        query[16..19].copy_from_slice(format!("{i:03}").as_bytes());
+                        query.clone()
+                    })
+                    .collect();
+                // Room for the bytes, and little more.
+                let rest = PLENTY - PAGE - spare;
+                assert!(meter.take(rest));
+                assert_eq!(shared(&f, tcp).write(&batch), Ok(batch.len()));
+                // At most the first is taken out past it.
+                assert!(meter.used() <= PLENTY + PAGE, "{row}");
+                let shuts = |f: &mut Fixture, now: Shut| {
+                    if shut == now {
+                        assert_eq!(f.ret(48, [tcp, 1, 0, 0, 0, 0]), 0);
+                    }
+                };
+                shuts(&mut f, Shut::AtOnce);
+                let answer = len + 16 * addresses as u64;
+                let most = PLENTY + 2 * PAGE + answer.next_multiple_of(PAGE);
+                let mut got = 0;
+                let mut ended = 0;
+                while got < count * answer {
+                    let lookups = f.host.lookups.lock().unwrap().clone();
+                    assert!(ended < lookups.len(), "{row} {got}");
+                    let first = ended == 0;
+                    if first {
+                        // Fewer than it works on at a time, but where five
+                        // pages more hold them all.
+                        assert!(count > 64);
+                        assert_eq!(lookups.len() < 64, spare <= PAGE, "{row}");
+                    }
+                    for (_, lookup) in &lookups[ended..] {
+                        lookup.finish(Ok(vec!["192.0.2.5".parse().unwrap(); addresses]));
+                        assert!(meter.used() <= most, "{row}");
+                    }
+                    ended = lookups.len();
+                    if first {
+                        shuts(&mut f, Shut::Answered);
+                        got += receive_bytes(&mut f, tcp, 10, 0);
+                        shuts(&mut f, Shut::PartRead);
+                    }
+                    got += drained(&mut f, tcp);
+                    // Not the end, though all there is was read.
+                    let end = got == count * answer && shut != Shut::Never;
+                    let none = if end {
+                        0
+                    } else {
+                        Errno::EAGAIN.to_syscall_return()
+                    };
+                    assert_eq!(receive_bytes(&mut f, tcp, 1, MSG_PEEK), none, "{row} {got}");
+                }
+                assert_eq!(meter.used(), rest, "{row}");
+            }
+        }
+    }
+}
+
+/// The rest of a query that never comes is dropped as the client shuts its
+/// side, also behind more whole ones than the stub works on, whose lookups
+/// never end.
+#[test]
+fn a_query_cut_short_behind_many_counts_no_more() {
+    let held = |whole: u64, part: usize| {
+        let (mut f, meter) = limited(&["example.com:443"], PLENTY);
+        let (tcp, len) = asks(&mut f, "example.com");
+        for _ in 0..whole {
+            assert_eq!(send(&mut f, tcp, len), len);
+        }
+        // Of a query of the greatest length.
+        let rest = vec![0xff; part];
+        assert_eq!(shared(&f, tcp).write(&rest), Ok(part));
+        assert_eq!(f.ret(48, [tcp, 1, 0, 0, 0, 0]), 0);
+        let held = meter.used();
+        let mut got = 0;
+        while got < whole * (len + 16) {
+            let lookups = f.host.lookups.lock().unwrap().clone();
+            for (_, lookup) in &lookups {
+                lookup.finish(Ok(vec!["192.0.2.5".parse().unwrap()]));
+            }
+            got += drained(&mut f, tcp);
+        }
+        assert_eq!(receive_bytes(&mut f, tcp, 1, 0), 0, "the end of input");
+        assert_eq!(meter.used(), 0);
+        held
+    };
+    for whole in [1, 63, 64, 65, 200] {
+        for part in [1, 2, 20_000] {
+            assert_eq!(held(whole, part), held(whole, 0), "{whole} {part}");
+        }
+    }
+}
+
+/// A send holds the options until it has told the stamps of them: a change of
+/// `SO_RCVBUF` beside it comes before or after, and is not undone.
+#[test]
+fn a_send_keeps_its_options_until_the_stamps_have_them() {
+    let (mut f, _meter, from, _to) = tcp(Path::Loopback);
+    set(&mut f, from, SO_TIMESTAMPING, 0x812);
+    let sender = shared(&f, from);
+    std::thread::scope(|scope| {
+        internet(&f, from, |s| {
+            s.with_state_locked(|options_held| {
+                scope.spawn(|| assert_eq!(sender.write(&[1]), Ok(1)));
+                // More than the moment it takes to copy them.
+                let mut held = 0;
+                for _ in 0..10_000 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    held = if options_held() { held + 1 } else { 0 };
+                    if held == 20 {
+                        return;
+                    }
+                }
+                panic!("the send does not keep its options");
+            });
+        });
+    });
 }
