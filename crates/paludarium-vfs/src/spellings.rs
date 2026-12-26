@@ -24,6 +24,15 @@ struct Directory {
     /// file system finds it by the names it was given alone.
     fixed: HashSet<u64>,
 }
+/// Why a path is among the [`Names`].
+enum Named {
+    /// It is above a mount from start-up.
+    Fixed,
+    /// A mount is there.
+    Place,
+    /// A bind mount shows it.
+    Shown,
+}
 /// By the mount from start-up whose files they are and their directory in
 /// the lower file system.
 #[derive(Default)]
@@ -31,6 +40,9 @@ pub(crate) struct Names {
     /// The changes of the mounts these take in.
     at: u64,
     directories: HashMap<Vec<u8>, HashMap<Vec<u8>, Directory>>,
+    /// The directories a name was left out of, as there was no such file, each
+    /// with its base.
+    missing: Vec<(Vec<u8>, Vec<u8>)>,
 }
 impl Names {
     fn directory(&self, base: &[u8], directory: &[u8]) -> Option<&Directory> {
@@ -43,15 +55,20 @@ impl Names {
     /// Adds each name of `path` below `base`, with the number `old` has for
     /// its file, or else the one the file has now.
     pub(crate) fn add(&mut self, old: &Self, fs: &dyn FileSystem, base: &[u8], path: &[u8]) {
-        self.add_all(old, fs, base, path, false);
+        self.add_all(old, fs, base, path, &Named::Place);
+    }
+    /// [`Self::add`] of what a bind mount shows, which may be gone: such a
+    /// name is left out, as another file can have it later.
+    pub(crate) fn add_shown(&mut self, old: &Self, fs: &dyn FileSystem, base: &[u8], path: &[u8]) {
+        self.add_all(old, fs, base, path, &Named::Shown);
     }
     /// [`Self::add`] of the names above a mount from start-up, before any
     /// others: each spelling of one leads where it did without other mounts,
     /// so none is taken for another.
     pub(crate) fn fix(&mut self, old: &Self, fs: &dyn FileSystem, base: &[u8], path: &[u8]) {
-        self.add_all(old, fs, base, path, true);
+        self.add_all(old, fs, base, path, &Named::Fixed);
     }
-    fn add_all(&mut self, old: &Self, fs: &dyn FileSystem, base: &[u8], path: &[u8], fix: bool) {
+    fn add_all(&mut self, old: &Self, fs: &dyn FileSystem, base: &[u8], path: &[u8], why: &Named) {
         let mut at = base.to_vec();
         for name in below(base, path) {
             let next = child(&at, name);
@@ -59,19 +76,51 @@ impl Names {
                 let known = old
                     .directory(base, &at)
                     .and_then(|names| names.numbers.get(name));
-                let number = known.copied().unwrap_or_else(|| number(fs, &next));
+                let number = match known {
+                    Some(known) => *known,
+                    None => number(fs, &next),
+                };
+                // Its directory cannot be asked about without the file.
+                let gone = || fs.metadata(&next, false).is_err();
+                if known.is_none() && number.is_none() && matches!(why, Named::Shown) && gone() {
+                    self.missing.push((base.to_vec(), at));
+                    return;
+                }
                 let there = self.directories.entry(base.to_vec()).or_default();
                 let names = there.entry(at).or_default();
                 names.numbers.insert(name.to_vec(), number);
                 if let Some(number) = number {
                     names.named.entry(number).or_default().push(name.to_vec());
-                    if fix {
+                    if matches!(why, Named::Fixed) {
                         names.fixed.insert(number);
                     }
                 }
             }
             at = next;
         }
+    }
+    /// Whether `path` is one of the names.
+    pub(crate) fn has_path(&self, base: &[u8], path: &[u8]) -> bool {
+        split(path).is_some_and(|(directory, name)| self.has(base, directory, name))
+    }
+    /// Whether a directory at or below `base` takes several spellings of a
+    /// name here.
+    pub(crate) fn takes_spellings(&self, base: &[u8]) -> bool {
+        let there = self.directories.get(base);
+        there.is_some_and(|there| there.values().any(|names| !names.named.is_empty()))
+    }
+    /// Whether a name in a directory above `path` had no file when these were
+    /// made, which it may have by now.
+    pub(crate) fn missing(&self, base: &[u8], path: &[u8]) -> bool {
+        let above = |directory: &[u8]| crate::namespace::within(path, directory);
+        let mut missing = self.missing.iter();
+        missing.any(|(of, directory)| of == base && above(directory))
+    }
+    /// Whether a file named here has the number `number`: no other has a name
+    /// here by another spelling ([`Self::kept`]).
+    pub(crate) fn has_number(&self, number: u64) -> bool {
+        let mut there = self.directories.values().flat_map(HashMap::values);
+        there.any(|directory| directory.named.contains_key(&number))
     }
     /// The name here that `path`, a file whose number is `number`, has by
     /// another spelling: the host lists the two as one, where it lists each
@@ -136,6 +185,13 @@ impl Spellings {
     pub(crate) fn current(&self) -> Option<Arc<Names>> {
         let names = self.names();
         (names.at == self.changes()).then_some(names)
+    }
+    /// A call named a file. One of a name that was left out may be that, by
+    /// this spelling or another: such names are looked for again.
+    pub(crate) fn named(&self) {
+        if self.any() && !self.names().missing.is_empty() {
+            self.changed();
+        }
     }
     /// The names `add` gives to an empty [`Names`], from the ones before, of
     /// the mounts as they were after `at` changes.

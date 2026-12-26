@@ -133,6 +133,344 @@ fn what_a_bind_mount_shows_is_found_by_every_spelling() {
     );
 }
 
+/// A call that removes what a bind mount shows is told so by any spelling of
+/// it, in the mount's namespace and in another: a list of the mounts marks it
+/// at once, and its last status is kept.
+#[test]
+fn a_bind_mounts_source_is_removed_by_every_spelling() {
+    for (call, elsewhere) in [
+        ("unlink", false),
+        ("unlink", true),
+        ("rename", false),
+        ("rename", true),
+    ] {
+        let (fs, _) = machine();
+        let other = NamespacedFs::new(Arc::clone(&fs.lower), fs.table().copy(false));
+        let by = if elsewhere { &other } else { &fs };
+        put(&fs, "/data/file", b"shown");
+        put(&fs, "/tmp/to", b"");
+        fs.bind(b"/data/file", b"/tmp/to", false).unwrap();
+        put(&fs, "/data/file", b"longer than then");
+        match call {
+            "unlink" => by.unlink(b"/data/FILE", false).unwrap(),
+            _ => by.rename(b"/data/FILE", b"/data/gone").unwrap(),
+        }
+        let root = fs.mounts().pop().unwrap().root;
+        let deleted = root.ends_with(b"//deleted");
+        assert_eq!(deleted, call == "unlink", "{call} {elsewhere}: {root:?}");
+        let size = fs.metadata(b"/tmp/to", true).unwrap().size;
+        assert_eq!(size, 16, "{call} {elsewhere}");
+    }
+}
+
+/// What a bind mount's root is once nothing has its name, after each way its
+/// source loses it: by either spelling, in the mount's namespace and in
+/// another. The status is the source's own from when it lost its name, not
+/// that of a file which had the name later (Linux 7.4 shows the source all
+/// along, by either spelling in a directory of tmpfs that ignores case).
+#[test]
+fn a_bind_mounts_root_is_the_file_that_was_bound() {
+    let calls: [&[&str]; 5] = [
+        &["unlink"],
+        &["unlink", "make", "unlink"],
+        &["replace", "unlink"],
+        &["unlink", "make", "replace", "unlink"],
+        &["away", "back", "unlink"],
+    ];
+    for calls in calls {
+        for (elsewhere, name) in [
+            (false, "/data/file"),
+            (false, "/data/FILE"),
+            (true, "/data/file"),
+            (true, "/data/FILE"),
+        ] {
+            let (fs, _) = machine();
+            let other = NamespacedFs::new(Arc::clone(&fs.lower), fs.table().copy(false));
+            let by = if elsewhere { &other } else { &fs };
+            put(&fs, "/data/file", b"");
+            put(&fs, "/tmp/to", b"");
+            fs.bind(b"/data/file", b"/tmp/to", false).unwrap();
+            put(&fs, "/data/file", b"bound");
+            for call in calls {
+                match *call {
+                    "unlink" => by.unlink(name.as_bytes(), false).unwrap(),
+                    "make" => put(&fs, "/data/file", b"another file"),
+                    "replace" => {
+                        put(&fs, "/data/new", b"a new file by its name");
+                        by.rename(b"/data/new", name.as_bytes()).unwrap();
+                    }
+                    "away" => by.rename(name.as_bytes(), b"/data/away").unwrap(),
+                    _ => by.rename(b"/data/away", name.as_bytes()).unwrap(),
+                }
+            }
+            let what = format!("{calls:?} {elsewhere} {name}");
+            let size = fs.metadata(b"/tmp/to", true).unwrap().size;
+            assert_eq!(size, 5, "{what}");
+            let root = fs.mounts().pop().unwrap().root;
+            assert!(root.ends_with(b"//deleted"), "{what}: {root:?}");
+        }
+    }
+}
+
+/// Once a program outside removed the source, a later file by its name is not
+/// taken for it, though the host gives that one the same number, and nor is a
+/// file by another name.
+#[test]
+fn a_bind_mounts_root_is_no_file_the_host_numbers_alike() {
+    for (looked, later) in [
+        (true, "/data/file"),
+        (true, "/data/new"),
+        (false, "/data/new"),
+    ] {
+        let mut host = Folding::new(MemFs::new(), false);
+        host.reused = Some(Default::default());
+        let (fs, _) = machine_of(host);
+        put(&fs, "/data/file", b"bound");
+        put(&fs, "/tmp/to", b"");
+        fs.link(b"/data/file", b"/data/link").unwrap();
+        fs.bind(b"/data/file", b"/tmp/to", false).unwrap();
+        let number = fs.metadata(b"/tmp/to", true).unwrap().inode;
+        for name in [b"/data/file", b"/data/link"] {
+            fs.lower.unlink(name, false).unwrap();
+        }
+        if looked {
+            assert_eq!(fs.metadata(b"/tmp/to", true).unwrap().size, 5);
+        }
+        put(&fs, later, b"another file");
+        assert_eq!(fs.metadata(later.as_bytes(), true).unwrap().inode, number);
+        fs.unlink(later.as_bytes(), false).unwrap();
+        let shown = fs.metadata(b"/tmp/to", true).unwrap().size;
+        assert_eq!(shown, 5, "{looked} {later}");
+    }
+}
+
+/// What the calls below leave, as Linux has it: the files by their numbers,
+/// the bound one 0, and the names they have.
+struct Model {
+    folds: bool,
+    modes: Vec<u32>,
+    names: BTreeMap<String, usize>,
+    /// The name the mount's root has, or had last.
+    root: String,
+    /// The mode it had when that name was first taken from it.
+    kept: Option<u32>,
+}
+impl Model {
+    fn key(&self, name: &str) -> String {
+        if self.folds {
+            name.to_lowercase()
+        } else {
+            name.to_owned()
+        }
+    }
+    fn at(&self, name: &str) -> Option<usize> {
+        self.names.get(&self.key(name)).copied()
+    }
+    fn put(&mut self, name: &str, file: usize) {
+        self.names.insert(self.key(name), file);
+    }
+    fn make(&mut self, name: &str) {
+        self.modes.push(0o644);
+        self.put(name, self.modes.len() - 1);
+    }
+    fn rename(&mut self, from: &str, to: &str) {
+        let (from, to) = (self.key(from), self.key(to));
+        if self.names[&from] != self.names.get(&to).copied().unwrap_or(usize::MAX) {
+            let file = self.names.remove(&from).unwrap();
+            self.names.insert(to.clone(), file);
+            if self.root == from {
+                self.root = to;
+            }
+        }
+    }
+}
+
+/// A bind mount's root loses its name only when a call takes that from the
+/// file, and shows the status the file had then, also once it had the name back
+/// and lost it again, and never that of another file: after each three calls,
+/// by each spelling, in the mount's namespace and in another, on a host with
+/// file numbers, which it may give out again, and on one with none, where the
+/// status is that from when it was bound. The mode is changed by the name after
+/// each.
+#[test]
+fn a_bind_mounts_root_has_its_status_from_when_its_name_was_taken() {
+    const CALLS: [&str; 10] = [
+        "itself", "respell", "link", "unlink", "restore", "make", "replace", "swap", "over", "away",
+    ];
+    let (mut checked, mut wrong) = (0, Vec::new());
+    for row in 0..(CALLS.len().pow(3) + CALLS.len().pow(2)) * 16 {
+        let [first, second, third] = [row / 16 % 10, row / 160 % 10, row / 1600].map(|call| {
+            // The rows after all of three calls.
+            CALLS.get(call).copied()
+        });
+        let calls = match (first, second, third) {
+            (Some(first), Some(second), Some(third)) => vec![first, second, third],
+            // Two calls more once the file lost its name and has another.
+            (first, second, _) => vec!["link", "unlink", first.unwrap(), second.unwrap()],
+        };
+        let (elsewhere, other_name) = (row & 1 != 0, row & 2 != 0);
+        let (numbers, reused) = (row & 4 != 0, row & 8 != 0);
+        // Without numbers a host's spellings are not known to be one name.
+        let mut host = Folding::new(MemFs::new(), !numbers);
+        host.inode = (!numbers).then_some(0);
+        host.reused = (numbers && reused).then(Default::default);
+        let (fs, _) = machine_of(host);
+        let other = NamespacedFs::new(Arc::clone(&fs.lower), fs.table().copy(false));
+        let by = if elsewhere { &other } else { &fs };
+        let name = if other_name && numbers {
+            "FILE"
+        } else {
+            "file"
+        };
+        let path = |name: &str| format!("/data/{name}").into_bytes();
+        put(&fs, "/data/file", b"");
+        put(&fs, "/data/other", b"");
+        put(&fs, "/tmp/to", b"");
+        fs.bind(b"/data/file", b"/tmp/to", false).unwrap();
+        let mut model = Model {
+            folds: numbers,
+            modes: vec![0o644, 0o644],
+            names: BTreeMap::from([("file".into(), 0), ("other".into(), 1)]),
+            root: "file".into(),
+            kept: None,
+        };
+        let mut possible = true;
+        for (step, call) in calls.iter().chain(&["unlink"]).enumerate() {
+            let (file, link) = (model.at(name), model.at("link"));
+            let mode = model.modes[0];
+            match *call {
+                "itself" if file.is_some() => {
+                    by.rename(&path(name), &path(name)).unwrap();
+                    by.rename(&path(name), &path(&format!("./{name}"))).unwrap();
+                }
+                "respell" if file.is_some() && numbers => {
+                    by.rename(&path(name), &path("File")).unwrap();
+                    by.rename(&path("fiLe"), &path("file")).unwrap();
+                }
+                "link" if file.is_some() && link.is_none() => {
+                    by.link(&path(name), &path("link")).unwrap();
+                    model.put("link", file.unwrap());
+                }
+                "unlink" if file.is_some() => {
+                    by.unlink(&path(name), false).unwrap();
+                    model.names.remove(&model.key(name));
+                }
+                "restore" if file.is_none() && link.is_some() => {
+                    by.link(&path("link"), &path(name)).unwrap();
+                    model.put(name, link.unwrap());
+                }
+                "make" if file.is_none() => {
+                    put(&fs, "/data/file", b"");
+                    model.make(name);
+                }
+                "replace" if file.is_some() => {
+                    put(&fs, "/data/new", b"");
+                    by.rename(b"/data/new", &path(name)).unwrap();
+                    model.make(name);
+                }
+                "swap" if file.is_some() => {
+                    by.rename_with(&path(name), b"/data/other", 2).unwrap();
+                    let other = model.at("other").unwrap();
+                    model.put("other", file.unwrap());
+                    model.put(name, other);
+                    let (here, there) = (model.key(name), "other".to_owned());
+                    if model.root == here {
+                        model.root = there;
+                    } else if model.root == there {
+                        model.root = here;
+                    }
+                }
+                "away" if link.is_some() => {
+                    let mode = 0o640 | step as u32;
+                    by.set_mode(&path("link"), mode).unwrap();
+                    by.unlink(&path("link"), false).unwrap();
+                    model.names.remove("link");
+                    model.modes[link.unwrap()] = mode;
+                }
+                "over" if link.is_some() => {
+                    by.rename(&path("link"), &path(name)).unwrap();
+                    model.rename("link", name);
+                }
+                _ => {
+                    possible = step == calls.len();
+                    if !possible {
+                        break;
+                    }
+                }
+            }
+            if model.names.get(&model.root) != Some(&0) {
+                model.kept.get_or_insert(if numbers { mode } else { 0o644 });
+            }
+            if let Some(file) = model.at(name) {
+                let mode = 0o600 | step as u32;
+                by.set_mode(&path(name), mode).unwrap();
+                model.modes[file] = mode;
+            }
+        }
+        // By its name, or by the one that shows it still, its status is the
+        // file's own.
+        let there = model.names.get(&model.root).copied();
+        if possible && (there.is_none() || numbers && there == Some(0)) {
+            let mode = fs.metadata(b"/tmp/to", true).unwrap().mode & 0o777;
+            let right = there.map_or(model.kept.unwrap_or(0), |_| model.modes[0]);
+            if mode != right {
+                wrong.push((calls.clone(), elsewhere, name, numbers, reused, mode, right));
+            }
+            checked += 1;
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {checked}: {wrong:?}", wrong.len());
+    assert!(checked > 500, "{checked}");
+}
+
+/// A name whose file was removed or replaced has the number of its new one:
+/// a mount made there is found by every spelling.
+#[test]
+fn a_name_made_again_is_mounted_on_by_every_spelling() {
+    for replaces in [false, true] {
+        for point in ["/data/file", "/data/FILE"] {
+            let (fs, _) = machine();
+            for path in ["/data/file", "/data/new", "/tmp/to", "/tmp/y"] {
+                put(&fs, path, b"");
+            }
+            put(&fs, "/tmp/y", b"over");
+            fs.bind(b"/data/file", b"/tmp/to", false).unwrap();
+            if replaces {
+                fs.rename(b"/data/new", b"/data/FILE").unwrap();
+            } else {
+                fs.unlink(b"/data/file", false).unwrap();
+                fs.metadata(b"/data/file", false).unwrap_err();
+                put(&fs, "/data/file", b"");
+            }
+            fs.bind(b"/tmp/y", point.as_bytes(), false).unwrap();
+            for name in ["/data/file", "/data/FILE", "/data/File"] {
+                let size = fs.metadata(name.as_bytes(), true).unwrap().size;
+                assert_eq!(size, 4, "{replaces} {point} {name}");
+            }
+        }
+    }
+}
+
+/// A removal in a namespace of no mounts is walked only for what a bind mount
+/// of another shows, not for each name ever after.
+#[test]
+fn a_removal_walks_only_for_what_another_namespace_shows() {
+    let (fs, _) = machine();
+    let other = NamespacedFs::new(Arc::clone(&fs.lower), fs.table().copy(false));
+    for path in ["/data/file", "/tmp/kept", "/tmp/KEPT", "/tmp/to", "/tmp/on"] {
+        put(&fs, path, b"");
+    }
+    other.mount(b"/data/old", tmpfs(0)).unwrap();
+    other.bind(b"/tmp/kept", b"/tmp/on", false).unwrap();
+    assert!(!fs.may_be_shown(b"/data/plain"));
+    assert!(fs.may_be_shown(b"/tmp/kept") && !fs.may_be_shown(b"/tmp/KEPT"));
+    other.bind(b"/data/file", b"/tmp/to", false).unwrap();
+    assert!(fs.may_be_shown(b"/data/FILE") && !fs.may_be_shown(b"/data/plain"));
+    let id = other.target(b"/tmp/to").unwrap().id;
+    other.umount(id, false).unwrap();
+    assert!(!fs.may_be_shown(b"/data/FILE") && !fs.may_be_shown(b"/data/file"));
+}
+
 /// The host takes the new spelling on, and the mounts on and below the name
 /// go with it.
 #[test]
