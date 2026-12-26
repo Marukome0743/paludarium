@@ -1072,7 +1072,9 @@ impl UnixSocket {
     fn accept(&self, c: &mut Context<'_>, nowait: bool) -> Result<Arc<Self>, Errno> {
         let file: Arc<dyn FileHandle> = self.this.upgrade().ok_or(Errno::EBADF)? as _;
         let wait = crate::sockets::deadline(c, &file, true)?;
+        let mut slept = false;
         loop {
+            crate::waits::woken_for(c.host, self, crate::waits::READABLE, &mut slept);
             let ticket = c.files.readiness.token.value();
             let child = {
                 let mut s = self.lock();
@@ -1095,6 +1097,7 @@ impl UnixSocket {
                 return Err(Errno::EAGAIN);
             };
             crate::events::wait(c, ticket, deadline)?;
+            slept = true;
         }
     }
 }

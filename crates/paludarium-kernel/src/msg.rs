@@ -447,6 +447,10 @@ fn msgsnd(c: &mut Context<'_>, id: i32, at: u64, size: u64, flag: i32) -> Result
         let waited = wait(c, &waker.token, ticket, &|| {
             waker.woken.load(Ordering::SeqCst)
         });
+        // A deadline task sends nothing before the period it goes on in.
+        if waited.is_ok() {
+            crate::waits::woken(c.host);
+        }
         // As `do_msgsnd` after its sleep: the queue's removal first, then
         // the sender leaves the list, then a signal ends the send.
         {

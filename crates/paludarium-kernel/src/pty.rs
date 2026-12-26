@@ -1901,11 +1901,14 @@ fn read_master(c: &mut Context<'_>, master: &Master, out: &mut [u8]) -> Result<u
         return Ok(0);
     }
     let terminal = &master.terminal;
+    let mut slept = false;
     loop {
+        crate::waits::woken_for(c.host, master, crate::waits::READABLE, &mut slept);
         let ticket = terminal.hub.token.value();
         match master.read_once(out) {
             Err(e) if e == Errno::EAGAIN && master.flags.load(Ordering::SeqCst) & NONBLOCK == 0 => {
                 wait(c, ticket, None)?;
+                slept = true;
             }
             result => return result,
         }
@@ -1998,7 +2001,9 @@ fn read_slave(c: &mut Context<'_>, slave: &Slave, out: &mut [u8]) -> Result<usiz
     let started = now(c)?;
     let mut got = 0;
     let mut deadline = None;
+    let mut slept = false;
     loop {
+        crate::waits::woken_for(c.host, slave, crate::waits::READABLE, &mut slept);
         let ticket = terminal.hub.token.value();
         let mut signals = Vec::new();
         // Whether this pass took input, which wakes the master's writers.
@@ -2056,6 +2061,7 @@ fn read_slave(c: &mut Context<'_>, slave: &Slave, out: &mut [u8]) -> Result<usiz
         if let Err(e) = wait(c, ticket, deadline) {
             return if got > 0 { Ok(got) } else { Err(e) };
         }
+        slept = true;
     }
 }
 impl Slave {
