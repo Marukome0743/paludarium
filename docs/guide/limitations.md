@@ -2479,10 +2479,6 @@ still follow 7.0 and are moving to master
   directory) is looked up in what covers it, where Linux opens the file of the
   covered directory. With `RESOLVE_NO_XDEV` the open gives `EXDEV` where the
   name leads to a mount on what covers the directory. This is being implemented.
-  Where one `--mount` lies inside another, its place shows the outer one's own
-  directory after `pivot_root` to another root and back, and in the namespace
-  `open_tree` makes with `OPEN_TREE_NAMESPACE | AT_RECURSIVE`, where Linux shows
-  the inner mount. This is being implemented.
   The mounts from start-up (the root and each `--mount`) cannot be
   unmounted: `umount2` gives `EINVAL` when one is locked (in a mount
   namespace a new user namespace made, where the root is locked too, as
@@ -3322,13 +3318,6 @@ still follow 7.0 and are moving to master
     When another program of the host renames a directory, the mounts on it and
     below it stay at their paths. When it puts another file in the place of
     one with a mount, only the spelling the mount was made with finds it.
-  - A host directory mounted at start-up inside another is found by the
-    spelling its own path was given alone. The directories above it tell their
-    spellings apart for the other mounts in them too. Once another mount goes
-    by the same name to the same directory, as a bind mount of `/data/Dir/n`
-    where one of `/data/Dir` shows it, `/data/Dir/N` leads into the mount from
-    start-up as well, and no longer once that other mount is gone. On Linux it
-    always does (being implemented).
 - **A lookup beside a rename above a mount**: while one thread renames a
   directory above a mount, a lookup in another thread by the new path may for a
   moment find the file that the mount covers, where Linux leads to the mount or

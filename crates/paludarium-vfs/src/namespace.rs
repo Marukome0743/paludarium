@@ -1200,7 +1200,18 @@ impl MountTable {
                     start_up: true,
                 }
             })
-            .collect();
+            .collect::<Vec<Entry>>();
+        // The lower file system finds its mounts by every spelling; so are
+        // the walks here to.
+        for e in &entries {
+            let on = entries.iter().find(|on| on.id() == e.parent);
+            if let Some(files) = on.and_then(|on| lower.uncovered(&on.point))
+                && let Some(on) = on
+                && numbers.spellings.seen(&*files, &on.point, &e.point)
+            {
+                break;
+            }
+        }
         Self::registered(Self {
             entries: RwLock::new(Arc::new(entries)),
             boot_only: AtomicBool::new(true),
@@ -2125,6 +2136,18 @@ impl NamespacedFs {
             _ => e.memory().map_or(&*self.lower, |sb| &*sb.fs),
         }
     }
+    /// The lower file system as the mount `e` of its files shows it, without
+    /// those mounts from start-up that are on others in it.
+    fn own_files(&self, e: &Entry) -> Arc<dyn FileSystem> {
+        let own = || {
+            let own = e.base().and_then(|base| self.lower.uncovered(base));
+            own.unwrap_or_else(|| Arc::clone(&self.lower))
+        };
+        match &e.backing {
+            Backing::Lower { view, .. } => Arc::clone(view.get_or_init(own)),
+            _ => own(),
+        }
+    }
     fn lstat(&self, entries: &[Entry], loc: &Loc) -> Result<FileStat, Errno> {
         let (fs, path) = self.backing(entries, loc);
         match fs.metadata(&path, false) {
@@ -2481,14 +2504,6 @@ impl NamespacedFs {
         let tables = self.table.numbers.tables();
         let tables: Vec<_> = tables.iter().map(|t| t.table().snapshot()).collect();
         Some(spellings.made(at, |old, new| {
-            let early = &self.table.lower_points;
-            for point in early.iter() {
-                let above = parent_path(point);
-                let around = early.iter().filter(|on| within(&above, on));
-                if let Some(base) = around.max_by_key(|on| on.len()) {
-                    new.fix(old, &*self.lower, base, &above);
-                }
-            }
             for entries in &tables {
                 let on: BTreeMap<u64, &Entry> = entries.iter().map(|e| (e.id(), e)).collect();
                 for e in entries.iter() {
@@ -2496,15 +2511,7 @@ impl NamespacedFs {
                     if let Some(on) = on.get(&e.parent).filter(above)
                         && let Some(base) = on.base()
                     {
-                        let point = on.inside(&e.point);
-                        // Not one from start-up that is where it was, on the
-                        // files of its parent or of another in them. Where a
-                        // bind mount shows that place, the files are those
-                        // that it covered.
-                        let stays = e.start_up && on.start_up && e.base() == Some(&point);
-                        if !stays {
-                            new.add(old, self.files_of(on), base, &point);
-                        }
+                        new.add(old, &*self.own_files(on), base, &on.inside(&e.point));
                     }
                     if let Some(base) = e.base().filter(|_| e.runtime()) {
                         new.add_shown(old, self.files_of(e), base, &e.root);
@@ -2521,7 +2528,17 @@ impl NamespacedFs {
             return;
         };
         let inside = on.inside(&loc.path);
-        let kept = names.kept(self.files_of(on), base, &inside, inode);
+        if !names.may_have(base, &inside) {
+            return;
+        }
+        let files = self.own_files(on);
+        // The lower file system goes on into its own mounts.
+        let goes_on = |point: &Vec<u8>| parent_path(point) == parent_path(&inside);
+        let inode = match self.table.lower_points.iter().any(goes_on) {
+            true => files.metadata(&inside, false).map_or(inode, |s| s.inode),
+            false => inode,
+        };
+        let kept = names.kept(&*files, base, &inside, inode);
         if let Some(name) = kept {
             loc.path = renamed_last(&loc.path, &name);
         }

@@ -1,4 +1,5 @@
 //! Compose inode-backed private files with explicit directory capabilities.
+use crate::spellings::{Names, renamed_last};
 use crate::*;
 use std::collections::BTreeSet;
 /// How much higher the files kept in memory that show in a mount are
@@ -33,6 +34,9 @@ pub struct Shared {
     mounts: Vec<(Vec<u8>, Arc<dyn HostFs>)>,
     private_files: BTreeSet<Vec<u8>>,
     private_dirs: BTreeSet<Vec<u8>>,
+    /// The names that mounts are on in others, where those take several
+    /// spellings of them: else none.
+    names: Names,
     // Host storage uses confined relative targets; guests retain their namespace.
     targets: Mutex<BTreeMap<(usize, u64), Vec<u8>>>,
 }
@@ -94,6 +98,7 @@ impl MountedFs {
                 mounts: Vec::new(),
                 private_files: files,
                 private_dirs: dirs,
+                names: Names::default(),
                 targets: Mutex::new(BTreeMap::new()),
             }),
             root: b"/".to_vec(),
@@ -128,7 +133,38 @@ impl MountedFs {
         shared
             .mounts
             .sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+        let names = self.names_of_mounts();
+        Arc::get_mut(&mut self.shared).ok_or(Errno(16))?.names = names;
         Ok(())
+    }
+    /// The mount that `path`, or a mount's own point, is on, by its point:
+    /// none for the files kept in memory.
+    fn mount_above(&self, path: &[u8]) -> Option<&[u8]> {
+        let mut points = self.mounts.iter().map(|(point, _)| &**point);
+        points.find(|point| covered(path, point))
+    }
+    fn names_of_mounts(&self) -> Names {
+        let (old, mut names, mut any) = (Names::default(), Names::default(), false);
+        for (point, _) in &self.mounts {
+            if let Some(on) = self.mount_above(point)
+                && let Some(files) = self.uncovered(on)
+            {
+                names.add(&old, &*files, on, point);
+                any |= names.takes_spellings(on);
+            }
+        }
+        if any { names } else { old }
+    }
+    /// The name a mount is on or below, where `path`, a file whose number is
+    /// `inode`, is that by another spelling.
+    fn respelled(&self, path: &[u8], inode: u64) -> Option<Vec<u8>> {
+        let on = self.mount_above(path)?;
+        if !self.names.may_have(on, path) {
+            return None;
+        }
+        let files = self.uncovered(on)?;
+        let name = self.names.kept(&*files, on, path, inode)?;
+        Some(renamed_last(path, &name))
     }
     fn route<'a>(&'a self, p: &[u8]) -> Result<(usize, &'a dyn HostFs, Vec<u8>), Errno> {
         validate(p)?;
@@ -245,6 +281,11 @@ impl MountedFs {
                 }
                 Err(e) => return Err(e),
             };
+            if !self.names.is_empty()
+                && let Some(name) = self.respelled(&next, s.inode)
+            {
+                next = name;
+            }
             if s.mode & 0o170000 == 0o120000
                 && (follow || !queue.is_empty() || p.last() == Some(&b'/'))
             {
@@ -319,11 +360,18 @@ impl FileSystem for MountedFs {
         // The root's first, as the others are on it: a mount's, which is the
         // last here, or that of the files in memory.
         let at_root = |(root, _): &&(Vec<u8>, _)| root == b"/";
-        let covered = self.mounts.iter().any(|m| at_root(&m));
-        let kind = if covered { "hostfs" } else { "tmpfs" };
+        let on_root = self.mounts.iter().any(|m| at_root(&m));
+        let kind = if on_root { "hostfs" } else { "tmpfs" };
         out.push(MountPoint::boot(0, b"/".to_vec(), kind));
         for (root, _) in self.mounts.iter().filter(|m| !at_root(m)) {
             out.push(MountPoint::boot(out.len(), root.clone(), "hostfs"));
+        }
+        // Each is on the nearest one above it, which is after it here.
+        for i in 1..out.len() {
+            let on = |m: &&MountPoint| covered(&out[i].path, &m.path);
+            if let Some(on) = out[i..].iter().find(on).map(|m| m.id) {
+                out[i].parent = on;
+            }
         }
         out
     }
