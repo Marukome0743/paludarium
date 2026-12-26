@@ -2837,9 +2837,7 @@ still follow 7.0 and are moving to master
   runtime, in WebAssembly by up to about a millisecond or more. Its wait
   counts as a voluntary context switch, where Linux counts an involuntary
   one. A task made another policy while it waits goes on up to 1 ms later,
-  where Linux runs it at once. A blocked read or write looks for itself every
-  10 ms. What comes in the instant of such a look can be taken before the
-  task's next period, where Linux makes the task wait first.
+  where Linux runs it at once.
 - **Priority-inheritance futexes**: the locks and unlocks work (see
   Features), with these differences from Linux:
   - The raised priority shows only in `/proc/<pid>/stat`: the emulator

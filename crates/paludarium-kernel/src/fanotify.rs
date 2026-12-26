@@ -2456,14 +2456,19 @@ fn read_events(
     nowait: bool,
 ) -> Result<usize, Errno> {
     let info_mode = group.flags & INFO_MODES;
-    let mut slept = false;
+    let mut slept = crate::waits::Slept::default();
     loop {
-        crate::waits::woken_for(c.host, group, crate::waits::READABLE, &mut slept);
         let ticket = c.files.readiness.token.value();
         let mut error = None;
         loop {
             let event = {
-                let mut queue = group.queue();
+                let mut queue = slept.attempt(c.host, || {
+                    let queue = group.queue();
+                    if !queue.events.is_empty() {
+                        crate::waits::moves()?;
+                    }
+                    Ok(queue)
+                })?;
                 let Some(size) = queue.events.front().map(|e| e.len(info_mode)) else {
                     break;
                 };
@@ -2516,7 +2521,7 @@ fn read_events(
             return Err(Errno(4));
         }
         crate::events::wait(c, ticket, None)?;
-        slept = true;
+        slept.waited();
     }
 }
 
