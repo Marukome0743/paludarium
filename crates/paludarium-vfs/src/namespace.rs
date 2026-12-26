@@ -1874,7 +1874,24 @@ impl NamespacedFs {
         &self.table
     }
     fn fast(&self) -> bool {
-        self.table.boot_only.load(Ordering::SeqCst)
+        self.table.boot_only.load(Ordering::SeqCst) && !self.leads_elsewhere()
+    }
+    /// Whether a walk leads another spelling of a name to a mount of this
+    /// namespace that the lower file system would not find by it: then no
+    /// call goes straight through, so that all find the same mount.
+    fn leads_elsewhere(&self) -> bool {
+        let Some(names) = self.names() else {
+            return false;
+        };
+        let early = &self.table.lower_points;
+        let named = |point: &[u8]| {
+            let around = early.iter().filter(|on| *on != point && within(point, on));
+            let base = around.max_by_key(|on| on.len());
+            base.is_some_and(|base| names.has_spellings(base, point))
+        };
+        let entries = self.table.snapshot();
+        let mut later = entries.iter().filter(|e| e.runtime());
+        early.iter().any(|point| named(point)) || later.any(|e| named(&e.point))
     }
     /// Whether a call on `path` goes straight through, where every mount
     /// follows links: with boot mounts alone, or with mounts only in
@@ -1882,12 +1899,12 @@ impl NamespacedFs {
     /// no `proc`, no `dev`, no `sys` and no `..`, under a root outside them,
     /// where the lower filesystem has no `/proc`, `/dev` or `/sys` a link
     /// could lead into (a link into the kernel's then fails there, and
-    /// [`Self::quick`] walks it).
+    /// [`Self::quick`] walks it). Never where [`Self::leads_elsewhere`].
     fn fast_for(&self, path: &[u8]) -> bool {
         if self.fast() {
             return true;
         }
-        if !self.table.devices_only.load(Ordering::SeqCst) {
+        if !self.table.devices_only.load(Ordering::SeqCst) || self.leads_elsewhere() {
             return false;
         }
         if self.root != b"/" {
@@ -5159,20 +5176,10 @@ impl FileSystem for NamespacedFs {
             return ReadOnly::default();
         }
         // A missing last name is on its directory's mount.
-        let walked = match self.walk(&entries, path, follow, true, true) {
+        match self.walk(&entries, path, follow, true, true) {
             Ok(loc) => self.entry(&entries, &loc).read_only(),
             Err(_) => ReadOnly::default(),
-        };
-        // A change that goes straight through is made on the mount that the
-        // lower file system finds, which the walk need not end on.
-        if self.spellings().any() && self.fast_for(path) {
-            let straight = entries[self.boot_reached(&entries, path, follow)].read_only();
-            return ReadOnly {
-                mount: walked.mount || straight.mount,
-                superblock: walked.superblock || straight.superblock,
-            };
         }
-        walked
     }
     fn memory_path(&self, anchor: &[u8], inode: u64) -> Option<Vec<u8>> {
         if self.fast_found(anchor, true) {

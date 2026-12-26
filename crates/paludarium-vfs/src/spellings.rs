@@ -103,6 +103,15 @@ impl Names {
     pub(crate) fn has_path(&self, base: &[u8], path: &[u8]) -> bool {
         split(path).is_some_and(|(directory, name)| self.has(base, directory, name))
     }
+    /// Whether the last name of `path` is here, and its directory takes other
+    /// spellings of it.
+    pub(crate) fn has_spellings(&self, base: &[u8], path: &[u8]) -> bool {
+        let named = split(path).and_then(|(directory, name)| {
+            let names = self.directory(base, directory)?;
+            names.numbers.get(name).copied().flatten()
+        });
+        named.is_some()
+    }
     /// Whether a directory at or below `base` takes several spellings of a
     /// name here.
     pub(crate) fn takes_spellings(&self, base: &[u8]) -> bool {
