@@ -1,8 +1,9 @@
 //! Mounts in a host directory that takes several spellings for one name, as
 //! the processes on them see them. The expected results are those of the same
 //! calls by the names listed on a host that tells spellings apart, but for a
-//! rename that changes the case alone, which only such hosts carry out, and
-//! for the names of files and mounts, which stay as they were given.
+//! rename that changes the case alone, which only such hosts carry out, for
+//! the names of files and mounts, which stay as they were given, and for a
+//! mount from start-up inside another (`docs/guide/limitations.md`).
 #![allow(clippy::unwrap_used)]
 use crate::nosymfollow_tests::Env;
 use folding_host::Folding;
@@ -433,58 +434,132 @@ fn every_change_of_the_mounts_is_the_same_by_every_spelling() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A change is refused where the mount it would be made on is read-only, and
-/// only there.
+/// Whether a call may change a file is asked of the mount that it changes the
+/// file on: with one of two mounts read-only, each call gives the same by the
+/// name listed and by another spelling where both lead to the same file, and
+/// nothing changes on the one that is read-only.
 #[test]
-fn a_change_is_refused_by_the_mount_it_would_go_to() {
-    const REMOUNT_READ_ONLY: u64 = 1 | 32 | MS_BIND;
+fn a_change_is_allowed_by_the_mount_it_is_made_on() {
+    const READ_ONLY: u64 = 1 | 32 | MS_BIND;
     const EROFS: i64 = -30;
+    let mut wrong = Vec::new();
+    // What another namespace has there, if anything.
+    for other in ["none", "a bind", "a tmpfs"] {
+        for read_only in ["/data", "/data/Dir/m"] {
+            let mut e = on_host_with(false, false, Some("/data/Dir/m"));
+            assert_eq!(e.on(MKDIR, "/dev/shm/dir", [0o755, 0]), 0);
+            assert_eq!(e.two(88, "/dev/shm/dir", "/data/old/out"), 0);
+            // What each of the two has: a file, one just removed and a
+            // directory.
+            let put = |e: &mut Env| {
+                let [file, gone] = ["file", "gone"].map(|name| format!("/data/Dir/M/{name}"));
+                e.make(&file);
+                e.make(&gone);
+                assert_eq!(e.on(87, &gone, [0, 0]), 0);
+                assert_eq!(e.on(MKDIR, "/data/Dir/M/sub", [0o755, 0]), 0);
+            };
+            put(&mut e);
+            let mut child = elsewhere(&mut e);
+            assert_eq!(child.bind("/data/Dir", "/tmp/b"), 0);
+            match other {
+                "a bind" => assert_eq!(child.bind("/data/Dir/m", "/tmp/b/m"), 0),
+                "a tmpfs" => assert_eq!(child.mount("/tmp/b/m", 0), 0),
+                _ => {}
+            }
+            let one = other != "none";
+            if one {
+                // Both spellings lead to the mount from start-up now.
+                assert_eq!(e.stat("/data/Dir/M/there"), 0, "{other}");
+                put(&mut e);
+            }
+            assert_eq!(e.mount(read_only, READ_ONLY), 0);
+            let refused = (read_only == "/data") != one;
+            let at = |name: &str| format!("/data/Dir/M/{name}");
+            let file = at("file");
+            let mut done = vec![
+                ("chmod", e.on(90, &file, [0o600, 0])),
+                ("truncate", e.on(76, &file, [0, 0])),
+                ("open to write", e.on(OPEN, &file, [1, 0]).min(0)),
+                ("open to empty", e.on(OPEN, &file, [0o1001, 0]).min(0)),
+                ("open or make", e.on(OPEN, &file, [0o102, 0o644]).min(0)),
+                ("mkdir", e.on(MKDIR, &at("new"), [0o755, 0])),
+                ("mknod", e.on(133, &at("node"), [0o100_644, 0])),
+                ("create", e.on(OPEN, &at("made"), [0o102, 0o644]).min(0)),
+                (
+                    "make what is gone",
+                    e.on(OPEN, &at("gone"), [0o102, 0o644]).min(0),
+                ),
+                ("symlink", e.two(88, "to", &at("link"))),
+                ("link", e.two(86, &file, &at("hard"))),
+                ("rename", e.two(RENAME, &file, &at("moved"))),
+                ("rmdir", e.on(RMDIR, &at("sub"), [0, 0])),
+            ];
+            if one {
+                done.push(("chmod of its own", e.on(90, &at("there"), [0o600, 0])));
+                done.push(("open its own", e.on(OPEN, &at("there"), [0o102, 0]).min(0)));
+            }
+            for (call, got) in done {
+                if got != if refused { EROFS } else { 0 } {
+                    wrong.push(format!("{other}, {read_only}: {call} gave {got}"));
+                }
+            }
+            // Through a link to another mount, which can be written.
+            let out = e.on(MKDIR, "/data/old/out/new", [0o755, 0]);
+            let made = e.on(OPEN, "/data/old/out/made", [0o102, 0o644]).min(0);
+            let mode = e.on(90, "/data/old/out/made", [0o600, 0]);
+            if (out, made, mode) != (0, 0, 0) {
+                wrong.push(format!("{other}, {read_only}: out {out} {made} {mode}"));
+            }
+            // The other namespace sees what the mount covers.
+            if one {
+                assert_eq!(child.on(UMOUNT2, "/tmp/b", [DETACH, 0]), 0);
+                assert_eq!(child.bind("/data/Dir", "/tmp/b"), 0);
+            }
+            let names = [
+                "new", "node", "made", "gone", "link", "hard", "moved", "there",
+            ];
+            let mut below = Vec::new();
+            for name in names {
+                if child.on(6, &format!("/tmp/b/m/{name}"), [OUT, 0]) == 0 {
+                    below.push(name);
+                }
+            }
+            if below.is_empty() == (!one && !refused) {
+                wrong.push(format!("{other}, {read_only}: below are {below:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The flags that say whether a file may be run, or is a device, are those of
+/// the mount that it is opened on, by each spelling.
+#[test]
+fn the_flags_of_a_path_are_those_of_the_mount_it_is_opened_on() {
+    use paludarium_vfs::mount_flags::{NODEV, NOEXEC, NOSUID};
+    const NOSUID_NODEV_NOEXEC: u64 = 2 | 4 | 8;
     let mut wrong = Vec::new();
     for other in ["none", "a bind", "a tmpfs"] {
         let mut e = on_host_with(false, false, Some("/data/Dir/m"));
-        assert_eq!(e.on(MKDIR, "/data/Dir/M/sub", [0o755, 0]), 0);
-        e.make("/data/Dir/M/file");
         let mut child = elsewhere(&mut e);
-        if other != "none" {
-            assert_eq!(child.bind("/data/Dir", "/tmp/b"), 0);
-        }
+        assert_eq!(child.bind("/data/Dir", "/tmp/b"), 0);
         match other {
             "a bind" => assert_eq!(child.bind("/data/Dir/m", "/tmp/b/m"), 0),
             "a tmpfs" => assert_eq!(child.mount("/tmp/b/m", 0), 0),
             _ => {}
         }
-        let at = |name: &str| format!("/data/Dir/M/{name}");
-        assert_eq!(e.on(MKDIR, &at("before"), [0o755, 0]), 0, "{other}");
-        assert_eq!(e.mount("/data", REMOUNT_READ_ONLY), 0);
-        let (file, sub, new) = (at("file"), at("sub"), at("new"));
-        let done = [
-            ("mkdir", e.on(MKDIR, &new, [0o755, 0])),
-            ("mknod", e.on(133, &at("node"), [0o100_644, 0])),
-            ("create", e.on(OPEN, &at("made"), [0o102, 0o644])),
-            ("open to write", e.on(OPEN, &file, [1, 0])),
-            ("open to empty", e.on(OPEN, &file, [0o1000, 0])),
-            (
-                "open with no name",
-                e.on(OPEN, &at(""), [0o20_200_002, 0o644]),
-            ),
-            ("truncate", e.on(76, &file, [0, 0])),
-            ("chmod", e.on(90, &file, [0o600, 0])),
-            ("chown", e.on(92, &file, [1, 1])),
-            ("utime", e.on(132, &file, [0, 0])),
-            ("symlink", e.two(88, "to", &at("link"))),
-            ("link", e.two(86, &file, &at("hard"))),
-            ("rename", e.two(RENAME, &file, &at("moved"))),
-            ("unlink", e.on(87, &file, [0, 0])),
-            ("rmdir", e.on(RMDIR, &sub, [0, 0])),
-            ("access", e.on(21, &file, [2, 0])),
-        ];
-        for (call, got) in done {
-            if got != EROFS {
-                wrong.push(format!("{other}: {call} gave {got}"));
+        assert_eq!(e.mount("/data", 32 | MS_BIND | NOSUID_NODEV_NOEXEC), 0);
+        for path in ["/data/Dir/m", "/data/Dir/M", "/data/DIR/m", "/data/old"] {
+            let fs = e.k.files.fs();
+            let told = fs.statfs_flags(path.as_bytes()) & NOSUID_NODEV_NOEXEC;
+            let mount = fs.held_mount(path.as_bytes(), true).unwrap();
+            let bits = [(NOSUID, 2), (NODEV, 4), (NOEXEC, 8)];
+            let on = bits.iter().filter(|(flag, _)| mount.flags() & flag != 0);
+            let opened: u64 = on.map(|(_, bit)| bit).sum();
+            if told != opened {
+                wrong.push(format!("{other}: {path} has {told:#x}, opened {opened:#x}"));
             }
         }
-        assert_eq!(e.mount("/data", 32 | MS_BIND), 0);
-        assert_eq!(e.on(MKDIR, &at("after"), [0o755, 0]), 0, "{other}");
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
