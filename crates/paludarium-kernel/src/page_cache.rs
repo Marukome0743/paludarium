@@ -227,6 +227,12 @@ impl Place {
         let place = place.lock().unwrap_or_else(PoisonError::into_inner);
         (place.path.clone(), place.unlinked)
     }
+    /// [`Self::at`], with the symbolic links of the name resolved.
+    fn resolved(place: &Mutex<Self>) -> (Vec<u8>, bool) {
+        let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
+        place.resolve();
+        (place.path.clone(), place.unlinked)
+    }
     /// Its name as Linux's `d_path` gives it, and whether that name was
     /// taken away: where the file is now, or `/` while it is out of its
     /// mount's root.
@@ -1756,6 +1762,12 @@ impl OnMount {
     }
 }
 
+/// [`CoherentFile::cut`]: what an open that waits is to empty its file by.
+struct Cut {
+    file: Arc<dyn FileHandle>,
+    /// Write access to the mount until then, where the open has none itself.
+    _writer: Option<paludarium_vfs::MountPin>,
+}
 /// Where a file handle's device comes from.
 enum Device {
     /// The mount holding the path it was opened at: the file system, the
@@ -1834,6 +1846,9 @@ pub(crate) struct CoherentFile {
     /// they let it through, and a denied one is never opened, so it tells
     /// no close either.
     held: AtomicBool,
+    /// The file to write, which [`FileHandle::empty`] empties: its open has
+    /// `O_TRUNC`, and empties the file once fanotify's groups let it through.
+    cut: Mutex<Option<Cut>>,
     /// Its reads ask fanotify's `FAN_ACCESS_PERM`, as a group's mark
     /// wanted it of the file when it was opened
     /// (`FMODE_FSNOTIFY_ACCESS_PERM`).
@@ -1877,7 +1892,8 @@ fn reopened(
         return result;
     };
     let stat = inner.stat()?;
-    let (path, unlinked) = Place::at(place);
+    // The file's own name, where it was opened by a symbolic link.
+    let (path, unlinked) = Place::resolved(place);
     let named = !unlinked
         && matches!(stat.mode & 0o170000, REGULAR | 0o040000)
         && fs
@@ -1966,6 +1982,7 @@ impl CoherentFile {
             read: None,
             opened: None,
             held: AtomicBool::new(false),
+            cut: Mutex::new(None),
             access_perm: false,
             position: Default::default(),
             quiet: quiet_now(),
@@ -2027,24 +2044,24 @@ impl CoherentFile {
             && let Some(key) = self.key()
         {
             self.write = Some(self.caches.write_access(key)?);
-            // `file_get_write_access`: then the mount's (`EROFS` on a
-            // read-only one).
-            if let Device::Mount(fs, _, place, ..) = &self.device {
-                let path = place
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .path
-                    .clone();
-                if self.device.read_only() {
-                    return Err(EROFS);
-                }
-                self.writer = match self.held_mount() {
-                    Some(own) => Some(own.writer()),
-                    None => fs.mount_writer(&path, true),
-                };
-            }
+            // `file_get_write_access`: then the mount's.
+            self.writer = self.mount_writer()?;
         }
         Ok(self)
+    }
+    /// Write access to the mount the file is on, which keeps it from becoming
+    /// read-only (`EROFS` where it is).
+    fn mount_writer(&self) -> Result<Option<paludarium_vfs::MountPin>, Errno> {
+        let Device::Mount(fs, _, place, ..) = &self.device else {
+            return Ok(None);
+        };
+        if self.device.read_only() {
+            return Err(EROFS);
+        }
+        Ok(match self.held_mount() {
+            Some(own) => Some(own.writer()),
+            None => fs.mount_writer(&Place::at(place).0, true),
+        })
     }
     /// [`FileHandle::reopen`] on `device`'s mount.
     fn reopen_through(&self, flags: u32, device: Device) -> Result<Arc<dyn FileHandle>, Errno> {
@@ -2055,12 +2072,17 @@ impl CoherentFile {
             flags & O_PATH == 0 && (paludarium_host::fs::lets_write(flags) || flags & O_TRUNC != 0);
         let key = self.key().filter(|_| writes);
         let read_only = key.is_some() && device.read_only();
+        // Whether the file is emptied only once fanotify's groups, if any is
+        // asked, let the open through.
+        let later = key.is_some() && Self::empties_later(&self.caches, flags);
         let mut _access = None;
         if let Some(key) = key.filter(|_| flags & O_TRUNC != 0) {
             if read_only {
                 return Err(EROFS);
             }
-            _access = Some(self.caches.write_access(key)?);
+            if !later || paludarium_host::fs::lets_write(flags) {
+                _access = Some(self.caches.write_access(key)?);
+            }
         }
         // Nobody is asked, and no lease broken, for an open the host cannot
         // make: the caller goes by the path instead, which does both.
@@ -2083,12 +2105,14 @@ impl CoherentFile {
         }
         // Emptied under its write lock, as an open by path does it: never
         // between two pieces of a write.
-        let emptied = key.filter(|_| flags & O_TRUNC != 0);
+        let emptied = key.filter(|_| flags & O_TRUNC != 0 && !later);
         let truncation = emptied.map(|key| self.caches.write_lock(key));
         let truncating = truncation
             .as_deref()
             .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
-        let inner = self.inner.reopen(flags)?;
+        let inner = self
+            .inner
+            .reopen(if later { flags & !O_TRUNC } else { flags })?;
         drop(truncating);
         let file = CoherentFile {
             inner,
@@ -2104,18 +2128,56 @@ impl CoherentFile {
             read: None,
             opened: None,
             held: AtomicBool::new(false),
+            cut: Mutex::new(None),
             access_perm: false,
             position: Default::default(),
             quiet: quiet_now(),
         }
-        .writing(flags)?
-        .opened(flags)
-        .truncated(flags);
-        // `handle_truncate`, after the open.
+        .writing(flags)?;
+        let file = if later {
+            file.emptying(flags)?.opened(flags)
+        } else {
+            file.opened(flags).truncated(flags)
+        };
+        // `handle_truncate`, after the open: at once where nobody was asked.
         if emptied.is_some() {
             file.changed(crate::inotify::MODIFY);
+        } else if !file.held.load(Ordering::SeqCst) {
+            file.empty()?;
         }
         Ok(Arc::new(file))
+    }
+    /// Whether an open with `flags`, one of the guest's own, may have to wait
+    /// for fanotify's answers before it empties a file ([`Self::emptying`]).
+    fn empties_later(caches: &PageCaches, flags: u32) -> bool {
+        flags & (O_TRUNC | O_PATH) == O_TRUNC
+            && caches.notify.fan.active()
+            && quiet_now().is_none()
+            && crate::inotify::reported_open()
+            && crate::fanotify::asks_open()
+    }
+    /// This handle of a file open with `flags`, whose `O_TRUNC` was kept from
+    /// the open itself, to empty it by [`FileHandle::empty`]. What the host
+    /// refuses it does here, before anybody is asked.
+    fn emptying(mut self, flags: u32) -> Result<Self, Errno> {
+        // An open that empties a file writes to its mount, whatever its
+        // access mode (`mnt_want_write`).
+        let writer = if self.writer.is_none() {
+            self.mount_writer()?
+        } else {
+            None
+        };
+        // A handle that appends may not cut its file on a Windows host.
+        let file = if paludarium_host::fs::lets_write(flags) && flags & O_APPEND == 0 {
+            Arc::clone(&self.inner)
+        } else {
+            reopened(&self.inner, &self.device, 1)?
+        };
+        self.cut = Mutex::new(Some(Cut {
+            file,
+            _writer: writer,
+        }));
+        Ok(self)
     }
     /// This handle, whose open with `flags` emptied the file if they have
     /// `O_TRUNC`, as its mappings see too.
@@ -2221,6 +2283,7 @@ impl CoherentFile {
                 read: None,
                 opened: None,
                 held: AtomicBool::new(false),
+                cut: Mutex::new(None),
                 access_perm: false,
                 position: Default::default(),
                 quiet: Some(AtomicU32::new(flags)),
@@ -2289,6 +2352,36 @@ impl FileHandle for CoherentFile {
     }
     fn notify_change(&self, mask: u32) {
         self.changed(mask);
+    }
+    fn empties(&self) -> bool {
+        let cut = self.cut.lock().unwrap_or_else(PoisonError::into_inner);
+        cut.is_some()
+    }
+    fn empty(&self) -> Result<(), Errno> {
+        let cut = self
+            .cut
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(cut) = cut else {
+            return Ok(());
+        };
+        // `handle_truncate` takes write access first (ETXTBSY), whatever the
+        // access mode, and empties the file under its write lock, never
+        // between two pieces of a write.
+        if let Some(key) = self.key() {
+            let _access = self.caches.write_access(key)?;
+            let lock = self.caches.write_lock(key);
+            let _truncating = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            cut.file.truncate(0)?;
+        } else {
+            cut.file.truncate(0)?;
+        }
+        if let Some(cache) = self.cache() {
+            cache.resized(0, 0);
+        }
+        self.changed(crate::inotify::MODIFY);
+        Ok(())
     }
     fn notify_event(&self, mask: u32) -> bool {
         // The open its permission events let through has its `IN_OPEN`
@@ -2719,10 +2812,15 @@ impl HostFs for CoherentFs {
         } else {
             None
         };
+        // Whether the open empties a file only once fanotify's groups, if any
+        // is asked, let it through.
+        let later = CoherentFile::empties_later(&self.caches, flags)
+            && lookup().is_ok_and(|(_, stat)| stat.mode & 0o170000 == REGULAR);
         // A running program's file is not truncated: `handle_truncate`
         // takes write access first (ETXTBSY), whatever the access mode.
         if flags & O_TRUNC != 0
             && flags & O_PATH == 0
+            && (!later || paludarium_host::fs::lets_write(flags))
             && let Ok((device, stat)) = lookup()
             && stat.mode & 0o170000 == REGULAR
         {
@@ -2778,7 +2876,7 @@ impl HostFs for CoherentFs {
         // `O_TRUNC` empties the file under its write lock, as
         // `handle_truncate`'s `do_truncate` holds the inode lock: never
         // between two pieces of a write.
-        let truncation = (flags & O_TRUNC != 0 && flags & O_PATH == 0)
+        let truncation = (flags & O_TRUNC != 0 && flags & O_PATH == 0 && !later)
             .then(lookup)
             .and_then(Result::ok)
             .filter(|(_, stat)| stat.mode & 0o170000 == REGULAR)
@@ -2786,7 +2884,8 @@ impl HostFs for CoherentFs {
         let truncating = truncation
             .as_deref()
             .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
-        let opened = self.inner.open_held(path, flags, mode);
+        let asked = if later { flags & !O_TRUNC } else { flags };
+        let opened = self.inner.open_held(path, asked, mode);
         drop(truncating);
         let (inner, on) = match opened {
             Err(Errno::EISDIR) if quiet.is_some() => {
@@ -2829,12 +2928,22 @@ impl HostFs for CoherentFs {
             read: None,
             opened: None,
             held: AtomicBool::new(false),
+            cut: Mutex::new(None),
             access_perm: false,
             position: Default::default(),
             quiet: quiet_now(),
         }
-        .writing(flags)?
-        .opened(flags);
+        .writing(flags)?;
+        if later {
+            let file = file.emptying(flags)?.opened(flags);
+            // `handle_truncate`, after the open: at once where nobody was
+            // asked.
+            if !file.held.load(Ordering::SeqCst) {
+                file.empty()?;
+            }
+            return Ok(Arc::new(file));
+        }
+        let file = file.opened(flags);
         if flags & O_TRUNC != 0
             && let Some(cache) = file.cache()
         {
@@ -2925,6 +3034,7 @@ impl HostFs for CoherentFs {
             read: None,
             opened: None,
             held: AtomicBool::new(false),
+            cut: Mutex::new(None),
             access_perm: false,
             position: Default::default(),
             quiet: quiet_now(),
