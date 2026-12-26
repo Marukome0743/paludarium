@@ -1461,18 +1461,38 @@ impl HostFs for NativeFs {
     fn listed_name(&self, p: &[u8]) -> Option<Vec<u8>> {
         let relative = path(p).ok()?;
         let name = relative.file_name()?;
+        let above = relative.parent().unwrap_or(Path::new(""));
+        let entries = || {
+            if above.as_os_str().is_empty() {
+                self.root.entries()
+            } else {
+                self.root.read_dir(above)
+            }
+        };
         #[cfg(target_os = "macos")]
         if let Some(listed) = self.opened_name(&relative) {
-            return (listed != name).then(|| bytes(Path::new(&listed)));
+            if listed == name {
+                return None;
+            }
+            // Of a file with several links, the host tells the one looked up
+            // last, by whichever process: the directory's own names tell
+            // first whether `p` is another of them.
+            let mut listed = listed;
+            if self.metadata(p, false).ok()?.links > 1 {
+                for entry in entries().ok()?.flatten() {
+                    let there = entry.file_name();
+                    if there == name {
+                        return None;
+                    }
+                    if there.eq_ignore_ascii_case(name) {
+                        listed = there;
+                    }
+                }
+            }
+            return Some(bytes(Path::new(&listed)));
         }
-        let above = relative.parent().unwrap_or(Path::new(""));
-        let entries = if above.as_os_str().is_empty() {
-            self.root.entries()
-        } else {
-            self.root.read_dir(above)
-        };
         let mut names = Vec::new();
-        for entry in entries.ok()? {
+        for entry in entries().ok()? {
             let listed = entry.ok()?.file_name();
             if listed == name {
                 return None;

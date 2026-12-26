@@ -145,6 +145,33 @@ fn macos_fs_symlink_hardlink() {
     assert_eq!(x.fs().readlink(b"sym"), Ok(b"original".to_vec()));
     assert_eq!(x.fs().metadata(b"hard", true).unwrap().links, 2);
 }
+/// The host may tell another link of a file that is looked up meanwhile.
+#[test]
+fn a_link_keeps_its_name_while_another_is_looked_up() {
+    let x = Fixture::new();
+    x.fs().open(b"first", 66, 0o600).unwrap();
+    x.fs().link(b"first", b"second").unwrap();
+    let folds = x.fs().metadata(b"SECOND", false).is_ok();
+    let first = x.root.join("root/first");
+    let done = AtomicBool::new(false);
+    let told: Vec<_> = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::SeqCst) {
+                std::fs::File::open(&first).unwrap();
+            }
+        });
+        let ask = |_| {
+            let other = folds.then(|| x.fs().listed_name(b"SECOND"));
+            (x.fs().listed_name(b"second"), other)
+        };
+        let told = (0..5000).map(ask).collect();
+        done.store(true, Ordering::SeqCst);
+        told
+    });
+    let wanted = (None, folds.then(|| Some(b"second".to_vec())));
+    let wrong = told.iter().find(|&told| *told != wanted);
+    assert_eq!(wrong, None);
+}
 #[test]
 fn macos_fs_flock_contention() {
     let x = Fixture::new();
