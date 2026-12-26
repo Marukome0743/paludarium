@@ -1127,6 +1127,9 @@ impl FileHandle for PipeEnd {
     fn mount_flags(&self) -> Option<u32> {
         Some(self.closing()?.mount()?.flags())
     }
+    fn mount_writer(&self) -> Option<Result<Box<dyn std::any::Any + Send + Sync>, Errno>> {
+        Some(crate::page_cache::writer(self.closing()?.mount()?))
+    }
     fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
         Some(self.closing()?.mount()?.statfs())
     }

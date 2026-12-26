@@ -114,6 +114,8 @@ mod mempolicy;
 #[cfg(test)]
 mod mempolicy_tests;
 #[cfg(test)]
+mod mount_changes_tests;
+#[cfg(test)]
 mod mountpoint_tests;
 mod mounts;
 #[cfg(test)]

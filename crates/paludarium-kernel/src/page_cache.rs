@@ -1730,6 +1730,12 @@ impl paludarium_mmu::PageSource for FilePages {
     }
 }
 
+/// [`FileHandle::mount_writer`] of a file on `mount`.
+pub(crate) fn writer(
+    mount: &paludarium_vfs::HeldMount,
+) -> Result<Box<dyn std::any::Any + Send + Sync>, Errno> {
+    Ok(Box::new(mount.writer()?))
+}
 /// The mount a description is on.
 #[derive(Clone)]
 struct OnMount {
@@ -2457,6 +2463,9 @@ impl FileHandle for CoherentFile {
     fn mount_flags(&self) -> Option<u32> {
         self.held_mount().map(paludarium_vfs::HeldMount::flags)
     }
+    fn mount_writer(&self) -> Option<Result<Box<dyn std::any::Any + Send + Sync>, Errno>> {
+        self.held_mount().map(writer)
+    }
     fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
         self.held_mount().map(paludarium_vfs::HeldMount::statfs)
     }
@@ -2740,6 +2749,13 @@ impl FileSystem for CoherentFs {
     fn below(&self, mount: &HeldMount, start: &[u8]) -> Option<Arc<dyn FileSystem>> {
         Some(Arc::new(CoherentFs {
             inner: self.inner.below(mount, start)?,
+            whole: Arc::clone(&self.whole),
+            caches: Arc::clone(&self.caches),
+        }))
+    }
+    fn allowed_by(&self, writer: &paludarium_vfs::MountPin) -> Option<Arc<dyn FileSystem>> {
+        Some(Arc::new(CoherentFs {
+            inner: self.inner.allowed_by(writer)?,
             whole: Arc::clone(&self.whole),
             caches: Arc::clone(&self.caches),
         }))
@@ -3166,8 +3182,16 @@ impl HostFs for CoherentFs {
         follow: bool,
         f: &mut dyn FnMut(&mut paludarium_host::Xattrs),
     ) -> Result<(), Errno> {
+        self.inner.with_xattrs(path, follow, f)
+    }
+    fn change_xattrs(
+        &self,
+        path: &[u8],
+        follow: bool,
+        f: &mut dyn FnMut(&mut paludarium_host::Xattrs),
+    ) -> Result<(), Errno> {
         let (result, changed) =
-            crate::inotify::changing_xattrs(|| self.inner.with_xattrs(path, follow, f));
+            crate::inotify::changing_xattrs(|| self.inner.change_xattrs(path, follow, f));
         if result.is_ok() && changed {
             self.caches
                 .notify
@@ -3181,8 +3205,16 @@ impl HostFs for CoherentFs {
         follow: bool,
         f: &mut dyn FnMut(&mut u32),
     ) -> Result<(), Errno> {
+        self.inner.with_attributes(path, follow, f)
+    }
+    fn change_attributes(
+        &self,
+        path: &[u8],
+        follow: bool,
+        f: &mut dyn FnMut(&mut u32),
+    ) -> Result<(), Errno> {
         let (result, changed) =
-            crate::inotify::changing_xattrs(|| self.inner.with_attributes(path, follow, f));
+            crate::inotify::changing_xattrs(|| self.inner.change_attributes(path, follow, f));
         if result.is_ok() && changed {
             self.caches
                 .notify

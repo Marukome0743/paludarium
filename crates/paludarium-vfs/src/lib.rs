@@ -258,6 +258,12 @@ pub trait FileSystem: HostFs {
     fn below(&self, _mount: &HeldMount, _start: &[u8]) -> Option<Arc<dyn FileSystem>> {
         None
     }
+    /// This file system where a change to a file of the same file system as
+    /// `writer`'s mount is allowed by that one, on whichever mount its path
+    /// finds the file: none where mounts allow all.
+    fn allowed_by(&self, _writer: &MountPin) -> Option<Arc<dyn FileSystem>> {
+        None
+    }
     /// The directory that holds `place`, one on `mount`, and the mount that is
     /// on, whatever covers it: none for the root and without such a mount.
     fn above(&self, _mount: &HeldMount, _place: &[u8]) -> Option<(HeldMount, Vec<u8>)> {
