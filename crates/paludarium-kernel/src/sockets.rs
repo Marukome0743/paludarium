@@ -1011,6 +1011,7 @@ impl PipeEnd {
                 Ok(0)
             };
         }
+        crate::waits::moves()?;
         let mut piece = Vec::new();
         let total = lens.iter().sum();
         piece.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
@@ -1060,6 +1061,7 @@ impl PipeEnd {
         if lens.is_empty() {
             return Err(Errno::EAGAIN);
         }
+        crate::waits::moves()?;
         let mut bytes = Vec::new();
         bytes
             .try_reserve(lens.iter().sum())
@@ -5660,6 +5662,9 @@ impl SocketPairEnd {
             !past
         });
         let timestamps = own.timestamps;
+        if found.is_some() || !peek && !own.writes.is_empty() {
+            crate::waits::moves()?;
+        }
         if peek && let Some(message) = found.and_then(|index| own.writes.get_mut(index)) {
             message.peeked = true;
             let timestamp = self.timestamp(&mut message.sent, timestamps);
@@ -5816,8 +5821,11 @@ impl SocketPairEnd {
                 Err(Errno::EAGAIN)
             };
         }
+        let skip = usize::try_from(own.peek_offset).unwrap_or(0);
+        if !peek || skip < own.bytes.len() {
+            crate::waits::moves()?;
+        }
         if peek {
-            let skip = usize::try_from(own.peek_offset).unwrap_or(0);
             let received = Self::peek_stream(own, buf, skip, inline, glue, room);
             Self::peeked(own, received.count);
             return if received.count == 0
@@ -6733,6 +6741,7 @@ impl SocketPairEnd {
         if limit.is_some_and(|limit| own.writes.len() > limit) {
             return Err(Errno::EAGAIN);
         }
+        crate::waits::moves()?;
         let credentials = from.credentials(sender_passes || passes(own));
         // First what the memory limit has room for.
         let taken = sender.charge(charge)?;
@@ -6884,6 +6893,7 @@ impl SocketPairEnd {
             if full {
                 return Err(Errno::EAGAIN);
             }
+            crate::waits::moves()?;
             // sk_filter: a message it drops is sent as far as the sender
             // knows, and one it trims keeps the bytes it says. It runs
             // outside the lock, after which the peer is checked again, as
@@ -6990,6 +7000,7 @@ impl SocketPairEnd {
         if count == 0 && !buf.is_empty() {
             return Err(Errno::EAGAIN);
         }
+        crate::waits::moves()?;
         // The first part, which takes the descriptors, finds the peer
         // refusing them (unix_stream_sendmsg); no bytes, no part.
         if count > 0 && !passed.is_empty() && peer.refuses_rights {
@@ -7110,6 +7121,7 @@ impl SocketPairEnd {
         if full {
             return Err(Errno::EAGAIN);
         }
+        crate::waits::moves()?;
         let peer = &mut sides[1 - self.side];
         if !passed.is_empty() && peer.refuses_rights {
             return Err(Errno::EPERM);

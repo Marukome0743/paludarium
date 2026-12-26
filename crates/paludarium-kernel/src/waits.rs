@@ -25,6 +25,8 @@ thread_local! {
     /// Whether the host measures the calling host thread's CPU time, which
     /// it does or not for as long as the thread lives.
     static MEASURED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`held`].
+    static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether the host measures the calling thread's CPU time, rather than
@@ -110,25 +112,70 @@ pub(crate) fn woken(host: &dyn Host) {
     }
 }
 
-/// What ends a wait to read: input, an error or the end of the other side.
-pub(crate) const READABLE: u32 = crate::events::IN | 0x8 | 0x10;
-/// What ends a wait to write: room, an error or the end of the other side.
-pub(crate) const WRITABLE: u32 = crate::events::OUT | 0x8 | 0x10;
+/// What an attempt that is about to move something gives in place of doing
+/// it, where the wake-up is to be counted first ([`moves`]). No program sees
+/// it.
+pub(crate) const WAKES: Errno = Errno(513);
 
-/// A call that has `slept` looks again at `file` for what it waits for, one
-/// of `events`: if that is there, the wait was a wake-up, which counts
-/// before the call takes or gives anything, as a deadline task that has to
-/// wait for its next period does neither until then ([`woken`]).
-pub(crate) fn woken_for(
-    host: &dyn Host,
-    file: &dyn paludarium_host::FileHandle,
-    events: u32,
-    slept: &mut bool,
-) {
-    let there = || file.readiness().is_ok_and(|(mask, ..)| mask & events != 0);
-    if *slept && waker().is_some() && there() {
-        *slept = false;
-        woken(host);
+/// Whether the attempt under way of the calling thread is one that
+/// [`Slept::attempt`] holds.
+pub(crate) fn held() -> bool {
+    HELD.with(std::cell::Cell::get)
+}
+
+/// A file calls this once it knows that a read, write, accept or the like
+/// takes or gives something now, before anything of it is done:
+/// [`WAKES`] ends the attempt where a deadline task's wake-up comes first.
+pub(crate) fn moves() -> Result<(), Errno> {
+    if held() { Err(WAKES) } else { Ok(()) }
+}
+
+/// Whether a system call has slept since its last wake-up that counted.
+///
+/// A blocked call's sleep is over once it can move something, and a deadline
+/// task that has to wait for its next period does so before it moves it. The
+/// waits end sooner, for any change and every 10 ms, which are no wake-ups;
+/// so what tells is the attempt itself. It goes up to where it would move
+/// something ([`moves`]) and stops there, the wake-up counts, and the attempt
+/// is made again, as what was there may have gone since.
+#[derive(Default)]
+pub(crate) struct Slept(bool);
+
+impl Slept {
+    /// A wait of the call has ended.
+    pub(crate) fn waited(&mut self) {
+        self.0 = true;
+    }
+    /// Makes `attempt`, the wake-up counted before it moves anything.
+    pub(crate) fn attempt<T>(
+        &mut self,
+        host: &dyn Host,
+        mut attempt: impl FnMut() -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        if !self.counts() {
+            return attempt();
+        }
+        HELD.with(|held| held.set(true));
+        let result = attempt();
+        HELD.with(|held| held.set(false));
+        match result {
+            Err(WAKES) => {
+                self.over(host);
+                attempt()
+            }
+            result => result,
+        }
+    }
+    /// Whether a wake-up of the call is to be counted before it moves
+    /// anything: it slept, in a deadline task.
+    pub(crate) fn counts(&self) -> bool {
+        self.0 && WAKER.with(|waker| waker.borrow().is_some())
+    }
+    /// The call, if it slept, has woken ([`woken`]).
+    pub(crate) fn over(&mut self, host: &dyn Host) {
+        if std::mem::take(&mut self.0) {
+            woken(host);
+        }
     }
 }
 
@@ -580,21 +627,26 @@ mod tests {
             used.deadline
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             let _entered = Deadline::enter(&group, 5, &used, Some(1060 * MS));
+            let first = group.sched(5).dl.deadline;
             let at = k.as_first(|c| {
                 let hub = Arc::clone(&c.files.readiness);
                 let [reader, writer] = crate::sockets::PipeEnd::pair(0, hub)
                     .unwrap()
                     .map(|end| end as Arc<dyn paludarium_host::FileHandle>);
                 let mut at = None;
-                // The first look finds nothing to do; what the task waits
-                // for comes 60 ms after its period began.
-                let mut tried = false;
+                // The first look finds nothing to do, nor does the second,
+                // past the deadline, which is no wake-up; what the task
+                // waits for is there at the third.
+                let mut looks = 0;
                 let mut look = |c: &dyn Fn() -> u64| {
-                    if std::mem::replace(&mut tried, true) {
+                    looks += 1;
+                    if looks > 2 {
+                        moves()?;
                         at = Some(c());
                         return Ok(1);
                     }
-                    host.set_clock(ClockId::Monotonic, 1060 * MS);
+                    assert_eq!(group.sched(5).dl.deadline, first);
+                    host.set_clock(ClockId::Monotonic, (1050 + 5 * looks) * MS);
                     if !writes {
                         assert_eq!(writer.write(b"x"), Ok(1));
                     }
@@ -613,6 +665,43 @@ mod tests {
             });
             assert_eq!(at, Some(1100 * MS), "writes: {writes}");
         }
+    }
+
+    /// An eventfd at 1 can be written, but not with the most: a look at it
+    /// past the task's deadline is no wake-up, and leaves its period as it
+    /// is. Once it is empty, the write goes in with the next period.
+    #[test]
+    fn an_attempt_that_moves_nothing_counts_no_wake_up() {
+        let host = RecordingHost::new();
+        let group = throttled_group(&host);
+        let used = crate::Usage::default();
+        used.deadline
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _entered = Deadline::enter(&group, 5, &used, Some(1000 * MS));
+        let file = crate::events::EventCounter::new(1, 0, Arc::default()).unwrap();
+        let file: &dyn paludarium_host::FileHandle = &file;
+        let most = (u64::MAX - 1).to_le_bytes();
+        let mut slept = Slept::default();
+        slept.waited();
+        host.set_clock(ClockId::Monotonic, 1050 * MS);
+        let before = group.sched(5).dl;
+        assert_eq!(
+            slept.attempt(&host, || file.write(&most)),
+            Err(Errno::EAGAIN)
+        );
+        assert_eq!(group.sched(5).dl, before);
+        assert_eq!(host.clock(ClockId::Monotonic), Ok(1050 * MS));
+        let mut value = [0; 8];
+        assert_eq!(file.read(&mut value), Ok(8));
+        let mut tries = Vec::new();
+        let written = slept.attempt(&host, || {
+            tries.push(host.clock(ClockId::Monotonic)?);
+            file.write(&most)
+        });
+        assert_eq!(written, Ok(8));
+        assert_eq!(tries, [1050 * MS, 1100 * MS]);
+        assert!(!slept.counts());
+        assert_eq!(moves(), Ok(()));
     }
 
     /// A task that used up its runtime before a wait does not wake from it
