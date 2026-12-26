@@ -1712,7 +1712,7 @@ fn a_move_is_checked_in_linux_order() {
 #[test]
 fn an_open_stays_on_the_mount_it_took_write_access_to() {
     for flags in [0o1000, 0o1001, 0o100, 0o101] {
-        let (fs, _host) = machine_with_data("swapped");
+        let (fs, _host) = machine_with_data(&format!("swapped-{flags:o}"));
         let data = fs.target(b"/data").unwrap().id;
         fs.reconfigure_mount(data, mount_flags::READONLY).unwrap();
         for (path, to) in [
