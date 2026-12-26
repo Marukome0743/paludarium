@@ -2869,18 +2869,12 @@ impl HostFs for CoherentFs {
         // at while some file has one.
         let making =
             flags & O_CREAT != 0 && !self.caches.write_hints.is_empty() && lookup().is_err();
-        // Nothing is made or emptied on a read-only mount, whatever the
-        // calls before found.
-        if flags & (O_CREAT | O_TRUNC) != 0
+        // Nothing is emptied on a read-only mount, whatever the calls before
+        // found. That none is made there is for the open's own walk to tell.
+        if flags & O_TRUNC != 0
             && flags & O_PATH == 0
             && self.inner.read_only(path, follow).mount
-            && match lookup() {
-                Ok((_, stat)) => flags & O_TRUNC != 0 && stat.mode & 0o170000 == REGULAR,
-                Err(_) => {
-                    flags & O_CREAT != 0
-                        && !(follow && crate::permissions::slash_ends(&*self.inner, path))
-                }
-            }
+            && lookup().is_ok_and(|(_, stat)| stat.mode & 0o170000 == REGULAR)
         {
             return Err(EROFS);
         }
@@ -2939,15 +2933,6 @@ impl HostFs for CoherentFs {
         let (inner, mut on) = match opened {
             Err(Errno::EISDIR) if quiet.is_some() => {
                 self.inner.open_held(path, flags & !3, mode)?
-            }
-            // No file is made of a name with a slash after it, which is found
-            // before the mount is asked.
-            Err(EROFS)
-                if flags & O_CREAT != 0
-                    && follow
-                    && crate::permissions::slash_ends(&*self.inner, path) =>
-            {
-                return Err(Errno::EISDIR);
             }
             result => result?,
         };

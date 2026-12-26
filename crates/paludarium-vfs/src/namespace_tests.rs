@@ -1339,62 +1339,149 @@ fn an_open_makes_a_file_where_a_link_leads_from_a_read_only_mount() {
     assert!(fs.metadata(b"/dev/shm/new", true).is_ok());
 }
 
-/// Where a walk fails before the last name of a file to make, that error comes
-/// before the one of the read-only mount, on a machine with nothing but its
-/// mounts from start-up too.
+/// An open that may make a file on a read-only mount answers as on a writable
+/// one, but for a name it would make there (`EROFS`): of a file system from
+/// start-up, with the kernel's own mounts and without, and of a tmpfs.
 #[test]
-fn a_walk_that_fails_is_told_before_a_read_only_mount() {
-    const MAKE: u32 = 0o101;
-    const SLASHES: [&[u8]; 6] = [
-        b"/tmp/loop/",
-        b"/tmp/new/",
-        b"/tmp/file/",
-        b"/tmp/folder//",
-        b"/tmp/slash",
-        b"/tmp/file-slash",
-    ];
-    for (fs, fast) in [(machine().1, true), (started_machine(), false)] {
+fn a_read_only_mount_refuses_only_what_a_writable_one_makes() {
+    const CREAT: u32 = 0o100;
+    const EXCL: u32 = 0o200;
+    const DIRECTORY: u32 = 0o200000;
+    const NOFOLLOW: u32 = 0o400000;
+    for (fs, fast, at) in [
+        (machine().1, true, "/tmp"),
+        (started_machine(), false, "/tmp"),
+        (started_machine(), false, "/tmp/m"),
+    ] {
         assert_eq!(fs.fast(), fast);
-        fs.symlink(b"/tmp/loop", b"/tmp/loop").unwrap();
-        fs.symlink(b"/tmp/absent/child", b"/tmp/link").unwrap();
-        fs.symlink(b"/tmp/new", b"/tmp/own").unwrap();
-        fs.symlink(b"new/", b"/tmp/slash").unwrap();
-        fs.symlink(b"file/", b"/tmp/file-slash").unwrap();
-        fs.symlink(b"absent/new/", b"/tmp/absent-slash").unwrap();
-        fs.mkdir(b"/tmp/folder", 0o700).unwrap();
-        fs.open(b"/tmp/file", MAKE, 0o600).unwrap();
-        // What the walk of the open itself finds first is told on a writable
-        // mount too.
-        for path in SLASHES {
-            let name = String::from_utf8_lossy(path);
-            let error = fs.open_held(path, MAKE, 0o600).err();
-            assert_eq!(error, Some(Errno::EISDIR), "{name}, fast {fast}");
+        if at == "/tmp/m" {
+            fs.mount(at.as_bytes(), tmpfs(0)).unwrap();
         }
-        let root = fs.target(b"/").unwrap().id;
-        fs.reconfigure_mount(root, mount_flags::READONLY).unwrap();
-        let error = |path: &[u8]| fs.open_held(path, MAKE, 0o600).err();
-        for (path, wanted) in [
-            (&b"/tmp/new"[..], Errno(30)),
-            (b"/tmp/own", Errno(30)),
-            (b"/new", Errno(30)),
-            (b"/absent/child", Errno::ENOENT),
-            (b"/tmp/absent/child", Errno::ENOENT),
-            (b"/tmp/link", Errno::ENOENT),
-            (b"/tmp/file/child", Errno::ENOTDIR),
-            (b"/tmp/loop", Errno(40)),
-            (b"/tmp/loop/child", Errno(40)),
-            (b"/tmp/absent/new/", Errno::ENOENT),
-            (b"/tmp/absent-slash", Errno::ENOENT),
-            (b"/tmp/file/new/", Errno::ENOTDIR),
-            (b"/tmp/folder", Errno::EISDIR),
-            (b"/", Errno::EISDIR),
+        let long = "l".repeat(255);
+        let longer = "l".repeat(256);
+        let link = |name: &str, text: &str| {
+            let name = format!("{at}/{name}");
+            fs.symlink(text.as_bytes(), name.as_bytes()).unwrap();
+        };
+        fs.mkdir(format!("{at}/d").as_bytes(), 0o700).unwrap();
+        fs.open(format!("{at}/file").as_bytes(), CREAT | 1, 0o600)
+            .unwrap();
+        for (name, text) in [
+            ("loop", "loop"),
+            ("to-new", "new"),
+            ("by-path", &format!("{at}/d/new")),
+            ("to-absent", "absent/new"),
+            ("to-slash", "new/"),
+            ("to-file", "file"),
+            ("to-file-slash", "file/"),
+            ("to-absent-slash", "absent/new/"),
+            ("to-d", "d"),
+            ("to-long", &long),
+            // The first of 41 links to a file, and of 41 to a folder.
+            ("n0", "new"),
+            ("d0", "d"),
+            ("d/leaf", "new"),
+        ] {
+            link(name, text);
+        }
+        for i in 1..41 {
+            link(&format!("n{i}"), &format!("n{}", i - 1));
+            link(&format!("d{i}"), &format!("d{}", i - 1));
+        }
+        let names = [
+            "new",
+            "new/",
+            "new//",
+            "new/.",
+            "new/..",
+            "./new",
+            "d/new",
+            "d/../new",
+            "to-d/new",
+            "file",
+            "file/",
+            "file/new",
+            "file/new/",
+            "file/..",
+            "d",
+            "d/",
+            "d/.",
+            "to-d",
+            "to-d/",
+            ".",
+            "..",
+            "",
+            "absent/new",
+            "absent/new/",
+            "absent/../new",
+            "loop",
+            "loop/",
+            "loop/new",
+            "to-new",
+            "to-new/",
+            "by-path",
+            "to-absent",
+            "to-slash",
+            "to-file",
+            "to-file/",
+            "to-file-slash",
+            "to-absent-slash",
+            "to-long",
+            "n39",
+            "n40",
+            "n39/",
+            "n40/",
+            "d39/new",
+            "d40/new",
+            "d39/new/",
+            "d40/new/",
+            "d38/leaf",
+            "d39/leaf",
+            "d40/leaf",
         ]
+        .map(str::to_owned)
         .into_iter()
-        .chain(SLASHES.map(|path| (path, Errno::EISDIR)))
-        {
-            let name = String::from_utf8_lossy(path);
-            assert_eq!(error(path), Some(wanted), "{name}, fast {fast}");
-        }
+        .chain([
+            long.clone(),
+            longer.clone(),
+            format!("{long}/"),
+            format!("{longer}/"),
+            format!("{longer}/new"),
+            format!("absent/{longer}"),
+            format!("{}new", "./".repeat(2040)),
+            format!("{}new", "./".repeat(2060)),
+            format!("{}new/", "./".repeat(2060)),
+        ]);
+        let ways = [0, EXCL, NOFOLLOW, EXCL | NOFOLLOW, DIRECTORY];
+        let cases: Vec<_> = names.flat_map(|n| ways.map(|w| (n.clone(), w))).collect();
+        let open = |(name, way): &(String, u32)| {
+            let path = format!("{at}/{name}");
+            fs.open_held(path.as_bytes(), CREAT | way, 0o600).err()
+        };
+        let mut made = 0;
+        let wanted: Vec<_> = (cases.iter())
+            .map(|case| {
+                let error = open(case);
+                let new = ["new", "d/new", &long]
+                    .iter()
+                    .any(|name| fs.unlink(format!("{at}/{name}").as_bytes(), false).is_ok());
+                assert!(!new || error.is_none(), "{case:?}");
+                made += u32::from(new);
+                if new { Some(Errno(30)) } else { error }
+            })
+            .collect();
+        assert!(made > 30, "{made}");
+        let id = fs.target(at.as_bytes()).unwrap().id;
+        fs.reconfigure_mount(id, mount_flags::READONLY).unwrap();
+        let wrong: Vec<_> = (cases.iter().zip(wanted))
+            .map(|(case, wanted)| (&case.0[..case.0.len().min(20)], case.1, open(case), wanted))
+            .filter(|(_, _, got, wanted)| got != wanted)
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{at}, fast {fast}: {} {wrong:x?}",
+            wrong.len()
+        );
     }
 }
 
