@@ -624,14 +624,15 @@ still follow 7.0 and are moving to master
   all three, a FIFO's read stamps its access time, and a FIFO's write and
   a change of mode or owner its change time. Their modification times
   are Linux's.
-- **Calls on the kernel's own files by a descriptor**: `fgetxattr` of a file
-  of `/proc`, a namespace's file, `/dev/pts`, `/dev/mqueue` or a pidfd is
-  `ENODATA`, where Linux gives `EOPNOTSUPP`, as their file systems have no
-  attributes. `fchown` that leaves both owners as they are is `EPERM` for
-  a namespace's file and `/dev/pts`, and `futimens` to now and `fchmod` are
-  for `/dev/pts`, where Linux takes them. On an eventfd and a pidfd these three, and `fsetxattr` on
-  a pidfd, are `EPERM`, where Linux gives `EOPNOTSUPP`. This is being
-  implemented.
+- **What the kernel's own files keep**: these answer as on Linux, but not
+  where Linux keeps a value. `trusted.*` and `security.*` attributes of the
+  nodes of `/dev`, of `/sys` and its files and, by a descriptor, of a FIFO, `user.*` ones
+  of `/dev` itself, and `trusted.*` ones of a pidfd are `EOPNOTSUPP`. A new
+  mode or owner by a descriptor of `/dev` or `/dev/pts`, and new times by
+  one of these or of a terminal, are `EPERM`; by a path, `/dev/pts` shows
+  a new owner and times by the path alone, and a terminal does not show new
+  times. A new owner and new times of a task's files in `/proc` are not all
+  shown either. This is being implemented.
 - **Device nodes and FIFOs on the host**: `mknod` of a character or block
   device is `EPERM`, although the guest runs as root, since paludarium has
   no device for it to stand for. A FIFO in a mounted host directory can be
