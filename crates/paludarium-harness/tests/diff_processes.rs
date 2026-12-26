@@ -536,6 +536,8 @@ mod linux {
                     | "cpu-sleep-others"
                     | "cpu-clock-running"
                     | "cpu-timer-others"
+                    | "deadline-moves"
+                    | "deadline-moves-later"
                     | "deadline-wake"
                     | "perf-counts"
                     | "perf-exec"
@@ -661,10 +663,6 @@ mod linux {
         aio_streams => ("aio-streams", "aio"),
         aio_timer => ("aio-timer", "aio"),
         bad_elf => ("bad-elf", "process"),
-        // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
-        bind_gone => ("bind-gone", "bind-gone", root),
-        // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
-        bind_source => ("bind-source", "bind-source", root),
         // Its maps need CAP_BPF.
         bpf_batch => ("bpf-batch", "bpf", root),
         // Its maps need CAP_BPF.
@@ -873,6 +871,10 @@ mod linux {
         cpus_allowed => ("cpus-allowed", "cpus-allowed"),
         // That width, new in master (c4f392a35c4f).
         cpus_allowed_memory_nodes => ("memory-nodes", "cpus-allowed", latest),
+        // Makes deadline tasks.
+        deadline_moves => ("deadline-moves", "deadline-moves", root),
+        // Makes deadline tasks.
+        deadline_moves_later => ("deadline-moves-later", "deadline-moves", root),
         // Mounts in a mount namespace of its own, which takes CAP_SYS_ADMIN.
         dev_mounts => ("dev-mounts", "dev-mounts", root),
         // Mounts in a user namespace of its own, whose maps take root's number.
@@ -1303,8 +1305,6 @@ mod linux {
         // Lowers its OOM score, takes other users' credentials and makes user
         // namespaces.
         proc_ring => ("proc-ring", "proc-ring", root),
-        // An ended task's files are root's.
-        proc_task_gone => ("proc-task-gone", "proc-task-gone", root),
         // Writes files of /proc that only root may, and makes user namespaces.
         proc_vectors => ("proc-vectors", "proc-vectors", root),
         // Mounts proc file systems in PID namespaces of its own, which
@@ -1568,7 +1568,6 @@ mod linux {
         processes_map_count => ("map-count", "process", root),
         // Becomes nobody, without CAP_IPC_LOCK.
         processes_map_locked_order => ("map-locked-order", "process", root),
-        processes_maps_in_pieces => ("maps-in-pieces", "process"),
         // Reads maps across a chroot.
         processes_maps_root => ("maps-root", "process", root),
         processes_max_map_count => ("max-map-count", "process"),
