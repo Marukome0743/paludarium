@@ -288,9 +288,8 @@ fn read_signals(
         return Err(Errno::EINVAL);
     }
     let mut taken = 0;
-    let mut slept = false;
+    let mut slept = crate::waits::Slept::default();
     while taken < records {
-        crate::waits::woken_for(c.host, file, crate::waits::READABLE, &mut slept);
         // Again each time, as the actions may change while it waits.
         let immutable = signals::immutable_set(
             &c.group
@@ -300,7 +299,8 @@ fn read_signals(
         );
         let mask = file.mask.load(Ordering::SeqCst) & !immutable;
         let ticket = c.files.readiness.token.value();
-        if let Some(signal) = take(c, mask) {
+        let host = c.host;
+        if let Some(signal) = slept.attempt(host, || next(c, mask))? {
             let record = siginfo(&signals::siginfo(c.process, &signal));
             out[taken * RECORD..][..RECORD].copy_from_slice(&record);
             taken += 1;
@@ -316,10 +316,25 @@ fn read_signals(
             return Err(Errno(4));
         }
         crate::events::wait(c, ticket, None)?;
-        slept = true;
+        slept.waited();
     }
     observe(c.process, c.inbox, c.group);
     Ok(taken * RECORD)
+}
+
+/// [`take`], unless a wake-up is to be counted before one is taken.
+fn next(c: &mut Context<'_>, mask: u64) -> Result<Option<signals::PendingSignal>, Errno> {
+    if !crate::waits::held() {
+        return Ok(take(c, mask));
+    }
+    c.group.drain_process(c.process);
+    c.inbox.drain(c.process);
+    if signals::lowest_in(&c.process.pending, mask).is_some()
+        || c.group.process_pending_set().0 & mask != 0
+    {
+        crate::waits::moves()?;
+    }
+    Ok(None)
 }
 
 /// Takes the lowest pending signal of `mask`: the thread's own first, then

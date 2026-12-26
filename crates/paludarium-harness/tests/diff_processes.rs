@@ -537,6 +537,7 @@ mod linux {
                     | "cpu-clock-running"
                     | "cpu-timer-others"
                     | "deadline-moves"
+                    | "deadline-moves-later"
                     | "deadline-wake"
                     | "perf-counts"
                     | "perf-exec"
@@ -872,6 +873,8 @@ mod linux {
         cpus_allowed_memory_nodes => ("memory-nodes", "cpus-allowed", latest),
         // Makes deadline tasks.
         deadline_moves => ("deadline-moves", "deadline-moves", root),
+        // Makes deadline tasks.
+        deadline_moves_later => ("deadline-moves-later", "deadline-moves", root),
         // Mounts in a mount namespace of its own, which takes CAP_SYS_ADMIN.
         dev_mounts => ("dev-mounts", "dev-mounts", root),
         // Mounts in a user namespace of its own, whose maps take root's number.
