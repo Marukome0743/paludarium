@@ -502,8 +502,14 @@ impl NativeFs {
             Err(e) => return Err(err(e)),
         }
         .into_std();
-        if f & 65536 != 0 && !file.metadata().map_err(err)?.is_dir() {
-            return Err(Errno::ENOTDIR);
+        if f & 65536 != 0 {
+            if !file.metadata().map_err(err)?.is_dir() {
+                return Err(Errno::ENOTDIR);
+            }
+            // A Windows host opens a directory to write it as well.
+            if f & (3 | 512) != 0 {
+                return Err(Errno::EISDIR);
+            }
         }
         if !existed {
             self.made_key(file_key(&file)?, p);
@@ -2346,7 +2352,8 @@ mod files_tests {
                     b"bytes",
                     "{flags:o}"
                 );
-                assert!(fs.open(b"empty", flags, 0).is_err(), "{flags:o}");
+                let opened = fs.open(b"empty", flags, 0).map(|_| ());
+                assert_eq!(opened, Err(Errno::EISDIR), "{flags:o}");
             }
             #[cfg(target_os = "linux")]
             {
