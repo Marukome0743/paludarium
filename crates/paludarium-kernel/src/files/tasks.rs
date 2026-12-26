@@ -2216,6 +2216,19 @@ pub(super) fn comm(task: &Task) -> (std::sync::Arc<crate::threads::ThreadGroup>,
 pub(super) fn program(task: &Task) -> Option<crate::program_name::ProgramName> {
     task.holds().then(|| task.view.group.program())
 }
+/// [`link`] for a call that follows it, as [`super::own_link_followed`].
+pub(super) fn link_followed(
+    c: &Context<'_>,
+    task: &Task,
+    entry: TaskEntry,
+) -> Option<Result<Vec<u8>, Errno>> {
+    let target = link(task, entry)?;
+    if entry != TaskEntry::Cwd {
+        return Some(target);
+    }
+    let (_, on) = task.public.files.on_mounts();
+    Some(target.map(|cwd| c.files.below_cover(cwd, on)))
+}
 
 /// Where `exe` or `cwd` leads: the program and the current directory, or
 /// ENOENT once the process has ended; `thread-self`, the thread's
