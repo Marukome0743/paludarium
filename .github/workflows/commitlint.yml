@@ -2,7 +2,8 @@ name: Check Conventional Commit
 
 on:
   # edited: a retitled PR is checked again, as its title becomes the
-  # squash-merge commit's header.
+  # squash-merge commit's header. An edit of the description alone starts no
+  # job (below).
   pull_request:
     types: [opened, edited, synchronize, reopened]
   # A merge queue (none is set up) waits for this required check too. The pull
@@ -18,6 +19,17 @@ permissions:
   contents: read
   pull-requests: write
 
+# A push cancels the run of the pull request's older head, whose check no longer
+# counts. The other runs are for a head that is there already: each has a group
+# of its own, so none leaves a cancelled required check on the current head.
+concurrency:
+  group: commitlint-${{ contains(fromJSON('["opened", "synchronize"]'), github.event.action) && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   check:
+    # Skipped here, not in the called workflow, the run reports a check named
+    # "check": the required "check / Commitlint" stays as the head's own run
+    # left it. A new base branch changes which commits are checked.
+    if: ${{ github.event.action != 'edited' || github.event.changes.title.from != '' || github.event.changes.base.ref.from != '' }}
     uses: aletheia-works/.github/.github/workflows/commitlint.yml@7909fa16779b51ed8ddd86d5077f11b7ce7901bd # v1.5.1
