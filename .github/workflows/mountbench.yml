@@ -1,0 +1,97 @@
+# Fork-only trial (not for a PR): lookups beside mounts against main, native
+# and Wasm, with an A/A side.
+name: Lookups beside mounts A/B
+on:
+  push:
+    branches: ['trial/mount-bench*']
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+env:
+  BASE: 0e9bd59c7fdbb6da8a8da4ee1c92afe2f2318b94
+  NEW: HEAD^
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        how: [wasm, native]
+        side: [main, new]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/rust-toolchain
+      - name: Build
+        env:
+          HOW: ${{ matrix.how }}
+          SIDE: ${{ matrix.side }}
+        run: |
+          # The trial commit sits on the change's last one. Every side builds
+          # in a folder of the same path, which the binaries name.
+          at=$BASE
+          [ "$SIDE" = main ] || at=$NEW
+          at=$(git rev-parse "$at^{commit}")
+          echo "$SIDE is $at"
+          git worktree add ../side "$at"
+          mkdir -p "out/$SIDE"
+          cd ../side
+          if [ "$HOW" = native ]; then
+            cargo build --locked --release
+            cp target/release/paludarium "$GITHUB_WORKSPACE/out/$SIDE/"
+          else
+            bash mise-tasks/wasm/build.sh
+            cp -R packages/paludarium-wasm/. "$GITHUB_WORKSPACE/out/$SIDE/"
+          fi
+          tar -C "$GITHUB_WORKSPACE/out" -cf "$GITHUB_WORKSPACE/$SIDE.tar" "$SIDE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.how }}-${{ matrix.side }}
+          path: ${{ matrix.side }}.tar
+  time:
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {how: wasm, what: ab, copy: 1, took: '5e8', flags: '', rows: 'chdir:0'}
+          - {how: wasm, what: ab, copy: 2, took: '5e8', flags: '', rows: 'chdir:0'}
+          - {how: wasm, what: ab, copy: 1, took: '5e8', flags: '', rows: 'statW:0'}
+          - {how: wasm, what: ab, copy: 2, took: '5e8', flags: '', rows: 'statW:0'}
+          - {how: native, what: ab, copy: 1, took: '1e8', flags: '', rows: 'deep:0'}
+          - {how: native, what: ab, copy: 2, took: '1e8', flags: '', rows: 'deep:0'}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 'latest'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ matrix.how }}-*
+          merge-multiple: true
+          path: tars
+      - name: Time
+        env:
+          HOW: ${{ matrix.how }}
+          ROWS: ${{ matrix.rows }}
+          WHAT: ${{ matrix.what }}
+          TOOK: ${{ matrix.took }}
+          NODE_FLAGS: ${{ matrix.flags }}
+        run: |
+          mkdir sides; for t in tars/*.tar; do tar -C sides -xf "$t"; done
+          if [ "$HOW" = native ]; then for s in main new; do mv sides/$s/paludarium p; rmdir sides/$s; mv p sides/$s; chmod +x sides/$s; done; fi
+          B=.github/mountbench
+          gcc -march=x86-64 -static -nostdlib -O2 -ffreestanding -fno-stack-protector -fno-pic -no-pie -mno-red-zone -o guest $B/guest.c
+          lscpu | grep -E 'Model name|^CPU\(s\)'; node --version
+          read -ra rows <<< "$ROWS"
+          GLIBC_TUNABLES=glibc.malloc.trim_threshold=1073741824:glibc.malloc.mmap_threshold=33554432 \
+            python3 $B/ab.py "$HOW" sides guest $([ "$HOW" = wasm ] && echo 31 || echo 61) "${rows[@]}"
