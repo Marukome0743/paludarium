@@ -1,5 +1,4 @@
 //! Compose inode-backed private files with explicit directory capabilities.
-use crate::spellings::{Names, renamed_last};
 use crate::*;
 use std::collections::BTreeSet;
 /// How much higher the files kept in memory that show in a mount are
@@ -34,9 +33,6 @@ pub struct Shared {
     mounts: Vec<(Vec<u8>, Arc<dyn HostFs>)>,
     private_files: BTreeSet<Vec<u8>>,
     private_dirs: BTreeSet<Vec<u8>>,
-    /// The names that mounts are on in others, where those take several
-    /// spellings of them: else none.
-    names: Names,
     // Host storage uses confined relative targets; guests retain their namespace.
     targets: Mutex<BTreeMap<(usize, u64), Vec<u8>>>,
 }
@@ -98,7 +94,6 @@ impl MountedFs {
                 mounts: Vec::new(),
                 private_files: files,
                 private_dirs: dirs,
-                names: Names::default(),
                 targets: Mutex::new(BTreeMap::new()),
             }),
             root: b"/".to_vec(),
@@ -133,55 +128,7 @@ impl MountedFs {
         shared
             .mounts
             .sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
-        let names = self.names_of_mounts();
-        Arc::get_mut(&mut self.shared).ok_or(Errno(16))?.names = names;
         Ok(())
-    }
-    /// The mount that `path`, or a mount's own point, is on, by its point:
-    /// none for the files kept in memory.
-    fn mount_above(&self, path: &[u8]) -> Option<&[u8]> {
-        let mut points = self.mounts.iter().map(|(point, _)| &**point);
-        points.find(|point| covered(path, point))
-    }
-    fn names_of_mounts(&self) -> Names {
-        let (old, mut names, mut any) = (Names::default(), Names::default(), false);
-        for (point, _) in &self.mounts {
-            if let Some(on) = self.mount_above(point)
-                && let Some(files) = self.uncovered(on)
-            {
-                names.add(&old, &*files, on, point);
-                any |= names.takes_spellings(on);
-            }
-        }
-        if any { names } else { old }
-    }
-    /// The name a mount is on or below, where `path`, a file whose number is
-    /// `inode`, is that by another spelling.
-    fn respelled(&self, path: &[u8], inode: u64) -> Option<Vec<u8>> {
-        let on = self.mount_above(path)?;
-        if !self.names.may_have(on, path) {
-            return None;
-        }
-        let files = self.uncovered(on)?;
-        let name = self.names.kept(&*files, on, path, inode)?;
-        Some(renamed_last(path, &name))
-    }
-    /// The root as a walk that comes to it spells it.
-    fn root_as_walked(&self) -> std::borrow::Cow<'_, [u8]> {
-        if self.names.is_empty() || self.root == b"/" {
-            return std::borrow::Cow::Borrowed(&self.root);
-        }
-        let mut at = Vec::new();
-        for name in self.root.split(|b| *b == b'/').filter(|n| !n.is_empty()) {
-            at.push(b'/');
-            at.extend_from_slice(name);
-            if let Ok(stat) = self.raw_metadata(&at)
-                && let Some(name) = self.respelled(&at, stat.inode)
-            {
-                at = name;
-            }
-        }
-        std::borrow::Cow::Owned(at)
     }
     fn route<'a>(&'a self, p: &[u8]) -> Result<(usize, &'a dyn HostFs, Vec<u8>), Errno> {
         validate(p)?;
@@ -266,8 +213,6 @@ impl MountedFs {
         let mut queue = Pending::new(p);
         let mut current = b"/".to_vec();
         let mut links = 0;
-        let own_root = std::cell::OnceCell::new();
-        let own_root = || &**own_root.get_or_init(|| self.root_as_walked());
         // Whether the path, or a last link's text, ends in slashes, however
         // many: they ask for a directory.
         let mut slashed = p.last() == Some(&b'/');
@@ -279,7 +224,7 @@ impl MountedFs {
                 continue;
             }
             if *part == *b".." {
-                if current != b"/" && current != *own_root() {
+                if current != b"/" && current != self.root {
                     let at = current.iter().rposition(|b| *b == b'/').ok_or(Errno::EIO)?;
                     current.truncate(at.max(1));
                 }
@@ -300,11 +245,6 @@ impl MountedFs {
                 }
                 Err(e) => return Err(e),
             };
-            if !self.names.is_empty()
-                && let Some(name) = self.respelled(&next, s.inode)
-            {
-                next = name;
-            }
             if s.mode & 0o170000 == 0o120000
                 && (follow || !queue.is_empty() || p.last() == Some(&b'/'))
             {
@@ -318,7 +258,7 @@ impl MountedFs {
                     if self.failfs {
                         return Err(Errno::EOPNOTSUPP);
                     }
-                    current = own_root().to_vec();
+                    current.clone_from(&self.root);
                 }
                 slashed |= queue.is_empty() && target.last() == Some(&b'/');
                 for component in target.split(|b| *b == b'/').filter(|p| !p.is_empty()).rev() {
@@ -355,9 +295,6 @@ impl FileSystem for MountedFs {
             above: self.above.clone(),
             failfs: true,
         }))
-    }
-    fn named_file(&self, path: &[u8]) -> Option<Option<u64>> {
-        self.names.number(self.mount_above(path)?, path)
     }
     fn uncovered(&self, point: &[u8]) -> Option<Arc<dyn FileSystem>> {
         Some(Arc::new(MountedFs {

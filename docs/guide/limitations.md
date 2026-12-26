@@ -3325,9 +3325,7 @@ still follow 7.0 and are moving to master
     was made with, and another leads to the host's file under it, which
     `rmdir` or `unlink` can then remove. So it is for a file with several
     links in one directory on hosts other than macOS, as they do not tell
-    which link another spelling is. macOS may name the wrong one of them while
-    another program looks at that, where the two spellings differ by more than
-    their case, as `é` in one character or in two.
+    which link another spelling is.
   - A directory of a Linux host with names that are not ASCII is asked for its
     `+F` flag, and one whose names have no letters is taken to tell them apart.
   - A rename that only changes the case of a name changes the host's file on
@@ -3346,14 +3344,18 @@ still follow 7.0 and are moving to master
     `mountinfo` may leave out the mounts below such a root.
   - A bind mount whose source and place name one directory by two spellings, as
     `/data/Dir` on `/data/DIR/m`, is found by the spelling of its place alone.
-    So is a mount from start-up that spells the directory of another one
-    differently, as `/data/DIR/n` beside `/data/Dir`: its parent in `mountinfo`
-    is then the mount that both are in.
   - A host whose files have no number (inode) tells the spellings apart too, as
     a mount is found by its file's number and by the name the host lists.
     When another program of the host renames a directory, the mounts on it and
     below it stay at their paths. When it puts another file in the place of
     one with a mount, only the spelling the mount was made with finds it.
+  - A host directory mounted at start-up inside another is found by the
+    spelling its own path was given alone. The directories above it tell their
+    spellings apart for the other mounts in them too. Once another mount goes
+    by the same name to the same directory, as a bind mount of `/data/Dir/n`
+    where one of `/data/Dir` shows it, `/data/Dir/N` leads into the mount from
+    start-up as well, and no longer once that other mount is gone. On Linux it
+    always does (being implemented).
 - **A lookup beside a rename above a mount**: while one thread renames a
   directory above a mount, a lookup in another thread by the new path may for a
   moment find the file that the mount covers, where Linux leads to the mount or

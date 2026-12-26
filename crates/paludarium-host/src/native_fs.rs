@@ -590,15 +590,10 @@ impl NativeFs {
             None => self.root.try_clone(),
         };
         let how = EVENTS_ONLY | THE_LINK | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let above = above.ok()?;
-        let file = rustix::fs::openat(&above, p.file_name()?, how, Mode::empty()).ok()?;
-        let path = rustix::fs::getpath(&file).ok()?.into_bytes();
-        let end = path.iter().rposition(|&b| b == b'/')?;
-        let name = path[end + 1..].to_vec();
-        // The path of another link, in another directory, tells nothing here.
-        let above = rustix::fs::getpath(&above).ok()?.into_bytes();
-        let here = path[..end] == *above.strip_suffix(b"/").unwrap_or(&above);
-        (here && !name.is_empty()).then(|| std::ffi::OsString::from_vec(name))
+        let file = rustix::fs::openat(&above.ok()?, p.file_name()?, how, Mode::empty()).ok()?;
+        let mut path = rustix::fs::getpath(&file).ok()?.into_bytes();
+        let name = path.split_off(path.iter().rposition(|&b| b == b'/')? + 1);
+        (!name.is_empty()).then(|| std::ffi::OsString::from_vec(name))
     }
     /// [`made`] for the file just made at `p`; one that is gone already
     /// has nothing to drop.
@@ -1461,15 +1456,8 @@ impl HostFs for NativeFs {
         let relative = path(p).ok()?;
         let name = relative.file_name()?;
         #[cfg(target_os = "macos")]
-        let opened = self.opened_name(&relative);
-        #[cfg(not(target_os = "macos"))]
-        let opened: Option<std::ffi::OsString> = None;
-        // Of a file with several links it may tell another one's name, if a
-        // program looked at that meanwhile: the names listed say which it is.
-        if let Some(opened) = &opened
-            && (opened == name || self.metadata(p, false).is_ok_and(|s| s.links <= 1))
-        {
-            return (opened != name).then(|| bytes(Path::new(opened)));
+        if let Some(listed) = self.opened_name(&relative) {
+            return (listed != name).then(|| bytes(Path::new(&listed)));
         }
         let above = relative.parent().unwrap_or(Path::new(""));
         let entries = if above.as_os_str().is_empty() {
@@ -1478,10 +1466,7 @@ impl HostFs for NativeFs {
             self.root.read_dir(above)
         };
         let mut names = Vec::new();
-        let Ok(entries) = entries else {
-            return opened.map(|opened| bytes(Path::new(&opened)));
-        };
-        for entry in entries {
+        for entry in entries.ok()? {
             let listed = entry.ok()?.file_name();
             if listed == name {
                 return None;
@@ -1492,22 +1477,9 @@ impl HostFs for NativeFs {
         let mut same = names
             .into_iter()
             .filter(|other| self.key(other, false) == Ok(key));
-        let last = |p: &[u8]| Some(bytes(Path::new(path(p).ok()?.file_name()?)));
-        // Of several links to the file, which one it is cannot be told but
-        // on a host that opens it as one of them: by the case alone, and
-        // else by the name it opened.
-        if cfg!(target_os = "macos") {
-            let folded = |name: &[u8]| String::from_utf8_lossy(name).to_lowercase();
-            let given = folded(&bytes(Path::new(name)));
-            let same: Vec<_> = same.filter_map(|one| last(&one)).collect();
-            let by_case = same.iter().find(|one| folded(one) == given);
-            let opened = opened.map(|opened| bytes(Path::new(&opened)));
-            let by_name = same.iter().find(|one| Some(*one) == opened.as_ref());
-            let only = same.first().filter(|_| same.len() == 1);
-            return by_case.or(by_name).or(only).cloned();
-        }
+        // Of several links to the file, which one it is cannot be told.
         match (same.next(), same.next()) {
-            (Some(one), None) => last(&one),
+            (Some(one), None) => Some(bytes(Path::new(path(&one).ok()?.file_name()?))),
             _ => None,
         }
     }
@@ -2229,74 +2201,6 @@ mod files_tests {
             }
         });
         agrees(&file, "all of them");
-    }
-    /// macOS may give a link's name for another's while a program looks at
-    /// that one: a spelling is of the link it differs from by its case.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_spelling_is_of_its_own_link_while_another_is_looked_at() {
-        let x = Fixture::new();
-        let fs = x.fs();
-        fs.open(b"alpha", 66, 0o600).unwrap();
-        fs.link(b"alpha", b"beta").unwrap();
-        if fs.metadata(b"ALPHA", false).is_err() {
-            return; // On a volume that tells them apart.
-        }
-        let done = std::sync::atomic::AtomicBool::new(false);
-        std::thread::scope(|threads| {
-            threads.spawn(|| {
-                let fs = x.fs();
-                while !done.load(Ordering::SeqCst) {
-                    let _ = fs.metadata(b"beta", false);
-                }
-            });
-            let mut wrong = std::collections::BTreeMap::new();
-            for _ in 0..3000 {
-                for (name, listed) in [("ALPHA", Some("alpha")), ("alpha", None), ("beta", None)] {
-                    let told = fs.listed_name(name.as_bytes());
-                    if told.as_deref() != listed.map(str::as_bytes) {
-                        *wrong.entry((name, told)).or_insert(0) += 1;
-                    }
-                }
-            }
-            done.store(true, Ordering::SeqCst);
-            assert!(wrong.is_empty(), "{wrong:?}");
-        });
-    }
-    /// A link of another directory that a program looks at, named as the
-    /// spelling asked about, is not that spelling's own.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_spelling_is_not_of_a_link_of_another_directory() {
-        let x = Fixture::new();
-        let fs = x.fs();
-        fs.mkdir(b"a", 0o700).unwrap();
-        fs.mkdir(b"b", 0o700).unwrap();
-        fs.open(b"a/alpha", 66, 0o600).unwrap();
-        fs.link(b"a/alpha", b"b/ALPHA").unwrap();
-        if fs.metadata(b"a/ALPHA", false).is_err() {
-            return; // On a volume that tells them apart.
-        }
-        let done = std::sync::atomic::AtomicBool::new(false);
-        std::thread::scope(|threads| {
-            threads.spawn(|| {
-                let fs = x.fs();
-                while !done.load(Ordering::SeqCst) {
-                    let _ = fs.metadata(b"b/ALPHA", false);
-                }
-            });
-            let mut wrong = std::collections::BTreeMap::new();
-            for _ in 0..3000 {
-                for (name, listed) in [("a/ALPHA", Some("alpha")), ("a/alpha", None)] {
-                    let told = fs.listed_name(name.as_bytes());
-                    if told.as_deref() != listed.map(str::as_bytes) {
-                        *wrong.entry((name, told)).or_insert(0) += 1;
-                    }
-                }
-            }
-            done.store(true, Ordering::SeqCst);
-            assert!(wrong.is_empty(), "{wrong:?}");
-        });
     }
     /// The flags `F_SETFL` changes, each alone, all and none, on a file
     /// opened with the access mode 3 in every way there is: the guest's
