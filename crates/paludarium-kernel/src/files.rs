@@ -18399,7 +18399,7 @@ pub(crate) fn new_socket_name(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>,
 /// reached through its descriptor for a new mode or owner (`inode`), as its
 /// path may name that of another network namespace by now, and so is any
 /// file of a task, whose open file has its inode, for the times too, and an
-/// open setting of `/proc/sys`, which keeps who may write it. A
+/// open setting or directory of `/proc/sys`, which keeps whose it is. A
 /// symbolic link itself whose name is gone, or another file's, is reached
 /// through its descriptor too. The link of the descriptor is looked up once: the proc file
 /// system its file is in may have no `self` for the caller.
@@ -18420,7 +18420,11 @@ fn reached_to_change(
     enter_own(&d);
     let any = d.file.as_any();
     if any.and_then(crate::proc::task_inode).is_some()
-        || !inode && any.is_some_and(crate::sysctl::is_file)
+        || !inode
+            && any.is_some_and(|any| {
+                crate::sysctl::is_file(any)
+                    || any.is::<crate::proc::OwnDirectory>() && d.path.starts_with(b"/proc/sys/")
+            })
         || inode
             && (crate::seq::keeps(&*d.file) || proc_task_gone(&d) || left_behind(c, &d).is_some())
     {

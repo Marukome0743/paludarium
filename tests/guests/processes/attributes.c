@@ -440,14 +440,15 @@ static int first_init(void) {
 static int setting(void) {
     int fd = unshare(CLONE_NEWNET) ? -1 : open("/proc/sys/net/ipv4/ip_forward", O_RDONLY);
     /* The open file alone does not keep its namespace, whose files would soon be gone (ENOENT). */
-    int kept = open("/proc/self/ns/net", O_RDONLY);
-    if (fd < 0 || kept < 0 || nobodys() || prctl(PR_SET_DUMPABLE, 1) || unshare(CLONE_NEWUSER | CLONE_NEWNET))
+    int kept = open("/proc/self/ns/net", O_RDONLY), directory = open("/proc/sys/net/ipv4", O_RDONLY | O_DIRECTORY);
+    if (fd < 0 || directory < 0 || kept < 0 || nobodys() || prctl(PR_SET_DUMPABLE, 1) || unshare(CLONE_NEWUSER | CLONE_NEWNET))
         return 1;
     whose("setting", fd);
     /* Root there, which the owner of the file is not. */
     int map = open("/proc/self/uid_map", O_WRONLY);
     if (write(map, "0 65534 1", 9) != 9) return 2;
     whose("setting as root", fd);
+    whose("directory as root", directory);
     const struct timespec given[2] = {{SECONDS + 1, 5}, {SECONDS + 2, 6}};
     printf("setting as root:");
     say("given", do_times(fd, NULL, given, 0));

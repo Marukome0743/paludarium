@@ -265,6 +265,8 @@ fn an_open_setting_keeps_who_may_write_it() {
     assert_eq!(e.call(272, [0x4000_0000, 0, 0, 0, 0]), 0);
     let fd = e.on(2, "/proc/sys/net/ipv4/ip_forward", [0, 0]);
     assert!(fd >= 0, "{fd}");
+    let directory = e.on(2, "/proc/sys/net/ipv4", [0, 0]);
+    assert!(directory >= 0, "{directory}");
     assert_eq!(e.call(105, [NOBODY.into(), 0, 0, 0, 0]), 0);
     // PR_SET_DUMPABLE, for its own `uid_map`.
     assert_eq!(e.call(157, [4, 1, 0, 0, 0]), 0);
@@ -287,7 +289,9 @@ fn an_open_setting_keeps_who_may_write_it() {
         .collect();
     e.m.write(GuestAddr(OUT), &times).unwrap();
     let path = e.put(0, &link);
-    for [fd, path] in [[fd, 0], [cwd, path]] {
+    let of_directory = e.put(1, &format!("/proc/self/fd/{directory}"));
+    let directory = directory as u64;
+    for [fd, path] in [[fd, 0], [cwd, path], [directory, 0], [cwd, of_directory]] {
         assert_eq!(e.call(280, [fd, path, 0, 0, 0]), -13);
         assert_eq!(e.call(280, [fd, path, OUT, 0, 0]), -1);
     }
@@ -338,13 +342,18 @@ fn an_open_setting_of_a_removed_device_is_not_there() {
         .flat_map(|v| v.to_le_bytes())
         .collect();
     send(&mut e, 0x0001_0011, &[0, 1000, 0, 0]);
+    let cwd = -100i64 as u64;
     for fd in fds {
         assert_eq!(e.call(280, [fd, 0, 0, 0, 0]), 0);
+        let link = e.put(0, &format!("/proc/self/fd/{fd}"));
+        assert_eq!(e.call(280, [cwd, link, 0, 0, 0]), 0);
     }
     assert_eq!(e.call(105, [NOBODY.into(), 0, 0, 0, 0]), 0);
     e.m.write(GuestAddr(OUT), &given).unwrap();
     for fd in fds {
         assert_eq!(e.call(280, [fd, 0, 0, 0, 0]), -2);
+        let link = e.put(0, &format!("/proc/self/fd/{fd}"));
+        assert_eq!(e.call(280, [cwd, link, 0, 0, 0]), -2);
         // `faccessat2` with AT_EMPTY_PATH.
         let empty = e.put(0, "");
         assert_eq!(e.call(439, [fd, empty, 4, 0x1000, 0]), -2);
