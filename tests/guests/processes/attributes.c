@@ -348,6 +348,7 @@ static void whose(const char *what, int fd) {
         say("now", change_times(&f, way, NULL));
         say("get", get(&f, way, "user.t"));
         say("set", set(&f, way, "plain", "abc", 0));
+        if (way == BY_LINK) say("size", told(syscall(SYS_truncate, f.link, 0)));
         printf("\n");
     }
 }
@@ -496,6 +497,31 @@ static int left(void) {
     return of_device("left", 0);
 }
 
+/* A setting of its own network namespace, asked by a caller whom the mode of any other file lets. */
+static int capable(void) {
+    if (close(open("locked", O_CREAT | O_WRONLY, 0600))) return 4;
+    if (unshare(CLONE_NEWNET) || prctl(PR_SET_KEEPCAPS, 1) || nobodys()) return 1;
+    /* CAP_DAC_OVERRIDE alone; the C library has no header of these. */
+    const struct {
+        unsigned version;
+        int pid;
+    } head = {.version = 0x20080522};
+    const struct {
+        unsigned effective, permitted, inheritable;
+    } data[2] = {{.effective = 1 << 1, .permitted = 1 << 1}};
+    if (syscall(SYS_capset, &head, data)) return 2;
+    int fd = open("/proc/sys/net/ipv4/ip_forward", O_RDONLY);
+    if (fd < 0) return 3;
+    whose("setting with a capability", fd);
+    printf("setting with a capability:");
+    say("open", told(open("/proc/sys/net/ipv4/ip_forward", O_WRONLY)));
+    say("root's file", do_times(AT_FDCWD, "locked", NULL, 0));
+    unlink("locked");
+    say("given", do_times(fd, NULL, (const struct timespec[2]){{SECONDS + 1, 5}, {SECONDS + 2, 6}}, 0));
+    printf("\n");
+    return 0;
+}
+
 /* Which of two faults a call tells of. */
 static void both_wrong(void) {
     const struct timespec bad[2] = {{0, SECONDS}, {0, 0}};
@@ -537,7 +563,8 @@ int main(int argc, char **argv) {
     int missed = first == 3 && remember();
     if (!first) {
         both_wrong();
-        missed |= apart(directories) | apart(reused) | apart(first_init) | apart(setting) | apart(removed) | apart(left);
+        missed |= apart(directories) | apart(reused) | apart(first_init);
+        missed |= apart(setting) | apart(removed) | apart(left) | apart(capable);
     }
     for (unsigned who = 0; who < COUNT(callers); who++)
         for (unsigned part = first; part < end; part++) {
