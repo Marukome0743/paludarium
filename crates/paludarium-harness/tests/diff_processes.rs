@@ -824,6 +824,10 @@ mod linux {
         bpf_prog_zero_spills => ("bpf-prog-zero-spills", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_queue => ("bpf-queue", "bpf", root),
+        // Opens and changes files as root and as other users.
+        by_proc_links => ("by-proc-links", "by-proc-links", root),
+        by_proc_links_dots => ("by-proc-links-dots", "by-proc-links", root),
+        by_proc_links_shm => ("by-proc-links-shm", "by-proc-links", root),
         clone_high_bits => ("clone-high-bits", "process"),
         clone_parent => ("clone-parent", "clone-parent"),
         clone_sighand => ("clone-sighand", "process"),

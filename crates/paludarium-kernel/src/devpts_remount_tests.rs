@@ -868,12 +868,6 @@ fn dots_search_the_directory_they_come_after() {
                 for (dir, name, link) in ways {
                     for flags in [0o100, 0o102, 0o300, 0, 0o10_000_000] {
                         let read = dots == ".." || mode & 0o4 != 0;
-                        // An open by a link that leads through `/proc` does
-                        // not ask for the permissions of what it finds yet
-                        // (`docs/guide/limitations.md`).
-                        if at == "/dev/shm" && flags == 0 && !read && name.starts_with("/tmp/fd") {
-                            continue;
-                        }
                         let expected = match flags {
                             0o300 if link => EEXIST,
                             _ if mode & 1 == 0 => EACCES,

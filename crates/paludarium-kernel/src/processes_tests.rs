@@ -15212,11 +15212,22 @@ mod id_reuse {
             (AT_FDCWD, "0", 2),
             (AT_FDCWD, "../fd", 3),
         ] {
+            let root = t.state.credentials.clone();
             assert_eq!(
                 open(&mut k, &mut t, dir, path),
                 e(Errno(errno)),
                 "{dir} {path}"
             );
+            // The same for a user, whose permissions are asked on the way.
+            t.state.credentials.fsuid = 1000;
+            t.state.credentials.euid = 1000;
+            t.state.credentials.effective = 0;
+            assert_eq!(
+                open(&mut k, &mut t, dir, path),
+                e(Errno(errno)),
+                "{dir} {path} as a user"
+            );
+            t.state.credentials = root;
         }
         // `fd` stays in the dentry cache, as `proc_flush_pid` takes out only
         // the process's and its threads' directories.

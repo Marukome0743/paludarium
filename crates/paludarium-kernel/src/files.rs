@@ -4,6 +4,8 @@ pub(crate) mod attributes;
 mod generated_names;
 mod mount_walk;
 pub(crate) mod splice;
+#[cfg(test)]
+mod starts_tests;
 mod tasks;
 pub(crate) use tasks::namespace_of;
 mod xattrs;
@@ -243,6 +245,52 @@ pub struct Files {
     /// each with how many links the walk followed to get there
     /// ([`Self::links_used`]). Emptied as each call begins.
     link_counts: std::cell::RefCell<Vec<(Vec<u8>, usize)>>,
+    /// The beginnings of the paths the current call read that go up from a
+    /// link of a `/proc` mounted at another place, each with where the walk
+    /// led ([`named_from`]). Emptied as each call begins.
+    led: std::cell::RefCell<Vec<LedWay>>,
+    /// What the current call's paths start from ([`Starts`]).
+    starts: Starts,
+}
+/// What the paths of the running call start from, each as the call first
+/// read it: another thread may change the working directory or the root, or
+/// open another file by a descriptor's number, while the call checks a path
+/// and then uses it, and both must start at the same place (Linux's
+/// `path_init` reads each once). Let go of as the call ends, and kept by no
+/// copy of the [`Files`]: outside a call nothing is kept.
+#[derive(Default)]
+struct Starts {
+    running: bool,
+    cwd: std::cell::RefCell<Option<Cwd>>,
+    root: std::cell::RefCell<Option<Option<Root>>>,
+    /// The mount the root left, if it did.
+    root_left: std::cell::RefCell<Option<Option<Left>>>,
+    descriptors: std::cell::RefCell<Vec<(u64, Box<Descriptor>)>>,
+}
+impl Clone for Starts {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+/// The working directory of one moment.
+#[derive(Clone)]
+struct Cwd {
+    path: Vec<u8>,
+    /// The unique ID of the mount it is on ([`OnMounts`]).
+    on: Option<u64>,
+    /// The mount it left, if it did.
+    left: Option<Left>,
+    task: Option<crate::proc::Held>,
+    in_failfs: bool,
+}
+/// What the paths of a call are known by ([`Files::jumped`],
+/// [`Files::links_used`], [`Files::led`]) and start from ([`Starts`]), set
+/// aside while a request of an io_uring runs, a call of its own.
+pub(crate) struct Walks {
+    jumps: Vec<(Vec<u8>, Option<usize>)>,
+    link_counts: Vec<(Vec<u8>, usize)>,
+    led: Vec<LedWay>,
+    starts: Starts,
 }
 /// The thread whose credentials the open file descriptions it makes take,
 /// as Linux's `alloc_file` takes `current_cred()`: its group, and its ID,
@@ -610,6 +658,8 @@ impl Default for Files {
             host: None,
             opener: Opener::default(),
             jumps: std::cell::RefCell::default(),
+            led: std::cell::RefCell::default(),
+            starts: Starts::default(),
             link_counts: std::cell::RefCell::default(),
         };
         let unique = files.machine_fs().mount_unique(b"/");
@@ -689,6 +739,8 @@ pub(crate) struct FilesView {
     root_pin: std::sync::Weak<Mutex<Option<paludarium_vfs::MountPin>>>,
     left: std::sync::Weak<Mutex<Lefts>>,
     on: std::sync::Weak<Mutex<OnMounts>>,
+    /// Held while the working directory changes with what goes with it.
+    entering: std::sync::Weak<Mutex<()>>,
     home: std::sync::Weak<Mutex<Option<crate::page_cache::Hold>>>,
     space: std::sync::Weak<Mutex<Space>>,
     umask: std::sync::Weak<AtomicU32>,
@@ -879,13 +931,17 @@ impl FilesView {
         cwd: &[u8],
         how: Relocation,
     ) {
-        let (Some(space), Some(root_cell), Some(cwd_cell)) = (
+        let (Some(space), Some(root_cell), Some(cwd_cell), Some(entering)) = (
             self.space.upgrade(),
             self.root.upgrade(),
             self.cwd.upgrade(),
+            self.entering.upgrade(),
         ) else {
             return;
         };
+        // A call of another thread reads the working directory and the mount
+        // it is on together ([`Files::current_cwd`]).
+        let _entering = entering.lock().unwrap_or_else(PoisonError::into_inner);
         let machine = Arc::clone(&space.lock().unwrap_or_else(PoisonError::into_inner).machine);
         let fs = if root == b"/" {
             Arc::clone(&machine)
@@ -1090,6 +1146,7 @@ impl Files {
                 v.relocate(&self.caches, root.clone(), cwd, how);
             }
         }
+        self.starts_changed();
     }
     /// The roots and working directories of every process, this one too,
     /// that a rename of `old` to `new` (both swapped if `exchange`) moves,
@@ -1180,6 +1237,7 @@ impl Files {
             root_pin: Arc::downgrade(&self.root_pin),
             left: Arc::downgrade(&self.left),
             on: Arc::downgrade(&self.on),
+            entering: Arc::downgrade(&self.entering),
             home: Arc::downgrade(&self.home),
             space: Arc::downgrade(&self.space),
             umask: Arc::downgrade(&self.umask),
@@ -1230,10 +1288,99 @@ impl Files {
     }
     /// The filesystem as this process sees it: from its root.
     pub(crate) fn fs(&self) -> Arc<dyn FileSystem> {
-        match &*self.root.lock().unwrap_or_else(PoisonError::into_inner) {
-            Some(root) => Arc::clone(&root.fs),
+        match self.current_root() {
+            Some(root) => root.fs,
             None => self.machine_fs(),
         }
+    }
+    /// The root of the running call's paths ([`Starts`]), none for the
+    /// machine's.
+    fn current_root(&self) -> Option<Root> {
+        let now = || {
+            let root = self.root.lock().unwrap_or_else(PoisonError::into_inner);
+            root.clone()
+        };
+        if !self.starts.running {
+            return now();
+        }
+        self.starts
+            .root
+            .borrow_mut()
+            .get_or_insert_with(now)
+            .clone()
+    }
+    /// The working directory the running call's paths start from
+    /// ([`Starts`]).
+    fn current_cwd(&self) -> Cwd {
+        if let Some(cwd) = &*self.starts.cwd.borrow() {
+            return cwd.clone();
+        }
+        let cwd = {
+            // All of one moment: what changes them holds this lock, a
+            // `pivot_root` too ([`FilesView::relocate`]).
+            let _entering = self.entering();
+            let left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
+            let path = self.cwd.lock().unwrap_or_else(PoisonError::into_inner);
+            Cwd {
+                path: path.clone(),
+                on: self.on.lock().unwrap_or_else(PoisonError::into_inner).cwd,
+                left: left.cwd.clone(),
+                task: self
+                    .cwd_task
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
+                in_failfs: self.cwd_in_failfs(),
+            }
+        };
+        if self.starts.running {
+            *self.starts.cwd.borrow_mut() = Some(cwd.clone());
+        }
+        cwd
+    }
+    /// The open file the running call's paths start from by descriptor `dir`
+    /// ([`Starts`]).
+    pub(crate) fn starting_descriptor(&self, dir: u64) -> Result<Box<Descriptor>, Errno> {
+        // The kernel takes the low 32 bits of the register.
+        let number = u64::from(dir as u32);
+        let mut taken = self.starts.descriptors.borrow_mut();
+        if let Some((_, d)) = taken.iter().find(|(n, _)| *n == number) {
+            // As [`Self::descriptor`] enters it.
+            crate::proc_mounts::enter(d.proc_view.clone());
+            return Ok(d.clone());
+        }
+        let d = Box::new(self.descriptor(dir)?);
+        if self.starts.running {
+            taken.push((number, d.clone()));
+        }
+        Ok(d)
+    }
+    /// The running call changed its working directory or root: what is left
+    /// of it starts from the new one.
+    fn starts_changed(&self) {
+        self.starts.cwd.borrow_mut().take();
+        self.starts.root.borrow_mut().take();
+        self.starts.root_left.borrow_mut().take();
+    }
+    /// The mount the root of the running call's paths left ([`Starts`]).
+    fn root_left(&self) -> Option<Left> {
+        let now = || {
+            let left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
+            left.root.clone()
+        };
+        if !self.starts.running {
+            return now();
+        }
+        self.starts
+            .root_left
+            .borrow_mut()
+            .get_or_insert_with(now)
+            .clone()
+    }
+    /// Lets go of the files the running call's paths started from, before it
+    /// waits: another thread may close them.
+    pub(crate) fn let_go_of_starts(&self) {
+        self.starts.descriptors.borrow_mut().clear();
     }
     fn machine_fs(&self) -> Arc<dyn FileSystem> {
         Arc::clone(
@@ -1301,6 +1448,7 @@ impl Files {
         *self.left.lock().unwrap_or_else(PoisonError::into_inner) = Lefts::default();
         *self.cwd.lock().unwrap_or_else(PoisonError::into_inner) = b"/".to_vec();
         *self.failfs.lock().unwrap_or_else(PoisonError::into_inner) = InFailfs::default();
+        self.starts_changed();
         self.set_mount_table(table);
     }
     /// Sees the filesystem through `table`, for every task that shares the
@@ -1411,16 +1559,43 @@ impl Files {
     /// Forgets the paths the last call read ([`Self::jumped`]).
     pub(crate) fn call_begins(&mut self) {
         self.jumps.get_mut().clear();
+        self.led.get_mut().clear();
         self.link_counts.get_mut().clear();
+        self.starts = Starts {
+            running: true,
+            ..Starts::default()
+        };
+    }
+    /// Lets go of what the call's paths started from ([`Starts`]).
+    pub(crate) fn call_ends(&mut self) {
+        self.call_begins();
+        self.starts = Starts::default();
+    }
+    /// [`Self::call_begins`] for a request of an io_uring, one of many that a
+    /// call may run: what the call knows of its own paths is set aside, for
+    /// [`Self::request_ends`].
+    pub(crate) fn request_begins(&mut self) -> Walks {
+        let aside = Walks {
+            jumps: self.jumps.take(),
+            link_counts: self.link_counts.take(),
+            led: self.led.take(),
+            starts: std::mem::take(&mut self.starts),
+        };
+        self.call_begins();
+        aside
+    }
+    /// The request ended: the call goes on with its own paths.
+    pub(crate) fn request_ends(&mut self, aside: Walks) {
+        *self.jumps.get_mut() = aside.jumps;
+        *self.link_counts.get_mut() = aside.link_counts;
+        *self.led.get_mut() = aside.led;
+        self.starts = aside.starts;
     }
     /// The process's root, a resolved path from the machine's root: `/`
     /// unless `chroot` moved it.
     pub(crate) fn root(&self) -> Vec<u8> {
-        self.root
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map_or_else(|| b"/".to_vec(), |root| root.path.clone())
+        self.current_root()
+            .map_or_else(|| b"/".to_vec(), |root| root.path)
     }
     /// `path`, from the machine's root, as a path from the process's root:
     /// `None` when it is not under the root.
@@ -1449,6 +1624,7 @@ impl Files {
             Some(Root { path, fs })
         };
         *self.root.lock().unwrap_or_else(PoisonError::into_inner) = root;
+        self.starts_changed();
         *self.root_pin.lock().unwrap_or_else(PoisonError::into_inner) = pin;
         self.failfs
             .lock()
@@ -1467,6 +1643,7 @@ impl Files {
             path: b"/".to_vec(),
             fs,
         });
+        self.starts_changed();
         *self.root_pin.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.left
             .lock()
@@ -1527,6 +1704,7 @@ impl Files {
             None
         };
         *cwd = path;
+        self.starts_changed();
         self.failfs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1561,6 +1739,7 @@ impl Files {
         let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
         let cwd = self.cwd.lock().unwrap_or_else(PoisonError::into_inner);
         left.cwd = None;
+        self.starts_changed();
         self.failfs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1586,14 +1765,7 @@ impl Files {
     /// that takes it as its file (`AT_EMPTY_PATH` with `AT_FDCWD`):
     /// `EOPNOTSUPP` in failfs, where every operation fails.
     pub(crate) fn cwd_path(&self) -> Result<Vec<u8>, Errno> {
-        if self.cwd_in_failfs() {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        Ok(self
-            .cwd
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone())
+        self.cwd_place().map(|(cwd, _)| cwd)
     }
     /// [`Self::cwd_path`] as a call that names the working directory itself
     /// reaches it: a directory the kernel generates by its own path, through
@@ -1610,12 +1782,11 @@ impl Files {
     /// ([`OnMounts`]), of one moment: another thread that shares both may
     /// change them.
     pub(crate) fn cwd_place(&self) -> Result<(Vec<u8>, Option<u64>), Errno> {
-        // `pivot_root` sets one after the other.
-        let _setting = self.caches.setting_path();
-        let _entering = self.entering();
-        let cwd = self.cwd_path()?;
-        let on = self.on.lock().unwrap_or_else(PoisonError::into_inner).cwd;
-        Ok((cwd, on))
+        let cwd = self.current_cwd();
+        if cwd.in_failfs {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        Ok((cwd.path, cwd.on))
     }
     /// The file the working directory holds.
     #[cfg(test)]
@@ -2178,10 +2349,16 @@ impl Files {
     }
     /// [`Self::path`] as written, a bind mount's place itself and not the
     /// file it shows: the name an unlink or a rename takes away, which a
-    /// mount on it keeps (`EBUSY`).
+    /// mount on it keeps (`EBUSY`). One that goes up from a link of a `/proc`
+    /// mounted at another place (`/tmp/proc/self/cwd/..`) is where
+    /// [`named_from`] found the walk to lead, and `ENOENT` before it looked:
+    /// its text names another file.
     pub(crate) fn named(&self, dir: u64, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
         let root = self.root();
         let joined = self.joined(&root, dir, p)?;
+        let joined = self
+            .up_from_links(&root, joined)
+            .map_err(|_| Errno::ENOENT)?;
         Ok(self.kept_in(&root, joined))
     }
     /// `joined` where its `..` stops at `root`.
@@ -2196,22 +2373,49 @@ impl Files {
             _ => joined,
         }
     }
-    /// [`Self::named`] for a call that makes or removes the last name: when
-    /// a symbolic link on the way to it leads into `/dev` or `/proc`
+    /// `p`, a path from the machine's root, with what is known of where it goes
+    /// up from links of a `/proc` mounted at another place ([`Self::led`]); an
+    /// error with the path so far where that is not known.
+    fn up_from_links(&self, root: &[u8], mut p: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
+        for _ in 0..=40 {
+            if !goes_up_anywhere(&p) {
+                return Ok(p);
+            }
+            let led = self.led.borrow();
+            let unknown = self.namespaced().goes_up_from_a_link(root, &p);
+            // From where such a way led, one may go on by the kernel's own `/proc`.
+            if !unknown && led.is_empty() {
+                return Ok(p);
+            }
+            let known = led.iter().find_map(|(read, led)| {
+                let rest = p.strip_prefix(&read[..])?;
+                (rest.is_empty() && !led.is_empty() || rest.first() == Some(&b'/'))
+                    .then(|| [led, rest].concat())
+            });
+            p = match known {
+                Some(known) => known,
+                None if unknown => return Err(p),
+                None => return Ok(p),
+            };
+        }
+        Err(p)
+    }
+    /// `named`, a path from the machine's root ([`named_from`]), for a call
+    /// that makes or removes the last name: when a symbolic link on the way
+    /// to it leads into `/dev` or `/proc`
     /// ([`into_generated`], the last name's own link not followed), the
     /// name in the generated directory it leads to, as Linux's walk to the
     /// parent follows each link on the way, so the call finds there what it
     /// finds by that directory's own path. (The file system's `/dev`, which
     /// holds the mount of `/dev/shm`, is not what such a link reaches.)
-    pub(crate) fn named_parent_linked(&self, dir: u64, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
-        let named = self.named(dir, p)?;
+    fn parent_linked(&self, named: Vec<u8>) -> Vec<u8> {
         if Generated::of(&named).kernels() {
-            return Ok(named);
+            return named;
         }
         if let Some(linked) = into_generated(&*self.fs(), &named, false) {
-            return Ok(linked);
+            return linked;
         }
-        Ok(self.parent_through_generated(&named).unwrap_or(named))
+        self.parent_through_generated(&named).unwrap_or(named)
     }
     /// `named` with its directory in a bind mount of a directory the
     /// kernel generates (`/dev` bound onto `/tmp/d`) as that directory's own
@@ -2403,7 +2607,7 @@ impl Files {
             }
             (root.clone(), self.root_task(), true)
         } else if p.is_empty() || dir as i32 != -100 {
-            let Ok(d) = self.descriptor(dir) else {
+            let Ok(d) = self.starting_descriptor(dir) else {
                 return Ok(None);
             };
             let task = d
@@ -2415,18 +2619,9 @@ impl Files {
             let at_root = at == root;
             (at, task, at_root)
         } else {
-            let cwd = self
-                .cwd
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            let task = self
-                .cwd_task
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            let at_root = cwd == root;
-            (cwd, task, at_root)
+            let Cwd { path, task, .. } = self.current_cwd();
+            let at_root = path == root;
+            (path, task, at_root)
         };
         let Some(task) = task.filter(crate::proc::Held::gone) else {
             return Ok(None);
@@ -2456,23 +2651,22 @@ impl Files {
     fn joined(&self, root: &[u8], dir: u64, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
         let from = if matches!(p.first(), None | Some(b'/')) {
             None
-        } else if dir as i32 == -100 {
-            // Failfs's root refuses every lookup, `.` and `..` too.
-            Some(WalkFrom::Cwd(self.cwd_path()?, None))
         } else {
-            Some(WalkFrom::Descriptor(Box::new(self.descriptor(dir)?)))
+            Some(self.walk_from(dir)?)
         };
         self.joined_from(root, from, p)
     }
-    /// What `dir` is now: another thread may change the working directory, or
-    /// open another file by the descriptor's number, while a walk goes on.
+    /// What `dir` is to the running call ([`Starts`]).
     fn walk_from(&self, dir: u64) -> Result<WalkFrom, Errno> {
-        Ok(if dir as i32 == -100 {
-            let (cwd, on) = self.cwd_place()?;
-            WalkFrom::Cwd(cwd, on)
-        } else {
-            WalkFrom::Descriptor(Box::new(self.descriptor(dir)?))
-        })
+        if dir as i32 != -100 {
+            return self.starting_descriptor(dir).map(WalkFrom::Descriptor);
+        }
+        let cwd = self.current_cwd();
+        // Failfs's root refuses every lookup, `.` and `..` too.
+        if cwd.in_failfs {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        Ok(WalkFrom::Cwd(Box::new(cwd)))
     }
     /// [`Self::joined`] from what its `dir` was: none for an absolute `p`.
     fn joined_from(
@@ -2492,11 +2686,7 @@ impl Files {
             .split(|&b| b == b'/')
             .find(|name| !name.is_empty() && *name != b".")
             .is_some_and(|name| name != b"..");
-        let left = self
-            .left
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let root_left = self.root_left();
         if p.first() == Some(&b'/') {
             // Failfs's root refuses every lookup, `/` itself too.
             if self.root_in_failfs() {
@@ -2504,7 +2694,7 @@ impl Files {
             }
             // From a root out of its mount, a link's absolute target starts
             // there again.
-            if left.root.is_some() {
+            if root_left.is_some() {
                 walk_out(&*self.machine_fs(), root, root, &p, true)?;
             }
             if root == b"/" {
@@ -2523,16 +2713,12 @@ impl Files {
             return Ok(at);
         }
         let mut base = match from.ok_or(Errno::ENOENT)? {
-            WalkFrom::Cwd(cwd, _) => {
-                if self.cwd_task_gone() {
-                    let task = self
-                        .cwd_task
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .clone();
-                    walk_gone_or(task.as_ref(), &cwd, &p, cwd == root, named)?;
+            WalkFrom::Cwd(place) => {
+                let cwd = place.path;
+                if place.task.as_ref().is_some_and(crate::proc::Held::gone) {
+                    walk_gone_or(place.task.as_ref(), &cwd, &p, cwd == root, named)?;
                 }
-                if let Some(out) = &left.cwd {
+                if let Some(out) = &place.left {
                     if let OutWalk::Leaves(p) =
                         walk_out(&*self.machine_fs(), root, &cwd, &p, false)?
                     {
@@ -2540,8 +2726,7 @@ impl Files {
                     }
                     // Below a root that left the same mount, `d_path` reaches
                     // the root first and names the file from it.
-                    let from_root = left
-                        .root
+                    let from_root = root_left
                         .as_ref()
                         .is_some_and(|left| left.point == out.point)
                         && below(&cwd, root).is_some();
@@ -2645,6 +2830,7 @@ impl Files {
         let _setting = self.caches.setting_path();
         let _entering = self.entering();
         *self.root.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.starts_changed();
         self.failfs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2994,13 +3180,15 @@ fn through_to_name(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
 }
 /// [`path`], or [`name_path`] for an open that may make the file
 /// (`O_CREAT`, which `O_PATH` drops).
-fn open_path_at(c: &Context<'_>, addr: u64, flags: u64) -> Result<Vec<u8>, Errno> {
+fn open_path_at(c: &Context<'_>, addr: u64, flags: u64, reserve: bool) -> Result<Vec<u8>, Errno> {
     const O_CREAT: u64 = 0o100;
-    if flags & (O_CREAT | u64::from(O_PATH)) == O_CREAT {
-        name_path(c, addr)
+    let p = string(c, addr)?;
+    let p = if flags & (O_CREAT | u64::from(O_PATH)) == O_CREAT {
+        through_to_name(c, p)
     } else {
-        path(c, addr)
-    }
+        path_read(c, p)
+    };
+    none_free_first(c, reserve, p)
 }
 /// Path `p` with each magic link it goes through, a link in a process's
 /// `fd` directory, its `cwd` or `exe`, which Linux's walk (`nd_jump_link`)
@@ -3009,12 +3197,18 @@ fn open_path_at(c: &Context<'_>, addr: u64, flags: u64) -> Result<Vec<u8>, Errno
 /// been renamed), a removed one is ENOENT, and a file that is not a
 /// directory ENOTDIR. A link the path ends in is left to the call, which
 /// may not follow it.
-fn through_magic_links(c: &Context<'_>, mut p: Vec<u8>) -> Result<Vec<u8>, Errno> {
+fn through_magic_links(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
     // Under a root of its own, `/proc` and `/dev` are whatever the root
     // holds: no proc filesystem is mounted there.
     if p.first() == Some(&b'/') && c.files.root() != b"/" {
+        // No link led to it, whatever another path of the call is.
+        c.files.jumps.borrow_mut().push((p.clone(), None));
         return Ok(p);
     }
+    through_links_of(c, p)
+}
+/// [`through_magic_links`] of `p`, a path from the machine's root.
+fn through_links_of(c: &Context<'_>, mut p: Vec<u8>) -> Result<Vec<u8>, Errno> {
     // How much of `p` the last link led to.
     let mut landed = None;
     // The links followed on the way, as Linux counts each one.
@@ -3122,6 +3316,15 @@ fn no_generated_link_followed(
     }
     Ok(())
 }
+/// [`no_generated_link_followed`] again for a way that goes up from a link of a
+/// `/proc` mounted at another place, once [`named_from`] has found where to: on
+/// from there it may come to a link that a mount refuses.
+fn no_led_link_followed(c: &Context<'_>, dir: u64, raw: &[u8], follow: bool) -> Result<(), Errno> {
+    if c.files.led.borrow().is_empty() {
+        return Ok(());
+    }
+    no_generated_link_followed(c, dir, raw, follow)
+}
 /// The mount a walk of `p` finds a file the kernel makes on, and the file:
 /// below the kernel's own `/proc` and `/dev`, which show none of their
 /// names to a walk, the names after the last place it found.
@@ -3161,7 +3364,7 @@ fn magic_link_directory(c: &Context<'_>, path: &[u8]) -> Option<Result<Vec<u8>, 
     match own_entry(c, path) {
         Some(crate::proc::OwnEntry::Descriptor(n)) => Some(
             c.files
-                .descriptor(u64::from(n))
+                .starting_descriptor(u64::from(n))
                 .map_err(|_| Errno::ENOENT)
                 .and_then(|d| descriptor_directory(c, &d)),
         ),
@@ -3278,8 +3481,8 @@ pub(crate) fn string(c: &Context<'_>, addr: u64) -> Result<Vec<u8>, Errno> {
     }
     Err(Errno::ENAMETOOLONG)
 }
-/// `p` taken through the magic links ([`through_magic_links`]) before its
-/// first `.` or `..`. A name before a `..` is still to be looked up, so a link
+/// `p`, a path from the machine's root, taken through the magic links
+/// ([`through_links_of`]) before its first `.` or `..`. A name before a `..` is still to be looked up, so a link
 /// after one is left as it is.
 fn through_links_before_dots(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
     let mut at = 0;
@@ -3289,9 +3492,9 @@ fn through_links_before_dots(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Err
         matches!(name, b"." | b"..").then_some(start)
     });
     let Some(dot) = dot.filter(|&dot| dot > 0) else {
-        return through_magic_links(c, p);
+        return through_links_of(c, p);
     };
-    let mut through = through_magic_links(c, p[..dot].to_vec())?;
+    let mut through = through_links_of(c, p[..dot].to_vec())?;
     let landed = c.files.jumped(&through);
     let links = c.files.links_used(&through);
     through.extend_from_slice(&p[dot..]);
@@ -3333,7 +3536,7 @@ fn through_links_and_dots(
     // What a link led to may be `/dev`, or hold dots that go back there.
     let dotted = generated_dots_as(c, &p, Some(credentials))?;
     if dotted != p {
-        p = through_magic_links(c, dotted)?;
+        p = through_links_of(c, dotted)?;
         links += c.files.links_used(&p);
     }
     Ok((p, links))
@@ -3345,29 +3548,220 @@ fn through_links_and_dots(
 /// starts at the root, and Linux's walk jumps through them from wherever
 /// it began.
 fn relative_through_magic_links(c: &Context<'_>, raw: &[u8], p: Vec<u8>) -> Result<Vec<u8>, Errno> {
-    if raw.first() == Some(&b'/') {
-        return Ok(p);
-    }
     let dotted = generated_dots(c, &p)?;
     if !dotted.starts_with(b"/proc/") && !dotted.starts_with(b"/dev/") {
+        // The dots led out of `/proc` or `/dev` again, or it never came there.
+        return Ok(match crate::permissions::last_is_name(raw) {
+            true => dotted,
+            false => p,
+        });
+    }
+    // One that a mount of the kernel's files led to is not the text itself.
+    if raw.first() == Some(&b'/') && raw == p {
         return Ok(p);
     }
-    through_magic_links(c, dotted)
+    through_links_of(c, dotted)
 }
-/// [`Files::named_parent_linked`] for a call that makes or removes the
+/// Where the last link of `p` leads when that is past a magic link of a
+/// `/proc` that a mount shows at another place (`/tmp/proc/self/fd/3/f`):
+/// none for any other path.
+fn last_link_past_magic(c: &Context<'_>, p: &[u8]) -> Result<Option<Vec<u8>>, Errno> {
+    if crate::proc_mounts::reached(p).is_some() {
+        return Ok(None);
+    }
+    let Some((file, _)) = c.files.through_generated(p, true) else {
+        return Ok(None);
+    };
+    let through = through_links_of(c, file.clone())?;
+    Ok((through != file).then_some(through))
+}
+/// [`Files::parent_linked`] for a call that makes or removes the
 /// last name, with a relative `raw` that goes up and into `/proc` or `/dev`
 /// (`../proc/self/cwd/d`), or starts there from a directory, or a path that
 /// a symbolic link leads there (`/tmp/l/self/cwd/d` with `/tmp/l` leading
 /// to `/proc`), taken through the magic links before that name as
 /// [`name_path`] takes an absolute one ([`through_to_name`]).
 fn named_parent_through(c: &Context<'_>, dir: u64, raw: Vec<u8>) -> Result<Vec<u8>, Errno> {
-    let relative = raw.first() != Some(&b'/');
-    let p = c.files.named_parent_linked(dir, raw.clone())?;
-    if !relative && p == c.files.named(dir, raw)? {
-        return Ok(p);
+    let found = parent_named_through(c, dir, raw.clone());
+    let found = searched_first(c, dir, &raw, found)?;
+    // A relative way is asked of here alone, from where it starts.
+    no_generated_link_followed(c, dir, &raw, false)?;
+    Ok(found)
+}
+/// Whether a name of `p` may be `..`.
+fn goes_up_anywhere(p: &[u8]) -> bool {
+    p.windows(3).any(|names| names == b"/..")
+}
+/// [`Files::named`], also of a path that goes up from a link of a `/proc`
+/// mounted at another place (`/tmp/proc/self/cwd/../name`): by where the walk
+/// that asks for the permissions goes on ([`led_by_magic_links`]), so that the
+/// call takes the very file that was checked. The rest of the call then finds
+/// such a path there too ([`Files::led`]).
+fn named_from(c: &Context<'_>, dir: u64, raw: &[u8]) -> Result<Vec<u8>, Errno> {
+    let root = c.files.root();
+    let mut p = c.files.joined(&root, dir, raw.to_vec())?;
+    // As [`Files::named`] finds a path that goes up from nowhere.
+    if !goes_up_anywhere(&p) && c.files.led.borrow().is_empty() {
+        return Ok(c.files.kept_in(&root, p));
     }
+    let namespaced = c.files.namespaced();
+    if !namespaced.shows_generated() {
+        return c.files.named(dir, raw.to_vec());
+    }
+    for _ in 0..40 {
+        p = match c.files.up_from_links(&root, p) {
+            Ok(p) => match led_by_own_links(c, &p)? {
+                Some(led) => {
+                    c.files.led.borrow_mut().push(led);
+                    p
+                }
+                None => return c.files.named(dir, raw.to_vec()),
+            },
+            Err(p) => p,
+        };
+        if !namespaced.goes_up_from_a_link(&root, &p) {
+            continue;
+        }
+        // The first name on the way that a mount shows a file of the kernel's at.
+        let shown = (1..p.len()).filter(|&i| p[i] == b'/').find_map(|i| {
+            let at = namespaced.generated_in(&root, &p[..i], true)?;
+            Some((at, i))
+        });
+        let (at, end) = shown.ok_or(Errno::ENOENT)?;
+        if at.flags & paludarium_vfs::mount_flags::NOSYMFOLLOW != 0
+            && link_before_a_dot(c, &at, &p[end..])
+        {
+            return Err(Errno(40)); // ELOOP
+        }
+        let (path, led) = led_by_magic_links(c, &at.place, &p[end..])?.ok_or(Errno::ENOENT)?;
+        // After a link to `/`, the slash is the one before the next name.
+        let to_root = led == 1 && path.get(1).is_some_and(|&b| b != b'/');
+        let led = if to_root { 0 } else { led };
+        let read = p[..p.len() - (path.len() - led)].to_vec();
+        let led = path[..led].to_vec();
+        c.files.led.borrow_mut().push((read, led));
+    }
+    Err(Errno(40)) // ELOOP
+}
+/// The start of a path and where it leads ([`Files::led`]).
+type LedWay = (Vec<u8>, Vec<u8>);
+/// For [`named_from`], once the way led on to `p`: where the names before the first
+/// `.` or `..` lead when that is past a link of the kernel's own `/proc`
+/// (`/proc/self/cwd/a/..`), with those names. A way that comes to that `/proc` by a
+/// `..` (`/tmp/../proc/self/cwd/a/..`) leads there first.
+fn led_by_own_links(c: &Context<'_>, p: &[u8]) -> Result<Option<LedWay>, Errno> {
+    if c.files.led.borrow().is_empty() || c.files.root() != b"/" {
+        return Ok(None);
+    }
+    let Some((dot, end)) = first_dot(p) else {
+        return Ok(None);
+    };
+    if !in_proc(p) {
+        // What the dots cannot be told of is left for the call to find.
+        return Ok((end + 1..=p.len())
+            .filter(|&i| i == p.len() || p[i] == b'/')
+            .find_map(|i| {
+                let at = generated_dots(c, &p[..i]).ok()?;
+                (at != p[..i] && in_proc(&at)).then(|| (p[..i].to_vec(), at))
+            }));
+    }
+    let before = &p[..dot];
+    let read = c.files.jumps.borrow().len();
+    let led = past_magic_link(c, before.to_vec());
+    c.files.jumps.borrow_mut().truncate(read);
+    let Some((led, _)) = led? else {
+        return Ok(None);
+    };
+    let at = generated_mount_at(&c.files.namespaced(), &c.files.root(), before);
+    if at.is_some_and(|at| at.flags & paludarium_vfs::mount_flags::NOSYMFOLLOW != 0) {
+        return Err(Errno(40)); // ELOOP
+    }
+    Ok(Some((before.to_vec(), led)))
+}
+/// Whether a walk from the kernel's file that is at `at` on through `rest` comes
+/// to a link, of `at`'s mount then, before the first `.` or `..`.
+fn link_before_a_dot(c: &Context<'_>, at: &paludarium_vfs::GeneratedAt, rest: &[u8]) -> bool {
+    let whole = [&at.file[..], rest].concat();
+    let end = first_dot(&whole).map_or(whole.len(), |(start, _)| start);
+    let view = crate::proc_mounts::View::of(at.instance, at.kept.as_ref());
+    crate::proc_mounts::viewing(view, || {
+        (at.file.len()..=end)
+            .filter(|&i| i == end || whole[i] == b'/')
+            .any(|i| {
+                generated_stat(c, &whole[..i], false)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(stat, ..)| stat.mode & 0o170000 == 0o120000)
+            })
+    })
+}
+/// [`Files::path`] of what [`named_from`] finds.
+fn path_from(c: &Context<'_>, dir: u64, raw: &[u8]) -> Result<Vec<u8>, Errno> {
+    Ok(c.files.reached_by(named_from(c, dir, raw)?))
+}
+/// `found`, what a call's lookup of `raw` gave; for an error, `EACCES` if the
+/// walk that asks for the permissions on the way comes to that first, as what
+/// is in a directory the caller may not search is not told.
+fn searched_first<T>(
+    c: &Context<'_>,
+    dir: u64,
+    raw: &[u8],
+    found: Result<T, Errno>,
+) -> Result<T, Errno> {
+    searched_first_as(c, &c.process.credentials, dir, raw, found)
+}
+/// [`searched_first`] with the credentials `creds`.
+fn searched_first_as<T>(
+    c: &Context<'_>,
+    creds: &crate::credentials::Credentials,
+    dir: u64,
+    raw: &[u8],
+    found: Result<T, Errno>,
+) -> Result<T, Errno> {
+    if found.is_err()
+        && let Err(Errno::EACCES) = crate::permissions::search(c, creds, dir, raw, false)
+    {
+        return Err(Errno::EACCES);
+    }
+    found
+}
+/// The `error` of an open with `flags`, or `EACCES` where a directory that the
+/// caller may not search comes before it.
+fn denied_first(c: &Context<'_>, dir: u64, raw: &[u8], flags: u32, error: Errno) -> Errno {
+    match crate::permissions::search_to_open(c, &c.process.credentials, dir, raw, flags) {
+        Err(Errno::EACCES) => Errno::EACCES,
+        _ => error,
+    }
+}
+/// What an open's lookup `found`; for an error, `EMFILE` if the open is to
+/// `reserve` a descriptor and none is free, as that is told before the walk is.
+pub(crate) fn none_free_first<T>(
+    c: &Context<'_>,
+    reserve: bool,
+    found: Result<T, Errno>,
+) -> Result<T, Errno> {
+    if found.is_err() && reserve {
+        let fd = c.files.reserve(c.group.nofile())?;
+        c.files.unreserve(fd);
+    }
+    found
+}
+/// [`named_parent_through`], with the error the lookup itself comes to.
+fn parent_named_through(c: &Context<'_>, dir: u64, raw: Vec<u8>) -> Result<Vec<u8>, Errno> {
+    let relative = raw.first() != Some(&b'/');
+    let named = named_from(c, dir, &raw)?;
+    let p = c.files.parent_linked(named.clone());
     let dotted = generated_dots(c, &p)?;
     if !dotted.starts_with(b"/proc/") && !dotted.starts_with(b"/dev/") {
+        // The dots led out of `/proc` or `/dev` again, or it never came there.
+        return Ok(match crate::permissions::last_is_name(&raw) {
+            true => dotted,
+            false => p,
+        });
+    }
+    // An absolute way was taken through its links as it was read; where it goes
+    // on from a link of a mounted `/proc`, those after that are still to go.
+    if !relative && p == named && named == raw {
         return Ok(p);
     }
     through_to_name(c, dotted)
@@ -3394,21 +3788,25 @@ fn lookup(
     follow: bool,
 ) -> Result<(Vec<u8>, crate::permissions::Found), Errno> {
     no_generated_link_followed(c, dir, &raw, follow)?;
-    let p = relative_through_magic_links(c, &raw, c.files.path(dir, raw.clone())?)?;
+    let p = path_from(c, dir, &raw);
+    let p = p.and_then(|p| relative_through_magic_links(c, &raw, p));
+    let p = searched_first(c, dir, &raw, p)?;
+    no_led_link_followed(c, dir, &raw, follow)?;
     no_dev_link_from_failfs(c, &p, follow)?;
     jumped_links_within_limit(c, &p, follow)?;
     crate::permissions::may_follow_links(c.files, &c.process.credentials, dir, &raw, follow)?;
     let p = match follow {
         // One that a mount of it led to already is the file's own path.
-        true if crate::proc_mounts::reached(&p).is_none() => c
-            .files
-            .through_generated(&p, true)
-            .map_or(p, |(file, _)| file),
+        true if crate::proc_mounts::reached(&p).is_none() => {
+            let shown = c.files.through_generated(&p, true);
+            let p = shown.map_or(Ok(p), |(file, _)| through_links_of(c, file));
+            searched_first(c, dir, &raw, p)?
+        }
         _ => p,
     };
     let p = generated_dots(c, &p)?;
     generated_directories_on_the_way(c, &p, true)?;
-    let found = crate::permissions::search(c.files, &c.process.credentials, dir, &raw, follow)?;
+    let found = crate::permissions::search(c, &c.process.credentials, dir, &raw, follow)?;
     Ok((p, found))
 }
 /// [`lookup`], going on at the generated path when a symbolic link on the
@@ -3700,11 +4098,14 @@ fn change_generated_file(
 /// ([`Files::named`]).
 fn lookup_named(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result<Vec<u8>, Errno> {
     no_generated_link_followed(c, dir, &raw, follow)?;
-    let p = relative_through_magic_links(c, &raw, c.files.named(dir, raw.clone())?)?;
+    let p = named_from(c, dir, &raw);
+    let p = p.and_then(|p| relative_through_magic_links(c, &raw, p));
+    let p = searched_first(c, dir, &raw, p)?;
+    no_led_link_followed(c, dir, &raw, follow)?;
     jumped_links_within_limit(c, &p, follow)?;
     let credentials = &c.process.credentials;
     crate::permissions::may_follow_links(c.files, credentials, dir, &raw, follow)?;
-    crate::permissions::search(c.files, credentials, dir, &raw, follow)?;
+    crate::permissions::search(c, credentials, dir, &raw, follow)?;
     Ok(p)
 }
 /// [`lookup_named`], going on at the file of `/proc` or `/dev` that a
@@ -3861,7 +4262,7 @@ pub(crate) fn generated_source(
         (false, _) => (dir, raw),
         (true, true) => (here, b".".to_vec()),
         (true, false) => {
-            let d = c.files.descriptor(dir)?;
+            let d = *c.files.starting_descriptor(dir)?;
             if let Some(namespace) = held_namespace(&d) {
                 return Ok(namespace.mounted());
             }
@@ -4174,7 +4575,7 @@ fn place_at(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result<Vec
         if dir as i32 == -100 {
             return place_at(c, dir, b".".to_vec(), false);
         }
-        let d = c.files.descriptor(dir)?;
+        let d = *c.files.starting_descriptor(dir)?;
         return place_at(c, (-100i32) as u64, d.shown.unwrap_or(d.path), false);
     }
     let p = lookup_mount(c, dir, raw, follow)?;
@@ -4449,14 +4850,14 @@ pub(crate) fn mount_at(
     }
     // One opened through a mount of a generated file names that mount,
     // where it is (`fsmount`'s own, a bind's).
-    let d = c.files.descriptor(dir)?;
+    let d = *c.files.starting_descriptor(dir)?;
     mount_path_in(c, (-100i32) as u64, d.shown.unwrap_or(d.path), false)
 }
 /// Whether the file of descriptor `fd` is on one of the kernel's internal
 /// mounts ([`Internal`]), which are in no mount namespace: a pipe, a memfd or
 /// a namespace file, but not one opened through a bind mount of it.
 pub(crate) fn on_internal_mount(c: &Context<'_>, fd: u64) -> Result<bool, Errno> {
-    let d = c.files.descriptor(fd)?;
+    let d = *c.files.starting_descriptor(fd)?;
     let device = descriptor_device(c, &d);
     Ok(d.shown.is_none() && Internal::ALL.iter().any(|at| at.device() == device))
 }
@@ -4623,7 +5024,7 @@ fn read_link(c: &mut Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
             };
             let d = c
                 .files
-                .descriptor(u64::from(n))
+                .starting_descriptor(u64::from(n))
                 .map_err(|_| Errno::ENOENT)?;
             from_reader(c, link_target(&Holder::of(c), &d)?)
         }
@@ -4695,7 +5096,7 @@ pub(crate) fn marked(
     directory: bool,
 ) -> Result<Marked, Errno> {
     let ((stat, device, kind), path, held) = if ptr == 0 {
-        let d = c.files.descriptor(dir)?;
+        let d = *c.files.starting_descriptor(dir)?;
         if d.file.flags() & O_PATH != 0 {
             return Err(Errno::EBADF);
         }
@@ -4772,17 +5173,33 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
             let cwd = c.files.cwd_reached()?;
             (named(c, &cwd, true)?.0, cwd, true)
         } else {
-            let d = c.files.descriptor(dir)?;
+            let d = *c.files.starting_descriptor(dir)?;
             let found = (descriptor_stat(c, &d)?, d.path.clone(), false);
             held = Some(d);
             found
         }
     } else {
         no_generated_link_followed(c, dir, &raw, follow)?;
-        let p = relative_through_magic_links(c, &raw, c.files.path(dir, raw.clone())?)?;
+        let p = path_from(c, dir, &raw);
+        let p = p
+            .and_then(|p| relative_through_magic_links(c, &raw, p))
+            .and_then(|p| {
+                let linked = match follow {
+                    true => last_link_past_magic(c, &p)?,
+                    false => None,
+                };
+                let p = linked.unwrap_or(p);
+                // As [`lookup`] does with the dots the path ends in.
+                match first_dot(&p) {
+                    Some(_) => generated_dots(c, &p),
+                    None => Ok(p),
+                }
+            });
+        let p = searched_first_as(c, creds, dir, &raw, p)?;
+        no_led_link_followed(c, dir, &raw, follow)?;
         jumped_links_within_limit(c, &p, follow)?;
         crate::permissions::may_follow_links(c.files, creds, dir, &raw, follow)?;
-        crate::permissions::search(c.files, creds, dir, &raw, follow)?;
+        crate::permissions::search(c, creds, dir, &raw, follow)?;
         // A link on the way to a generated file is checked there, on its
         // own mount.
         let (stat, p) = match generated_stat(c, &p, follow)? {
@@ -5482,7 +5899,7 @@ fn opened_descriptor(c: &Context<'_>, fd: u64) -> Result<Descriptor, Errno> {
 /// The checks `filename_create` makes of a new name before a link that
 /// fails later: its directory is searched, and the name is not there.
 fn new_name_free(c: &Context<'_>, dir: u64, raw: &[u8], new: &[u8]) -> Result<(), Errno> {
-    crate::permissions::search(c.files, &c.process.credentials, dir, raw, false)?;
+    crate::permissions::search(c, &c.process.credentials, dir, raw, false)?;
     if c.files.fs().metadata(new, false).is_ok() {
         return Err(Errno::EEXIST);
     }
@@ -5506,7 +5923,7 @@ fn link_unnamed(
     if fs.mount_id(&parent(&d.path)) != fs.mount_id(&parent(new)) {
         return Err(EXDEV);
     }
-    crate::permissions::create(c.files, &c.process.credentials, new_dir, new_raw, false)?;
+    crate::permissions::create(c, &c.process.credentials, new_dir, new_raw, false)?;
     fs.link_file(&*d.file, new)?;
     Ok(0)
 }
@@ -5535,7 +5952,8 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     let old_raw = path(c, old_ptr)?;
     if !(old_raw.is_empty() && flags & AT_EMPTY_PATH != 0) {
         let new_raw = name_path(c, new_ptr)?;
-        let old_name = queue_name(&c.files.path(old_dir, old_raw.clone())?);
+        let old_path = path_from(c, old_dir, &old_raw);
+        let old_name = queue_name(&searched_first(c, old_dir, &old_raw, old_path)?);
         let new_name = queue_name(&named_parent_through(c, new_dir, new_raw.clone())?);
         if old_name.is_some() || new_name.is_some() {
             return link_queue(
@@ -5549,7 +5967,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     // A queue's descriptor is on its `mqueue` mount: `/dev/mqueue` for one
     // opened there, whose root has no `link`, else one mounted nowhere.
     if old_raw.is_empty() && flags & AT_EMPTY_PATH != 0 && old_dir as i32 != -100 {
-        let d = c.files.descriptor(old_dir)?;
+        let d = *c.files.starting_descriptor(old_dir)?;
         if crate::mqueue::is_queue(&*d.file) {
             let new_raw = name_path(c, new_ptr)?;
             let new = named_parent_through(c, new_dir, new_raw.clone())?;
@@ -5575,7 +5993,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
                 follow: false,
             }
         } else {
-            let d = c.files.descriptor(old_dir)?;
+            let d = *c.files.starting_descriptor(old_dir)?;
             // `LOOKUP_LINKAT_EMPTY`: a description opened with other
             // credentials than the thread's now (another thread's, a
             // parent's before `fork`, or its own before a change) links
@@ -5682,7 +6100,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         }
     }
     if source.is_some() && one_mount {
-        crate::permissions::create(c.files, &c.process.credentials, new_dir, &new_raw, false)?;
+        crate::permissions::create(c, &c.process.credentials, new_dir, &new_raw, false)?;
     }
     // Landlock's check (`hook_path_link`) of a new name on the same
     // filesystem, whatever the permission walk found.
@@ -9229,7 +9647,7 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                     tmpfs(path_kind(c, &cwd, true)),
                 )
             } else {
-                let d = c.files.descriptor(dir)?;
+                let d = *c.files.starting_descriptor(dir)?;
                 let device = descriptor_device(c, &d);
                 held = d.file.mount_held();
                 let stat = descriptor_stat(c, &d)?;
@@ -9434,7 +9852,7 @@ fn name_to_handle_at(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             let (stat, device, kind) = named(c, &cwd, true)?;
             (stat, device, kind, cwd)
         } else {
-            let d = c.files.descriptor(dir)?;
+            let d = *c.files.starting_descriptor(dir)?;
             held = d.file.mount_held();
             (
                 d.file.stat()?,
@@ -10603,9 +11021,19 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         }
         2 | 85 | 257 => {
             let (dir, raw, flags, mode) = match n {
-                2 => ((-100i32) as u64, open_path_at(c, a[0], a[1])?, a[1], a[2]),
-                85 => ((-100i32) as u64, name_path(c, a[0])?, 577, a[1]),
-                _ => (a[0], open_path_at(c, a[1], a[2])?, a[2], a[3]),
+                2 => (
+                    (-100i32) as u64,
+                    open_path_at(c, a[0], a[1], true)?,
+                    a[1],
+                    a[2],
+                ),
+                85 => (
+                    (-100i32) as u64,
+                    open_path_at(c, a[0], 577, true)?,
+                    577,
+                    a[1],
+                ),
+                _ => (a[0], open_path_at(c, a[1], a[2], true)?, a[2], a[3]),
             };
             open_at(c, dir, raw, flags, mode as u32, 0)
         }
@@ -11217,7 +11645,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             crate::bpf_fs::lookup(c, &old)?;
             crate::bpf_fs::lookup(c, &new)?;
             let access = crate::permissions::rename(
-                c.files,
+                c,
                 &c.process.credentials,
                 (old_dir, &old_raw),
                 (new_dir, &new_raw),
@@ -11275,6 +11703,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // The working directories and roots, this process's too, as
             // their dentries move with the rename.
             others.apply();
+            c.files.starts_changed();
             Ok(0)
         }
         83 | 258 => {
@@ -11315,8 +11744,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 (b"", _) => (raw.clone(), p.clone()),
                 (raw, named) => (raw.to_vec(), named.to_vec()),
             };
-            let created =
-                crate::permissions::create(c.files, &c.process.credentials, dir, &raw, true)?;
+            let created = crate::permissions::create(c, &c.process.credentials, dir, &raw, true)?;
             if landlock_named(c, &p).is_some_and(|(_, there)| there.is_none()) {
                 landlock_name(c, &p, crate::landlock::MAKE_DIR)?;
             }
@@ -11367,7 +11795,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if let Some(error) = generated_names::remove(c, &raw, &p, dir) {
                 return Err(error);
             }
-            crate::permissions::delete(c.files, &c.process.credentials, at_dir, &raw, dir)?;
+            crate::permissions::delete(c, &c.process.credentials, at_dir, &raw, dir)?;
             crate::permissions::removable_name(c.files, at_dir, &raw, dir)?;
             if landlock_named(c, &p).is_some_and(|(_, there)| there.is_some()) {
                 let request = if dir {
@@ -11412,8 +11840,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 return Err(error);
             }
             crate::bpf_fs::lookup(c, &p)?;
-            let created =
-                crate::permissions::create(c.files, &c.process.credentials, dir, &raw, false)?;
+            let created = crate::permissions::create(c, &c.process.credentials, dir, &raw, false)?;
             if landlock_named(c, &p).is_some_and(|(_, there)| there.is_none()) {
                 landlock_name(c, &p, crate::landlock::MAKE_SYM)?;
             }
@@ -11941,7 +12368,7 @@ impl LinkPath {
             Some(crate::proc::OwnEntry::Descriptor(n)) => {
                 let d = c
                     .files
-                    .descriptor(u64::from(n))
+                    .starting_descriptor(u64::from(n))
                     .map_err(|_| Errno::ENOENT)?;
                 return Ok(Some(Self {
                     stat: crate::proc::link_stat(d.file.flags()),
@@ -13448,7 +13875,10 @@ pub(crate) fn unnamed_at(
         if dir as i32 == -100 {
             return Ok(None);
         }
-        Some(descriptor_followed(c.files, c.files.descriptor(dir)?)?)
+        Some(descriptor_followed(
+            c.files,
+            *c.files.starting_descriptor(dir)?,
+        )?)
     } else {
         let p = lookup_named(c, dir, raw.to_vec(), follow)?;
         // A symbolic link may lead to that link.
@@ -13559,7 +13989,7 @@ pub(crate) fn open_with(
     // the directory itself, where Linux's walk stays.
     if raw == b"."
         && dir as i32 != -100
-        && let Ok(d) = c.files.descriptor(dir)
+        && let Ok(d) = c.files.starting_descriptor(dir)
         && let Ok(stat) = d.file.stat()
         && stat.mode & 0o170000 == 0o040000
         && stat.links == 0
@@ -13608,12 +14038,6 @@ pub(crate) fn open_with(
             };
         }
     }
-    let mut p = c.files.named(dir, raw.clone())?;
-    // The walk with `RESOLVE_*` flags meets each link itself, and refuses one
-    // before what is past it.
-    if resolve == 0 {
-        p = relative_through_magic_links(c, &raw, p)?;
-    }
     let flags = u32::try_from(flags).map_err(|_| Errno::EINVAL)?;
     let mut flags = path_flags(flags);
     // `O_NOFOLLOW` is about a last name alone: a slash after it, `.` or `..`
@@ -13622,14 +14046,31 @@ pub(crate) fn open_with(
     if flags & 0o100 == 0 && (raw.ends_with(b"/") || !crate::permissions::last_is_name(&raw)) {
         flags &= !0o400000;
     }
-    no_dev_link_from_failfs(c, &p, flags & 0o400000 == 0)?;
+    // The walk with `RESOLVE_*` flags meets each link itself, and refuses one
+    // before what is past it.
+    let p = if resolve == 0 {
+        let p = named_from(c, dir, &raw);
+        let p = p.and_then(|p| relative_through_magic_links(c, &raw, p));
+        none_free_first(
+            c,
+            reserve,
+            p.map_err(|e| denied_first(c, dir, &raw, flags, e)),
+        )?
+    } else {
+        let p = c.files.joined(&c.files.root(), dir, raw.clone());
+        none_free_first(c, reserve, p)?
+    };
+    let walked = no_dev_link_from_failfs(c, &p, flags & 0o400000 == 0);
+    none_free_first(c, reserve, walked)?;
     // `O_CREAT | O_EXCL` follows no last link, as `O_NOFOLLOW` does not.
     let excl = flags & 0o300 == 0o300;
     // The walk with `RESOLVE_*` flags asks the mount of each link it comes to.
     if resolve == 0 {
-        no_generated_link_followed(c, dir, &raw, flags & 0o400000 == 0 && !excl)?;
+        let walked = no_generated_link_followed(c, dir, &raw, flags & 0o400000 == 0 && !excl);
+        none_free_first(c, reserve, walked)?;
     }
-    jumped_links_within_limit(c, &p, flags & 0o400000 == 0 && !excl)?;
+    let walked = jumped_links_within_limit(c, &p, flags & 0o400000 == 0 && !excl);
+    none_free_first(c, reserve, walked)?;
     // A file the kernel generates, through a bind mount of it: its own
     // path, and the place its link in `/proc/self/fd` names.
     const O_NOFOLLOW: u32 = 0o400000;
@@ -13644,17 +14085,8 @@ pub(crate) fn open_with(
     // An open that may make the file, by a symbolic link into `/proc` or
     // `/dev`: the rest of the open takes the path the walk reached.
     let (reached, makes) = if resolve == 0 && flags & 0o100 != 0 && shown.is_none() {
-        match creating_through_link(c, dir, &raw, &p, flags & O_NOFOLLOW == 0 && !excl, excl) {
-            Ok(found) => found,
-            Err(error) => {
-                // With no descriptor free, that is told before the walk is.
-                if reserve {
-                    let fd = c.files.reserve(c.group.nofile())?;
-                    c.files.unreserve(fd);
-                }
-                return Err(error);
-            }
-        }
+        let found = creating_through_link(c, dir, &raw, &p, flags);
+        none_free_first(c, reserve, found)?
     } else {
         (None, None)
     };
@@ -13679,7 +14111,8 @@ pub(crate) fn open_with(
         (dir, raw, p)
     } else {
         // Its end, a place too, leads to the generated file as above.
-        let (p, view, named) = resolve_scoped(c, dir, &raw, flags, resolve)?;
+        let (p, view, named) =
+            none_free_first(c, reserve, resolve_scoped(c, dir, &raw, flags, resolve))?;
         // One in a mounted proc file system is its own path there already.
         let p = if let Some(view) = view {
             shown = view.ended_at(c.files, &p);
@@ -13732,8 +14165,7 @@ pub(crate) fn open_with(
             };
             // A directory on the way that the caller may not search comes
             // before what is at the end of it.
-            let way = crate::permissions::search(c.files, credentials, dir, &raw, false);
-            Err(way.err().filter(|e| *e == Errno::EACCES).unwrap_or(error))
+            Err(denied_first(c, dir, &raw, flags, error))
         })
         .and_then(|()| {
             if makes.is_some() {
@@ -13750,7 +14182,7 @@ pub(crate) fn open_with(
         })
         .and_then(|found| {
             let makes = makes.as_deref();
-            crate::permissions::open(c.files, credentials, dir, &raw, flags, found, makes)
+            crate::permissions::open(c, credentials, dir, &raw, flags, found, makes)
         })
         .and_then(|created| {
             may_write_generated(c, &p, flags)?;
@@ -13912,21 +14344,22 @@ fn leads_to_no_directory(c: &Context<'_>, p: &[u8], any: bool) -> bool {
 /// where its walk ended if no file is there.
 type PastLink = (Option<Vec<u8>>, Option<Vec<u8>>);
 /// Where an `O_CREAT` open of `raw` from `dir`, at `p`, goes on when a
-/// symbolic link on the way, or the last one with `follow`, leads into
+/// symbolic link on the way, or the last one that `flags` follow, leads into
 /// `/proc` or `/dev` ([`through_generated_links`]): none for any other path,
 /// with where the walk ended if no file is there. A name with a trailing
 /// slash keeps it and is not followed, as the open refuses it first. One that
-/// leads to the directory `/dev/shm` is refused here as one,
-/// `exclusive` for an open with `O_EXCL`: its own path would ask for the search
+/// leads to the directory `/dev/shm` is refused here as one: its own path would ask for the search
 /// of `/dev`, which a walk from inside the tmpfs does not go through.
 fn creating_through_link(
     c: &Context<'_>,
     dir: u64,
     raw: &[u8],
     p: &[u8],
-    follow: bool,
-    exclusive: bool,
+    flags: u32,
 ) -> Result<PastLink, Errno> {
+    const O_EXCL: u32 = 0o200;
+    const O_NOFOLLOW: u32 = 0o400000;
+    let exclusive = flags & O_EXCL != 0;
     let fs = c.files.fs();
     if Generated::of(p).kernels() {
         return Ok((None, None));
@@ -13937,7 +14370,7 @@ fn creating_through_link(
     } else {
         p
     };
-    let follow = follow && !slash;
+    let follow = flags & O_NOFOLLOW == 0 && !exclusive && !slash;
     // Where the walk ended, unless a slash keeps the open from making it.
     let made = |end: Vec<u8>| {
         let slash = slash || end != name && follow && crate::permissions::slash_ends(&*fs, name);
@@ -13973,8 +14406,7 @@ fn creating_through_link(
     // wrote them, before what is wrong past the link; the rest of the open
     // sees only where it ended.
     let credentials = &c.process.credentials;
-    crate::permissions::may_follow_links(c.files, credentials, dir, raw, follow)?;
-    crate::permissions::search(c.files, credentials, dir, raw, follow)?;
+    crate::permissions::search_to_open(c, credentials, dir, raw, flags)?;
     let mut reached = reached?;
     // The end by a link's `.` is searched from where a link of `/proc` before
     // the `.` led, which the end's own path does not tell.
@@ -13985,7 +14417,7 @@ fn creating_through_link(
         && c.files.jumped(end).is_none()
         && let Some((target, ..)) = into_generated_counted(&*fs, name, follow)
     {
-        let mut at = through_magic_links(c, target)?;
+        let mut at = through_links_of(c, target)?;
         if paludarium_vfs::normalize_path(&at).is_ok_and(|at| at == end) {
             if slashed {
                 c.files.end_in_slash(&mut at);
@@ -14017,7 +14449,7 @@ fn open_empty(
     let raw = if cwd {
         b".".to_vec()
     } else {
-        c.files.descriptor(dir)?;
+        c.files.starting_descriptor(dir)?;
         format!("/proc/self/fd/{}", dir as u32).into_bytes()
     };
     // The link is this call's way to the file, not a link the caller named.
@@ -14026,8 +14458,11 @@ fn open_empty(
     // The kernel's own `/proc`, whatever the caller's root holds there.
     let mut rooted = None;
     if !cwd && c.files.root() != b"/" {
-        let machine = c.files.cloned(None, false);
+        let mut machine = c.files.cloned(None, false);
+        machine.call_begins();
         machine.enter_root();
+        // The file found above, whatever has its number by now.
+        machine.starts.descriptors = c.files.starts.descriptors.clone();
         rooted = Some(std::mem::replace(&mut *c.files, machine));
     }
     let opened = open_with(c, AT_FDCWD, raw, flags, mode, resolve, reserve);
@@ -14056,11 +14491,7 @@ fn only_regular(c: &Context<'_>, dir: u64, raw: &[u8], p: &[u8], flags: u32) -> 
     }
     let follow = flags & O_NOFOLLOW == 0;
     let credentials = &c.process.credentials;
-    if flags & O_CREAT != 0 {
-        crate::permissions::search_to_make(c.files, credentials, dir, raw, follow)?;
-    } else {
-        crate::permissions::search(c.files, credentials, dir, raw, follow)?;
-    }
+    crate::permissions::search_to_open(c, credentials, dir, raw, flags)?;
     match named(c, p, follow).map(|(stat, ..)| stat.mode & 0o170000) {
         Ok(0o040000) if flags & O_CREAT != 0 => Err(Errno::EISDIR),
         Ok(kind) if kind != 0o100000 => Err(EFTYPE),
@@ -14234,16 +14665,18 @@ fn openat2(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     const OPEN_HOW_SIZE_VER0: u64 = 24;
     let how = copy_struct(c, a[2], a[3], OPEN_HOW_SIZE_VER0)?;
     let field = |i: usize| u64::from_le_bytes(how[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
-    let (flags, resolve, raw) = open_how(c, (field(0), field(1), field(2)), a[1])?;
+    let (flags, resolve, raw) = open_how(c, (field(0), field(1), field(2)), a[1], true)?;
     open_at(c, a[0], raw, flags, field(1) as u32, resolve)
 }
 /// The checks of [`openat2`]'s `struct open_how`, its flags, mode and
 /// `RESOLVE_*` flags, then the path at `at`: the flags and resolve flags
-/// the open takes, and the path.
+/// the open takes, and the path, with `reserve` for an open that takes a
+/// descriptor ([`none_free_first`]).
 pub(crate) fn open_how(
     c: &Context<'_>,
     (flags, mode, resolve): (u64, u64, u64),
     at: u64,
+    reserve: bool,
 ) -> Result<(u64, u64, Vec<u8>), Errno> {
     const O_CREAT: u64 = 0o100;
     const O_TRUNC: u64 = 0o1000;
@@ -14297,7 +14730,7 @@ pub(crate) fn open_how(
     // With `RESOLVE_*` flags its own walk meets each magic link, which they
     // may refuse; without, the path is taken as `openat` takes it.
     let raw = if resolve & !RESOLVE_CACHED == 0 {
-        open_path_at(c, at, flags)?
+        open_path_at(c, at, flags, reserve)?
     } else {
         string(c, at)?
     };
@@ -14306,8 +14739,7 @@ pub(crate) fn open_how(
 /// What a walk starts from, read once.
 #[derive(Clone)]
 enum WalkFrom {
-    /// The working directory, with the unique ID of the mount it is on.
-    Cwd(Vec<u8>, Option<u64>),
+    Cwd(Box<Cwd>),
     Descriptor(Box<Descriptor>),
 }
 /// The proc file system a walk is in, none for what is seen at `/proc`.
@@ -14451,7 +14883,7 @@ impl WalkedMount {
     /// caller's namespace.
     fn of(c: &Context<'_>, from: &WalkFrom) -> Option<Self> {
         let (id, unique) = match from {
-            WalkFrom::Cwd(_, on) => (None, Some((*on)?)),
+            WalkFrom::Cwd(cwd) => (None, Some(cwd.on?)),
             WalkFrom::Descriptor(d) => (Some(d.file.mount_held()?), None),
         };
         let mut mounts = c.files.namespaced().mounts().into_iter();
@@ -14510,12 +14942,7 @@ fn resolve_scoped(
     resolve: u64,
 ) -> Result<(Vec<u8>, ProcView, bool), Errno> {
     const O_NOFOLLOW: u32 = 0o400000;
-    let join = |parts: &[Vec<u8>]| -> Vec<u8> {
-        if parts.is_empty() {
-            return b"/".to_vec();
-        }
-        parts.iter().flat_map(|p| [&b"/"[..], p].concat()).collect()
-    };
+    let join = crate::permissions::joined_names;
     let split = |p: &[u8]| -> Vec<Vec<u8>> {
         p.split(|&b| b == b'/')
             .filter(|p| !p.is_empty() && *p != b".")
@@ -14536,7 +14963,7 @@ fn resolve_scoped(
     // In a mounted proc file system it is the one that the directory is in,
     // whatever is mounted over its place now.
     let own = match &from {
-        WalkFrom::Cwd(cwd, on) => on.and_then(|on| InProc::of_cwd(c.files, cwd, on)),
+        WalkFrom::Cwd(cwd) => cwd.on.and_then(|on| InProc::of_cwd(c.files, &cwd.path, on)),
         WalkFrom::Descriptor(d) => InProc::of(c.files, d),
     };
     let mut view = own.map(|(file, view)| {
@@ -14954,7 +15381,7 @@ fn task_link(c: &Context<'_>, path: &[u8]) -> Result<Vec<u8>, Errno> {
         Some(crate::proc::OwnEntry::Descriptor(n)) => {
             let d = c
                 .files
-                .descriptor(u64::from(n))
+                .starting_descriptor(u64::from(n))
                 .map_err(|_| Errno::ENOENT)?;
             return link_target(&Holder::of(c), &d);
         }
@@ -15741,7 +16168,7 @@ fn open_path(
                 // it (ELOOP) but with O_PATH, and O_CREAT | O_EXCL finds it
                 // there (EEXIST).
                 c.files
-                    .descriptor(u64::from(n))
+                    .starting_descriptor(u64::from(n))
                     .map_err(|_| Errno::ENOENT)?;
                 if flags & 0o300 == 0o300 {
                     return Err(Errno::EEXIST);
@@ -15839,10 +16266,10 @@ fn reopen(
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
     let d = c
         .files
-        .descriptor(u64::from(n))
+        .starting_descriptor(u64::from(n))
         .map_err(|_| Errno::ENOENT)?;
     let holder = Holder::of(c);
-    reopen_descriptor(c, &holder, d, flags, mode)
+    reopen_descriptor(c, &holder, *d, flags, mode)
 }
 /// `may_open` of the file with status `stat` that a link of `/proc` leads
 /// to, as `permissions::open` has it for a file a path names: the caller
@@ -16493,22 +16920,15 @@ fn resolved_stat(
     let mut parts: Vec<Vec<u8>> = Vec::new();
     let mut links = 0;
     let mut last = None;
-    let join = |parts: &[Vec<u8>]| -> Vec<u8> {
-        let joined = parts
-            .iter()
-            .flat_map(|p| [&b"/"[..], p].concat())
-            .collect::<Vec<_>>();
-        if joined.is_empty() {
-            b"/".to_vec()
-        } else {
-            joined
-        }
-    };
+    let join = crate::permissions::joined_names;
     while let Some(part) = pending.pop() {
         match &part[..] {
             b"" | b"." => continue,
             b".." => {
                 if parts != root {
+                    if last.is_some_and(|stat| !goes_up(fs, &join(&parts), &stat)) {
+                        return None;
+                    }
                     parts.pop();
                     last = None;
                 }
@@ -16611,6 +17031,128 @@ fn generated_target_as(
     }
     Ok(target)
 }
+/// The directory that `path`'s last name is in.
+fn parent_of(path: &[u8]) -> &[u8] {
+    let slash = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
+    if slash == 0 { b"/" } else { &path[..slash] }
+}
+/// [`crate::permissions::Walked::led`] of a call: as the call's own walk goes
+/// on ([`through_generated_links`]), so that the directories and the file it
+/// comes to are the ones that are checked.
+pub(crate) fn led_by_magic_links(
+    c: &Context<'_>,
+    at: &[u8],
+    rest: &[u8],
+) -> Result<Option<(Vec<u8>, usize)>, Errno> {
+    // The first links that lead out are a process's (`/proc/self/cwd`), and the last
+    // name is the call's own: no walk to a name above them need be looked at.
+    let above = |at: &[u8]| at.iter().filter(|&&b| b == b'/').count() < 4;
+    if rest.is_empty() && at.starts_with(b"/proc/") && above(at) && first_dot(at).is_none() {
+        return Ok(None);
+    }
+    let mut refused = false;
+    let (file, view) = if Generated::of(at).mounted() {
+        (at.to_vec(), crate::proc_mounts::current())
+    } else {
+        let namespaced = c.files.namespaced();
+        let Some(shown) = namespaced.generated_in(&c.files.root(), at, false) else {
+            return Ok(None);
+        };
+        // The walk ends at a link that this mount refuses, and searches nothing
+        // past it.
+        refused = shown.flags & paludarium_vfs::mount_flags::NOSYMFOLLOW != 0;
+        if refused
+            && first_dot(&[&shown.file[..], rest].concat()).is_some()
+            && link_before_a_dot(c, &shown, rest)
+        {
+            return Err(Errno(40)); // ELOOP
+        }
+        let view = crate::proc_mounts::View::of(shown.instance, shown.kept.as_ref());
+        (shown.file, view)
+    };
+    let dotted = first_dot(&[&file[..], rest].concat()).is_some();
+    // What the call itself read is told of alone.
+    let read = c.files.jumps.borrow().len();
+    let led = crate::proc_mounts::viewing(view, || led_on(c, at, &file, rest));
+    c.files.jumps.borrow_mut().truncate(read);
+    if refused && !dotted && matches!(led, Ok(Some(_))) {
+        return Err(Errno(40)); // ELOOP: only a link leads out by names alone.
+    }
+    led
+}
+/// [`led_by_magic_links`] once the kernel's own path of `at` is known, `file`:
+/// up to the first `.` or `..` after it, as what a dot leads to is known only
+/// where the links before it have led.
+fn led_on(
+    c: &Context<'_>,
+    at: &[u8],
+    file: &[u8],
+    rest: &[u8],
+) -> Result<Option<(Vec<u8>, usize)>, Errno> {
+    let whole = [file, rest].concat();
+    let Some((start, end)) = first_dot(&whole) else {
+        return past_magic_link(c, whole);
+    };
+    // The names before the dot, and the dot with what comes after it.
+    let (before, dot, after) = (&whole[..start], &whole[start + 1..end], &whole[end..]);
+    let go_on = |mut path: Vec<u8>, rest: &[u8]| {
+        let led = path.len();
+        path.extend_from_slice(rest);
+        Some((path, led))
+    };
+    if let Some((mut path, led)) = past_magic_link(c, before.to_vec())? {
+        path.extend_from_slice(&whole[start..]);
+        return Ok(Some((path, led)));
+    }
+    let directory = generated_directory(c, before, 0)?;
+    if !Generated::of(&directory).kernels() {
+        return Ok(go_on(directory, &whole[start..]));
+    }
+    // In a mount that shows it at another place, the directory is there.
+    let place = match at == file {
+        true => directory,
+        false => {
+            let named = if start < file.len() {
+                &at[..at.len() - (file.len() - start)]
+            } else {
+                &[at, &whole[file.len()..start]].concat()
+            };
+            generated_place(c, named, true).map_or(directory, |(_, place)| place)
+        }
+    };
+    let next = if dot == b".." && place != c.files.root() {
+        parent_of(&place).to_vec()
+    } else {
+        place
+    };
+    Ok(go_on(next, after))
+}
+/// Where the first name `.` or `..` of `path` is: the `/` before it, and its
+/// end.
+fn first_dot(path: &[u8]) -> Option<(usize, usize)> {
+    let mut start = 0;
+    while start < path.len() {
+        let end = path[start + 1..]
+            .iter()
+            .position(|&b| b == b'/')
+            .map_or(path.len(), |n| start + 1 + n);
+        if matches!(&path[start + 1..end], b"." | b"..") {
+            return Some((start, end));
+        }
+        start = end;
+    }
+    None
+}
+/// The path `path`, one of the kernel's with no dots, goes on at once a magic
+/// link on its way leads out, and how much of that the link led to.
+fn past_magic_link(c: &Context<'_>, path: Vec<u8>) -> Result<Option<(Vec<u8>, usize)>, Errno> {
+    let through = through_links_of(c, path)?;
+    let landed = c.files.jumps.borrow_mut().pop();
+    Ok(landed
+        .filter(|(path, _)| *path == through)
+        .and_then(|(_, at)| at)
+        .map(|at| (through, at)))
+}
 /// Where `p` leads when a symbolic link on the way goes into `/dev` or
 /// `/proc` ([`into_generated`]), jumping through the links there
 /// (`/proc/self/cwd/name`) as the path written out does, and following
@@ -16693,7 +17235,7 @@ fn links_within_limit(
             _ => {}
         }
         parts.push(part);
-        let candidate: Vec<u8> = parts.iter().flat_map(|p| [&b"/"[..], p].concat()).collect();
+        let candidate = crate::permissions::joined_names(&parts);
         if Generated::of(&candidate).mounted() {
             return Ok(());
         }
@@ -16748,18 +17290,17 @@ fn into_generated_counted(
     let mut links = 0;
     let mut link_slash = false;
     let mut jumped = false;
-    let join = |parts: &[Vec<u8>]| -> Vec<u8> {
-        let joined: Vec<u8> = parts.iter().flat_map(|p| [&b"/"[..], p].concat()).collect();
-        if joined.is_empty() {
-            b"/".to_vec()
-        } else {
-            joined
-        }
-    };
+    // The last name in a mount of the kernel's files, which may be a link
+    // that a `..` goes up from where it leads ([`goes_up`]).
+    let mut unnumbered = Vec::new();
+    let join = crate::permissions::joined_names;
     while let Some(part) = pending.pop() {
         match &part[..] {
             b"" | b"." => continue,
             b".." => {
+                if !unnumbered.is_empty() && unnumbered == join(&parts) {
+                    fs.metadata(&child_of(&unnumbered, b".."), false).ok()?;
+                }
                 parts.pop();
                 continue;
             }
@@ -16778,7 +17319,11 @@ fn into_generated_counted(
         }
         // A trailing slash follows the last link too.
         let last = pending.iter().all(|p| p == b".") && !trailing;
-        if fs.metadata(&candidate, false).ok()?.mode & 0o170000 == SYMLINK && (follow || !last) {
+        let stat = fs.metadata(&candidate, false).ok()?;
+        if stat.inode == 0 {
+            unnumbered.clone_from(&candidate);
+        }
+        if stat.mode & 0o170000 == SYMLINK && (follow || !last) {
             links += 1;
             if links > 40 {
                 return None;
@@ -16870,8 +17415,8 @@ fn linked_descriptor(c: &Context<'_>, p: &[u8]) -> Result<Option<Descriptor>, Er
     };
     match own_entry(c, &p) {
         Some(crate::proc::OwnEntry::Descriptor(n)) => {
-            let d = c.files.descriptor(u64::from(n));
-            return d.map(Some).map_err(|_| Errno::ENOENT);
+            let d = c.files.starting_descriptor(u64::from(n));
+            return d.map(|d| Some(*d)).map_err(|_| Errno::ENOENT);
         }
         Some(crate::proc::OwnEntry::Exe) => return Ok(c.group.program().descriptor()),
         Some(_) => return Ok(None),
@@ -16909,7 +17454,8 @@ fn may_follow_task_link(c: &Context<'_>, p: &[u8]) -> Result<(), Errno> {
 /// (`chdir`, `chroot`): where it is, as the mount shows it that the walk
 /// ends in, and its status. The caller tells `ENOTDIR` of another file.
 fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>, FileStat), Errno> {
-    let named = c.files.named(AT_FDCWD, raw.clone())?;
+    let named = named_from(c, AT_FDCWD, &raw);
+    let named = searched_first(c, AT_FDCWD, &raw, named)?;
     let shown = generated_place(c, &named, true);
     let p = match &shown {
         Some((file, _)) => {
@@ -16919,7 +17465,7 @@ fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>, FileStat),
             let view = crate::proc_mounts::current();
             no_generated_link_followed(c, AT_FDCWD, &raw, true)?;
             crate::permissions::may_follow_links(c.files, creds, AT_FDCWD, &raw, true)?;
-            crate::permissions::search(c.files, creds, AT_FDCWD, &raw, true)?;
+            crate::permissions::search(c, creds, AT_FDCWD, &raw, true)?;
             // It may start in another proc file system.
             crate::proc_mounts::restore(view);
             file.clone()
@@ -16961,6 +17507,11 @@ fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>, FileStat),
         looked_up_at(c.files, &p).unwrap_or(p)
     };
     let stat = path_stat(c, &p, true)?;
+    // A mount of the kernel's files takes every name in it for a directory, one with
+    // no inode number: the lookup went no further there than its links let it.
+    if stat.inode == 0 && !made.kernels() && c.files.namespaced().shows_generated() {
+        return Err(Errno(40)); // ELOOP
+    }
     Ok((p, stat))
 }
 /// The file at `target`, where a process's `cwd`, `root` or `exe` link
@@ -17095,7 +17646,7 @@ fn exec_jumped(
     // first, as the walk of any call is.
     let through = through_magic_links(c, raw.to_vec())?;
     let mut jumped = through != raw;
-    let mut p = generated_dots(c, &c.files.path(dir, through)?)?;
+    let mut p = generated_dots(c, &path_from(c, dir, &through)?)?;
     generated_directories_on_the_way(c, &p, true)?;
     for _ in 0..40 {
         // A symbolic link may have led to a magic link on the way.
@@ -17192,16 +17743,18 @@ pub(crate) fn exec_program(
         if dir as i32 == -100 {
             return Ok(Program::Path(c.files.path(dir, b".".to_vec())?));
         }
-        let held = c.files.descriptor(dir)?;
+        let held = *c.files.starting_descriptor(dir)?;
         return program_of(c, descriptor_followed(c.files, held)?);
     }
     let raw = &single_slashes(raw.to_vec());
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     no_generated_link_followed(c, dir, raw, follow)?;
-    let path = match exec_jumped(c, dir, raw, follow)? {
-        Some(path) => path,
-        None => c.files.path(dir, raw.to_vec())?,
-    };
+    let path = exec_jumped(c, dir, raw, follow).and_then(|path| match path {
+        Some(path) => Ok(path),
+        None => path_from(c, dir, raw),
+    });
+    let path = searched_first(c, dir, raw, path)?;
+    no_led_link_followed(c, dir, raw, follow)?;
     if !follow {
         return if is_symlink(c.files, &path) {
             Err(Errno(40)) // ELOOP
@@ -17472,7 +18025,7 @@ fn rename_queue(
     // permission (`EACCES`), which stops at the generated `/dev` on the
     // `mqueue` side, then the parent itself.
     for (p, (dir, raw), name) in [(old, old_walk, &old_name), (new, new_walk, &new_name)] {
-        crate::permissions::search(c.files, &c.process.credentials, dir, raw, false)?;
+        crate::permissions::search(c, &c.process.credentials, dir, raw, false)?;
         if name.is_none() {
             parent_there(c, p)?;
         }
@@ -18173,9 +18726,9 @@ fn generated_dots_as(
             at = generated_directory(c, &at, 0)?;
         } else if at != root
             && at != b"/"
-            && !fs
-                .metadata(&at, false)
-                .is_ok_and(|stat| stat.mode & 0o170000 == DIRECTORY)
+            && !fs.metadata(&at, false).is_ok_and(|stat| {
+                stat.mode & 0o170000 == DIRECTORY && (*name == b"." || goes_up(&*fs, &at, &stat))
+            })
         {
             // A link or what is not there: the file system's walk.
             return Ok(path.to_vec());
@@ -18198,6 +18751,12 @@ fn generated_dots_as(
         at.push(b'/');
     }
     Ok(at)
+}
+/// Whether a `..` after `at`, a directory by its `stat`, goes up to the one its
+/// text names. In a mount of the kernel's files each name is a directory, with
+/// no inode number, and a link there leads elsewhere.
+fn goes_up(fs: &dyn HostFs, at: &[u8], stat: &FileStat) -> bool {
+    stat.inode != 0 || fs.metadata(&child_of(at, b".."), false).is_ok()
 }
 /// The directory the generated path `at` names, a link at its end
 /// followed (`depth` links so far), for [`generated_dots`]: `ENOENT` when
@@ -19034,7 +19593,7 @@ fn other_generated_stat(
         | crate::proc::OwnEntry::NumaMaps => crate::proc::stat(0),
         crate::proc::OwnEntry::Pagemap => crate::proc::private_stat(0),
         crate::proc::OwnEntry::Descriptor(n) => {
-            let d = c.files.descriptor(u64::from(n)).ok()?;
+            let d = c.files.starting_descriptor(u64::from(n)).ok()?;
             if follow {
                 return Some((
                     descriptor_stat(c, &d).ok()?,
@@ -19078,10 +19637,9 @@ fn link_name(c: &Context<'_>, target: Vec<u8>, left: bool) -> Vec<u8> {
 /// Whether this process's `cwd` or `root` `entry` left its mount
 /// ([`Left`]).
 fn own_left(c: &Context<'_>, entry: crate::proc::OwnEntry) -> bool {
-    let left = c.files.left.lock().unwrap_or_else(PoisonError::into_inner);
     match entry {
-        crate::proc::OwnEntry::Cwd => left.cwd.is_some(),
-        crate::proc::OwnEntry::Root => left.root.is_some(),
+        crate::proc::OwnEntry::Cwd => c.files.current_cwd().left.is_some(),
+        crate::proc::OwnEntry::Root => c.files.root_left().is_some(),
         _ => false,
     }
 }
@@ -19100,14 +19658,12 @@ fn from_reader(c: &Context<'_>, target: Vec<u8>) -> Vec<u8> {
 fn own_link(c: &Context<'_>, entry: crate::proc::OwnEntry) -> Option<Vec<u8>> {
     match entry {
         crate::proc::OwnEntry::Exe => Some(c.group.executable()),
-        crate::proc::OwnEntry::Cwd if c.files.cwd_in_failfs() => Some(FAILFS_NAME.to_vec()),
-        crate::proc::OwnEntry::Cwd => Some(
-            c.files
-                .cwd
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone(),
-        ),
+        crate::proc::OwnEntry::Cwd => Some(match c.files.current_cwd() {
+            Cwd {
+                in_failfs: true, ..
+            } => FAILFS_NAME.to_vec(),
+            cwd => cwd.path,
+        }),
         crate::proc::OwnEntry::Root if c.files.root_in_failfs() => Some(FAILFS_NAME.to_vec()),
         crate::proc::OwnEntry::Root => Some(c.files.root()),
         _ => None,
@@ -19439,7 +19995,7 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
     }
     let p = named_parent_through(c, dir, raw.to_vec())?;
     crate::bpf_fs::lookup(c, &p)?;
-    let created = crate::permissions::create(c.files, &c.process.credentials, dir, raw, false)?;
+    let created = crate::permissions::create(c, &c.process.credentials, dir, raw, false)?;
     let device = matches!(kind, 0o020000 | 0o060000);
     // A host that makes no node of the kind refuses it before its name.
     if !matches!(kind, 0 | 0o100000) {

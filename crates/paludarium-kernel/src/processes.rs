@@ -6765,7 +6765,9 @@ impl Kernel {
         // `FAN_ACCESS_PERM` of their reads), gathered until the program is
         // loaded and then asked in their order, before exec commits.
         let mut gathering = Some(crate::fanotify::gather());
+        self.files.call_begins();
         let done = self.exec_opening(thread, mem, n, a, &mut gathering, &mut opens);
+        self.files.call_ends();
         // Its reads of the files count for the thread that ran it, which
         // keeps its counts as the leader, whether the exec failed or not.
         self.group.account_io(thread.tid, opens.reads());
@@ -6861,8 +6863,7 @@ impl Kernel {
             crate::files::Program::Path(path) => {
                 let mut c = self.exec_context(thread, mem, n);
                 let creds = &c.process.credentials;
-                let (program, readable) =
-                    crate::permissions::exec(c.files, creds, dir, &raw, &path)?;
+                let (program, readable) = crate::permissions::exec(&c, creds, dir, &raw, &path)?;
                 let unread = unread_by(&program, readable);
                 match opens.open_path(&mut c, path.clone())? {
                     Opened::Path(now) => {
@@ -7298,7 +7299,7 @@ impl Kernel {
                 crate::files::Program::Path(path) => {
                     let creds = &c.process.credentials;
                     let (stat, may_read) =
-                        crate::permissions::exec(c.files, creds, -100i64 as u64, name, &path)?;
+                        crate::permissions::exec(&c, creds, -100i64 as u64, name, &path)?;
                     let leased = leased_at(c.files, &path);
                     let open = exec_open(c.files, &path, report, leased.as_ref());
                     let opened =
@@ -7912,8 +7913,7 @@ fn unread_by(file: &paludarium_host::FileStat, may_read: bool) -> Vec<(u32, u32)
     }
 }
 /// Where exec finds and opens the files it runs.
-pub(crate) trait ExecFiles {
-    fn files(&self) -> &crate::files::Files;
+pub(crate) trait ExecFiles: crate::permissions::Walked {
     fn credentials(&self) -> &crate::credentials::Credentials;
     /// The file an interpreter's name leads to.
     fn find(&self, name: &[u8]) -> Result<crate::files::Program, Errno>;
@@ -7927,9 +7927,6 @@ pub(crate) trait ExecFiles {
     ) -> Result<bool, Errno>;
 }
 impl ExecFiles for crate::syscalls::Context<'_> {
-    fn files(&self) -> &crate::files::Files {
-        self.files
-    }
     fn credentials(&self) -> &crate::credentials::Credentials {
         &self.process.credentials
     }
@@ -8073,13 +8070,8 @@ fn take_interpreter(
 ) -> Result<(Running, Option<paludarium_host::FileStat>), Errno> {
     match found {
         crate::files::Program::Path(loaded) => {
-            let (program, may_read) = crate::permissions::exec(
-                c.files(),
-                c.credentials(),
-                -100i64 as u64,
-                name,
-                &loaded,
-            )?;
+            let (program, may_read) =
+                crate::permissions::exec(c, c.credentials(), -100i64 as u64, name, &loaded)?;
             let opened = opens.open_path(c, loaded)?;
             let files = c.files();
             let running = match opened {

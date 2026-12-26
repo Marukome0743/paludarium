@@ -643,29 +643,46 @@ still follow 7.0 and are moving to master
 - **`RESOLVE_CACHED` through a process's `exe` link**: `openat2` opens the
   program, or gives the error it gives without the flag, where Linux 7.4 gives
   `EAGAIN` as it follows the link (in progress).
-- **Errors an `open` tells before `EMFILE`**: with no descriptor free, a descriptor that is not open, an empty path, a path through a link in
-  `/proc/self/fd` (or `/dev/fd`) that leads to no directory and `openat2`
-  with a flag that limits its walk tell their own error, where Linux tells
-  `EMFILE` before it looks any path up. By such a link `O_CREAT |
-  O_DIRECTORY` also tells the link's error, where Linux gives `EINVAL` (both
-  in progress).
-- **Permissions past a symbolic link that leads through `/proc`**: a user's
-  `open` without `O_CREAT`, or `truncate`, of a symbolic link to a name past a
-  link in `/proc`, such as `/proc/self/fd/3/name`, `/proc/self/cwd/name` or
-  `/proc/self/root/name`, asks neither for the search of the directories after
-  the link nor for the permissions of the file: it opens, writes and empties a
-  file of the guest's that only root may, where Linux gives `EACCES`. And
-  `execve` of a name past such a link, by a symbolic link or not, runs a file in
-  a directory the user may not search. A path with a `.` or `..` in a directory
-  that paludarium makes, such as `/dev/./shm/name` or `/dev/../tmp/name`, asks
-  no permission of what comes after the dot either (in progress).
-- **Search permission past a link in `/proc`**: an `open` with `O_CREAT` by a
-  relative path through a link in `/proc/self/fd`, such as
-  `proc/self/fd/3/dir/name` from `/`, does not ask for the search of the
-  directories after the link: it finds a name in a directory the user may not
-  search, where Linux gives `EACCES`. With `O_EXCL` too, a symbolic link with a
-  slash after it is `EEXIST` there, where Linux gives `EISDIR`. The path from
-  `/` on does both as Linux does (in progress).
+- **`O_CREAT | O_DIRECTORY` by a link of `/proc` that leads to no directory**
+  (`/proc/self/fd/3/name`): `open` tells the link's error, where Linux gives
+  `EINVAL` (in progress).
+- **Names past `/proc` that some calls do not find**: these are `ENOENT` for a
+  name that is there, where Linux finds it (in progress):
+  - `execve` and `execveat` by a path that goes up out of `/proc`
+    (`/proc/../tmp/name`), or by a relative one with a `..` after a link there
+    (`proc/self/cwd/../name`);
+  - most calls by a path with a dot before a link of `/proc`
+    (`/proc/./self/fd/3/name`);
+  - `chdir` and `open` past a link of a `/proc` mounted at another place
+    (`/tmp/proc/self/fd/3/name`), where `rename` may be `EXDEV` too, and most
+    calls past one of the `/proc` in a process's own root;
+  - calls by a symbolic link whose text has a `..` after such a link there
+    (`/tmp/proc/self/cwd/../name`), and those of mounts and of BPF's pinned
+    objects by such a path itself.
+- **Opens by a symbolic link into a `/proc` mounted at another place**: a slash
+  after the link's text asks for no directory (a link to `/tmp/proc/version/` opens
+  the file), and with `O_CREAT` the open may tell what is wrong past the link
+  where Linux gives `EEXIST` or `EISDIR` (in progress).
+- **How many links a path through `/proc` may have**: Linux follows 40 in all,
+  symbolic links and those of `/proc` (`self`, `cwd`, `fd/3`, `exe`) alike, and
+  gives `ELOOP` at the next. Here some of those of `/proc` are not counted, and by
+  a `/proc` mounted at another place some twice, so that a path with nearly 40 may
+  be followed where Linux refuses it, or refused where Linux follows it. The
+  permissions on the way are asked for in either case (in progress).
+- **`nosymfollow` on a second `/proc`**: a path that goes by a link of one `/proc`
+  into another that is mounted elsewhere may follow a link there, though that one
+  is `nosymfollow` and Linux gives `ELOOP` (in progress).
+- **`.` and `..` after a file of a `/proc` mounted at another place**: `stat`,
+  `access`, `open` and `chdir` may take one (`/tmp/proc/self/comm/..`), where
+  Linux gives `ENOTDIR`. After a name that is not there
+  (`/tmp/proc/self/none/..`), an `open` with `O_CREAT` is `EISDIR`, or `EEXIST`
+  with `O_EXCL`, and `rename` of a name past it `EXDEV`, where Linux gives
+  `ENOENT` (in progress).
+- **`rename` of a path that ends in `.` or `..`**: it may be `EINVAL`, or `ENOENT`
+  past a link of `/proc`, where Linux gives `EBUSY` (in progress).
+- **`link` and `rename` past a descriptor of another mount namespace**: by
+  `/proc/self/fd/3/name`, where the descriptor was opened before `unshare` with
+  `CLONE_NEWNS`, they work, where Linux gives `EXDEV` (in progress).
 - **`O_TMPFILE` in a host directory**: on a Windows host an `open` with
   `O_TMPFILE` in a directory mounted from the host is `EOPNOTSUPP`, as no
   unnamed file is made there; Linux makes one on most disk file systems. A
@@ -3096,7 +3113,8 @@ still follow 7.0 and are moving to master
   (Docker turns forwarding on, Ubuntu reverse path filtering to 2); it
   takes `accept_local`, `send_redirects`, `shared_media` and
   `route_localnet` to be as built, which have no files. A guest that uses the
-  host's sockets has no `/proc/sys/net` in its first network namespace. Elsewhere
+  host's sockets has no `/proc/sys/net` in its first network namespace, and a
+  `..` after that name in `/proc` is `ENOENT`, as after any that is not there. Elsewhere
   `/proc/sys/net` has only `ip_forward`,
   `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
   `fib_multipath_hash_fields`, `fib_multipath_use_neigh`,

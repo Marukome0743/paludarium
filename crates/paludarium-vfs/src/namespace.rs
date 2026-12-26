@@ -2386,6 +2386,16 @@ impl NamespacedFs {
                 noted.climbed |= current
                     .at
                     .is_some_and(|i| matches!(entries[i].backing, Backing::Generated(_)));
+                // From a link of the kernel's a walk goes up from where the
+                // link leads, which only the kernel knows.
+                if let Some(i) = current.at
+                    && entries[i].point != current.path
+                    && let Backing::Generated(fs) = &entries[i].backing
+                    && fs.may_lead_elsewhere(&entries[i].inside(&current.path))
+                {
+                    noted.up_from_link = true;
+                    return Err(Errno::ENOENT);
+                }
                 if current.path != b"/" && current.path != *own_root && !tree_root {
                     // Out of each mount whose root this is, to where it
                     // is mounted, then up (`follow_dotdot`).
@@ -5180,6 +5190,8 @@ struct Noted {
     missing: bool,
     /// It went up (`..`) in a mount of files the kernel makes.
     climbed: bool,
+    /// It would have gone up from a link of the kernel's there.
+    up_from_link: bool,
 }
 impl HostFs for NamespacedFs {
     fn root(&self) -> &[u8] {

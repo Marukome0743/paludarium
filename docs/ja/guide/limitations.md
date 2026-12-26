@@ -525,27 +525,43 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **プロセスの `exe` のリンクをたどる `RESOLVE_CACHED`**：`openat2` はプログラムを開くか、
   この印がないときと同じエラーを返します。Linux 7.4 は、リンクをたどる所で `EAGAIN` を
   返します（実装中）。
-- **`open` が `EMFILE` より先に返すエラー**：空いているディスクリプタがないとき、
-  開いていないディスクリプタ、空のパス、ディレクトリでないものへ続く `/proc/self/fd`
-  （と `/dev/fd`）のリンクを通るパス、歩き方を制限するフラグを付けた `openat2` は、
-  それぞれのエラーを返します。Linux はパスを調べる前に `EMFILE` を返します。
-  そのようなリンクを通る `O_CREAT | O_DIRECTORY` もリンクのエラーを返しますが、
-  Linux は `EINVAL` を返します（どちらも実装中）。
-- **`/proc` を通るシンボリックリンクの先の権限**：`/proc/self/fd/3/name`、
-  `/proc/self/cwd/name`、`/proc/self/root/name` のように、`/proc` のリンクの先の名前を指す
-  シンボリックリンクを、ユーザーが `O_CREAT` なしの `open` や `truncate` に渡すと、リンクの先の
-  ディレクトリの検索権限も、ファイルの権限も調べません。root だけが使えるゲストのファイルでも、
-  開いて読み書きし、空にできます。Linux は `EACCES` を返します。また `execve` は、
-  シンボリックリンクを通っても通らなくても、そのような名前なら、ユーザーが検索できない
-  ディレクトリの中のファイルを実行します。`/dev/./shm/name` や `/dev/../tmp/name` のように、
-  paludarium が作るディレクトリの中に `.` や `..` があるパスも、その点より後ろの権限を
-  調べません（実装中）。
-- **`/proc` のリンクの先の検索権限**：`/` からの `proc/self/fd/3/dir/name` のように、
-  `/proc/self/fd` のリンクを通る相対パスを `O_CREAT` 付きで開くと、リンクの先の
-  ディレクトリの検索権限を調べません。ユーザーが検索できないディレクトリの中の名前も
-  見つけますが、Linux は `EACCES` を返します。さらに `O_EXCL` を付けると、そこでは
-  スラッシュで終わるシンボリックリンクに `EEXIST` を返しますが、Linux は `EISDIR` です。
-  `/` から始まるパスでは、どちらも Linux と同じです（実装中）。
+- **ディレクトリでないものへ続く `/proc` のリンクを通る `O_CREAT | O_DIRECTORY`**
+  （`/proc/self/fd/3/name`）：`open` はリンクのエラーを返します。Linux は `EINVAL` を
+  返します（実装中）。
+- **`/proc` の先の名前を見つけない呼び出し**：次のものは、名前があっても `ENOENT` を
+  返します。Linux は見つけます（実装中）。
+  - `/proc` から上がって外へ出るパス（`/proc/../tmp/name`）と、`/proc` のリンクのあとに `..` が
+    続く相対パス（`proc/self/cwd/../name`）での、`execve` と `execveat`。
+  - `/proc` のリンクの前に `.` や `..` があるパス（`/proc/./self/fd/3/name`）での、
+    ほとんどの呼び出し。
+  - 別の場所にマウントした `/proc` のリンクの先（`/tmp/proc/self/fd/3/name`）での `chdir` と
+    `open`。`rename` は `EXDEV` になることもあります。プロセス自身のルートの中にある `/proc` の
+    リンクの先では、ほとんどの呼び出し。
+  - そこにあるリンクのすぐあとに `..` が続くパス（`/tmp/proc/self/cwd/../name`）を中身に持つ
+    シンボリックリンクを通る呼び出しと、そのようなパスそのものでの、マウントと BPF のピン留めの
+    呼び出し。
+- **別の場所にマウントした `/proc` へのシンボリックリンクを通る `open`**：リンク先の文字列の
+  末尾にスラッシュがあっても、ディレクトリを求めません（`/tmp/proc/version/` へのリンクは
+  ファイルを開きます）。`O_CREAT` では、Linux が `EEXIST` か `EISDIR` を返すところで、
+  リンクの先のエラーを返すことがあります（実装中）。
+- **`/proc` を通るパスでたどれるリンクの本数**：Linux は、シンボリックリンクと `/proc` の
+  リンク（`self`、`cwd`、`fd/3`、`exe`）を合わせて 40 本までたどり、次の 1 本で `ELOOP` を
+  返します。ここでは、`/proc` のリンクに数えないものがあり、別の場所にマウントした `/proc` では
+  2 回数えるものもあります。そのため 40 本に近いパスでは、Linux が断るものをたどったり、Linux が
+  たどるものを断ったりすることがあります。どちらの場合も、途中の権限は確かめます（実装中）。
+- **2 つ目の `/proc` の `nosymfollow`**：ある `/proc` のリンクから、別の場所にマウントした
+  `/proc` に入るパスでは、そこが `nosymfollow` でも、その中のリンクをたどることがあります。
+  Linux は `ELOOP` を返します（実装中）。
+- **別の場所にマウントした `/proc` のファイルのあとの `.` と `..`**：`stat`、`access`、
+  `open`、`chdir` は、たどることがあります（`/tmp/proc/self/comm/..`）。Linux は `ENOTDIR` を
+  返します。ない名前のあと（`/tmp/proc/self/none/..`）では、`O_CREAT` 付きの `open` が
+  `EISDIR`（`O_EXCL` も付けると `EEXIST`）、その先の名前の `rename` が `EXDEV` になります。
+  Linux はどちらも `ENOENT` を返します（実装中）。
+- **`.` か `..` で終わるパスの `rename`**：`EINVAL` に、`/proc` のリンクの先では
+  `ENOENT` になることがあります。Linux は `EBUSY` を返します（実装中）。
+- **別のマウント名前空間のディスクリプタの先での `link` と `rename`**：`CLONE_NEWNS` の
+  `unshare` より前に開いたディスクリプタを通る `/proc/self/fd/3/name` で、どちらも成功します。
+  Linux は `EXDEV` を返します（実装中）。
 - **ホストのディレクトリでの `O_TMPFILE`**：Windows のホストでは、ホストからマウントした
   ディレクトリでの `O_TMPFILE` の `open` は `EOPNOTSUPP` です。そこには名前のないファイルを
   作らないからです。Linux はたいていのディスクのファイルシステムで作ります。Linux のホストは、
@@ -2475,6 +2491,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   フィルターを 2 にします）。ファイルのない `accept_local`、`send_redirects`、
   `shared_media`、`route_localnet` は組み込みの値とします。ホストの
   ソケットを使うゲストの最初のネットワーク名前空間には、`/proc/sys/net` がありません。
+  `/proc` でその名前のうしろに `..` を付けても、ほかのない名前と同じ `ENOENT` です。
   ほかでは、`/proc/sys/net` にあるのは、`ip_forward`、
   `fib_multipath_hash_seed`、`fib_multipath_hash_policy`、`fib_multipath_hash_fields`、
   `fib_multipath_use_neigh`、`tcp_shrink_window`、`tcp_notsent_lowat`、`auto_flowlabels`、

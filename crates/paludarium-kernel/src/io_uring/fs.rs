@@ -585,9 +585,10 @@ fn open(
     let asked = flags;
     let opened: Result<_, Errno> = (|| {
         let (flags, resolve, raw) = if checked {
-            crate::files::open_how(c, (flags, mode, resolve), at)?
+            crate::files::open_how(c, (flags, mode, resolve), at, slot == 0)?
         } else {
-            (flags, 0, crate::files::path(c, at)?)
+            let raw = crate::files::path(c, at);
+            (flags, 0, crate::files::none_free_first(c, slot == 0, raw)?)
         };
         let waits = flags & (O_CREAT | O_TRUNC | O_TMPFILE | O_PATH) != 0;
         let nonblock = if waits { 0 } else { O_NONBLOCK };

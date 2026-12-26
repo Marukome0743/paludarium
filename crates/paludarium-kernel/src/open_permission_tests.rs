@@ -272,6 +272,172 @@ fn a_slash_after_a_link_s_text_stops_an_open_that_makes_the_file() {
         }
     }
 }
+/// The same of a name in `/proc`, a link there itself: what it leads to, or that
+/// it is not there, is not looked at. A directory before it is.
+#[test]
+fn a_slash_after_a_name_of_proc_stops_an_open_that_makes_the_file() {
+    const CREAT: u64 = 0o100;
+    const EISDIR: i64 = -21;
+    let mut e = Env::new();
+    let file = e.on(OPEN, "/tmp/file", [CREAT | RDWR, 0o666]);
+    assert_eq!(e.on(CHMOD, "/tmp/file", [0o666, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/tmp/closed", [0o700, 0]), 0);
+    let open = e.on(OPEN, "/tmp", [DIRECTORY, 0]);
+    let closed = e.on(OPEN, "/tmp/closed", [DIRECTORY, 0]);
+    let proc = "/proc/self/fd";
+    for (n, (to, makes, opens)) in [
+        (format!("{proc}/{file}"), EISDIR, ENOTDIR),
+        (format!("{proc}/99"), EISDIR, -2),
+        (format!("{proc}/{open}/none"), EISDIR, -2),
+        (format!("{proc}/{open}/file"), EISDIR, ENOTDIR),
+        (format!("{proc}/{closed}/none"), EACCES, EACCES),
+        (format!("{proc}/{file}/none"), ENOTDIR, ENOTDIR),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let link = format!("/tmp/s{n}");
+        assert_eq!(e.two(SYMLINK, &format!("{to}/"), &link), 0);
+        assert_eq!(as_user(&mut e, &link, RDWR | CREAT), makes, "{to}");
+        assert_eq!(as_user(&mut e, &link, RDONLY), opens, "{to}");
+    }
+}
+/// What is at the end of a path, or the error of the way there.
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    File,
+    Directory,
+    Nothing,
+    Way(i64),
+}
+/// What an open with `flags` gives by the text `to`, itself or in a link that is
+/// opened with or without a slash: the rule that the differential case
+/// `by_proc_links_dots` compares with Linux. None for a file it would make.
+fn opened_by(
+    end: End,
+    flags: u64,
+    (link, slash, after): (bool, bool, bool),
+    magic: bool,
+) -> Option<i64> {
+    const CREAT: u64 = 0o100;
+    const EXCL: u64 = 0o200;
+    let creates = flags & CREAT != 0;
+    if link && after && creates {
+        return Some(EISDIR);
+    }
+    if link && flags & EXCL != 0 {
+        return Some(-17);
+    }
+    if link && flags & NOFOLLOW != 0 {
+        return Some(ELOOP);
+    }
+    let slash = slash || after;
+    Some(match end {
+        End::Way(error) => error,
+        _ if creates && slash => EISDIR,
+        // The last link of `/proc` itself, or that it is not there.
+        End::Nothing if creates => return magic.then_some(-2),
+        End::Nothing => -2,
+        _ if flags & EXCL != 0 => -17,
+        _ if magic && flags & NOFOLLOW != 0 => ELOOP,
+        End::Directory if creates => EISDIR,
+        End::File if slash => ENOTDIR,
+        End::File | End::Directory => 0,
+    })
+}
+/// Every open that may make the file or not, by a path with a slash at its end
+/// or without, itself or in a link or a chain of them, to a file, a directory or
+/// nothing, there or past a link of `/proc` or of one mounted at another place,
+/// for root and for a user who may not search the way.
+#[test]
+fn a_slash_is_told_of_alike_by_every_way_of_an_open() {
+    const CREAT: u64 = 0o100;
+    const EXCL: u64 = 0o200;
+    let mut e = Env::new();
+    for (dir, mode) in [("dir", 0o755), ("closed", 0o700), ("proc", 0o755)] {
+        assert_eq!(e.on(MKDIR, &format!("/tmp/{dir}"), [mode, 0]), 0);
+    }
+    for file in ["/tmp/file", "/tmp/dir/file", "/tmp/closed/file"] {
+        assert!(e.on(OPEN, file, [CREAT, 0o666]) >= 0);
+        assert_eq!(e.on(CHMOD, file, [0o666, 0]), 0);
+    }
+    let (from, at) = (e.put(1, "/proc"), e.put(2, "/tmp/proc"));
+    assert_eq!(e.call(MOUNT, [from, at, 0, MS_BIND, 0]), 0);
+    let file = e.on(OPEN, "/tmp/file", [RDWR, 0]);
+    let dir = e.on(OPEN, "/tmp/dir", [DIRECTORY, 0]);
+    let closed = e.on(OPEN, "/tmp/closed", [DIRECTORY, 0]);
+    let mut wrong = Vec::new();
+    let mut rows = 0;
+    for user in [false, true] {
+        let way = |end| if user { End::Way(EACCES) } else { end };
+        let mut ends = vec![
+            ("/tmp/file".to_owned(), End::File, false),
+            ("/tmp/dir".to_owned(), End::Directory, false),
+            ("/tmp/none".to_owned(), End::Nothing, false),
+            ("/tmp/none/x".to_owned(), End::Way(-2), false),
+            ("/tmp/file/x".to_owned(), End::Way(ENOTDIR), false),
+            ("/tmp/closed/file".to_owned(), way(End::File), false),
+            ("/tmp/closed/none".to_owned(), way(End::Nothing), false),
+        ];
+        for proc in ["/proc", "/tmp/proc"] {
+            let fd = format!("{proc}/self/fd");
+            ends.extend([
+                (format!("{proc}/version"), End::File, false),
+                (format!("{proc}/version/x"), End::Way(ENOTDIR), false),
+                (format!("{proc}/self/fdinfo"), End::Directory, false),
+                (format!("{fd}/{file}"), End::File, true),
+                (format!("{fd}/{dir}"), End::Directory, true),
+                (format!("{fd}/99"), End::Nothing, true),
+                (format!("{fd}/{file}/x"), End::Way(ENOTDIR), false),
+                (format!("{fd}/{dir}/file"), End::File, false),
+                (format!("{fd}/{dir}/none"), End::Nothing, false),
+                (format!("{fd}/{closed}/file"), way(End::File), false),
+                (format!("{fd}/{closed}/none"), way(End::Nothing), false),
+            ]);
+        }
+        for (to, end, magic) in ends {
+            for slashes in ["", "/", "//"] {
+                let to = format!("{to}{slashes}");
+                assert_eq!(e.two(SYMLINK, &to, "/tmp/link"), 0);
+                assert_eq!(e.two(SYMLINK, "link", "/tmp/chain"), 0);
+                for name in [&to, "/tmp/link", "/tmp/chain", "/tmp/link/", "/tmp/chain//"] {
+                    let link = name != to;
+                    let shape = (link, !slashes.is_empty(), link && name.ends_with('/'));
+                    for flags in [0, CREAT, CREAT | EXCL, CREAT | NOFOLLOW] {
+                        let Some(right) = opened_by(end, flags, shape, magic) else {
+                            continue;
+                        };
+                        let got = if user {
+                            as_user(&mut e, name, 0o400 | flags)
+                        } else {
+                            e.open(name, 0o400 | flags)
+                        };
+                        rows += 1;
+                        // By a mount of `/proc` at another place other errors differ
+                        // too, as limitations.md says: none opens what is denied.
+                        if to.starts_with("/tmp/proc/") && (right != EACCES || got < 0) {
+                            continue;
+                        }
+                        if got.min(0) != right {
+                            let who = if user { "user" } else { "root" };
+                            wrong
+                                .push(format!("{who} {name} ({to}) {flags:o}: {got}, not {right}"));
+                        }
+                    }
+                }
+                for link in ["/tmp/link", "/tmp/chain"] {
+                    assert_eq!(e.on(87, link, [0, 0]), 0);
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {rows}\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
 /// An `openat2` that takes a regular file alone (`OPENAT2_REGULAR`) and may
 /// make it is told of a slash after its name, or its link's, as any other that
 /// may: `EISDIR`, before what is there.
@@ -654,4 +820,106 @@ fn a_link_with_a_wrong_end_is_refused_for_its_own_way_first() {
         assert_eq!(e.open(&closed, RDWR | CREAT), EMFILE, "{to}");
         assert_eq!(as_user(&mut e, &closed, RDWR | CREAT), EMFILE, "{to}");
     }
+    // Nor is the descriptor a path starts from looked at, or an empty path.
+    for (dir, name) in [(99, "x"), (99, "."), (99, ""), (-100_i64, "")] {
+        for flags in [RDONLY, O_PATH, RDWR | CREAT] {
+            let name = e.put(1, name);
+            let got = e.call(257, [dir as u64, name, flags, 0o600, 0]);
+            assert_eq!(got, EMFILE, "{dir} {flags:o}");
+        }
+    }
+    // Nor is a link of `/proc` on the way, whatever limits the walk (`openat2`).
+    for name in ["/proc/self/exe/x", "/proc/self/fd/99/x", "/tmp/none/x"] {
+        assert_eq!(e.open(name, RDONLY), EMFILE, "{name}");
+        assert_eq!(e.open(name, RDWR | CREAT), EMFILE, "{name}");
+        for resolve in [0, 1, 2, 4, 8, 16_u64] {
+            let at = e.put(1, name);
+            let how = [0, 0, resolve].map(u64::to_le_bytes).concat();
+            e.m.write(GuestAddr(DATA + 0x4000), &how).unwrap();
+            let got = e.call(437, [-100_i64 as u64, at, DATA + 0x4000, 24, 0]);
+            assert_eq!(got, EMFILE, "{name} {resolve}");
+        }
+    }
+}
+/// An open that makes its file past a link asks for the permissions of the
+/// directory the link leads to, by the file's own name too, under another root as
+/// well: the search of it before a read-only mount refuses the file, and the
+/// writing after.
+#[test]
+fn a_file_is_made_past_a_link_only_where_its_directory_lets() {
+    const CREAT: u64 = 0o100;
+    const UNLINK: u64 = 87;
+    const CHROOT: u64 = 161;
+    let mut e = Env::new();
+    for (dir, mode) in [
+        ("links", 0o755),
+        ("open", 0o777),
+        ("seen", 0o755),
+        ("closed", 0o700),
+    ] {
+        for (dir, mode) in [(dir.to_owned(), mode), (format!("ro-{dir}"), 0o755)] {
+            let dir = format!("/tmp/{dir}");
+            assert_eq!(e.on(MKDIR, &dir, [mode, 0]), 0);
+            assert_eq!(e.on(CHMOD, &dir, [mode, 0]), 0);
+        }
+        let (from, at) = (
+            e.put(1, &format!("/tmp/{dir}")),
+            e.put(2, &format!("/tmp/ro-{dir}")),
+        );
+        assert_eq!(e.call(MOUNT, [from, at, 0, MS_BIND, 0]), 0);
+        remount(&mut e, &format!("/tmp/ro-{dir}"), MS_BIND | MS_RDONLY);
+    }
+    let closed = e.on(OPEN, "/tmp/closed", [DIRECTORY, 0]);
+    let proc = format!("/proc/self/fd/{closed}/new");
+    let rows = [
+        ("../open/new", 0, 0),
+        ("../seen/new", 0, EACCES),
+        ("../closed/new", 0, EACCES),
+        ("../closed/none/new", -2, EACCES),
+        ("../closed/new/", EISDIR, EACCES),
+        ("../open/new/", EISDIR, EISDIR),
+        ("../ro-open/new", EROFS, EROFS),
+        ("../ro-seen/new", EROFS, EROFS),
+        ("../ro-closed/new", EROFS, EACCES),
+        (&proc, 0, EACCES),
+    ];
+    let mut wrong = Vec::new();
+    for (n, (to, ..)) in rows.iter().enumerate() {
+        assert_eq!(e.two(SYMLINK, to, &format!("/tmp/links/{n}")), 0);
+        assert_eq!(
+            e.two(SYMLINK, &n.to_string(), &format!("/tmp/links/c{n}")),
+            0
+        );
+    }
+    for root in ["/tmp", ""] {
+        if root.is_empty() {
+            assert_eq!(e.on(CHROOT, "/tmp", [0, 0]), 0);
+        }
+        for (n, &(to, by_root, by_user)) in rows.iter().enumerate() {
+            let direct = to.strip_prefix("..").map(|name| format!("{root}{name}"));
+            if direct.is_none() && root.is_empty() {
+                continue;
+            }
+            let links = ["", "c"].map(|chain| format!("{root}/links/{chain}{n}"));
+            for name in links.iter().chain(&direct) {
+                for (user, right) in [(false, by_root), (true, by_user)] {
+                    let got = if user {
+                        as_user(&mut e, name, RDWR | CREAT)
+                    } else {
+                        e.open(name, RDWR | CREAT)
+                    };
+                    if got.min(0) != right {
+                        wrong.push(format!("{name} ({to}), user {user}: {got}, not {right}"));
+                    }
+                    for dir in ["open", "seen", "closed"] {
+                        let made = e.on(UNLINK, &format!("{root}/{dir}/new"), [0, 0]);
+                        if made == 0 && right != 0 {
+                            wrong.push(format!("{name} ({to}), user {user}: {dir}/new is made"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
 }
