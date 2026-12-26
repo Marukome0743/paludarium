@@ -745,6 +745,26 @@ fn a_detached_proc_mount_has_its_names() {
     got.push(("msg", e.on(OPEN, "msg", [0, 0]).min(0), 0));
     assert!(got.iter().all(|row| row.1 == 0 && row.2 == 0), "{got:#?}");
 }
+/// `O_TMPFILE` of `/proc` with a slash after its name asks the mode that has
+/// now, and then finds that no file is made there.
+#[test]
+fn an_unnamed_file_after_a_slash_in_proc_asks_the_new_mode() {
+    const O_TMPFILE: u64 = 0o20200000;
+    const EOPNOTSUPP: i64 = -95;
+    let open = |e: &mut Env| ["/proc/", "/proc//"].map(|p| e.on(OPEN, p, [O_TMPFILE | 1, 0o600]));
+    let mut e = Env::new();
+    let root = e.t.state.credentials.clone();
+    for mode in [0o555, 0o777, 0o733, 0o755] {
+        if mode != 0o555 {
+            assert_eq!(e.on(CHMOD, "/proc", [mode, 0]), 0);
+        }
+        assert_eq!(open(&mut e), [EOPNOTSUPP; 2], "{mode:o}");
+        become_user(&mut e, 1000);
+        let expected = if mode & 3 == 3 { EOPNOTSUPP } else { EACCES };
+        assert_eq!(open(&mut e), [expected; 2], "{mode:o}");
+        e.t.state.credentials = root.clone();
+    }
+}
 /// An open with `O_CREAT` that ends in `.` at the root of a mounted proc
 /// file system finds a directory there.
 #[test]
@@ -2126,15 +2146,14 @@ fn the_end_of_a_path_makes_and_empties_only_what_it_names() {
                     let ways = [0, 1, 2, 4, 8, 16].map(|resolve| (resolve, ""));
                     let whole = [0, 2, 4].map(|resolve| (resolve, place));
                     for (resolve, from) in ways.into_iter().chain(whole) {
-                        // Three differences that limitations.md names: a link
-                        // whose text ends in a slash, and in a mounted proc
-                        // file system `.` and `..` after no directory, and by
-                        // a whole path a link that none may be followed at.
-                        if link_slash && end.is_empty() && kind != Directory
-                            || place == "/tmp/p"
-                                && (resolve == 0 || !from.is_empty())
-                                && end.contains('.')
-                                && kind != Directory
+                        // Two differences that limitations.md names, in a
+                        // mounted proc file system: `.` and `..` after no
+                        // directory, and by a whole path a link that none may
+                        // be followed at.
+                        if place == "/tmp/p"
+                            && (resolve == 0 || !from.is_empty())
+                            && end.contains('.')
+                            && kind != Directory
                             || place == "/tmp/p" && !from.is_empty() && link && resolve == 4
                         {
                             continue;
@@ -2203,6 +2222,102 @@ fn the_end_of_a_path_makes_and_empties_only_what_it_names() {
         }
     }
     assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+}
+/// The same where the link leads to a file the kernel makes, and to a
+/// directory it makes.
+#[test]
+fn a_link_that_ends_in_a_slash_leads_to_no_file_of_the_kernel_s() {
+    const STAT: u64 = 4;
+    const ACCESS: u64 = 21;
+    const TRUNCATE: u64 = 76;
+    const CREAT: u64 = 0o100;
+    const TMPFILE: u64 = 0o20_200_001;
+    let mut e = Env::new();
+    assert!(e.on(OPEN, "/tmp/m/exe", [CREAT, 0o755]) >= 0);
+    e.k.set_executable(b"/tmp/m/exe");
+    for (n, (to, file)) in [
+        ("/proc/uptime", true),
+        ("/proc/self/status", true),
+        ("/proc/self/exe", true),
+        ("/dev/null", true),
+        ("/proc/self", false),
+        ("/proc/self/fd", false),
+        ("/proc/self/root", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for slashes in ["", "/", "//"] {
+            let link = format!("/tmp/m/k{n}{}", slashes.len());
+            assert_eq!(e.two(SYMLINK, &format!("{to}{slashes}"), &link), 0);
+            let slashed = file && !slashes.is_empty();
+            let result = if slashed { -20 } else { 0 };
+            assert_eq!(e.on(STAT, &link, [OUT, 0]), result, "{to}{slashes}");
+            assert_eq!(e.on(ACCESS, &link, [0, 0]), result, "{to}{slashes}");
+            let after = format!("{link}/");
+            let result = if file { -20 } else { 0 };
+            assert_eq!(e.on(STAT, &after, [OUT, 0]), result, "{to}{slashes}");
+            if to != "/proc/self/root" {
+                let made = e.on(OPEN, &link, [TMPFILE, 0]);
+                assert_eq!(made, if file { -20 } else { -95 }, "{to}{slashes}");
+            }
+            if to == "/dev/null" || to == "/proc/uptime" {
+                const RESOLVE_NO_MAGICLINKS: u64 = 2;
+                for given in [&link, &format!("{to}{slashes}")] {
+                    let made = e.openat2(given, TMPFILE, RESOLVE_NO_MAGICLINKS);
+                    assert_eq!(made, -20, "{given}");
+                    assert_eq!(e.on(OPEN, given, [TMPFILE, 0]), -20, "{given}");
+                }
+            }
+            if slashed {
+                assert_eq!(e.on(OPEN, &link, [0, 0]), -20, "{to}{slashes}");
+                assert_eq!(e.on(OPEN, &link, [CREAT, 0]), -21, "{to}{slashes}");
+                assert_eq!(e.on(TRUNCATE, &link, [0, 0]), -20, "{to}{slashes}");
+                assert_eq!(e.on(CHMOD, &link, [0o600, 0]), -20, "{to}{slashes}");
+            } else {
+                assert!(e.on(OPEN, &link, [0, 0]) >= 0, "{to}{slashes}");
+            }
+        }
+    }
+}
+/// The calls that follow a last link ask for a directory where its text ends
+/// in a slash, before they look at the permission of the file it leads to.
+#[test]
+fn a_link_that_ends_in_a_slash_leads_only_to_a_directory() {
+    const ACCESS: u64 = 21;
+    const TRUNCATE: u64 = 76;
+    const LINKAT: u64 = 265;
+    const AT_SYMLINK_FOLLOW: u64 = 0x400;
+    const HERE: u64 = -100i64 as u64;
+    const O_DIRECTORY: u64 = 0o200_000;
+    let mut e = Env::new();
+    assert_eq!(e.on(CHMOD, "/tmp/m/f", [0o600, 0]), 0);
+    assert_eq!(e.on(TRUNCATE, "/tmp/m/f", [3, 0]), 0);
+    let links = ["f/", "f//", "f/.", "f", "none/"];
+    for (n, text) in links.iter().enumerate() {
+        assert_eq!(e.two(SYMLINK, text, &format!("/tmp/m/to{n}")), 0);
+    }
+    for (n, result) in [-20, -20, -20, 0, -2].into_iter().enumerate() {
+        let link = format!("/tmp/m/to{n}");
+        let (old, new) = (e.put(4, &link), e.put(5, "/tmp/m/linked"));
+        let linked = e.call(LINKAT, [HERE, old, HERE, new, AT_SYMLINK_FOLLOW]);
+        assert_eq!(linked, result, "{}", links[n]);
+        assert_eq!(e.on(4, &link, [OUT, 0]), result, "{}", links[n]);
+        assert_eq!(e.on(ACCESS, &link, [2, 0]), result, "{}", links[n]);
+    }
+    become_user(&mut e, 7);
+    for (n, result) in [-20, -20, -20, EACCES, -2].into_iter().enumerate() {
+        let link = format!("/tmp/m/to{n}");
+        assert_eq!(e.on(TRUNCATE, &link, [1, 0]), result, "{}", links[n]);
+        assert_eq!(e.on(OPEN, &link, [0, 0]), result, "{}", links[n]);
+        assert_eq!(e.on(ACCESS, &link, [4, 0]), result, "{}", links[n]);
+        let directory = if result == EACCES { -20 } else { result };
+        let opened = e.on(OPEN, &link, [O_DIRECTORY, 0]);
+        assert_eq!(opened, directory, "{}", links[n]);
+    }
+    assert_eq!(e.on(TRUNCATE, "/tmp/m/f/", [1, 0]), -20);
+    assert_eq!(e.on(OPEN, "/tmp/m/f/", [0, 0]), -20);
+    assert_eq!(e.on(OPEN, "/tmp/m/f/", [0o1001, 0]), -20);
 }
 /// A file that is opened as a directory is refused before the open empties
 /// it: with `O_DIRECTORY`, or a slash or a dot after its name or its link.

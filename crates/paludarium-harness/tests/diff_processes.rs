@@ -211,8 +211,14 @@ mod linux {
 
     /// Refuses a case that wrote nothing on Linux: its guest does not know the
     /// mode, or stopped before its first row, and both sides doing so alike
-    /// would pass as a match.
+    /// would pass as a match. So would rows that a guest left out or empty for
+    /// want of what they are about: it says
+    /// `cut short:` on its standard error then, where no guest has its rows.
     fn ran_its_rows(native: &Outcome) -> Result<(), String> {
+        let said = String::from_utf8_lossy(&native.stderr);
+        if let Some(line) = said.lines().find(|line| line.starts_with("cut short:")) {
+            return Err(format!("the guest left out rows on Linux: {line}"));
+        }
         match native.status {
             ExitStatus::Exited(_) if native.stdout.is_empty() && native.stderr.is_empty() => {
                 Err(format!(
@@ -243,6 +249,17 @@ mod linux {
         }
         // A signal that ends it is an outcome to compare.
         assert_eq!(ran("", "", ExitStatus::Signaled(11)), Ok(()));
+        for code in [0, 1] {
+            let refused = ran("a\n", "b\ncut short: c\n", ExitStatus::Exited(code)).unwrap_err();
+            assert!(refused.ends_with("cut short: c"), "{refused}");
+        }
+        // A row may start so (`stale_code`), and a complaint have it later on.
+        let row = ran(
+            "cut short: a\n",
+            "not cut short: b\n",
+            ExitStatus::Exited(0),
+        );
+        assert_eq!(row, Ok(()));
     }
 
     /// Whether a `latest` case matches on an older kernel, or what is wrong
@@ -1835,6 +1852,9 @@ mod linux {
         processes_sigqueue => ("sigqueue", "process"),
         processes_sigsuspend => ("sigsuspend", "process"),
         processes_sigsuspend_stop => ("sigsuspend-stop", "process"),
+        processes_slash_names => ("slash-names", "process", root),
+        // Only Linux master has OPENAT2_REGULAR; opens as another user too, as root.
+        processes_slash_regular => ("slash-regular", "process", root, latest),
         processes_slashes => ("slashes", "process"),
         processes_smaps_flags => ("smaps-flags", "process"),
         processes_smaps_rollup => ("smaps-rollup", "process"),

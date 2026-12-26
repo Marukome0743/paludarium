@@ -5,13 +5,13 @@ impl HostFs for MemFs {
             return Err(Errno::EINVAL);
         }
         let mut t = lock(&self.tree);
-        let id = match t.resolve(path, flags & 131072 == 0) {
-            Ok(id) => {
-                if flags & 192 == 192 {
-                    return Err(Errno::EEXIST);
-                }
-                id
-            }
+        // A link there is what `O_EXCL` finds.
+        let follow = flags & 131072 == 0 && flags & 192 != 192;
+        if flags & 192 == 192 && t.resolve(path, false).is_ok() {
+            return Err(Errno::EEXIST);
+        }
+        let id = match t.resolve_to_make(path, follow, flags & 64 != 0) {
+            Ok(id) => id,
             Err(e) if e == Errno::ENOENT && flags & 64 != 0 => {
                 let mut target = path.to_vec();
                 let mut traversals = 0;
@@ -47,7 +47,7 @@ impl HostFs for MemFs {
                                 break id;
                             }
                         }
-                        Err(e) if e == Errno::ENOENT => {
+                        Err(e) if e == Errno::ENOENT && ends_in_name(&target) => {
                             let contents = Contents::new(&t.usage);
                             break t.insert(
                                 &target,
@@ -271,6 +271,9 @@ impl HostFs for MemFs {
         if children.contains_key(&name) {
             return Err(Errno::EEXIST);
         }
+        if new.last() == Some(&b'/') {
+            return Err(Errno::ENOENT);
+        }
         let mut node = lock(&file.node);
         // `shmem_link`: a file with no name yet keeps the inode it took.
         if node.links > 0 {
@@ -299,6 +302,9 @@ impl HostFs for MemFs {
         };
         if children.contains_key(&name) {
             return Err(Errno::EEXIST);
+        }
+        if new.last() == Some(&b'/') {
+            return Err(Errno::ENOENT);
         }
         // `shmem_link`: each new name takes an inode, `ENOSPC` past them.
         t.usage.take_inode()?;
@@ -351,10 +357,14 @@ impl HostFs for MemFs {
             (2, None) => return Err(Errno::ENOENT),
             _ => {}
         }
+        let src_dir = matches!(lock(&*t.node(id)?).kind, Kind::Dir(_));
+        // Only a directory takes a name with a slash after it.
+        if flags != 2 && !src_dir && new.last() == Some(&b'/') {
+            return Err(Errno::ENOTDIR);
+        }
         if dst == Some(id) {
             return Ok(());
         }
-        let src_dir = matches!(lock(&*t.node(id)?).kind, Kind::Dir(_));
         // A directory may not go into itself or below it.
         let within = |t: &Tree, dir: u64, place: u64| -> Result<bool, Errno> {
             let mut ancestors = VecDeque::from([dir]);

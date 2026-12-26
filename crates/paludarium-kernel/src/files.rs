@@ -1391,6 +1391,21 @@ impl Files {
             counts.push((path.to_vec(), links));
         }
     }
+    /// Puts a slash after `path`, unless it has one, and tells of it what is
+    /// told of the walk to `path` ([`Self::jumped`], [`Self::links_used`]).
+    fn end_in_slash(&self, path: &mut Vec<u8>) {
+        if path.ends_with(b"/") {
+            return;
+        }
+        let (landed, links) = (self.jumped(path), self.links_used(path));
+        path.push(b'/');
+        if landed.is_some() {
+            self.jumps.borrow_mut().push((path.clone(), landed));
+        }
+        if links > 0 {
+            self.used_links(path, links);
+        }
+    }
     /// Forgets the paths the last call read ([`Self::jumped`]).
     pub(crate) fn call_begins(&mut self) {
         self.jumps.get_mut().clear();
@@ -5566,6 +5581,10 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         let (old, _) = lookup_linked(c, old_dir, old_raw.clone(), follow)?;
         match followed(c, &old, follow)? {
             Some(target) => target,
+            // A slash or a dot after a file, its link's own too.
+            None if follow && c.files.fs().metadata(&old, true).err() == Some(Errno::ENOTDIR) => {
+                return Err(Errno::ENOTDIR);
+            }
             // A dangling symbolic link leads nowhere (ENOENT).
             None if follow => Followed::Path {
                 path: looked_up_at(c.files, &old).ok_or_else(|| {
@@ -13821,17 +13840,22 @@ fn creating_through_link(
     // The end by a link's `.` is searched from where a link of `/proc` before
     // the `.` led, which the end's own path does not tell.
     if let Some(end) = &reached
+        && let slashed = end.ends_with(b"/")
+        && let end = crate::permissions::trimmed(end)
         && generated_names::mounted_directory(end)
         && c.files.jumped(end).is_none()
-        && let Some((target, _)) = into_generated_counted(&*fs, name, follow)
+        && let Some((target, ..)) = into_generated_counted(&*fs, name, follow)
     {
-        let at = through_magic_links(c, target)?;
-        if paludarium_vfs::normalize_path(&at).is_ok_and(|at| at == *end) {
+        let mut at = through_magic_links(c, target)?;
+        if paludarium_vfs::normalize_path(&at).is_ok_and(|at| at == end) {
+            if slashed {
+                c.files.end_in_slash(&mut at);
+            }
             reached = Some(at);
         }
     }
     if slash && let Some(path) = &mut reached {
-        path.push(b'/');
+        c.files.end_in_slash(path);
     }
     Ok((reached, false))
 }
@@ -13886,8 +13910,18 @@ fn only_regular(c: &Context<'_>, dir: u64, raw: &[u8], p: &[u8], flags: u32) -> 
     if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
         return Ok(());
     }
+    // A slash after a name to make is `EISDIR`, whatever is there, which the
+    // open finds.
+    if flags & O_CREAT != 0 && crate::permissions::slash_after_name(raw) {
+        return Ok(());
+    }
     let follow = flags & O_NOFOLLOW == 0;
-    crate::permissions::search(c.files, &c.process.credentials, dir, raw, follow)?;
+    let credentials = &c.process.credentials;
+    if flags & O_CREAT != 0 {
+        crate::permissions::search_to_make(c.files, credentials, dir, raw, follow)?;
+    } else {
+        crate::permissions::search(c.files, credentials, dir, raw, follow)?;
+    }
     match named(c, p, follow).map(|(stat, ..)| stat.mode & 0o170000) {
         Ok(0o040000) if flags & O_CREAT != 0 => Err(Errno::EISDIR),
         Ok(kind) if kind != 0o100000 => Err(EFTYPE),
@@ -14429,6 +14463,8 @@ fn resolve_scoped(
     // Whether a mount may show the kernel's files outside `/proc` and `/dev`:
     // most have none, and then no name there needs to be asked for them.
     let elsewhere = c.files.namespaced().shows_generated();
+    // A last link whose text ends in a slash asks for a directory too.
+    let mut link_slash = false;
     // What the file system gave for the last name, for the next one's search.
     let mut found = None;
     let mut named = false;
@@ -14521,9 +14557,13 @@ fn resolve_scoped(
             return Err(EXDEV);
         }
         let last = pending.iter().all(|p| p.is_empty());
-        // With `O_CREAT`, a name with a trailing slash is `EISDIR`, which
-        // the open finds, before any link there is followed.
-        if last && (!follow_last && !trailing_slash || trailing_slash && flags & 0o100 != 0) {
+        // With `O_CREAT`, a name with a trailing slash, or one in the last
+        // link's text, is `EISDIR`, which the open finds, before any link
+        // there is followed.
+        if last
+            && (!follow_last && !trailing_slash
+                || (trailing_slash || link_slash) && flags & 0o100 != 0)
+        {
             break;
         }
         // In a proc file system mounted elsewhere, the file's own path tells
@@ -14641,6 +14681,7 @@ fn resolve_scoped(
         };
         parts.pop();
         named = false;
+        link_slash |= last && target.last() == Some(&b'/');
         if target.first() == Some(&b'/') {
             if resolve & RESOLVE_BENEATH != 0 {
                 return Err(EXDEV);
@@ -14666,7 +14707,7 @@ fn resolve_scoped(
     let mut p = join(&parts);
     let view = view.filter(|_| in_proc(&p));
     InProc::see(&view);
-    if crate::permissions::slash_after_name(raw) {
+    if link_slash || crate::permissions::slash_after_name(raw) {
         p.push(b'/');
     }
     Ok((p, view, named))
@@ -14813,10 +14854,45 @@ fn open_tmpfile(
     mode: u32,
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
     use crate::permissions::{MAY_EXEC, MAY_WRITE};
+    // It takes only a directory, whatever slashes ask for one. One after
+    // `/proc` stays, with which the kernel tells the mode that has now.
+    let p = match crate::permissions::trimmed(p) {
+        b"" | b"/proc" => p,
+        name => name,
+    };
+    // A last link that is not followed is no directory.
+    const O_NOFOLLOW: u32 = 0o400000;
+    if flags & O_NOFOLLOW != 0 {
+        let last = if generated(p) {
+            generated_stat(c, p, false)?.map(|(stat, ..)| stat)
+        } else {
+            c.files.fs().metadata(p, false).ok()
+        };
+        if last.is_some_and(|last| last.mode & 0o170000 == 0o120000) {
+            return Err(Errno::ENOTDIR);
+        }
+    }
     let dir = if generated(p) {
         generated_stat(c, p, true)?.ok_or(Errno::ENOENT)?.0
     } else {
-        c.files.fs().metadata(p, true)?
+        match c.files.fs().metadata(p, true) {
+            Ok(dir) => dir,
+            // A link on the way to a file the kernel generates.
+            Err(e) => {
+                let target = generated_target(c, p, true, e)?;
+                // Nothing has asked for the search of the directories past a
+                // link of `/proc`, so no file is made there.
+                if !generated(&target)
+                    && c.files
+                        .fs()
+                        .metadata(&target, true)
+                        .is_ok_and(|end| end.mode & 0o170000 == 0o040000)
+                {
+                    return Err(e);
+                }
+                return open_tmpfile(c, &target, flags, mode);
+            }
+        }
     };
     if dir.mode & 0o170000 != 0o040000 {
         return Err(Errno::ENOTDIR);
@@ -16294,7 +16370,7 @@ fn linked_generated(
         return Ok((stat, device, block_size, target));
     }
     // A link of `/proc` on the way led out of the generated files.
-    let (stat, device) = metadata_on(c, &target, follow).map_err(|_| error)?;
+    let (stat, device) = metadata_on(c, &target, follow).map_err(|e| past(e, error))?;
     Ok((stat, device, path_block_size(&target), target))
 }
 /// The generated path a symbolic link on the way of `p` leads to
@@ -16308,6 +16384,11 @@ fn generated_target(
     error: Errno,
 ) -> Result<Vec<u8>, Errno> {
     generated_target_as(c, &c.process.credentials, p, follow, error)
+}
+/// What the lookup of the file a link led to tells by `e`, of a path whose
+/// own lookup gave `error`: that a file is no directory, else `error`.
+fn past(e: Errno, error: Errno) -> Errno {
+    if e == Errno::ENOTDIR { e } else { error }
 }
 /// [`generated_target`], searching with `credentials`.
 fn generated_target_as(
@@ -16323,7 +16404,12 @@ fn generated_target_as(
     let target = through_generated_links(c, credentials, p, follow)?.ok_or(error)?;
     // The jump leaves the trailing slash behind; it still asks for a
     // directory, wherever the walk ends.
-    if p.ends_with(b"/") {
+    let slash = p.ends_with(b"/") || target.ends_with(b"/");
+    let target = match crate::permissions::trimmed(&target) {
+        b"" => target, // The root.
+        name => name.to_vec(),
+    };
+    if slash {
         let linked = crate::devices::through_link(&target);
         let linked = linked.as_ref().unwrap_or(&target);
         let mode = if Generated::of(linked).kernels() {
@@ -16332,7 +16418,7 @@ fn generated_target_as(
             c.files
                 .fs()
                 .metadata(&target, true)
-                .map_err(|_| error)?
+                .map_err(|e| past(e, error))?
                 .mode
         };
         if mode & 0o170000 != 0o040000 {
@@ -16345,8 +16431,8 @@ fn generated_target_as(
 /// `/proc` ([`into_generated`]), jumping through the links there
 /// (`/proc/self/cwd/name`) as the path written out does, and following
 /// the symbolic links of the file system the jump lands on: the generated
-/// path, or the file system's path the walk ends at. `None` when no link
-/// leads into them.
+/// path, or the file system's path the walk ends at, with a slash after it
+/// where the text of a last link has one. `None` when no link leads into them.
 fn through_generated_links(
     c: &Context<'_>,
     credentials: &crate::credentials::Credentials,
@@ -16358,17 +16444,23 @@ fn through_generated_links(
     // Every link followed on the way, symbolic or of `/proc`, as one walk
     // counts them.
     let mut links = 0;
+    let mut link_slash = false;
     loop {
-        let Some((target, followed)) = into_generated_counted(&*c.files.fs(), &p, follow) else {
+        let Some((target, followed, slash)) = into_generated_counted(&*c.files.fs(), &p, follow)
+        else {
             return Ok(reached);
         };
-        let (jumped, used) = through_links_and_dots(c, credentials, target)?;
+        link_slash |= slash;
+        let (mut jumped, used) = through_links_and_dots(c, credentials, target)?;
         links += followed + used;
         if links > 40 {
             return Err(Errno(40)); // ELOOP
         }
         c.files.used_links(&jumped, links);
-        if Generated::of(&jumped).kernels() {
+        if link_slash {
+            c.files.end_in_slash(&mut jumped);
+        }
+        if Generated::of(crate::permissions::trimmed(&jumped)).kernels() {
             return Ok(Some(jumped));
         }
         if c.files.fs().metadata(&jumped, follow).is_ok() {
@@ -16448,10 +16540,15 @@ fn links_within_limit(
 /// kernel's own walk to take on (its links, as `/proc/self`). `None` when
 /// the walk stays out of them, or a name on the way is missing.
 fn into_generated(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<Vec<u8>> {
-    into_generated_counted(fs, path, follow).map(|(p, _)| p)
+    into_generated_counted(fs, path, follow).map(|(p, ..)| p)
 }
-/// [`into_generated`], with how many symbolic links the walk followed.
-fn into_generated_counted(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<(Vec<u8>, usize)> {
+/// [`into_generated`], with how many symbolic links the walk followed, and
+/// whether the text of a last one ended in a slash.
+fn into_generated_counted(
+    fs: &dyn HostFs,
+    path: &[u8],
+    follow: bool,
+) -> Option<(Vec<u8>, usize, bool)> {
     const SYMLINK: u32 = 0o120000;
     if fs.root() != b"/" {
         return None;
@@ -16465,6 +16562,7 @@ fn into_generated_counted(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<
         .collect();
     let mut parts: Vec<Vec<u8>> = Vec::new();
     let mut links = 0;
+    let mut link_slash = false;
     let mut jumped = false;
     let join = |parts: &[Vec<u8>]| -> Vec<u8> {
         let joined: Vec<u8> = parts.iter().flat_map(|p| [&b"/"[..], p].concat()).collect();
@@ -16492,7 +16590,7 @@ fn into_generated_counted(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<
                 .filter(|p| !p.is_empty())
                 .flat_map(|p| [&b"/"[..], p].concat())
                 .collect();
-            return Some(([candidate, rest].concat(), links));
+            return Some(([candidate, rest].concat(), links, link_slash));
         }
         // A trailing slash follows the last link too.
         let last = pending.iter().all(|p| p == b".") && !trailing;
@@ -16507,6 +16605,7 @@ fn into_generated_counted(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<
                 parts.clear();
             }
             jumped = true;
+            link_slash |= target.last() == Some(&b'/') && pending.iter().all(Vec::is_empty);
             pending.extend(target.split(|&b| b == b'/').rev().map(<[u8]>::to_vec));
         }
     }

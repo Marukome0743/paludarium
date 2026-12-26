@@ -78,6 +78,16 @@ pub fn normalize_path(path: &[u8]) -> Result<Vec<u8>, Errno> {
     }
     Ok(out)
 }
+/// Whether `path`, less the slashes it ends in, ends in a name, not in `.`,
+/// `..` or a root.
+fn ends_in_name(path: &[u8]) -> bool {
+    let name = path.rsplit(|&b| b == b'/').find(|name| !name.is_empty());
+    name.is_some_and(|name| name != b"." && name != b"..")
+}
+/// Whether `path` ends in a slash after a name.
+pub fn slash_after_name(path: &[u8]) -> bool {
+    path.last() == Some(&b'/') && ends_in_name(path)
+}
 /// [`normalize_path`] for a process whose root is `root`: a `..` there
 /// stays, as Linux's `follow_dotdot` keeps a walk at `fs->root`, so no
 /// path that passes through the root leaves it.
@@ -586,6 +596,32 @@ struct Tree {
     /// the files a guest has on disk, which the start-up tree stands for.
     shmem: bool,
 }
+/// What a walk's last name may be.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Last {
+    /// A file that is there.
+    There,
+    /// One that need not be there.
+    Missing,
+    /// The same, to an open that makes it: a name with slashes after it, in
+    /// the path or in a last link's text, is `EISDIR` to it, whatever is
+    /// there, once the directory it is in is found.
+    Made,
+}
+impl Last {
+    fn of(missing: bool) -> Self {
+        if missing { Self::Missing } else { Self::There }
+    }
+    /// The last name of an open with these flags.
+    fn opened(flags: u32) -> Self {
+        const O_CREAT: u32 = 0o100;
+        if flags & O_CREAT != 0 {
+            Self::Made
+        } else {
+            Self::There
+        }
+    }
+}
 impl Tree {
     /// The 4 KiB blocks the files and symbolic links hold, as `statfs`
     /// reports them used: every file's pages, also those of a file unlinked
@@ -660,6 +696,11 @@ impl Tree {
         Ok(id)
     }
     fn resolve(&self, path: &[u8], follow: bool) -> Result<u64, Errno> {
+        self.resolve_to_make(path, follow, false)
+    }
+    /// [`Self::resolve`], for an open that may `make` the file
+    /// ([`Last::Made`]).
+    fn resolve_to_make(&self, path: &[u8], follow: bool, make: bool) -> Result<u64, Errno> {
         validate(path)?;
         if path[0] != b'/' {
             return Err(Errno::ENOENT);
@@ -668,6 +709,9 @@ impl Tree {
         let mut stack = Vec::with_capacity(16);
         stack.push(1);
         let mut links = 0;
+        // Whether the path, or a last link's text, ends in slashes, however
+        // many: they ask for a directory.
+        let mut slashed = path.last() == Some(&b'/');
         while let Some(p) = queue.pop_front() {
             let current = *stack.last().ok_or(Errno::EIO)?;
             let parent = self.node(current)?;
@@ -683,6 +727,9 @@ impl Tree {
                     stack.pop();
                 }
                 continue;
+            }
+            if make && slashed && queue.is_empty() {
+                return Err(Errno::EISDIR);
             }
             let Some(&id) = children.get(&*p) else {
                 // `bpf_lookup`: in a directory with any mode bits.
@@ -707,6 +754,7 @@ impl Tree {
                 if target[0] == b'/' {
                     stack.truncate(1)
                 }
+                slashed |= queue.is_empty() && target.last() == Some(&b'/');
                 for part in target.split(|b| *b == b'/').filter(|p| !p.is_empty()).rev() {
                     queue.push_front(part.to_vec())
                 }
@@ -715,14 +763,16 @@ impl Tree {
             stack.push(id);
         }
         let id = *stack.last().ok_or(Errno::EIO)?;
-        if path.last() == Some(&b'/') && !matches!(lock(&*self.node(id)?).kind, Kind::Dir(_)) {
+        if slashed && !matches!(lock(&*self.node(id)?).kind, Kind::Dir(_)) {
             return Err(Errno::ENOTDIR);
         }
         Ok(id)
     }
     fn parent(&self, path: &[u8]) -> Result<(u64, Vec<u8>), Errno> {
         validate(path)?;
-        let trimmed = path.trim_suffix(b"/");
+        // However many slashes there are after the name.
+        let end = path.iter().rposition(|b| *b != b'/').map_or(0, |i| i + 1);
+        let trimmed = &path[..end];
         let pos = trimmed
             .iter()
             .rposition(|b| *b == b'/')
@@ -753,6 +803,10 @@ impl Tree {
             return Err(Errno::EEXIST);
         }
         let directory = matches!(kind, Kind::Dir(_));
+        // Only a directory is made by a name with a slash after it.
+        if !directory && path.last() == Some(&b'/') {
+            return Err(Errno::ENOENT);
+        }
         let id = self.allocate(kind, mode)?;
         if inherited != 0 {
             lock(&*self.node(id)?).attributes = inherited;

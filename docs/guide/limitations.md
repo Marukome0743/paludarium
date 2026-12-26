@@ -2228,6 +2228,24 @@ still follow 7.0 and are moving to master
   without them, so reading finds none (`ENODATA`) and writing gives `EOPNOTSUPP`.
   In memory, a file's `system.*` attributes do not exist (`EOPNOTSUPP`), so it
   has no POSIX ACLs (`system.posix_acl_access`) where tmpfs has them.
+- **Names past a link in `/proc`**: a call that makes, moves or removes a name
+  past such a link does not judge `.`, `..` or a slash in or after the path,
+  the permissions there, or a read-only mount in every case as Linux does. An
+  `lstat`, and an `open` with `O_CREAT | O_NOFOLLOW`, of a symbolic link that
+  leads there, with `/.` after it, is `ENOENT` whatever is there. All are being
+  implemented.
+- **A rename of or onto `..`, and unnamed files in `/dev` and `/proc`**:
+  `rename` of or onto a path that ends in `..` gives `EINVAL`, `EISDIR` or
+  `ENOTEMPTY`, where Linux gives `EBUSY`. An `open` with `O_TMPFILE` of `/dev`
+  is `EOPNOTSUPP`, where Linux makes a file, and so is one of `/proc/self`,
+  where Linux gives `EPERM`. One of the root of a proc file system, named with
+  no slash after it, asks the mode that root started with, not the one `chmod`
+  gave it since: a user it lets in gets `EACCES`, where Linux gives
+  `EOPNOTSUPP`. One by a symbolic link that leads through a link in `/proc` to
+  a directory elsewhere, such as one to `/proc/self/cwd/dir`, makes no file and
+  is `ENOENT` or `EOPNOTSUPP`. An `openat2` with `OPENAT2_REGULAR` of a device
+  with a slash after its name is `ENOTDIR`, where Linux gives `EFTYPE`. All are
+  being implemented.
 - **Rename flags**: on a Windows host, `renameat2` in a mounted directory
   takes neither `RENAME_NOREPLACE` nor `RENAME_EXCHANGE` (`EINVAL`), as a
   Linux filesystem without them.
@@ -2274,7 +2292,8 @@ still follow 7.0 and are moving to master
   (`RESOLVE_BENEATH`, `RESOLVE_IN_ROOT`) in one taken away that goes through
   `self/..` is not told `EAGAIN`, as Linux tells it. Where a file system of another
   kind is mounted on `/proc`, the names in it are looked for in the kernel's own
-  (`ENOENT`). What `openat2` with
+  (`ENOENT`), and `stat`, `chmod`, `chown` and `utimensat` of `/proc` itself reach
+  the proc file system it covers. What `openat2` with
   `RESOLVE_*` flags opens from a descriptor of a bind mount of the kernel's own
   `/proc`, or of a directory in it, does not keep that mount in use: once the
   descriptor is closed, `umount2` takes the mount away, where Linux gives
@@ -2282,10 +2301,6 @@ still follow 7.0 and are moving to master
   And a name or a slash after a `cwd` or descriptor link in `/proc` that
   leads into such a file system (`/proc/self/fd/N/uptime`) goes on in the
   kernel's own `/proc`.
-- **A symbolic link whose text ends in a slash**: an open that follows one as
-  the last name of its path reaches a file it leads to, and one with
-  `O_CREAT` makes or opens that file. Linux gives `ENOTDIR`, and `EISDIR` for
-  `O_CREAT`. This is being implemented.
 - **A mount on a file in a process's `net`**: nothing is mounted there
   (`ENOENT`), as in Linux master (eeecea75ece2), where Linux 7.0 without that
   fix mounts on it and loses the mount at the next lookup. A unit test checks
@@ -2324,7 +2339,7 @@ still follow 7.0 and are moving to master
   `fspick` through a link of `/proc` into another mount namespace
   (`/proc/PID/cwd`) is `EINVAL`, where Linux gives a context of that mount's
   superblock; this is being implemented.
-  Four more differences of the calls that change mounts are being
+  More differences of the calls that change mounts are being
   implemented. From a working directory outside of the process's root, a path
   that goes on after a link of `/proc` to a file outside of it too (`fd/3/.`)
   is `ENOENT`, where Linux finds the file, and `UMOUNT_NOFOLLOW` with a slash
@@ -2336,11 +2351,9 @@ still follow 7.0 and are moving to master
   Where the mount is on the program itself, both take the file that covers it.
   `open_tree` of an `exe` link itself (`AT_SYMLINK_NOFOLLOW` with
   `OPEN_TREE_CLONE`) is `EOPNOTSUPP` in the kernel's own `/proc`, where Linux
-  copies the mount of `/proc`. By
-  a path without a link of `/proc`, a symbolic link whose text ends in a slash
-  may lead to a file, where Linux gives `ENOTDIR`. By such a path too, `.` and `..` in another process's `fd`
-  and `fdinfo` ask for no permission to look in them, where Linux gives
-  `EACCES`.
+  copies the mount of `/proc`. By a path without a link of `/proc`, `.` and
+  `..` in another process's `fd` and `fdinfo` ask for no permission to look in
+  them, where Linux gives `EACCES`.
   The differential test of `FSMOUNT_NAMESPACE`, new in Linux master, runs on
   the latest kernel alone ([The latest
   kernel](../design/quality#the-latest-kernel)). Unique mount IDs and
