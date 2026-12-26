@@ -1,0 +1,39 @@
+name: Windows unit tests (fork only)
+on:
+  push:
+    branches: ['trial/windows-*']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  PALUDARIUM_TEST_NODE: node
+  # The core crates.
+  CORE_PACKAGES: >-
+    -p paludarium-types -p paludarium-decoder -p paludarium-mmu
+    -p paludarium-cpu -p paludarium-loader -p paludarium-vfs
+    -p paludarium-kernel -p paludarium-host -p paludarium-jit
+    -p paludarium-jit-native
+    -p paludarium-runtime -p paludarium
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # rustup installs the toolchain pinned in rust-toolchain.toml.
+      - name: Install the pinned Rust toolchain
+        # Retried: static.rust-lang.org downloads sometimes fail on CI.
+        uses: ./.github/actions/rust-toolchain
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Unit tests (core crates)
+        shell: bash
+        run: |
+          read -r -a packages <<< "$CORE_PACKAGES"
+          cargo test --locked "${packages[@]}" -- --nocapture
+        env:
+          RUST_BACKTRACE: "1"
+      - name: Harness unit tests
+        run: cargo test --locked -p paludarium-harness --lib
