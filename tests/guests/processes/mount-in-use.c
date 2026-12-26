@@ -477,8 +477,12 @@ static void queues(void) {
         char there[240], new[240];
         struct stat status;
         check("bind", mount("/dev/mqueue", "m", NULL, MS_BIND, NULL));
-        snprintf(there, sizeof there, "%s/mount-in-use-there", at);
-        snprintf(new, sizeof new, "%s/mount-in-use-new", at);
+        /* A queue outlives its process: names of this run's own, and none that
+         * a run that was cut off left. */
+        snprintf(there, sizeof there, "%s/mount-in-use-there-%d", at, (int)getpid());
+        snprintf(new, sizeof new, "%s/mount-in-use-new-%d", at, (int)getpid());
+        unlink(there);
+        unlink(new);
         int held = open(there, O_RDONLY | O_CREAT | O_EXCL, 0600);
         check("a queue", held < 0);
         printf("queues for %s, read-only: %d\n", user, remount(at, MS_RDONLY));
@@ -514,6 +518,87 @@ static void queues(void) {
         printf(", removed %d\n", unlink(there) ? errno : 0);
         check("umount", umount2("m", 0));
     }
+}
+/* Opens of files that are there on a read-only mount, by a name, a symbolic
+ * link and a descriptor's: which are refused, and that those change nothing. */
+static void refused_opens(void) {
+    static const struct { const char *at, *source, *name; } files[] = {
+        {"m", NULL, "file"}, {"m", "/proc", "sys/kernel/hostname"}, {"m", NULL, "fifo"},
+    };
+    static const int more[] = {0, O_CREAT, O_TRUNC, O_CREAT | O_TRUNC, O_CREAT | O_EXCL, O_CREAT | O_EXCL | O_TRUNC};
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+        char path[80], link[40];
+        const char *source = files[i].source;
+        check("a mount", source ? mount(source, "m", NULL, MS_BIND, NULL) : mount("t", "m", "tmpfs", 0, NULL));
+        snprintf(path, sizeof path, "m/%s", files[i].name);
+        if (!strcmp(files[i].name, "fifo")) check("fifo", mkfifo(path, 0600));
+        if (!strcmp(files[i].name, "file")) {
+            int fd = open(path, O_WRONLY | O_CREAT, 0600);
+            check("bytes", write(fd, "bytes", 5) != 5 || close(fd));
+        }
+        int held = open(path, i == 2 ? O_RDWR : O_RDONLY);
+        snprintf(link, sizeof link, "/proc/self/fd/%d", held);
+        check("a link", symlink(path, "to-it") || remount("m", MS_RDONLY));
+        const char *ways[] = {path, "to-it", link}, *const names[] = {"its name", "a symbolic link", "its descriptor"};
+        for (size_t way = 0; way < 3; way++) {
+            printf("%s by %s:", files[i].name, names[way]);
+            for (size_t k = 0; k < sizeof more / sizeof *more; k++) {
+                for (int access = 0; access < 3; access++) {
+                    int fd = open(ways[way], more[k] | access | O_NONBLOCK, 0600);
+                    printf("%s%d", access ? "/" : " ", fd < 0 ? errno : 0);
+                    if (fd >= 0) close(fd);
+                }
+            }
+            struct stat status = {0};
+            check("held", fstat(held, &status));
+            printf(", size %d\n", (int)status.st_size);
+        }
+        check("done", close(held) || unlink("to-it") || umount2("m", 0));
+    }
+}
+/* A mount that is read-only already, with a writer from when it became so with
+ * its file system still writable, asked again; and what a queue's name with a
+ * slash after it gives. */
+static void asked_again(void) {
+    /* struct mount_attr of mount_setattr(2), 442: MOUNT_ATTR_RDONLY to set. */
+    unsigned long long attr[4] = {1};
+    check("tmpfs", mount("t", "m", "tmpfs", 0, NULL));
+    int fd = open("m/f", O_WRONLY | O_CREAT, 0600);
+    printf("read-only with a writer: %d", remount("m", MS_RDONLY));
+    printf(", its flag alone %d", mount(NULL, "m", NULL, MS_REMOUNT | MS_RDONLY, "rw") ? errno : 0);
+    printf(", again %d", remount("m", MS_RDONLY));
+    printf(", by its attributes %d\n", syscall(442, AT_FDCWD, "m", 0, attr, sizeof attr) ? errno : 0);
+    check("umount", close(fd) || umount2("m", 0));
+    char path[80];
+    check("bind", mount("/dev/mqueue", "m", NULL, MS_BIND, NULL));
+    snprintf(path, sizeof path, "m/mount-in-use-slash-%d", (int)getpid());
+    unlink(path);
+    int queue = open(path, O_RDONLY | O_CREAT | O_EXCL, 0600);
+    check("queue", queue < 0 || close(queue) || remount("m", MS_RDONLY));
+    size_t end = strlen(path);
+    printf("a queue's name:");
+    for (int i = 0; i < 3; i++) {
+        strcpy(path + end, i == 2 ? "/." : i ? "/" : "");
+        int to_write = open(path, O_WRONLY), wrote = to_write < 0 ? errno : 0;
+        int to_empty = open(path, O_RDONLY | O_TRUNC), emptied = to_empty < 0 ? errno : 0;
+        printf(" %d/%d", wrote, emptied);
+        close(to_write);
+        close(to_empty);
+    }
+    printf("\n");
+    path[end] = 0;
+    check("removed", remount("m", 0) || unlink(path) || umount2("m", 0));
+    /* Through /dev/fd, which leads there. */
+    check("proc", mount("proc", "/proc", "proc", 0, NULL));
+    static const char *const folders[] = {"/proc/self/fd", "/dev/fd", "/dev/fd/"};
+    for (int i = 0; i < 3; i++) {
+        int folder = open(folders[i], O_RDONLY | O_DIRECTORY);
+        int busy = umount2("/proc", 0) ? errno : 0;
+        printf("%s: opened %d, unmounted %d\n", folders[i], folder < 0 ? errno : 0, busy);
+        close(folder);
+        if (!busy) check("proc", mount("proc", "/proc", "proc", 0, NULL));
+    }
+    check("umount", umount2("/proc", 0));
 }
 /* Whether the process comes to sleep, as in an open that waits. */
 static int comes_to_wait(pid_t pid) {
@@ -596,7 +681,8 @@ int main(void) {
         printf("no mount namespace: %d\n", errno);
         return 1;
     }
-    if (!mkdtemp(dir) || chdir(dir)) return 1;
+    /* Open to all, as a user comes to a queue through it. */
+    if (!mkdtemp(dir) || chmod(dir, 0755) || chdir(dir)) return 1;
     check("folder", mkdir("m", 0755) || symlink("m/f", "to-f") || symlink("m/new", "to-new"));
     for (size_t i = 0; i < sizeof ways / sizeof *ways; i++) in_use(&ways[i]);
     program();
@@ -606,6 +692,8 @@ int main(void) {
     one_mount();
     walks_that_fail();
     queues();
+    refused_opens();
+    asked_again();
     waiting_fifos();
     old_roots();
     if (unlink("to-f") || unlink("to-new") || rmdir("m") || chdir("/") || rmdir(dir)) printf("left something: %d\n", errno);

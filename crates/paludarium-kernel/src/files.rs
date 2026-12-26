@@ -1475,8 +1475,17 @@ impl Files {
             // Failfs's root stays, seen now through the new table's mounts.
             let _ = self.enter_failfs_root();
         } else if root == b"/" {
+            let machine = self.machine_fs();
             self.on.lock().unwrap_or_else(PoisonError::into_inner).root =
-                self.machine_fs().mount_unique(&root);
+                machine.mount_unique(&root);
+            // One that a `chroot` to it holds is now the copy's.
+            let mut pin = self.root_pin.lock().unwrap_or_else(PoisonError::into_inner);
+            if pin.is_some() {
+                let copy = machine.held_mount(&root, true).map(|mount| mount.pin());
+                let last = std::mem::replace(&mut *pin, copy);
+                drop(pin);
+                drop(last);
+            }
         } else {
             let _ = self.set_root(root);
         }
@@ -1610,6 +1619,12 @@ impl Files {
     /// for the guest.
     fn entering(&self) -> std::sync::MutexGuard<'_, ()> {
         self.entering.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// The unique number of the mount that the root keeps in use.
+    #[cfg(test)]
+    pub(crate) fn root_keeps(&self) -> Option<u64> {
+        let pin = self.root_pin.lock().unwrap_or_else(PoisonError::into_inner);
+        pin.as_ref().map(paludarium_vfs::MountPin::unique)
     }
     /// Makes the directory at the resolved `path` the root, for every task
     /// that shares it (`set_fs_root`); `EINVAL` where the filesystem cannot
@@ -14097,7 +14112,11 @@ pub(crate) fn open_with(
     let below = flags & (O_CREAT | O_TMPFILE & !O_DIRECTORY) == 0
         && (raw.ends_with(b"/") || !crate::permissions::last_is_name(&raw));
     let mut searched = None;
-    let folder = kept_by_folder(c, dir, &raw, flags, resolve);
+    // Its look at the folder enters that one's proc file system, and the walk
+    // may have come to another.
+    let folder = crate::proc_mounts::viewing(crate::proc_mounts::current(), || {
+        kept_by_folder(c, dir, &raw, flags, resolve)
+    });
     // The mount that a walk in a mounted proc file system ended on.
     let mut came = None;
     // Whether it went by the files' own paths on a bind mount of the kernel's,
@@ -14213,6 +14232,13 @@ pub(crate) fn open_with(
             crate::permissions::open(c, credentials, dir, &raw, flags, found, makes)
         })
         .and_then(|created| {
+            // The walk refuses a slash or a dot after a queue's name first.
+            if below
+                && crate::mqueue::mounted_name(&p).is_some()
+                && leads_to_no_directory(c, &p, true)
+            {
+                return Err(Errno::ENOTDIR);
+            }
             held = may_write_generated(c, &p, flags, came.as_deref())?;
             Ok(created)
         }) {
@@ -16346,13 +16372,21 @@ fn keeps_writable(flags: u32) -> bool {
 /// What an open with `flags` of the kernel's `file` holds of the mount `pin`
 /// is on: a regular one open for writing keeps it from becoming read-only too
 /// (`file_get_write_access`), whether the descriptor it was opened again
-/// by does or not.
+/// by does or not. One that empties it needs the mount writable too, whatever
+/// it opens it for; a queue asked for that before it was emptied.
 fn kept_for(
     file: &dyn FileHandle,
     pin: Arc<paludarium_vfs::MountPin>,
     flags: u32,
 ) -> Result<Arc<paludarium_vfs::MountPin>, Errno> {
-    let writes = keeps_writable(flags) && file.stat()?.mode & 0o170000 == 0o100000;
+    const O_TRUNC: u32 = 0o1000;
+    let empties = flags & (O_TRUNC | O_PATH) == O_TRUNC && !crate::mqueue::is_queue(file);
+    let changes = empties || keeps_writable(flags);
+    let regular = changes && file.stat()?.mode & 0o170000 == 0o100000;
+    let writes = regular && keeps_writable(flags);
+    if regular && !writes {
+        drop(pin.mount().writer()?);
+    }
     if !writes && !pin.writes() {
         return Ok(pin);
     }
@@ -16375,7 +16409,7 @@ fn kept_for(
 /// with neither the kernel's own in the caller's namespace. None for a file the
 /// kernel does not make, whose handle keeps its mount itself. A link of a
 /// process's directory leads away from the mount, unless a bind mount of the
-/// file it leads to is at `shown`.
+/// file it leads to is at `shown`; one of `/dev` leads into `/proc`.
 fn mount_reached(
     c: &Context<'_>,
     folder: Option<Arc<paludarium_vfs::MountPin>>,
@@ -16384,6 +16418,17 @@ fn mount_reached(
     flags: u32,
 ) -> Option<Arc<paludarium_vfs::MountPin>> {
     use crate::proc_mounts::Through;
+    const O_NOFOLLOW: u32 = 0o400000;
+    if flags & O_NOFOLLOW == 0
+        && let Some(crate::devices::Entry::Link(target)) =
+            crate::devices::entry(crate::permissions::trimmed(p))
+    {
+        let view = crate::proc_mounts::current();
+        let led = crate::proc_mounts::viewing(view, || generated_place(c, target, true));
+        if let Some((file, place)) = led {
+            return mount_reached(c, None, &file, Some(&place), flags);
+        }
+    }
     let own = Generated::of(p).kernels();
     let base = generated_mount(p).filter(|_| own).map(|(_, base, _)| base);
     let there = || shown.is_some_and(|place| c.files.fs().mount_root(place) == place);

@@ -232,6 +232,18 @@ impl SuperState {
     }
 }
 
+/// The `error` of an open with `flags` that went on with `let_through`
+/// ([`HeldMount::to_make`]): a file that was there and is gone since would be
+/// made, which its read-only mount refuses (`EROFS`).
+fn gone_since(flags: u32, let_through: u32, error: Errno) -> Errno {
+    const O_CREAT: u32 = 0o100;
+    if error == Errno::ENOENT && flags & !let_through & O_CREAT != 0 {
+        Errno(30)
+    } else {
+        error
+    }
+}
+
 /// Holds [`SuperState::changing`] of each of `states` once, always in the same
 /// order, so that two calls never wait for each other.
 fn changing(states: &mut Vec<Arc<SuperState>>) -> Vec<std::sync::MutexGuard<'_, ()>> {
@@ -451,7 +463,7 @@ thread_local! {
 pub struct FoundMount {
     /// The mount.
     pub mount: HeldMount,
-    /// What keeps it in use: none for one from start-up.
+    /// A pin of it, which tells its unique number: none for one from start-up.
     pub pin: Option<MountPin>,
     /// Its device ([`FileSystem::device`]).
     pub device: u64,
@@ -559,11 +571,13 @@ impl HeldMount {
         pin.take();
         Ok(pin)
     }
-    /// What an open with `flags` that may make a file on the mount holds of it
-    /// until its description does, and the flags to go on with: on a read-only
-    /// mount one that is `there` is opened, but for a directory (`EISDIR`), and
-    /// none is made (`EROFS`) where its last name alone is missing (`None`). A
-    /// walk that fails before that tells its own error.
+    /// What an open with `flags` that may make or empty a file on the mount
+    /// holds of it until its description does, taken before it looks at the
+    /// file, and the flags to go on with. On a read-only mount those let it do
+    /// neither: one that is `there` is opened, but for a directory (`EISDIR`)
+    /// or a regular file to empty (`EROFS`), and none is made (`EROFS`) where
+    /// its last name alone is missing (`None`). A walk that fails before that
+    /// tells its own error.
     fn to_make(
         &self,
         flags: u32,
@@ -571,21 +585,25 @@ impl HeldMount {
     ) -> Result<(u32, Option<MountPin>), Errno> {
         const O_CREAT: u32 = 0o100;
         const O_EXCL: u32 = 0o200;
+        const O_TRUNC: u32 = 0o1000;
         const O_PATH: u32 = 0o10000000;
-        if flags & O_CREAT == 0 || flags & O_PATH != 0 {
+        if flags & (O_CREAT | O_TRUNC) == 0 || flags & O_PATH != 0 {
             return Ok((flags, None));
         }
+        let makes = flags & O_CREAT != 0;
         let error = match self.writer() {
             Ok(held) => return Ok((flags, Some(held))),
             Err(error) => error,
         };
-        let found = there()?.ok_or(error)?;
-        if flags & O_EXCL != 0 {
+        let found = there()?.ok_or(if makes { error } else { Errno::ENOENT })?;
+        if makes && flags & O_EXCL != 0 {
             Err(Errno::EEXIST)
         } else if is_directory(&found) {
             Err(Errno::EISDIR)
+        } else if flags & O_TRUNC != 0 && found.mode & 0o170000 == 0o100000 {
+            Err(error)
         } else {
-            Ok((flags & !O_CREAT, None))
+            Ok((flags & !(O_CREAT | O_TRUNC), None))
         }
     }
 }
@@ -819,7 +837,7 @@ struct Entry {
     /// filesystem from its root, which no list shows and no walk enters.
     hidden: bool,
     /// One the first namespace had from start-up, or its copy in another,
-    /// whose files are opened with no [`MountPin`] while no other mount is
+    /// whose files are opened with no [`FoundMount::pin`] while no other mount is
     /// on their way; still so once [`NamespacedFs::materialize`] makes it
     /// movable.
     start_up: bool,
@@ -2053,8 +2071,10 @@ impl NamespacedFs {
             Err(Errno::ENOENT) => Ok(None),
             found => found.map(Some),
         };
-        let (flags, making) = mount.to_make(flags, there)?;
-        let file = fs.open(&at, flags, mode)?;
+        let (let_through, making) = mount.to_make(flags, there)?;
+        let file = fs
+            .open(&at, let_through, mode)
+            .map_err(|error| gone_since(flags, let_through, error))?;
         let pin = loc.at.is_some().then(|| mount.pin());
         let device = self.device_of(&entries, &loc);
         let found = FoundMount {
@@ -4676,7 +4696,9 @@ impl NamespacedFs {
             if detached(&e.point) && e.parent != e.id() {
                 return Err(Errno::EINVAL);
             }
-            let ids = BTreeSet::from_iter(Self::tree(entries, id, recurse));
+            // The first of the tree that fails is the one that tells.
+            let tree = Self::tree(entries, id, recurse);
+            let ids: BTreeSet<_> = tree.iter().copied().collect();
             let mut states: Vec<_> = entries
                 .iter()
                 .filter(|m| ids.contains(&m.id()))
@@ -4684,7 +4706,7 @@ impl NamespacedFs {
                 .collect();
             let _changing = changing(&mut states);
             let flags = |m: &Entry| (m.flags & !clear | set) & SETTABLE;
-            for m in entries.iter().filter(|m| ids.contains(&m.id())) {
+            for m in tree.iter().filter_map(|id| Self::by_id(entries, *id)) {
                 for (lock, flag) in [
                     (LOCK_READONLY, READONLY),
                     (LOCK_NODEV, NODEV),
@@ -4698,7 +4720,9 @@ impl NamespacedFs {
                 if m.locks & LOCK_ATIME != 0 && m.flags & ATIME != flags(m) & ATIME {
                     return Err(Errno::EPERM);
                 }
-                if set & READONLY != 0 && m.has_writers() {
+                // One that is read-only may still have a writer, from before
+                // its superblock became writable again.
+                if set & READONLY != 0 && m.flags & READONLY == 0 && m.has_writers() {
                     return Err(EBUSY);
                 }
             }
@@ -4724,7 +4748,10 @@ impl NamespacedFs {
                 .ok_or(Errno::EINVAL)?;
             let state = Arc::clone(&e.token.state);
             let _changing = lock(&state.changing);
-            if flags & mount_flags::READONLY != 0 && e.has_writers() {
+            if flags & mount_flags::READONLY != 0
+                && e.flags & mount_flags::READONLY == 0
+                && e.has_writers()
+            {
                 return Err(EBUSY);
             }
             e.set_flags(flags & mount_flags::SETTABLE);
@@ -4737,8 +4764,8 @@ impl NamespacedFs {
     /// (`do_remount`), or with none the superblock alone, in whichever
     /// namespace it is: to make the superblock read-only, no file may be
     /// open for writing on any of its mounts, nor any of its files be in use
-    /// with no name left, but for one from start-up, which does not count
-    /// those (`sb_prepare_remount_readonly`, `EBUSY`), and `read_only` none
+    /// with no name left, but for the root, a host folder and `/dev`, which do
+    /// not count those (`sb_prepare_remount_readonly`, `EBUSY`), and `read_only` none
     /// leaves that as it is; then `configure` checks and makes a tmpfs's new
     /// settings from the old ones (none for the lower file system's) and the
     /// blocks and inodes its files use, and `common` its other flags from the
@@ -5199,15 +5226,17 @@ impl FileSystem for NamespacedFs {
     ) -> Result<(Arc<dyn FileHandle>, Option<FoundMount>), Errno> {
         const O_CREAT: u32 = 0o100;
         const O_EXCL: u32 = 0o200;
+        const O_TRUNC: u32 = 0o1000;
         const O_NOFOLLOW: u32 = 0o400000;
         // Those before the open, as the walk takes them.
         let entries = self.table.snapshot();
         let mut making = None;
         let quick = self.quick(&[path], || {
-            let (flags, held) = if flags & O_CREAT == 0 {
+            let (let_through, held) = if flags & (O_CREAT | O_TRUNC) == 0 {
                 (flags, None)
             } else {
-                let follow = flags & O_NOFOLLOW == 0 && flags & O_EXCL == 0;
+                let follow =
+                    flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL;
                 // Where a last link leads, with several to choose from.
                 let several = entries.iter().filter(|e| !e.runtime()).nth(1).is_some();
                 let end = several.then(|| self.view.walk_end(path, follow)).flatten();
@@ -5222,7 +5251,11 @@ impl FileSystem for NamespacedFs {
                 })?
             };
             making = held;
-            self.view.open_on_device(path, flags, mode)
+            let opened = self.view.open_on_device(path, let_through, mode);
+            opened.map_err(|error| match gone_since(flags, let_through, error) {
+                Errno(30) if !self.fast() => error,
+                told => told,
+            })
         });
         let Some(opened) = quick else {
             let (file, on) = self.open_walked(path, flags, mode)?;
@@ -5267,8 +5300,8 @@ impl FileSystem for NamespacedFs {
         let token = &entries[self.table.boot_index(&entries, path)].token;
         Some(HeldMount(Arc::clone(token) as Arc<dyn Pinned>))
     }
-    /// Only of a file system made in memory after start-up: no other can be
-    /// made read-only whole.
+    /// Only of a tmpfs that `mount` made and of `/dev/shm`, whose files with no
+    /// name left [`Self::reconfigure`] asks for.
     fn kept_file(&self, path: &[u8], follow: bool) -> Option<KeptFile> {
         if self.fast_found(path, follow) {
             return None;

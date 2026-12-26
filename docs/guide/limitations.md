@@ -2454,14 +2454,15 @@ still follow 7.0 and are moving to master
   changes a quota limit, is `EINVAL`) and shown, but do nothing, and
   `casefold` and `strict_encoding` are not supported (`EINVAL`), where
   Linux's tmpfs can ignore case. A remount read-only of a whole file system
-  from start-up (the root, or a host folder) is not refused for a file that is
-  unlinked but still open (Linux's `s_remove_count`); this is being implemented.
+  from start-up (the root, a host folder or `/dev`) is not refused for a file that
+  is unlinked but still open (Linux's `s_remove_count`); this is being implemented.
   Nor is one refused while a process has a removed directory of the file system
   as its root since `chroot` (`EBUSY` on Linux), and a call of another thread
   that changes a name or an attribute (`unlink`, `mkdir`, `rename`, `chmod`) may
   still do so just after the mount became read-only, where Linux's holds write
-  access to the mount until it is through. An open of a FIFO whose name is
-  replaced just as it is looked up can keep the new file in use and not the FIFO.
+  access to the mount until it is through; so may an open of a message queue.
+  An open of a FIFO, or of a program to run, whose
+  name is replaced just as it is looked up can keep the new file in use.
   All three are being implemented.
   A remount of a mount from start-up changes only its superblock's common
   flags: a `hostfs` one takes no option but the common ones

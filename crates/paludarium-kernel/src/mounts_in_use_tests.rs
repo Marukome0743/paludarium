@@ -87,9 +87,6 @@ fn an_open_is_refused_by_a_remount_that_comes_before_it_counts() {
                             e.on(MKDIR, dir, [0o755, 0]);
                         }
                         assert_eq!(e.mount("/tmp/m", 0), 0);
-                    } else if way == "whole" {
-                        // A start-up mount's file system stays writable.
-                        continue;
                     }
                     let fd = opened(&mut e, file, 0o102);
                     let bytes = e.put(1, "bytes");
@@ -411,6 +408,8 @@ fn a_queue_is_neither_made_nor_emptied_on_a_read_only_mount() {
         (&there, CREAT | 2, EROFS),
         (&there, TRUNC, EROFS),
         (&there, TRUNC | 1, EROFS),
+        (&format!("{there}/"), 1, -20),
+        (&format!("{there}/."), TRUNC, -20),
         (&link, 0, 0),
         (&link, 1, EROFS),
         (&link, TRUNC, EROFS),
@@ -1019,5 +1018,197 @@ fn a_walk_onto_a_child_mount_leaves_the_folders_mount() {
         let on = e.k.files.descriptor(u64::from(fd)).unwrap().keeps;
         let on = on.is_some_and(|on| on.unique() == dev);
         assert_eq!(on, on_folder, "{name}");
+    }
+}
+
+/// Which opens a read-only mount refuses, by the way to a file and its kind: one
+/// that writes or empties a file of a file system (`EROFS`), and no other. None
+/// that is refused changes the file.
+#[test]
+fn a_read_only_mount_refuses_the_opens_that_change_a_file() {
+    const CREAT: u64 = 0o100;
+    const EXCL: u64 = 0o200;
+    const TRUNC: u64 = 0o1000;
+    let (mut e, _folder) = start_up("ways");
+    for dir in ["/m", "/proc-too", "/queues"] {
+        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+    }
+    assert_eq!(e.mount("/m", 0), 0);
+    assert_eq!(e.bind("/proc", "/proc-too"), 0);
+    assert_eq!(e.bind("/dev/mqueue", "/queues"), 0);
+    let targets = [
+        ("/m", "/m/file"),
+        ("/data", "/data/file"),
+        ("/m", "/m/fifo"),
+        ("/proc-too", "/proc-too/sys/kernel/hostname"),
+        ("/queues", "/queues/queue"),
+    ];
+    let mut wrong = Vec::new();
+    for (i, (mount, path)) in targets.into_iter().enumerate() {
+        let fifo = path.ends_with("fifo");
+        if fifo {
+            assert_eq!(e.on(MKNOD, path, [0o010644, 0]), 0);
+        } else if !path.starts_with("/proc") {
+            let fd = opened(&mut e, path, 2 | CREAT);
+            if !path.starts_with("/queues") {
+                let bytes = e.put(1, "bytes");
+                assert_eq!(e.call(WRITE, [fd, bytes, 5, 0, 0]), 5);
+            }
+            close(&mut e, fd);
+        }
+        let held = opened(&mut e, path, if fifo { 2 } else { 0 });
+        let name = format!("/link{i}");
+        assert_eq!(e.two(SYMLINK, path, &name), 0);
+        let size = |e: &Env| {
+            e.k.files
+                .descriptor(held)
+                .unwrap()
+                .file
+                .stat()
+                .unwrap()
+                .size
+        };
+        let before = size(&e);
+        assert_eq!(read_only(&mut e, mount, false), 0);
+        for way in [path, &name, &format!("/proc/self/fd/{held}")] {
+            for more in [
+                0,
+                CREAT,
+                TRUNC,
+                CREAT | TRUNC,
+                CREAT | EXCL,
+                CREAT | EXCL | TRUNC,
+            ] {
+                for access in 0..3 {
+                    let flags = access | more | O_NONBLOCK;
+                    let expected = if more & EXCL != 0 {
+                        -17
+                    } else if !fifo && (access != 0 || more & TRUNC != 0) {
+                        EROFS
+                    } else {
+                        0
+                    };
+                    let got = e.on(OPEN, way, [flags, 0o600]);
+                    if got.min(0) != expected {
+                        wrong.push(format!("{way} ({path}) {flags:o}: {got}, not {expected}"));
+                    }
+                    if let Ok(fd) = u64::try_from(got) {
+                        close(&mut e, fd);
+                    }
+                    if size(&e) != before {
+                        wrong.push(format!("{way} ({path}) {flags:o}: changed"));
+                    }
+                }
+            }
+        }
+        let at = e.put(1, mount);
+        assert_eq!(e.call(MOUNT, [0, at, 0, MS_REMOUNT | MS_BIND, 0]), 0);
+        close(&mut e, held);
+    }
+    assert_eq!(wrong, [""; 0]);
+}
+
+/// A file made elsewhere after an open looked for it, and after the mount became
+/// read-only, is not emptied by that open.
+#[test]
+fn a_file_made_meanwhile_is_not_emptied_on_a_read_only_mount() {
+    for flags in [0o1100, 0o1101] {
+        let mut e = Env::new();
+        for dir in ["/tmp/a", "/tmp/b"] {
+            assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+        }
+        assert_eq!(e.mount("/tmp/a", 0), 0);
+        assert_eq!(e.bind("/tmp/a", "/tmp/b"), 0);
+        let ns = e.k.files.namespaced();
+        crate::page_cache::BEFORE_WRITER.with(|before| {
+            *before.borrow_mut() = Some(Box::new(move || {
+                let id = ns.mount_id(b"/tmp/b");
+                ns.reconfigure_mount(id, mount_flags::READONLY).unwrap();
+                let file = ns.open(b"/tmp/a/f", 0o101, 0o600).unwrap();
+                file.write(b"bytes").unwrap();
+            }));
+        });
+        assert_eq!(e.on(OPEN, "/tmp/b/f", [flags, 0o600]), EROFS, "{flags:o}");
+        let fd = opened(&mut e, "/tmp/a/f", 0);
+        let stat = e.k.files.descriptor(fd).unwrap().file.stat().unwrap();
+        assert_eq!(stat.size, 5, "{flags:o}");
+    }
+}
+
+/// A mount that is read-only already stays so when asked again, with a file
+/// still open for writing on it from when its file system alone was not.
+#[test]
+fn a_read_only_mount_is_made_read_only_again_with_a_writer() {
+    const MOUNT_SETATTR: u64 = 442;
+    let mut e = Env::new();
+    e.on(MKDIR, "/tmp/m", [0o755, 0]);
+    assert_eq!(e.mount("/tmp/m", 0), 0);
+    let fd = opened(&mut e, "/tmp/m/f", 0o101);
+    assert_eq!(read_only(&mut e, "/tmp/m", false), EBUSY);
+    // The flag is the mount's, and the option its file system's.
+    let (at, options) = (e.put(1, "/tmp/m"), e.put(2, "rw"));
+    assert_eq!(
+        e.call(MOUNT, [0, at, 0, MS_REMOUNT | MS_RDONLY, options]),
+        0
+    );
+    assert_eq!(read_only(&mut e, "/tmp/m", false), 0);
+    let (at, attributes) = (e.put(1, "/tmp/m"), e.put(2, ""));
+    for (i, word) in [1u64, 0, 0, 0].into_iter().enumerate() {
+        let to = paludarium_types::GuestAddr(attributes + 8 * i as u64);
+        e.m.write(to, &word.to_le_bytes()).unwrap();
+    }
+    let here = (-100i64) as u64;
+    assert_eq!(e.call(MOUNT_SETATTR, [here, at, 0, attributes, 32]), 0);
+    close(&mut e, fd);
+}
+
+/// The root that a `chroot` holds is the new namespace's after an `unshare`, so
+/// that the old one's mount is not in use by it.
+#[test]
+fn a_root_held_moves_to_the_copy_of_its_mount() {
+    const CLONE_NEWNS: u64 = 0x20000;
+    let mut e = Env::new();
+    assert_eq!(e.on(CHROOT, "/", [0, 0]), 0);
+    let first = e.k.files.root_keeps();
+    assert!(first.is_some());
+    assert_eq!(e.call(UNSHARE, [CLONE_NEWNS, 0, 0, 0, 0]), 0);
+    let now = e.k.files.namespaced().held_mount(b"/", true).unwrap();
+    assert_ne!(e.k.files.root_keeps(), first);
+    assert_eq!(e.k.files.root_keeps(), Some(now.pin().unique()));
+}
+
+/// An open from a folder of one proc file system that walks into another looks
+/// its file up in that one.
+#[test]
+fn an_open_out_of_a_proc_folder_is_in_the_file_system_it_comes_to() {
+    const OPENAT: u64 = 257;
+    let mut e = Env::new();
+    for (at, options) in [("/tmp/b", "subset=pid"), ("/tmp/c", "")] {
+        assert_eq!(e.on(MKDIR, at, [0o755, 0]), 0);
+        let (at, kind, options) = (e.put(0, at), e.put(1, "proc"), e.put(2, options));
+        assert_eq!(e.call(MOUNT, [kind, at, kind, 0, options]), 0);
+    }
+    let folder = opened(&mut e, "/tmp/b", 0o200000);
+    let name = e.put(0, "../c/uptime");
+    for flags in [O_PATH, 0] {
+        assert!(
+            e.call(OPENAT, [folder, name, flags, 0, 0]) >= 0,
+            "{flags:o}"
+        );
+    }
+}
+
+/// `/dev/fd` leads to a folder of the proc file system mounted on `/proc`, which
+/// an open of it keeps in use.
+#[test]
+fn an_open_of_dev_fd_keeps_the_mount_it_leads_to_in_use() {
+    for path in ["/proc/self/fd", "/dev/fd", "/dev/fd/"] {
+        let mut e = Env::new();
+        let (at, kind) = (e.put(0, "/proc"), e.put(1, "proc"));
+        assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+        let fd = opened(&mut e, path, 0o200000);
+        assert_eq!(e.on(UMOUNT2, "/proc", [0, 0]), EBUSY, "{path}");
+        close(&mut e, fd);
+        assert_eq!(e.on(UMOUNT2, "/proc", [0, 0]), 0, "{path}");
     }
 }
