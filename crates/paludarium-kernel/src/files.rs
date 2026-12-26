@@ -16421,14 +16421,10 @@ fn kept_by_folder(
     if dir as i32 == -100 || raw.first() == Some(&b'/') && !scoped {
         return None;
     }
-    let (folder, keeps) = {
-        let fds = c.files.fds.lock().unwrap_or_else(PoisonError::into_inner);
-        let d = fds.get(&(dir as u32))?;
-        generated_mount(&d.path)?;
-        (
-            crate::permissions::trimmed(&d.path).to_vec(),
-            d.keeps.clone()?,
-        )
+    // As the walk itself reads it: another thread may open another file by its
+    // number meanwhile.
+    let WalkFrom::Descriptor(d) = c.files.walk_from(dir).ok()? else {
+        return None;
     };
     generated_mount(&d.path)?;
     let folder = crate::permissions::trimmed(&d.path).to_vec();
@@ -16438,7 +16434,11 @@ fn kept_by_folder(
     }
     let mount = keeps.mount();
     let root = mount.kernels_root()?;
-    let base = |path: &[u8]| generated_mount(path).map(|(_, base, _)| base);
+    const SHM: &[u8] = b"/dev/shm";
+    let base = |path: &[u8]| match path.strip_prefix(SHM) {
+        Some([] | [b'/', ..]) => Some(SHM),
+        _ => generated_mount(path).map(|(_, base, _)| base),
+    };
     let top = if scoped { &folder[..] } else { root };
     let names = |text: &[u8]| -> Vec<Vec<u8>> {
         text.split(|&b| b == b'/')
@@ -16477,13 +16477,14 @@ fn kept_by_folder(
                 continue;
             }
         }
-        // Onto a mount that is on this one (`/dev/pts`).
-        if base(&next) != base(root) {
+        // Its files are a guest's, links among them.
+        if base(&at) == Some(SHM) {
             return None;
         }
         at = next;
     }
-    Some(keeps)
+    // Not on a mount that is on this one (`/dev/pts`).
+    (base(&at) == base(root)).then_some(keeps)
 }
 /// Opening `/proc/self/fd/<n>`: a new handle on the file descriptor `n`
 /// holds, as Linux opens the link's file again. A file with a path is opened

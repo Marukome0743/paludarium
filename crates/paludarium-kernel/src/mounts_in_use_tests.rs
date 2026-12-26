@@ -809,49 +809,119 @@ fn one_mount_tells_whether_an_open_may_write_and_counts_it() {
     assert!(wrong.is_empty(), "{} wrong: {shown:#?}", wrong.len());
 }
 
-/// An open that may make a file on a read-only mount tells what its walk fails
-/// with first: `EROFS` is for a last name alone that is not there.
+/// An open that may make a file on a read-only mount answers as on a writable
+/// one, but for a name it would make there (`EROFS`): on a host's folder and
+/// on a tmpfs.
 #[test]
-fn a_walk_that_fails_comes_before_the_read_only_mount() {
-    const CREAT: u64 = 0o101;
-    let (mut e, _folder) = start_up("walk-first");
+fn a_read_only_mount_refuses_only_what_a_writable_one_makes() {
+    const CREAT: u64 = 0o100;
+    let (mut e, _folder) = start_up("same-walk");
     assert_eq!(e.on(MKDIR, "/m", [0o755, 0]), 0);
     let (at, kind) = (e.put(0, "/m"), e.put(1, "tmpfs"));
     assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+    let long = "l".repeat(200);
+    let longer = "l".repeat(256);
     for mount in ["/data", "/m"] {
         let fd = opened(&mut e, &format!("{mount}/file"), CREAT);
         close(&mut e, fd);
-        for (name, target) in [
+        assert_eq!(e.on(MKDIR, &format!("{mount}/d"), [0o755, 0]), 0);
+        let mut links: Vec<_> = [
             ("loop", "loop"),
-            ("to-absent", "absent/child"),
             ("to-new", "new"),
-            ("to-file", "file/child"),
-            ("to-slash", "file/"),
-        ] {
-            let (target, name) = (e.put(0, target), e.put(1, &format!("{mount}/{name}")));
-            assert_eq!(e.call(SYMLINK, [target, name, 0, 0, 0]), 0);
+            ("to-absent", "absent/new"),
+            ("to-slash", "new/"),
+            ("to-file", "file"),
+            ("to-file-slash", "file/"),
+            ("to-longer-slash", &format!("{longer}/")[1..]),
+            ("n0", "new"),
+            ("d0", "d"),
+            ("d/leaf", "new"),
+        ]
+        .map(|(name, text)| (name.to_owned(), text.to_owned()))
+        .into();
+        for i in 1..41 {
+            links.push((format!("n{i}"), format!("n{}", i - 1)));
+            links.push((format!("d{i}"), format!("d{}", i - 1)));
         }
+        for (name, text) in links {
+            let (text, name) = (e.put(0, &text), e.put(2, &format!("{mount}/{name}")));
+            assert_eq!(e.call(SYMLINK, [text, name, 0, 0, 0]), 0);
+        }
+        let names = [
+            "new",
+            "new/",
+            "./new",
+            "d/../new",
+            "file",
+            "file/",
+            "file/new",
+            "file/new/",
+            "d",
+            "d/",
+            "absent/new",
+            "absent/new/",
+            "absent/../new",
+            "loop",
+            "loop/",
+            "loop/new",
+            "to-new",
+            "to-new/",
+            "to-absent",
+            "to-slash",
+            "to-file",
+            "to-file/",
+            "to-file-slash",
+            "to-longer-slash",
+            "n39",
+            "n40",
+            "n39/",
+            "n40/",
+            "d39/new",
+            "d40/new",
+            "d40/new/",
+            "d38/leaf",
+            "d39/leaf",
+            "d40/leaf",
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .chain([
+            long.clone(),
+            longer.clone(),
+            format!("{long}/"),
+            format!("{longer}/"),
+            format!("absent/{longer}"),
+        ]);
+        // `O_EXCL`, `O_NOFOLLOW`, both.
+        let ways = [0, 0o200, 0o400000, 0o400200];
+        let cases: Vec<_> = names.flat_map(|n| ways.map(|w| (n.clone(), w))).collect();
+        let open = |e: &mut Env, (name, way): &(String, u64)| {
+            let fd = e.on(OPEN, &format!("{mount}/{name}"), [CREAT | way, 0o600]);
+            if let Ok(fd) = u64::try_from(fd) {
+                close(e, fd);
+            }
+            fd.min(0)
+        };
+        let mut wanted = Vec::new();
+        for case in &cases {
+            let error = open(&mut e, case);
+            let mut new = false;
+            for name in ["new", "d/new", &long] {
+                new |= e.on(UNLINK, &format!("{mount}/{name}"), [0, 0]) == 0;
+            }
+            assert!(!new || error == 0, "{mount} {case:?}");
+            wanted.push(if new { -30 } else { error });
+        }
+        assert!(wanted.iter().filter(|&&error| error == -30).count() > 20);
         assert_eq!(read_only(&mut e, mount, false), 0);
-        for (name, error) in [
-            ("new", -30),
-            ("absent/child", -2),
-            ("absent/child/deep", -2),
-            ("file/child", -20),
-            ("loop", -40),
-            ("to-new", -30),
-            ("to-absent", -2),
-            ("to-file", -20),
-            ("absent/../new", -2),
-            ("absent/new/", -2),
-            ("loop/", -21),
-            ("new/", -21),
-            ("file/", -21),
-            ("to-slash", -21),
-            ("./new", -30),
-        ] {
-            let got = e.on(OPEN, &format!("{mount}/{name}"), [CREAT, 0o600]);
-            assert_eq!(got, error, "{mount}/{name}");
+        let mut wrong = Vec::new();
+        for (case, wanted) in cases.iter().zip(wanted) {
+            let got = open(&mut e, case);
+            if got != wanted {
+                wrong.push((&case.0[..case.0.len().min(20)], case.1, got, wanted));
+            }
         }
+        assert!(wrong.is_empty(), "{mount}: {} {wrong:?}", wrong.len());
     }
 }
 
@@ -877,5 +947,23 @@ fn a_walk_onto_a_child_mount_leaves_the_folders_mount() {
             after.mount_unique(b"/dev/pts").unwrap(),
             "{name}"
         );
+    }
+    // Back from there it is on the folder's again.
+    for (name, on_folder) in [
+        ("null", true),
+        ("pts/../null", true),
+        ("shm/../null", true),
+        ("pts/../pts", false),
+        ("shm", false),
+    ] {
+        let mut e = Env::new();
+        let dev = e.k.files.namespaced().mount_unique(b"/dev").unwrap();
+        let folder = opened(&mut e, "/dev", 0o200000);
+        assert_eq!(e.call(UNSHARE, [CLONE_NEWNS, 0, 0, 0, 0]), 0);
+        let path = e.put(0, name);
+        let fd = u32::try_from(e.call(OPENAT, [folder, path, O_PATH, 0, 0])).unwrap();
+        let on = e.k.files.descriptor(u64::from(fd)).unwrap().keeps;
+        let on = on.is_some_and(|on| on.unique() == dev);
+        assert_eq!(on, on_folder, "{name}");
     }
 }

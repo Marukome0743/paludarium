@@ -342,6 +342,12 @@ pub trait FileSystem: HostFs {
     ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
         Ok((self.open(path, flags, mode)?, None))
     }
+    /// What [`HostFs::open`] of `path` with `flags`, `O_CREAT` among them,
+    /// finds by the same walk just before it makes a file: the file there, or
+    /// none. For the file systems from start-up, which alone are asked.
+    fn there_to_make(&self, _path: &[u8], _flags: u32) -> Result<Option<FileStat>, Errno> {
+        Err(Errno::EIO)
+    }
     /// `statfs`'s `f_flags` for `path`: `ST_VALID`, and `ST_RELATIME` as
     /// mountinfo shows.
     fn statfs_flags(&self, _path: &[u8]) -> u64 {
