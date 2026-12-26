@@ -135,6 +135,21 @@ static long here(int k) {
     }
     return 0;
 }
+static int sized(int d, const char *p) { struct stat s; int f = openat(d, p, O_RDONLY); if (f < 0) return -errno; if (fstat(f, &s)) s.st_size = -1; close(f); return S_ISDIR(s.st_mode) ? 0 : (int)s.st_size; }
+/* What covers a folder above it, not the folder: `/dir` there is another one. */
+static void below_another(int way, int k) {
+    static const char *const p[] = {"name", "sub/in", "./name", "sub/../name", "sub/./../sub/in", "../dir/name", "../name", "../../covered-calls/dir/name", "own", "sub/../own", "cover"};
+    char t[256]; struct stat s; int d = way ? AT_FDCWD : under;
+    if (k == 0) for (int i = 0; i < 11; i++) { printf(" %s=%d", p[i], sized(d, p[i])); int r = e(fstatat(d, p[i], &s, 0)); printf(":%d", r ? -r : S_ISDIR(s.st_mode) ? 0 : (int)s.st_size); }
+    if (k == 1) { int f = openat(d, "sub", O_RDONLY | O_DIRECTORY), u = openat(f, "..", O_RDONLY | O_DIRECTORY); printf(" in=%d", sized(f, "in")); printf(" up=%d", sized(f, "../name")); printf(" %d", sized(u, "name")); u = openat(d, "..", O_RDONLY | O_DIRECTORY); printf(" above=%d", sized(u, "dir/name")); }
+    if (k == 2) { printf(" enter=%d", way ? e(chdir("sub")) : e(fchdir(openat(d, "sub", O_RDONLY | O_DIRECTORY)))); printf(" in=%d", sized(AT_FDCWD, "in")); printf(" up=%d", e(chdir(".."))); printf(" name=%d", sized(AT_FDCWD, "name"));
+        printf(" up=%d", e(chdir(".."))); printf(" name=%d", sized(AT_FDCWD, "dir/name")); }
+    if (k == 3) { snprintf(t, sizeof t, way ? "/proc/self/cwd/name" : "/proc/self/fd/%d/name", under); printf(" link=%d", sized(AT_FDCWD, t)); snprintf(t, sizeof t, way ? "/proc/self/cwd/sub/../name" : "/proc/self/fd/%d/sub/../name", under); printf(" up=%d", sized(AT_FDCWD, t)); }
+    if (k == 4) { static const char *const q[] = {"sub/../name", "sub/../../name", "../name", "/name"};
+        for (int in = 0; in < 2; in++) for (int i = 0; i < 4; i++) { unsigned long how[3] = {0, 0, in ? 0x10 : 8}; int f = syscall(437, d, q[i], how, 24); int r = e(f); if (f >= 0) { fstat(f, &s); r = -(int)s.st_size; close(f); } printf(" %s=%d", q[i], -r); } }
+    if (k == 5) { printf(" new=%d", e(mkdirat(d, "sub/../new", 0755))); printf(" here=%d", e(fstatat(d, "new", &s, 0))); printf(" there=%d", e(stat(B "/dir/new", &s))); }
+    if (k == 6) { long r = syscall(SYS_getcwd, t, sizeof t); printf(" cwd=%d", r > 0); if (r > 0) printf(" %s", t); }
+}
 int main(void) {
     static const char *const how[] = {"tmpfs", "bind"};
     setvbuf(stdout, 0, 2, 0); umask(022);
@@ -166,6 +181,23 @@ int main(void) {
         }
         int st; waitpid(c, &st, 0); if (st) printf("status %x\n", st);
         while (!umount2(B "/dir", MNT_DETACH)) ;
+        while (!umount2(B, MNT_DETACH)) ;
+    }
+    for (int way = 0; way < 2; way++) for (int k = 0; k < 7; k++) {
+        pid_t c = fork();
+        if (!c) {
+            if (mount("base", B, "tmpfs", 0, 0) || mkdir(B "/dir", 0755)) printf("base %d\n", errno);
+            fill(B "/dir", 0);
+            under = open(B "/dir", O_RDONLY | O_DIRECTORY);
+            if (chdir(way ? B "/dir" : "/")) printf("enter %d\n", errno);
+            if (mount("above", B, "tmpfs", 0, 0) || mkdir(B "/dir", 0755)) printf("above %d\n", errno);
+            fill(B "/dir", 1);
+            printf("above, %s %d:", way ? "AT_FDCWD" : "descriptor", k);
+            below_another(way, k);
+            printf("\n");
+            _exit(0);
+        }
+        int st; waitpid(c, &st, 0); if (st) printf("status %x\n", st);
         while (!umount2(B, MNT_DETACH)) ;
     }
     printf("rmdir=%d\nend\n", e(rmdir(B)));

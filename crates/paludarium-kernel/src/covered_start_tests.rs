@@ -58,6 +58,20 @@ fn opened_size(e: &mut Env, dir: u64, path: &str) -> i64 {
 /// `/tmp/t/dir` with a `name` of 3 bytes and `own`, open and the working
 /// directory, and since covered by one with a `name` of 5 bytes and `cover`.
 fn covered(bind: bool) -> (Env, u64) {
+    let (mut e, fd) = uncovered();
+    if bind {
+        mount(&mut e, "/tmp/t/other", "/tmp/t/dir");
+    } else {
+        mount(&mut e, "", "/tmp/t/dir");
+        make(&mut e, "/tmp/t/dir/name", "cover");
+        make(&mut e, "/tmp/t/dir/cover", "");
+        assert_eq!(on(&mut e, 83, "/tmp/t/dir/sub"), 0);
+        make(&mut e, "/tmp/t/dir/sub/name", "cover");
+    }
+    (e, fd)
+}
+/// [`covered`] before anything is mounted there.
+fn uncovered() -> (Env, u64) {
     let mut e = Env::new();
     assert_eq!(on(&mut e, 83, "/tmp/t"), 0);
     mount(&mut e, "", "/tmp/t");
@@ -72,15 +86,6 @@ fn covered(bind: bool) -> (Env, u64) {
     fill(&mut e, "/tmp/t/other", "cover", "cover");
     let fd = open(&mut e, CWD, "/tmp/t/dir", DIRECTORY) as u64;
     assert_eq!(on(&mut e, 80, "/tmp/t/dir"), 0);
-    if bind {
-        mount(&mut e, "/tmp/t/other", "/tmp/t/dir");
-    } else {
-        mount(&mut e, "", "/tmp/t/dir");
-        make(&mut e, "/tmp/t/dir/name", "cover");
-        make(&mut e, "/tmp/t/dir/cover", "");
-        assert_eq!(on(&mut e, 83, "/tmp/t/dir/sub"), 0);
-        make(&mut e, "/tmp/t/dir/sub/name", "cover");
-    }
     (e, fd)
 }
 fn each(mut check: impl FnMut(&mut Env, u64, &str)) {
@@ -122,10 +127,13 @@ fn a_name_is_looked_up_in_the_covered_directory() {
 /// a directory above it and in a new namespace.
 #[test]
 fn each_lookup_starts_below_what_covers_the_directory_then() {
-    const UMOUNT: u64 = 166;
+    let unmount = |e: &mut Env, at: &str| {
+        let path = e.put(0, at);
+        assert_eq!(e.call(166, [path, 0, 0, 0, 0]), 0, "{at}");
+    };
     each(|e, dir, what| {
         assert_eq!(size(e, dir, "name"), 3, "{what}");
-        assert_eq!(on(e, UMOUNT, "/tmp/t/dir"), 0, "{what}");
+        unmount(e, "/tmp/t/dir");
         for round in 0..3 {
             for _ in 0..2 {
                 assert_eq!(size(e, dir, "name"), 3, "{what}, {round}, clear");
@@ -135,14 +143,16 @@ fn each_lookup_starts_below_what_covers_the_directory_then() {
             mount(e, "", at);
             for _ in 0..2 {
                 assert_eq!(size(e, dir, "name"), 3, "{what}, {round}, covered");
-                assert_eq!(size(e, dir, "sub/../name"), ENOENT, "{what}, {round}");
+                if at == "/tmp/t/dir" {
+                    assert_eq!(size(e, dir, "sub/../name"), ENOENT, "{what}, {round}");
+                }
             }
             if round == 2 && dir == CWD {
                 assert_eq!(e.call(272, [0x2_0000, 0, 0, 0, 0]), 0, "{what}");
                 assert_eq!(size(e, dir, "name"), 3, "{what}, copied");
                 assert_eq!(size(e, dir, "sub/../name"), ENOENT, "{what}, copied");
             }
-            assert_eq!(on(e, UMOUNT, at), 0, "{what}, {round}");
+            unmount(e, at);
         }
         assert_eq!(size(e, dir, "sub/../name"), 3, "{what}");
     });
@@ -320,4 +330,192 @@ fn a_working_directory_moved_beneath_a_mount() {
     assert_eq!(e.call(429, [tree, empty, CWD, dir, 0x204]), 0);
     assert_eq!(size(&mut e, CWD, "name"), 12);
     assert_eq!(size(&mut e, CWD, "/tmp/t/dir/name"), 5);
+}
+
+/// The text of the link `path`, or its error.
+fn link(e: &mut Env, path: &str) -> String {
+    let path = e.put(0, path);
+    let length = e.call(89, [path, OUT, 512, 0, 0]);
+    text(e, length)
+}
+/// What a call that gave `length` left at [`OUT`].
+fn text(e: &mut Env, length: i64) -> String {
+    let mut text = vec![0; length.max(0) as usize];
+    e.m.read(GuestAddr(OUT), &mut text).unwrap();
+    format!("{length} {}", String::from_utf8_lossy(&text))
+}
+/// The inotify events there are now, but for the numbers of their watches.
+fn events(e: &mut Env, fd: u64) -> String {
+    let length = e.call(0, [fd, OUT, 0x800, 0, 0]);
+    let mut left = vec![0; length.max(0) as usize];
+    e.m.read(GuestAddr(OUT), &mut left).unwrap();
+    let (mut left, mut told) = (&left[..], String::new());
+    while !left.is_empty() {
+        let word = |at: usize| u32::from_le_bytes(left[at..at + 4].try_into().unwrap());
+        let end = 16 + word(12) as usize;
+        let name = String::from_utf8_lossy(&left[16..end]).replace('\0', "");
+        told += &format!("{}:{:x}:{name} ", word(0), word(4));
+        left = &left[end..];
+    }
+    told
+}
+
+type Probe = fn(&mut Env, u64) -> String;
+/// Calls that show, compare or measure a path, which a cover on the working
+/// directory changes nothing of.
+const PROBES: &[(&str, Probe)] = &[
+    ("the names of descriptors", |e, _| {
+        let mut told = String::new();
+        for (path, flags) in [
+            ("name", 2),
+            ("sub/name", 0),
+            ("sub", DIRECTORY),
+            (".", DIRECTORY),
+        ] {
+            let fd = open(e, CWD, path, flags);
+            told += &link(e, &format!("/proc/self/fd/{fd}"));
+            told += &link(e, &format!("/proc/1/fd/{fd}"));
+        }
+        told
+    }),
+    ("a name that moves and goes", |e, dir| {
+        let fd = open(e, CWD, "name", 0);
+        let below = open(e, CWD, "sub/name", 0);
+        let mut told = String::new();
+        for (from, to) in [("name", "moved"), ("sub", "other")] {
+            let (from, to) = (e.put(0, from), e.put(1, to));
+            told += &format!("{} ", e.call(264, [dir, from, dir, to, 0]));
+        }
+        told += &link(e, &format!("/proc/self/fd/{fd}"));
+        told += &link(e, &format!("/proc/self/fd/{below}"));
+        told += &format!("{} ", on(e, 87, "moved"));
+        told + &link(e, &format!("/proc/self/fd/{fd}"))
+    }),
+    ("a working directory that is renamed", |e, dir| {
+        assert_eq!(on(e, 80, "sub"), 0);
+        let (from, to) = (e.put(0, "sub"), e.put(1, "other"));
+        let done = e.call(264, [dir, from, dir, to, 0]);
+        let found = size(e, CWD, "name");
+        let length = e.call(79, [OUT, 256, 0, 0, 0]);
+        format!("{done} {found} {}", text(e, length))
+    }),
+    ("the working directory and its links", |e, _| {
+        let mut told = String::new();
+        for path in [".", "/proc/self/cwd", "/proc/1/cwd", "/proc/1/task/1/cwd"] {
+            let path = e.put(0, path);
+            assert_eq!(e.call(4, [path, OUT, 0, 0, 0]), 0);
+            let device = e.m.read_u64(GuestAddr(OUT)).unwrap();
+            let inode = e.m.read_u64(GuestAddr(OUT + 8)).unwrap();
+            told += &format!("{device}:{inode} ");
+        }
+        told + &link(e, "/proc/self/cwd") + &link(e, "/proc/1/cwd")
+    }),
+    ("a root there", |e, _| {
+        let done = on(e, 161, ".");
+        let length = e.call(79, [OUT, 256, 0, 0, 0]);
+        format!("{done} {}", text(e, length))
+    }),
+    ("a root there, by the links", |e, _| {
+        let own = open(e, CWD, "/proc/self", DIRECTORY) as u64;
+        let done = on(e, 161, ".");
+        let root = e.put(0, "root");
+        let length = e.call(267, [own, root, OUT, 256, 0]);
+        format!("{done} {}", text(e, length))
+    }),
+    ("a root there in a new namespace", |e, _| {
+        let done = on(e, 161, ".");
+        let own = e.call(272, [0x2_0000, 0, 0, 0, 0]);
+        format!(
+            "{done} {own} {} {}",
+            size(e, CWD, "/sub"),
+            size(e, CWD, "sub")
+        )
+    }),
+    ("a path as long as may be", |e, dir| {
+        let mut told = String::new();
+        for length in [4070, 4080, 4083] {
+            let mut path = b"./".repeat((length - 4) / 2);
+            path.resize(length - 4, b'/');
+            path.extend_from_slice(b"name\0");
+            let at = 0x60_8000;
+            e.m.write(GuestAddr(at), &path).unwrap();
+            for dir in [CWD, dir] {
+                told += &format!("{} ", e.call(262, [dir, at, OUT, 0, 0]));
+            }
+        }
+        told
+    }),
+    ("the events of inotify", |e, _| {
+        let fd = e.call(294, [0o4000, 0, 0, 0, 0]) as u64;
+        for path in ["..", ".", "sub", "name"] {
+            let path = e.put(0, path);
+            assert!(e.call(254, [fd, path, 0xfff, 0, 0]) > 0);
+        }
+        assert_eq!(on(e, 90, "."), 0);
+        assert_eq!(on(e, 90, "sub"), 0);
+        make(e, "new", "x");
+        let (from, to) = (e.put(0, "new"), e.put(1, "sub/new"));
+        assert_eq!(e.call(82, [from, to, 0, 0, 0]), 0);
+        assert_eq!(on(e, 87, "name"), 0);
+        events(e, fd)
+    }),
+    ("a rule of Landlock on a directory above", |e, _| {
+        let above = open(e, CWD, "/tmp/t", 0o10_000_000 | DIRECTORY) as u64;
+        // READ_FILE and MAKE_REG, both handled and allowed below `/tmp/t`.
+        e.m.write_u64(GuestAddr(OUT), 0x14).unwrap();
+        let rules = e.call(444, [OUT, 8, 0, 0, 0]) as u64;
+        e.m.write_u64(GuestAddr(OUT), 0x14).unwrap();
+        e.m.write_u64(GuestAddr(OUT + 8), above).unwrap();
+        let added = e.call(445, [rules, 1, OUT, 0, 0]);
+        assert_eq!(e.call(157, [38, 1, 0, 0, 0]), 0);
+        let held = e.call(446, [rules, 0, 0, 0, 0]);
+        let mut told = format!("{added} {held} ");
+        for (path, flags) in [
+            ("name", 0),
+            ("sub/name", 0),
+            ("new", CREAT),
+            ("sub/new", CREAT),
+        ] {
+            told += &format!("{} ", open(e, CWD, path, flags).min(0));
+        }
+        told
+    }),
+    ("the name of a mapping", |e, _| {
+        let fd = open(e, CWD, "name", 0) as u64;
+        let at = e.call6(9, [0, 4096, 1, 2, fd, 0]);
+        assert!(at > 0);
+        let maps = open(e, CWD, "/proc/self/maps", 0) as u64;
+        let length = e.call(0, [maps, OUT, 0x4000, 0, 0]);
+        let maps = text(e, length);
+        let line = maps.lines().find(|line| line.contains("name"));
+        line.and_then(|line| line.split(' ').next_back())
+            .unwrap_or("none")
+            .into()
+    }),
+    ("the mount of a descriptor", |e, _| {
+        let fd = open(e, CWD, "name", 0) as u64;
+        for (at, word) in [32 | fd << 32, 0, 2, 0].into_iter().enumerate() {
+            e.m.write_u64(GuestAddr(OUT + at as u64 * 8), word).unwrap();
+        }
+        // STATMOUNT_BY_FD.
+        let done = e.call(457, [OUT, OUT + 0x100, 0x400, 1, 0]);
+        format!("{done}")
+    }),
+];
+
+#[test]
+fn a_cover_changes_no_path_that_is_shown_compared_or_measured() {
+    let mut wrong = Vec::new();
+    for (what, probe) in PROBES {
+        let (mut e, fd) = uncovered();
+        let expected = probe(&mut e, fd);
+        for bind in [false, true] {
+            let (mut e, fd) = covered(bind);
+            let found = probe(&mut e, fd);
+            if found != expected {
+                wrong.push(format!("{what}, bind {bind}:\n {expected}\n {found}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
