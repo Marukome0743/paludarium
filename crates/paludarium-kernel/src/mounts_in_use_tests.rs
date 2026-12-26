@@ -826,6 +826,7 @@ fn a_walk_that_fails_comes_before_the_read_only_mount() {
             ("to-absent", "absent/child"),
             ("to-new", "new"),
             ("to-file", "file/child"),
+            ("to-slash", "file/"),
         ] {
             let (target, name) = (e.put(0, target), e.put(1, &format!("{mount}/{name}")));
             assert_eq!(e.call(SYMLINK, [target, name, 0, 0, 0]), 0);
@@ -841,10 +842,40 @@ fn a_walk_that_fails_comes_before_the_read_only_mount() {
             ("to-absent", -2),
             ("to-file", -20),
             ("absent/../new", -2),
+            ("absent/new/", -2),
+            ("loop/", -21),
+            ("new/", -21),
+            ("file/", -21),
+            ("to-slash", -21),
             ("./new", -30),
         ] {
             let got = e.on(OPEN, &format!("{mount}/{name}"), [CREAT, 0o600]);
             assert_eq!(got, error, "{mount}/{name}");
         }
+    }
+}
+
+/// A walk from a folder of another mount namespace that goes onto a mount on
+/// that one is not on the folder's mount.
+#[test]
+fn a_walk_onto_a_child_mount_leaves_the_folders_mount() {
+    const OPENAT: u64 = 257;
+    const CLONE_NEWNS: u64 = 0x2_0000;
+    for (name, flags) in [("pts/ptmx", O_PATH), ("pts", O_PATH), ("pts/.", 0o200000)] {
+        let mut e = Env::new();
+        let before = e.k.files.namespaced();
+        let folder = opened(&mut e, "/dev", 0o200000);
+        assert_eq!(e.call(UNSHARE, [CLONE_NEWNS, 0, 0, 0, 0]), 0);
+        let after = e.k.files.namespaced();
+        let path = e.put(0, name);
+        let fd = e.call(OPENAT, [folder, path, flags, 0, 0]);
+        let fd = u32::try_from(fd).unwrap();
+        let on = e.k.files.descriptor(u64::from(fd)).unwrap().keeps.unwrap();
+        assert_ne!(on.unique(), before.mount_unique(b"/dev").unwrap(), "{name}");
+        assert_eq!(
+            on.unique(),
+            after.mount_unique(b"/dev/pts").unwrap(),
+            "{name}"
+        );
     }
 }

@@ -16404,7 +16404,8 @@ fn mount_reached(
 /// for a walk of `raw` from there, with `flags` and the `RESOLVE_*` flags
 /// `resolve`, which ends on that mount. It follows the links the kernel makes in
 /// the mount, and `..` as far as its root, which is as far as one that is
-/// unmounted goes; a scoped walk goes as far as the folder.
+/// unmounted goes; a scoped walk goes as far as the folder. None for one that
+/// ends on another mount.
 fn kept_by_folder(
     c: &Context<'_>,
     dir: u64,
@@ -16434,6 +16435,7 @@ fn kept_by_folder(
     }
     let mount = keeps.mount();
     let root = mount.kernels_root()?;
+    let base = |path: &[u8]| generated_mount(path).map(|(_, base, _)| base);
     let top = if scoped { &folder[..] } else { root };
     let names = |text: &[u8]| -> Vec<Vec<u8>> {
         text.split(|&b| b == b'/')
@@ -16471,6 +16473,10 @@ fn kept_by_folder(
                 left.extend(names(&text));
                 continue;
             }
+        }
+        // Onto a mount that is on this one (`/dev/pts`).
+        if base(&next) != base(root) {
+            return None;
         }
         at = next;
     }

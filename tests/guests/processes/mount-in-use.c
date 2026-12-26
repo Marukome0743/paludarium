@@ -378,7 +378,8 @@ static void one_mount(void) {
 /* What a walk fails with before the last name of a file to make comes before
  * the read-only mount. */
 static void walks_that_fail(void) {
-    static const char *const names[] = {"new", "absent/child", "absent/a/b", "file/child", "loop", "to-new", "to-absent"};
+    static const char *const names[] = {"new", "absent/child", "absent/a/b", "file/child", "loop", "to-new", "to-absent",
+                                        "loop/", "new/", "file/", "absent/new/", "to-slash", "."};
     char own[] = "/mount-in-use-XXXXXX";
     int made = mkdtemp(own) != NULL, status = 0;
     if (!made) printf("no folder on the root: %d\n", errno);
@@ -389,7 +390,8 @@ static void walks_that_fail(void) {
         pid_t pid = fork();
         if (pid == 0) {
             check("names", unshare(CLONE_NEWNS) || chdir(at) || mknod("file", S_IFREG | 0644, 0));
-            check("links", symlink("loop", "loop") || symlink("new", "to-new") || symlink("absent/child", "to-absent"));
+            check("links", symlink("loop", "loop") || symlink("new", "to-new") || symlink("absent/child", "to-absent") ||
+                           symlink("file/", "to-slash"));
             /* Of the root itself, by the path that leads to its mount. */
             check("read-only", remount(i ? "/" : "../m", MS_RDONLY));
             printf("made on %s:", i ? "the root" : "m");
@@ -401,7 +403,7 @@ static void walks_that_fail(void) {
             printf(", by a path %d\n", fd < 0 ? errno : 0);
             fflush(stdout);
             check("writable", remount(i ? "/" : "../m", 0));
-            check("clear", unlink("file") || unlink("loop") || unlink("to-new") || unlink("to-absent"));
+            check("clear", unlink("file") || unlink("loop") || unlink("to-new") || unlink("to-absent") || unlink("to-slash"));
             fflush(stdout);
             _exit(0);
         }
