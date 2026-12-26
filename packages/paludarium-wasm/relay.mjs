@@ -18,6 +18,10 @@ import { PROTOCOL, VERSION, WINDOW, ENETUNREACH, canonicalIp, errnoOf, joinAddre
 const MESSAGE = 1024 * 1024;
 /** How long a connection may wait for its request. */
 const REQUEST_TIMEOUT = 10_000;
+/** How long the last bytes of a peer that is gone wait for the client's credit. */
+const PATIENCE = 100;
+/** The most the relay reads from a peer at a time, and holds of a connection's bytes. */
+const READ = 64 * 1024;
 /** How long a ticket lets a client connect to an address a name resolved to: the kernel's 10 minutes, and its 60-second lookup cache. */
 export const TICKET_LIFETIME = 15 * 60_000;
 
@@ -151,7 +155,7 @@ export function createRelay({ allow, origins, secret = randomBytes(32), maxConne
 /** One WebSocket: a lookup, or a connection. */
 class Peer {
   constructor(relay, socket, head, peers) {
-    Object.assign(this, { relay, socket, peers, buffer: Buffer.from(head ?? []), fragments: null, state: "request", tcp: null, outstanding: 0, received: 0, written: 0, closed: false, failed: false });
+    Object.assign(this, { relay, socket, peers, buffer: Buffer.from(head ?? []), fragments: null, state: "request", tcp: null, room: WINDOW, unsent: null, peerEnded: false, peerClosed: false, received: 0, written: 0, closed: false, failure: undefined });
     socket.setNoDelay(true);
     socket.on("data", chunk => this.receive(chunk));
     socket.on("error", () => this.gone());
@@ -201,6 +205,8 @@ class Peer {
     } else if (this.fragments || (opcode !== 1 && opcode !== 2)) return this.close(1002);
     else if (!fin) { this.fragments = { opcode, parts: [payload], size: payload.length }; return; }
     if (opcode === 1) this.message(payload.toString());
+    // What comes for a peer that is gone goes nowhere, and is credited so that the client knows that nothing waits here.
+    else if (this.tcp && this.peerClosed) this.json({ op: "credit", bytes: payload.length });
     else if (this.state === "open") this.upload(payload);
     else if (this.state !== "done") this.close(1008);
   }
@@ -220,9 +226,38 @@ class Peer {
     if (message?.op === "end") this.tcp.end();
     else if (message?.op === "nodelay") this.tcp.setNoDelay(message.on === true);
     else if (message?.op === "credit" && Number.isSafeInteger(message.bytes) && message.bytes >= 0) {
-      this.outstanding = Math.max(0, this.outstanding - message.bytes);
-      if (this.outstanding < WINDOW) this.tcp.resume();
+      this.room = Math.min(WINDOW, this.room + message.bytes);
+      this.download();
+    } else if (message?.op === "withdraw" && Number.isSafeInteger(message.bytes) && message.bytes >= 0) {
+      const bytes = Math.min(message.bytes, this.room);
+      this.room -= bytes; this.json({ op: "withdrawn", bytes });
     } else this.close(1008);
+  }
+  /**
+   * Sends the client what came from the peer, no more than its window and
+   * its credit allow. It reads on once all went, though the window is full: until
+   * some bytes wait here, the peer's end or a reset may be the next to come.
+   */
+  download() {
+    let taken = true;
+    if (this.unsent && this.room > 0) {
+      const part = this.unsent.subarray(0, this.room);
+      this.unsent = part.length < this.unsent.length ? this.unsent.subarray(part.length) : null;
+      this.room -= part.length;
+      taken = this.send(2, part);
+      if (!taken) this.socket.once("drain", () => { if (!this.closed) this.download(); });
+    }
+    // The peer's end, a reset and the close may come while some of its bytes still wait for credit: they follow the last of them.
+    if (!this.unsent && this.failure !== undefined) { this.json({ op: "failed", errno: this.failure }); this.failure = undefined; this.peerEnded = false; }
+    if (!this.unsent && this.peerEnded) { this.peerEnded = false; this.json({ op: "end" }); }
+    if (this.peerClosed) {
+      // Nothing is read while bytes wait here, so only a send of the client's that failed found this. A client that
+      // sends and does not read on is to hear of it, and one that is gone without a word would leave them here for good.
+      if (this.unsent) this.expiry ??= setTimeout(() => { if (!this.closed) { this.unsent = null; this.download(); } }, PATIENCE);
+      else { this.state = "done"; this.linger(30_000); }
+      return;
+    }
+    if (taken && !this.unsent) this.tcp.resume(); else this.tcp.pause();
   }
   /**
    * Writes the client's bytes to the peer, and credits them back once
@@ -234,7 +269,7 @@ class Peer {
     if (this.received > WINDOW + MESSAGE) return this.close(1008);
     this.tcp.write(payload, () => {
       this.received -= payload.length; this.written += payload.length;
-      if (!this.closed && (this.written >= WINDOW / 4 || this.tcp.writableLength === 0)) { this.json({ op: "credit", bytes: this.written }); this.written = 0; }
+      if (!this.closed && (this.written >= WINDOW / 4 || this.tcp.writableLength === 0 || this.tcp.destroyed)) { this.json({ op: "credit", bytes: this.written }); this.written = 0; }
     });
   }
   async resolve(name) {
@@ -249,22 +284,23 @@ class Peer {
     this.state = "connecting";
     const target = splitAddress(message.address);
     if (!target || !this.relay.permits(target.ip, target.port, message.tickets)) { this.json({ op: "failed", errno: ENETUNREACH }); return this.linger(10_000); }
+    if (Number.isSafeInteger(message.window) && message.window > 0) this.room = Math.min(message.window, WINDOW);
     // Half-open, as TCP: the peer's end leaves the client able to send.
-    const tcp = this.tcp = connect({ host: target.ip, port: target.port, allowHalfOpen: true });
+    // Read into one buffer, a read at a time: a paused socket then reads nothing more, and a reset drops no bytes
+    // that were read before it. What waits in the buffer is sent before the next read, for which the socket is resumed.
+    const buffer = Buffer.allocUnsafeSlow(READ);
+    const tcp = this.tcp = connect({ host: target.ip, port: target.port, allowHalfOpen: true, onread: { buffer, callback: count => {
+      if (!this.closed) { this.unsent = buffer.subarray(0, count); this.download(); }
+      return true;
+    } } });
     tcp.on("connect", () => {
       if (this.closed) return;
       this.state = "open";
-      this.json({ op: "connected", local: joinAddress(canonicalIp(tcp.localAddress) ?? tcp.localAddress, tcp.localPort) });
+      this.json({ op: "connected", local: joinAddress(canonicalIp(tcp.localAddress) ?? tcp.localAddress, tcp.localPort), window: this.room });
     });
-    tcp.on("data", chunk => {
-      if (this.closed) return;
-      this.outstanding += chunk.length;
-      if (!this.send(2, chunk)) { tcp.pause(); this.socket.once("drain", () => { if (this.outstanding < WINDOW) tcp.resume(); }); }
-      if (this.outstanding >= WINDOW) tcp.pause();
-    });
-    tcp.on("end", () => { if (!this.closed) this.json({ op: "end" }); });
-    tcp.on("error", cause => { if (!this.closed && !this.failed) { this.failed = true; this.json({ op: "failed", errno: errnoOf(cause) }); } });
-    tcp.on("close", () => { this.state = "done"; this.linger(30_000); });
+    tcp.on("end", () => { if (this.closed) return; this.peerEnded = true; this.download(); });
+    tcp.on("error", cause => { this.failure ??= errnoOf(cause); });
+    tcp.on("close", () => { this.peerClosed = true; if (this.closed) this.state = "done"; else this.download(); });
   }
   send(opcode, payload) {
     const length = payload.length, header = Buffer.alloc(length < 126 ? 2 : length < 65536 ? 4 : 10);
@@ -299,7 +335,7 @@ class Peer {
   }
   /** Ends the connection's TCP stream to the peer after what the client sent, and forgets the client. */
   gone() {
-    this.closed = true; clearTimeout(this.timer); clearTimeout(this.lingering);
+    this.closed = true; clearTimeout(this.timer); clearTimeout(this.lingering); clearTimeout(this.expiry);
     const tcp = this.tcp;
     if (tcp && !tcp.destroyed) { tcp.end(); tcp.resume(); setTimeout(() => tcp.destroy(), 30_000).unref(); }
   }

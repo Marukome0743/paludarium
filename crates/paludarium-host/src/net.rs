@@ -42,7 +42,6 @@ pub(crate) const PIECE: usize = 64 * 1024;
 /// With so much room left at the limit a stream keeps its storage while bytes
 /// go on coming ([`State::flowing`]); with less it gives it back as it is
 /// read.
-#[cfg(not(target_arch = "wasm32"))]
 const AMPLE: usize = 16 * PIECE;
 
 /// What limits the memory the streams of a session hold together
@@ -122,10 +121,6 @@ enum Life {
     /// Its sender found it broken by this error. The receiver still hands
     /// over what came, and the guest hears of nothing yet: no write finds
     /// room, and a read finds the bytes there are or waits.
-    #[cfg_attr(
-        target_arch = "wasm32",
-        expect(dead_code, reason = "the relay's driver has no sender of its own")
-    )]
     Breaking(Errno),
     /// It could not be made, or broke, and the guest hears of it.
     Failed(Errno),
@@ -494,7 +489,6 @@ impl State {
         0
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl State {
     /// How many bytes its driver may read from the host now, which then count
     /// at once, past the limit if need be; 0 while it is to read none. It may
@@ -593,7 +587,6 @@ impl Stream {
     }
     /// [`Self::set_memory`] for a connection to the host, whose storage
     /// counts, also what of it holds nothing: this process has it.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_host_memory(&self, memory: Arc<dyn Memory>) {
         self.lock().whole = true;
         self.set_memory(memory);
@@ -976,9 +969,12 @@ impl Stream {
             return bytes.len();
         }
         let mut n = 0;
-        if take == Take::All {
+        if take != Take::Memory {
             n = bytes.len();
-            s.kept = 0;
+            s.kept = match take {
+                Take::Expected => s.kept.saturating_sub(n),
+                _ => 0,
+            };
             s.grow(n);
             match bytes {
                 Cow::Owned(bytes) if s.received.is_empty() => s.received = bytes.into(),
@@ -1060,6 +1056,12 @@ impl Stream {
             s.recount();
         }
     }
+    /// The host's socket took `bytes` more of those the driver holds.
+    pub fn sent(&self, bytes: usize) {
+        let mut s = self.lock();
+        s.with_driver = s.with_driver.saturating_sub(bytes);
+        s.recount();
+    }
     /// [`Self::driver_holds`] where its memory has room for that; `false`,
     /// and nothing changed, where not. Past the limit it takes no more even
     /// in what is left of a page that counts, or it would hold more with each
@@ -1140,14 +1142,11 @@ impl Stream {
             s = self.signal.wait(s).unwrap_or_else(PoisonError::into_inner);
         }
     }
-    /// The sender found the connection broken by `error`. The receiver tells
-    /// the guest, behind what it still hands over: all that may count now
-    /// ([`Self::receiver_ends`]). This waits `patience` for that at most, and
-    /// the socket is to be shut both ways then: it wakes a receiver that goes
-    /// on, and has the host take nothing more for one that ended. With the
-    /// peer's end told or the stream closed, no receiver is waited for.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn breaks(&self, error: Errno, patience: std::time::Duration) {
+    /// The connection was found broken by `error`. The receiver tells the
+    /// guest, behind what it still hands over ([`Self::receiver_ends`]);
+    /// whether it is still to. With the peer's end told or the stream closed
+    /// the guest hears of the failure now.
+    pub fn broke(&self, error: Errno) -> bool {
         let mut s = self.lock();
         if s.life != Life::Open || s.received_end || s.closed {
             let heard = s.fails(error);
@@ -1155,11 +1154,24 @@ impl Stream {
             if heard {
                 self.wake(Event::Failed);
             }
-            return;
+            return false;
         }
         s.life = Life::Breaking(error);
+        #[cfg(not(target_arch = "wasm32"))]
         self.signal.notify_all();
+        true
+    }
+    /// [`Self::broke`] for a native driver's sender, which waits `patience`
+    /// at most for the receiver to hand over all that may count now. The
+    /// socket is to be shut both ways then: it wakes a receiver that goes on,
+    /// and has the host take nothing more for one that ended.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn breaks(&self, error: Errno, patience: std::time::Duration) {
+        if !self.broke(error) {
+            return;
+        }
         let start = std::time::Instant::now();
+        let mut s = self.lock();
         while matches!(s.life, Life::Breaking(_)) {
             let Some(left) = patience.checked_sub(start.elapsed()) else {
                 return;
@@ -1176,8 +1188,7 @@ impl Stream {
     /// (`false`), or a read failed. Only now does the guest hear of a failure,
     /// whoever found it, so that a read gives it as soon as anything tells of
     /// it; the end is told where there was none.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn receiver_ends(&self, end: Result<bool, Errno>) {
+    pub fn receiver_ends(&self, end: Result<bool, Errno>) {
         let mut s = self.lock();
         let event = match (s.life, end) {
             (Life::Failed(_), _) => None,
@@ -1213,6 +1224,53 @@ impl Stream {
     pub(crate) fn may_read(&self) -> Option<usize> {
         let mut s = self.lock();
         (!s.closed).then(|| s.may_read())
+    }
+    /// For a driver that does not wait: how many bytes it may read now
+    /// ([`State::may_read`]); with 0 it is kicked once that may be more.
+    pub fn wants(&self) -> usize {
+        let mut s = self.lock();
+        if s.closed {
+            return 0;
+        }
+        let n = s.may_read();
+        // It looks once more after it has told: what was given back before
+        // that kicks nobody.
+        if n == 0 && self.starves(&s) {
+            return s.may_read();
+        }
+        n
+    }
+    /// For a driver that does not wait: `bytes` are to come beyond what
+    /// [`Self::wants`] says, which count from now until they come
+    /// ([`Self::receive_expected`]) or are expected no more. How many of them
+    /// may: more than before only with ample room at the limit, and no more
+    /// than the buffer has room for.
+    pub fn expect(&self, bytes: usize) -> usize {
+        let mut s = self.lock();
+        let Some(memory) = s.memory.clone().filter(|_| !s.closed) else {
+            return 0;
+        };
+        let before = s.kept;
+        let room = s.receive_limit.saturating_sub(s.received.len());
+        s.kept = bytes.min(room.max(before));
+        if s.kept > before {
+            if memory.room() >= AMPLE && s.fits(0, 0) {
+                s.flowing = true;
+            } else {
+                s.kept = before;
+            }
+        } else {
+            s.flowing &= s.kept > 0;
+            s.recount();
+        }
+        s.kept
+    }
+    /// [`Self::receive_all`] of bytes a driver may have expected
+    /// ([`Self::expect`]).
+    pub fn receive_expected(&self, bytes: &[u8], ago: u64, first: Option<u64>) {
+        if self.put_in(Cow::Borrowed(bytes), ago, Take::Expected) > 0 {
+            self.wake(first.map_or(Event::Received, Event::ReceivedAt));
+        }
     }
     /// Waits until its receiver may read; `false` once the guest has closed
     /// the stream, or the sender found it broken. It is for one that knows
@@ -1285,8 +1343,7 @@ impl Stream {
         storage(&self.lock().received)
     }
     /// Whether a limit counts its memory.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn limited(&self) -> bool {
+    pub fn limited(&self) -> bool {
         self.lock().memory.is_some()
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1298,8 +1355,7 @@ impl Stream {
     /// For a native driver's receiver, which holds on to nothing: adds all
     /// it read, though the buffer be made smaller meanwhile, as
     /// [`Self::receive_arrived`] with the time `first` where it has that.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn receive_all(&self, bytes: &[u8], ago: u64, first: Option<u64>) {
+    pub fn receive_all(&self, bytes: &[u8], ago: u64, first: Option<u64>) {
         if self.put_in(Cow::Borrowed(bytes), ago, Take::All) > 0 {
             self.wake(first.map_or(Event::Received, Event::ReceivedAt));
         }
@@ -1313,6 +1369,8 @@ enum Take {
     Memory,
     /// All.
     All,
+    /// All, of those its driver expects ([`Stream::expect`]).
+    Expected,
 }
 
 /// What a native driver's sender is to do next.
@@ -1819,6 +1877,45 @@ mod tests {
         assert_eq!(stream.may_read(), Some(BUFFER));
         stream.receive_all(&[7; BUFFER], 0, None);
         assert_eq!(stream.may_read(), Some(0));
+    }
+    /// What a driver expects counts before it comes, and not twice as it does.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn expected_bytes_count_before_they_come() {
+        let limit = Limit::new(AMPLE + 2 * PIECE);
+        let stream = host_under(&limit);
+        assert_eq!((stream.expect(PIECE), limit.used()), (PIECE, PIECE));
+        stream.receive_expected(&[7; PIECE - 100], 0, None);
+        assert_eq!((stream.lock().kept, limit.used()), (100, PIECE + PAGE));
+        // No more than the buffer has room for, though never fewer than before.
+        assert_eq!(stream.expect(BUFFER), BUFFER - PIECE + 100);
+        stream.set_limits(BUFFER, PIECE);
+        assert_eq!(stream.expect(BUFFER), BUFFER - PIECE + 100);
+        // Less is given back at once, also with others at the limit; then
+        // no more is expected, but what was still is.
+        assert_eq!(stream.expect(PIECE), PIECE);
+        assert_eq!(limit.used(), 2 * PIECE);
+        limit.take_past(PAGE);
+        assert_eq!(stream.expect(2 * PIECE), PIECE);
+        assert_eq!(limit.used(), 2 * PIECE + PAGE);
+        assert_eq!(stream.expect(0), 0);
+        assert_eq!(limit.used(), PIECE + PAGE);
+        // Past what was expected all is taken, and nothing is left to expect.
+        stream.set_limits(BUFFER, BUFFER);
+        assert_eq!(stream.expect(PAGE), PAGE);
+        stream.receive_expected(&[7; 2 * PAGE], 0, None);
+        assert_eq!(stream.lock().kept, 0);
+        // Neither an end, a failure nor the close leaves any to count.
+        for over in [Stream::end, |s: &Stream| s.fail(Errno(104)), Stream::close] {
+            let limit = Limit::new(AMPLE + PIECE);
+            let stream = host_under(&limit);
+            assert_eq!(stream.expect(PIECE), PIECE);
+            over(&stream);
+            assert_eq!(limit.used(), 0);
+        }
+        // Without a limit nothing counts, so none is expected.
+        let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+        assert_eq!(stream.expect(PIECE), 0);
     }
     /// However a write grows the storage, it counts whole; where twice the
     /// storage does not fit the pages needed do, and where those do not, not
