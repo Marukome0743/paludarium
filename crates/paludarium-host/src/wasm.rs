@@ -160,6 +160,8 @@ impl Host for WasmHost {
     fn connect(
         &self,
         address: core::net::SocketAddr,
+        // The coordinator's side does not count yet (docs/guide/limitations.md).
+        _memory: Option<std::sync::Arc<dyn crate::net::Memory>>,
     ) -> Result<std::sync::Arc<crate::net::Stream>, Errno> {
         crate::wasm_net::connect(address)
     }

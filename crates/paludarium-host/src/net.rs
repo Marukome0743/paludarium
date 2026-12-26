@@ -10,7 +10,7 @@ use paludarium_types::Errno;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 /// The most bytes a stream holds in each direction before reads wait for
 /// the guest (receiving) or writes wait for the host (sending), unless the
@@ -30,17 +30,38 @@ pub trait Driver: Send + Sync {
 }
 
 /// The bytes in a page, whole ones of which a stream's bytes count as.
-const PAGE: usize = 4096;
+pub(crate) const PAGE: usize = 4096;
+/// What a stream may hold of the bytes received, however full the limit is,
+/// and the most its driver reads at once under a limit without memory kept
+/// for that. So however many bytes come at once, each stream goes past the
+/// limit by no more ([`Stream::wants`]).
+pub(crate) const FIRST: usize = 4 * PAGE;
+/// The most bytes a stream takes from the host at a time.
+pub(crate) const PIECE: usize = 64 * 1024;
+
+/// With so much room left at the limit a stream keeps its storage while bytes
+/// go on coming ([`State::flowing`]); with less it gives it back as it is
+/// read.
+#[cfg(not(target_arch = "wasm32"))]
+const AMPLE: usize = 16 * PIECE;
 
 /// What limits the memory the streams of a session hold together
 /// ([`Stream::set_memory`]).
 pub trait Memory: Send + Sync {
-    /// Counts `bytes` more, unless they do not fit; whether they did.
+    /// Counts `bytes` more, unless they do not fit; whether they did. Not
+    /// even none do once more counts than the limit.
     fn take(&self, bytes: usize) -> bool;
     /// Counts `bytes` more, past the limit if need be.
     fn take_past(&self, bytes: usize);
     /// Counts `bytes` no more.
     fn give(&self, bytes: usize);
+    /// How many bytes more fit.
+    fn room(&self) -> usize;
+    /// `stream` could not take what came for it: its driver is to be
+    /// kicked ([`Stream::relieve`]) once no more counts than the limit and
+    /// `need` bytes more fit, whoever gave memory back. What was before this
+    /// call is the caller's to find: it tries again.
+    fn starved(&self, stream: Weak<Stream>, need: usize);
 }
 
 /// Where a stream's connection stands.
@@ -92,8 +113,26 @@ pub struct Readiness {
     pub departures: u64,
 }
 
+/// Where the connection stands, whole: each change is made under one hold of
+/// the state's lock, and what a call finds follows from this alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Life {
+    Connecting,
+    Open,
+    /// Its sender found it broken by this error. The receiver still hands
+    /// over what came, and the guest hears of nothing yet: no write finds
+    /// room, and a read finds the bytes there are or waits.
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(dead_code, reason = "the relay's driver has no sender of its own")
+    )]
+    Breaking(Errno),
+    /// It could not be made, or broke, and the guest hears of it.
+    Failed(Errno),
+}
+
 struct State {
-    phase: Phase,
+    life: Life,
     local: Option<SocketAddr>,
     received: VecDeque<u8>,
     received_end: bool,
@@ -122,12 +161,27 @@ struct State {
     /// before it its time.
     stamp: Option<u64>,
     /// What limits the memory it holds, and what it counts there: whole
-    /// pages of the bytes received and of those to send.
+    /// pages of the bytes received and of those to send. A received byte
+    /// counts from when its driver has it from the host until the guest has
+    /// read it, and one to send from the guest's write until the host's
+    /// socket has it. `kept` is for what the driver may read at once. With
+    /// `whole`, as for a connection to the host, the storage of both queues
+    /// counts, not only what they hold ([`Stream::set_host_memory`]).
     memory: Option<Arc<dyn Memory>>,
     held: usize,
-    /// The bytes its driver took to send and still holds, or has to give,
-    /// which count with those to send.
+    kept: usize,
+    whole: bool,
+    /// The bytes of those to send its driver took and its host's socket has
+    /// not taken yet.
     with_driver: usize,
+    /// Its driver could not give it what came for want of memory: of so
+    /// many bytes, or with 0 of a limit no longer passed.
+    starved: Option<usize>,
+    /// Bytes go on coming, for which the storage of those received is kept
+    /// when they are read, and goes on counting: to give it back and take it
+    /// again for each piece takes longer than to read the piece. Its driver
+    /// says when no more came for a while ([`Stream::quiet`]).
+    flowing: bool,
 }
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -137,6 +191,7 @@ pub type Clock = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
 /// A TCP connection the guest opened: its phase, addresses and buffers.
 pub struct Stream {
+    this: Weak<Stream>,
     peer: SocketAddr,
     state: Mutex<State>,
     waker: Mutex<Option<StreamWaker>>,
@@ -225,6 +280,10 @@ pub fn fit<T>(queue: &mut VecDeque<T>) {
         queue.shrink_to(2 * queue.len().max(page));
     }
 }
+/// The whole pages `queue` takes.
+fn storage(queue: &VecDeque<u8>) -> usize {
+    pages(queue.capacity())
+}
 /// `bytes` in whole pages.
 const fn pages(bytes: usize) -> usize {
     bytes.div_ceil(PAGE) * PAGE
@@ -233,15 +292,29 @@ impl State {
     /// What it counts of its memory with `received` bytes more to read and
     /// `sending` more to send.
     fn counts(&self, received: usize, sending: usize) -> usize {
-        pages(self.received.len() + received)
+        if self.whole {
+            return storage(&self.received)
+                + pages(self.kept + received)
+                + storage(&self.sending)
+                + pages(self.with_driver + sending);
+        }
+        pages(self.received.len() + self.kept + received)
             + pages(self.sending.len() + self.with_driver + sending)
     }
     /// Counts what it holds now, more or less than before, past the limit if
     /// need be: bytes that went, or that came from where they counted.
     fn recount(&mut self) {
         let Some(memory) = &self.memory else { return };
-        fit(&mut self.received);
-        fit(&mut self.sending);
+        if self.whole && !self.flowing && self.received.is_empty() {
+            self.received = VecDeque::new();
+        } else if !self.flowing {
+            fit(&mut self.received);
+        }
+        if self.whole && self.sending.is_empty() {
+            self.sending = VecDeque::new();
+        } else {
+            fit(&mut self.sending);
+        }
         let now = self.counts(0, 0);
         if now < self.held {
             memory.give(self.held - now);
@@ -266,6 +339,186 @@ impl State {
         }
         true
     }
+    /// What the guest hears of [`Self::life`].
+    fn phase(&self) -> Phase {
+        match self.life {
+            Life::Connecting => Phase::Connecting,
+            Life::Open | Life::Breaking(_) => Phase::Open,
+            Life::Failed(error) => Phase::Failed(error),
+        }
+    }
+    /// The guest is to hear of `error`; whether it had not heard of one.
+    fn fails(&mut self, error: Errno) -> bool {
+        if matches!(self.life, Life::Failed(_)) {
+            return false;
+        }
+        self.life = Life::Failed(if error == Errno::EAGAIN {
+            Errno(105)
+        } else {
+            error
+        });
+        self.kept = 0;
+        self.flowing = false;
+        self.sending.clear();
+        self.recount();
+        self.arrivals += 1;
+        self.departures += 1;
+        true
+    }
+    /// The guest is to hear of the end of what comes.
+    fn ends(&mut self) {
+        self.kept = 0;
+        self.flowing = false;
+        self.recount();
+        self.received_end = true;
+        self.arrivals += 1;
+        self.departures += 1;
+    }
+    /// Has the storage of the bytes received, where that counts, take `n`
+    /// more: twice what it had where that fits, so that not each piece moves
+    /// those before it, and else the pages it needs.
+    fn grow(&mut self, n: usize) {
+        let len = self.received.len();
+        let need = pages(len + n);
+        if !self.whole || len + n <= self.received.capacity() {
+            return;
+        }
+        let twice = pages((2 * self.received.capacity()).min(self.receive_limit));
+        if let Some(memory) = self.memory.as_ref().filter(|_| twice > need) {
+            let now = self.counts(0, 0) - storage(&self.received) + twice;
+            let more = now.saturating_sub(self.held);
+            if more == 0 || memory.take(more) {
+                self.held += more;
+                self.received.reserve_exact(twice - len);
+                return;
+            }
+        }
+        self.received.reserve_exact(need - len);
+    }
+    /// Has the storage of the bytes to send take `n` more, if that fits:
+    /// twice what it had, or else the pages it needs.
+    fn grow_to_send(&mut self, n: usize) -> bool {
+        let len = self.sending.len();
+        if !self.whole || len + n <= self.sending.capacity() {
+            return self.fits(0, if self.whole { 0 } else { n });
+        }
+        let Some(memory) = self.memory.clone() else {
+            return true;
+        };
+        let need = pages(len + n);
+        let twice = pages((2 * self.sending.capacity()).min(self.send_limit)).max(need);
+        let more = |size: usize, s: &Self| {
+            let now = s.counts(0, 0) - storage(&s.sending) + size;
+            now.saturating_sub(s.held)
+        };
+        let size = if memory.take(more(twice, self)) {
+            twice
+        } else if memory.take(more(need, self)) || self.trim() && memory.take(more(need, self)) {
+            need
+        } else {
+            return false;
+        };
+        self.held += more(size, self);
+        self.sending.reserve_exact(size - len);
+        true
+    }
+    /// Has the sender take up to `max` bytes, in a copy of its own that
+    /// counts until it says they went. Near the limit the storage they
+    /// leave is given back at once.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hand_to_sender(&mut self, max: usize) -> Vec<u8> {
+        let n = max.min(self.sending.len());
+        let bytes = self.sending.drain(..n).collect();
+        self.with_driver += n;
+        if self.whole && self.memory.as_ref().is_some_and(|m| m.room() < AMPLE) {
+            self.sending.shrink_to(pages(self.sending.len()));
+        }
+        self.recount();
+        self.departures += 1;
+        bytes
+    }
+    /// Gives back the storage that counts with nothing in it, where that is
+    /// so much that moving the bytes that stay is worth it; whether it did.
+    fn trim(&mut self) -> bool {
+        let len = self.received.len();
+        self.flowing = false;
+        if !self.whole || self.received.capacity() <= len + len / 2 + PAGE {
+            return false;
+        }
+        self.received.shrink_to(pages(len));
+        self.recount();
+        true
+    }
+    /// Keeps memory for up to `want` bytes to come from the host, no more
+    /// than the buffer has room for, and says for how many: fewer near the
+    /// limit. At it a stream still takes what fills its [`FIRST`] bytes, which
+    /// then counts past the limit, so that its reader always goes on,
+    /// however it waits; with as much to read it takes none. The kernel
+    /// never takes more from the host than counts.
+    fn keep(&mut self, want: usize) -> usize {
+        let room = self.receive_limit.saturating_sub(self.received.len());
+        let want = want.min(room);
+        if self.memory.is_none() {
+            return want;
+        }
+        self.starved = None;
+        if want <= self.kept {
+            return want;
+        }
+        let before = self.kept;
+        for piece in [PIECE, PIECE / 4, PAGE] {
+            let piece = piece.min(want);
+            if piece <= before {
+                break;
+            }
+            self.kept = piece;
+            if self.fits(0, 0) {
+                return piece;
+            }
+        }
+        self.kept = before;
+        if before > 0 {
+            return before;
+        }
+        // What the pages that count already have left, or the first.
+        let waits = self.received.len();
+        let first = (pages(waits).max(FIRST) - waits).min(want);
+        if first > 0 {
+            self.kept = first;
+            self.recount();
+            return first;
+        }
+        if want > 0 {
+            self.starved = Some(PAGE);
+        }
+        0
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl State {
+    /// How many bytes its driver may read from the host now, which then count
+    /// at once, past the limit if need be; 0 while it is to read none. It may
+    /// start a read of so many and wait in it: nothing counts for one that
+    /// waits, so an idle connection counts nothing. A read started at the
+    /// limit fills the stream's [`FIRST`] bytes; one started below it is no
+    /// longer than that, and others may take the room meanwhile. Either way
+    /// it goes past the limit by that much at most, and its reader always
+    /// goes on, however it waits.
+    fn may_read(&mut self) -> usize {
+        self.starved = None;
+        let room = self.receive_limit.saturating_sub(self.received.len());
+        let Some(memory) = self.memory.clone() else {
+            return room;
+        };
+        if memory.take(0) || self.trim() && memory.take(0) {
+            return room.min(FIRST);
+        }
+        let n = FIRST.saturating_sub(self.received.len()).min(room);
+        if n == 0 && room > 0 {
+            self.starved = Some(0);
+        }
+        n
+    }
 }
 impl Drop for State {
     fn drop(&mut self) {
@@ -278,10 +531,11 @@ impl Stream {
     /// A stream connecting to `peer`, for a driver to take.
     #[must_use]
     pub fn new(peer: SocketAddr) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|this| Self {
+            this: Weak::clone(this),
             peer,
             state: Mutex::new(State {
-                phase: Phase::Connecting,
+                life: Life::Connecting,
                 local: None,
                 received: VecDeque::new(),
                 received_end: false,
@@ -302,7 +556,11 @@ impl Stream {
                 stamp: None,
                 memory: None,
                 held: 0,
+                kept: 0,
+                whole: false,
                 with_driver: 0,
+                starved: None,
+                flowing: false,
             }),
             waker: Mutex::new(None),
             driver: Mutex::new(None),
@@ -326,12 +584,26 @@ impl Stream {
         }
         self.kick();
     }
-    /// Counts the bytes it holds, both ways, in `memory`, as whole pages: a
-    /// write that does not fit is `ENOMEM`.
+    /// Counts the bytes it holds, both ways, in `memory`: a write that does
+    /// not fit is `ENOMEM`, and bytes from the host wait there until they do.
     pub fn set_memory(&self, memory: Arc<dyn Memory>) {
         let mut s = self.lock();
         s.memory = Some(memory);
         s.recount();
+    }
+    /// [`Self::set_memory`] for a connection to the host, whose storage
+    /// counts, also what of it holds nothing: this process has it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_host_memory(&self, memory: Arc<dyn Memory>) {
+        self.lock().whole = true;
+        self.set_memory(memory);
+    }
+    /// There may be memory again for what its driver could not give it
+    /// ([`Memory::starved`]).
+    pub fn relieve(&self) {
+        // A receiver that found no memory holds this until it waits.
+        drop(self.lock());
+        self.kick();
     }
     /// The driver the kernel tells of its changes.
     pub fn set_driver(&self, driver: Arc<dyn Driver>) {
@@ -359,9 +631,13 @@ impl Stream {
     pub fn arrival_times(&self) -> bool {
         self.arrival_times.load(Ordering::SeqCst)
     }
-    /// What the driver calls after each change it makes, with the change.
+    /// What the driver calls after each change it makes, with the change,
+    /// until the stream is closed.
     pub fn set_waker(&self, waker: Arc<dyn Fn(Event) + Send + Sync>) {
-        *self.waker.lock().unwrap_or_else(PoisonError::into_inner) = Some(waker);
+        let mut kept = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.lock().closed {
+            *kept = Some(waker);
+        }
     }
     fn wake(&self, event: Event) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -396,7 +672,7 @@ impl Stream {
     }
     #[must_use]
     pub fn phase(&self) -> Phase {
-        self.lock().phase
+        self.lock().phase()
     }
     /// The host's address of the connection, once it is open.
     #[must_use]
@@ -438,8 +714,8 @@ impl Stream {
             }
             return Ok((n, stamp));
         }
-        match s.phase {
-            Phase::Failed(e) => Err(e),
+        match s.life {
+            Life::Failed(e) => Err(e),
             _ if s.received_end => Ok((0, None)),
             _ => Err(Errno::EAGAIN),
         }
@@ -460,7 +736,7 @@ impl Stream {
             return Err(Errno::EAGAIN);
         }
         let n = buf.len().min(room);
-        if !s.fits(0, n) {
+        if !s.grow_to_send(n) {
             return Err(Errno::ENOMEM);
         }
         s.sending.extend(&buf[..n]);
@@ -472,11 +748,13 @@ impl Stream {
     }
     /// The room a write finds, or the error of one of any length.
     fn sendable(s: &State) -> Result<usize, Errno> {
-        match s.phase {
-            Phase::Failed(e) => Err(e),
+        match s.life {
+            Life::Failed(e) => Err(e),
             _ if s.send_shut || s.closed => Err(Errno::EPIPE),
-            Phase::Connecting => Err(Errno::EAGAIN),
-            Phase::Open => Ok(s.send_limit.saturating_sub(s.sending.len())),
+            Life::Connecting => Err(Errno::EAGAIN),
+            // Nothing sends them: a write waits for the error.
+            Life::Breaking(_) => Ok(0),
+            Life::Open => Ok(s.send_limit.saturating_sub(s.sending.len())),
         }
     }
     /// What a write looks at before its bytes ([`Self::write`]): `EAGAIN`
@@ -494,14 +772,23 @@ impl Stream {
     }
     /// Ends the guest's use of the stream; the driver sends what is queued
     /// and then closes the connection. The bytes received go, also those that
-    /// come later: nobody will read them.
+    /// come later: nobody will read them. Nobody hears of the connection from
+    /// then on either.
     pub fn close(&self) {
         {
             let mut s = self.lock();
             s.closed = true;
             s.received = VecDeque::new();
+            s.kept = 0;
             s.recount();
         }
+        let waker = self
+            .waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        // What it holds goes with no lock held.
+        drop(waker);
         self.kick();
     }
     #[must_use]
@@ -513,8 +800,7 @@ impl Stream {
     #[must_use]
     pub fn look(&self) -> (Readiness, Phase) {
         let s = self.lock();
-        let failed = matches!(s.phase, Phase::Failed(_));
-        let open = s.phase == Phase::Open;
+        let failed = matches!(s.life, Life::Failed(_));
         // A write takes any room, but the stream reads as writable only
         // once the room is at least half of what waits to be sent, as
         // Linux's `tcp_poll` asks (`sk_stream_is_writeable`): an
@@ -523,14 +809,19 @@ impl Stream {
         let room = s.send_limit.saturating_sub(waits);
         let ready = Readiness {
             readable: !s.received.is_empty() || s.received_end || failed,
-            writable: failed || (open && (s.send_shut || (room > 0 && room >= waits / 2))),
+            writable: match s.life {
+                Life::Connecting => false,
+                Life::Open => s.send_shut || (room > 0 && room >= waits / 2),
+                Life::Breaking(_) => s.send_shut,
+                Life::Failed(_) => true,
+            },
             read_closed: s.received_end || failed,
             write_closed: s.send_shut || s.closed,
             failed,
             arrivals: s.arrivals,
             departures: s.departures,
         };
-        (ready, s.phase)
+        (ready, s.phase())
     }
     /// The bytes waiting to be read and waiting to be sent.
     #[must_use]
@@ -556,10 +847,10 @@ impl Stream {
     pub fn connected(&self, local: Option<SocketAddr>) {
         {
             let mut s = self.lock();
-            if s.phase != Phase::Connecting {
+            if s.life != Life::Connecting {
                 return;
             }
-            s.phase = Phase::Open;
+            s.life = Life::Open;
             s.local = local;
             s.departures += 1;
         }
@@ -570,23 +861,9 @@ impl Stream {
     /// has no memory for: a call takes `EAGAIN` as one that is still to come,
     /// and would wait for good.
     pub fn fail(&self, error: Errno) {
-        let error = if error == Errno::EAGAIN {
-            Errno(105)
-        } else {
-            error
-        };
-        {
-            let mut s = self.lock();
-            if matches!(s.phase, Phase::Failed(_)) {
-                return;
-            }
-            s.phase = Phase::Failed(error);
-            s.sending.clear();
-            s.recount();
-            s.arrivals += 1;
-            s.departures += 1;
+        if self.lock().fails(error) {
+            self.wake(Event::Failed);
         }
-        self.wake(Event::Failed);
     }
     /// How many more received bytes the stream takes now.
     #[must_use]
@@ -651,21 +928,20 @@ impl Stream {
     }
     /// Adds received bytes, stamped with the clock's time; returns how
     /// many fitted. Where its memory has no room for them ([`Self::set_memory`])
-    /// it takes those that fill the pages it counts, and its first page all
+    /// it takes those that fill the pages it counts, and its [`FIRST`] bytes all
     /// the same, so that its reader always goes on.
     pub fn receive(&self, bytes: &[u8]) -> usize {
         self.receive_late(bytes, 0)
     }
     /// [`Self::receive`] of bytes that came `ago` nanoseconds before now.
     pub fn receive_late(&self, bytes: &[u8], ago: u64) -> usize {
-        self.take_in(Cow::Borrowed(bytes), ago, false)
+        self.take_in(Cow::Borrowed(bytes), ago, Take::Memory)
     }
-    /// [`Self::receive_late`] of bytes whose first came to the host at
-    /// `first` on its monotonic clock, as a driver that notes when bytes
-    /// came, before the stream has room for them, tells: their waiters are
-    /// woken as at that time ([`Event::ReceivedAt`]).
+    /// [`Self::receive_late`] of bytes the first of which came to the host
+    /// at `first` on its monotonic clock: their waiters are woken as at that
+    /// time ([`Event::ReceivedAt`]).
     pub fn receive_arrived(&self, bytes: &[u8], ago: u64, first: u64) -> usize {
-        let n = self.put_in(Cow::Borrowed(bytes), ago, false);
+        let n = self.put_in(Cow::Borrowed(bytes), ago, Take::Memory);
         if n > 0 {
             self.wake(Event::ReceivedAt(first));
         }
@@ -676,18 +952,18 @@ impl Stream {
     /// limit if need be, as Linux takes a segment that comes while nothing
     /// waits to be read (`sk_forced_mem_schedule`).
     pub fn receive_all_late(&self, bytes: Vec<u8>, ago: u64) -> usize {
-        self.take_in(Cow::Owned(bytes), ago, true)
+        self.take_in(Cow::Owned(bytes), ago, Take::All)
     }
-    fn take_in(&self, bytes: Cow<'_, [u8]>, ago: u64, all: bool) -> usize {
-        let n = self.put_in(bytes, ago, all);
+    fn take_in(&self, bytes: Cow<'_, [u8]>, ago: u64, take: Take) -> usize {
+        let n = self.put_in(bytes, ago, take);
         if n > 0 {
             self.wake(Event::Received);
         }
         n
     }
-    /// Adds what fits of `bytes` (all of them with `all`), stamped `ago`
-    /// nanoseconds before now; wakes no one.
-    fn put_in(&self, bytes: Cow<'_, [u8]>, ago: u64, all: bool) -> usize {
+    /// Adds what `take` says of `bytes`, stamped `ago` nanoseconds before
+    /// now; wakes no one.
+    fn put_in(&self, bytes: Cow<'_, [u8]>, ago: u64, take: Take) -> usize {
         let clock = self
             .clock
             .lock()
@@ -695,28 +971,38 @@ impl Stream {
             .clone();
         let mut s = self.lock();
         if s.closed {
+            s.kept = 0;
+            s.recount();
             return bytes.len();
         }
-        let n = if all {
-            bytes.len()
-        } else {
-            bytes
-                .len()
-                .min(s.receive_limit.saturating_sub(s.received.len()))
-        };
-        let n = if all || s.fits(n, 0) {
-            n
-        } else {
-            let waits = s.received.len();
-            n.min(pages(waits).max(PAGE) - waits)
-        };
-        match bytes {
-            Cow::Owned(bytes) if all && s.received.is_empty() => {
-                s.received = bytes.into();
+        let mut n = 0;
+        if take == Take::All {
+            n = bytes.len();
+            s.kept = 0;
+            s.grow(n);
+            match bytes {
+                Cow::Owned(bytes) if s.received.is_empty() => s.received = bytes.into(),
+                bytes => s.received.extend(&bytes[..]),
             }
-            bytes => s.received.extend(&bytes[..n]),
+            s.recount();
+        } else {
+            // Piece by piece, as long as there is memory: the driver waits to
+            // be kicked with what is left.
+            let mut told = false;
+            while n < bytes.len() {
+                let kept = s.keep(bytes.len() - n);
+                if kept > 0 {
+                    s.received.extend(&bytes[n..n + kept]);
+                    n += kept;
+                    s.kept = 0;
+                    s.recount();
+                } else if told || !self.starves(&s) {
+                    break;
+                } else {
+                    told = true;
+                }
+            }
         }
-        s.recount();
         s.came += n as u64;
         if n > 0 {
             s.arrivals += 1;
@@ -729,16 +1015,20 @@ impl Stream {
         }
         n
     }
+    /// Tells its memory that it is `starved`, if it is, for what is given
+    /// back from then on to kick its driver; whether it did.
+    fn starves(&self, s: &State) -> bool {
+        let Some((memory, need)) = s.memory.as_ref().zip(s.starved) else {
+            return false;
+        };
+        memory.starved(Weak::clone(&self.this), need);
+        true
+    }
     /// The peer ended its side. It wakes every waiter, both ways, as
     /// Linux's `tcp_fin` wakes them with no key (`sk_state_change`): an
     /// edge-triggered wait for output alone hears it too.
     pub fn end(&self) {
-        {
-            let mut s = self.lock();
-            s.received_end = true;
-            s.arrivals += 1;
-            s.departures += 1;
-        }
+        self.lock().ends();
         self.wake(Event::Ended);
     }
     /// The driver sent some of the queued bytes on, which stay queued until
@@ -771,11 +1061,14 @@ impl Stream {
         }
     }
     /// [`Self::driver_holds`] where its memory has room for that; `false`,
-    /// and nothing changed, where not.
+    /// and nothing changed, where not. Past the limit it takes no more even
+    /// in what is left of a page that counts, or it would hold more with each
+    /// answer.
     pub fn driver_takes(&self, bytes: usize) -> bool {
         let mut s = self.lock();
         let more = bytes.saturating_sub(s.with_driver);
-        if !s.fits(0, more) {
+        let past = s.memory.as_ref().is_some_and(|memory| !memory.take(0));
+        if more > 0 && past || !s.fits(0, more) {
             return false;
         }
         s.with_driver = bytes;
@@ -793,7 +1086,7 @@ impl Stream {
             } else {
                 s.sending.drain(..n).collect()
             };
-            if held {
+            if held && s.memory.is_some() {
                 s.with_driver += n;
             }
             s.recount();
@@ -823,18 +1116,17 @@ impl Stream {
 
     /// For a native driver's sender: waits for bytes to send, for the
     /// shutdown (unless `shut` says it was seen) or for the close, once
-    /// what is queued has gone.
+    /// what is queued has gone. The bytes count until the sender says they
+    /// went ([`Self::driver_holds`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn wait_to_send(&self, shut: bool) -> Sending {
         let mut s = self.lock();
         loop {
-            if matches!(s.phase, Phase::Failed(_)) {
+            if matches!(s.life, Life::Failed(_)) {
                 return Sending::Closed;
             }
             if !s.sending.is_empty() {
-                let n = s.sending.len().min(64 * 1024);
-                let bytes = s.sending.drain(..n).collect();
-                s.departures += 1;
+                let bytes = s.hand_to_sender(64 * 1024);
                 drop(s);
                 self.wake(Event::Sent);
                 return Sending::Bytes(bytes);
@@ -848,22 +1140,179 @@ impl Stream {
             s = self.signal.wait(s).unwrap_or_else(PoisonError::into_inner);
         }
     }
-    /// For a native driver's receiver: waits for room for received bytes;
-    /// `None` once the guest has closed the stream or it failed.
+    /// The sender found the connection broken by `error`. The receiver tells
+    /// the guest, behind what it still hands over: all that may count now
+    /// ([`Self::receiver_ends`]). This waits `patience` for that at most, and
+    /// the socket is to be shut both ways then: it wakes a receiver that goes
+    /// on, and has the host take nothing more for one that ended. With the
+    /// peer's end told or the stream closed, no receiver is waited for.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn wait_for_room(&self) -> Option<usize> {
+    pub(crate) fn breaks(&self, error: Errno, patience: std::time::Duration) {
         let mut s = self.lock();
+        if s.life != Life::Open || s.received_end || s.closed {
+            let heard = s.fails(error);
+            drop(s);
+            if heard {
+                self.wake(Event::Failed);
+            }
+            return;
+        }
+        s.life = Life::Breaking(error);
+        self.signal.notify_all();
+        let start = std::time::Instant::now();
+        while matches!(s.life, Life::Breaking(_)) {
+            let Some(left) = patience.checked_sub(start.elapsed()) else {
+                return;
+            };
+            s = self
+                .signal
+                .wait_timeout(s, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+    /// The receiver hands nothing over any more, as the peer ended its side
+    /// (`true`), the guest closed the stream or the sender found it broken
+    /// (`false`), or a read failed. Only now does the guest hear of a failure,
+    /// whoever found it, so that a read gives it as soon as anything tells of
+    /// it; the end is told where there was none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn receiver_ends(&self, end: Result<bool, Errno>) {
+        let mut s = self.lock();
+        let event = match (s.life, end) {
+            (Life::Failed(_), _) => None,
+            (Life::Breaking(_), Err(error)) => s.fails(error).then_some(Event::Failed),
+            (Life::Breaking(error), Ok(_)) => s.fails(error).then_some(Event::Failed),
+            (_, Err(error)) if !s.closed => s.fails(error).then_some(Event::Failed),
+            (_, Ok(true)) => {
+                s.ends();
+                Some(Event::Ended)
+            }
+            _ => {
+                s.kept = 0;
+                s.flowing = false;
+                s.recount();
+                None
+            }
+        };
+        drop(s);
+        if let Some(event) = event {
+            self.wake(event);
+        }
+    }
+    /// Whether its receiver has nothing more to do: the guest has closed the
+    /// stream, or the sender found it broken.
+    #[cfg(windows)]
+    pub(crate) fn over(&self) -> bool {
+        let s = self.lock();
+        s.closed || s.life != Life::Open
+    }
+    /// For a native driver's receiver: how many bytes it may read now
+    /// ([`State::may_read`]); `None` once the guest has closed the stream.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn may_read(&self) -> Option<usize> {
+        let mut s = self.lock();
+        (!s.closed).then(|| s.may_read())
+    }
+    /// Waits until its receiver may read; `false` once the guest has closed
+    /// the stream, or the sender found it broken. It is for one that knows
+    /// bytes to be there: an end behind none is heard without waiting for
+    /// the guest or for memory.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn wait_to_read(&self) -> bool {
+        let mut s = self.lock();
+        let mut told = false;
         loop {
-            if s.closed || matches!(s.phase, Phase::Failed(_)) {
-                return None;
+            if s.closed {
+                return false;
             }
-            let room = s.receive_limit.saturating_sub(s.received.len());
-            if room > 0 {
-                return Some(room);
+            if s.may_read() > 0 {
+                return true;
             }
+            // What stays at the host goes with the connection.
+            if s.life != Life::Open {
+                return false;
+            }
+            // It looks once more after it has told: what was given back
+            // before that kicks nobody.
+            if !told && self.starves(&s) {
+                told = true;
+                continue;
+            }
+            told = false;
             s = self.signal.wait(s).unwrap_or_else(PoisonError::into_inner);
         }
     }
+    /// For a native driver's receiver that reads without waiting, and so
+    /// keeps no memory from others for long: keeps some for a piece, and says
+    /// for how many bytes; 0 where that does not fit or the guest has closed
+    /// the stream. They count until [`Self::receive_all`], or until it says
+    /// that none came ([`Self::none_came`]).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn keep_piece(&self) -> usize {
+        let mut s = self.lock();
+        let piece = PIECE.min(s.receive_limit.saturating_sub(s.received.len()));
+        if s.closed || piece == 0 {
+            return 0;
+        }
+        s.kept = piece;
+        let mut fits = s.fits(0, 0);
+        if !fits {
+            s.kept = 0;
+            if s.trim() {
+                s.kept = piece;
+                fits = s.fits(0, 0);
+            }
+        }
+        if fits {
+            s.flowing = s.memory.as_ref().is_some_and(|m| m.room() >= AMPLE);
+            return piece;
+        }
+        s.kept = 0;
+        0
+    }
+    /// No bytes came for a while: what storage they had, and do not need,
+    /// is given back.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn quiet(&self) {
+        let mut s = self.lock();
+        s.flowing = false;
+        s.recount();
+    }
+    /// How many bytes the storage of those received has room for.
+    #[cfg(test)]
+    pub(crate) fn storage(&self) -> usize {
+        storage(&self.lock().received)
+    }
+    /// Whether a limit counts its memory.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn limited(&self) -> bool {
+        self.lock().memory.is_some()
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn none_came(&self) {
+        let mut s = self.lock();
+        s.kept = 0;
+        s.recount();
+    }
+    /// For a native driver's receiver, which holds on to nothing: adds all
+    /// it read, though the buffer be made smaller meanwhile, as
+    /// [`Self::receive_arrived`] with the time `first` where it has that.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn receive_all(&self, bytes: &[u8], ago: u64, first: Option<u64>) {
+        if self.put_in(Cow::Borrowed(bytes), ago, Take::All) > 0 {
+            self.wake(first.map_or(Event::Received, Event::ReceivedAt));
+        }
+    }
+}
+
+/// How many of the bytes that came a stream takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Take {
+    /// Those its buffer and its memory have room for.
+    Memory,
+    /// All.
+    All,
 }
 
 /// What a native driver's sender is to do next.
@@ -1030,12 +1479,14 @@ mod tests {
     struct Limit {
         max: usize,
         used: AtomicUsize,
+        starved: AtomicUsize,
     }
     impl Limit {
         fn new(max: usize) -> Arc<Self> {
             Arc::new(Self {
                 max,
                 used: AtomicUsize::new(0),
+                starved: AtomicUsize::new(0),
             })
         }
         fn used(&self) -> usize {
@@ -1056,6 +1507,20 @@ mod tests {
         fn give(&self, bytes: usize) {
             self.used.fetch_sub(bytes, Ordering::SeqCst);
         }
+        fn room(&self) -> usize {
+            self.max.saturating_sub(self.used())
+        }
+        fn starved(&self, _: Weak<Stream>, _: usize) {
+            self.starved.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    /// [`open_under`] of a connection to the host.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn host_under(limit: &Arc<Limit>) -> Arc<Stream> {
+        let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+        stream.set_host_memory(Arc::clone(limit) as Arc<dyn Memory>);
+        stream.connected(None);
+        stream
     }
     fn open_under(limit: &Arc<Limit>) -> Arc<Stream> {
         let stream = Stream::new("127.0.0.1:80".parse().unwrap());
@@ -1110,27 +1575,27 @@ mod tests {
     }
 
     #[test]
-    fn a_full_limit_leaves_a_stream_the_pages_it_counts_or_one() {
+    fn a_full_limit_leaves_a_stream_the_pages_it_counts_or_its_first() {
         let limit = Limit::new(0);
         let stream = open_under(&limit);
-        let bytes = [7; 3 * PAGE];
+        let bytes = [7; 3 * FIRST];
         assert_eq!(stream.receive(&bytes[..10]), 10);
         assert_eq!(limit.used(), PAGE);
-        assert_eq!(stream.receive(&bytes), PAGE - 10);
+        assert_eq!(stream.receive(&bytes), FIRST - 10);
         assert_eq!(stream.receive(&bytes), 0);
-        assert_eq!(limit.used(), PAGE);
+        assert_eq!(limit.used(), FIRST);
         // Read whole, it takes as much again; an end behind it is heard.
-        let mut read = [0; PAGE];
-        assert_eq!(stream.read(&mut read, false), Ok(PAGE));
-        assert_eq!(stream.receive(&bytes), PAGE);
+        let mut read = [0; FIRST];
+        assert_eq!(stream.read(&mut read, false), Ok(FIRST));
+        assert_eq!(stream.receive(&bytes), FIRST);
         stream.end();
-        assert_eq!(stream.read(&mut read, false), Ok(PAGE));
+        assert_eq!(stream.read(&mut read, false), Ok(FIRST));
         assert_eq!(stream.read(&mut read, false), Ok(0));
         assert_eq!(limit.used(), 0);
-        // The page it counts past the first is filled too.
-        stream.receive_all_late(bytes[..=PAGE].to_vec(), 0);
+        // The page it counts past those is filled too.
+        stream.receive_all_late(bytes[..=FIRST].to_vec(), 0);
         assert_eq!(stream.receive(&bytes), PAGE - 1);
-        assert_eq!(limit.used(), 2 * PAGE);
+        assert_eq!(limit.used(), FIRST + PAGE);
         // Nor does it take more than its buffer has room for.
         let stream = open_under(&limit);
         stream.set_limits(BUFFER, 100);
@@ -1157,6 +1622,14 @@ mod tests {
         assert_eq!(limit.used(), 2 * PAGE);
         assert!(stream.driver_takes(1));
         assert_eq!(limit.used(), PAGE);
+        // The rest of a page that counts already is room at the limit, and
+        // none past it.
+        limit.take_past(PAGE);
+        assert!(stream.driver_takes(2));
+        limit.take_past(PAGE);
+        assert!(!stream.driver_takes(3));
+        assert!(stream.driver_takes(1));
+        limit.give(2 * PAGE);
     }
 
     #[test]
@@ -1178,6 +1651,305 @@ mod tests {
         assert_eq!(stream.receive(&bytes[1..]), BUFFER - 1);
         assert_eq!(stream.read(&mut vec![0; BUFFER], false), Ok(BUFFER));
         assert_eq!(storage().0, 0);
+    }
+
+    struct Kicks(AtomicUsize);
+    impl Driver for Kicks {
+        fn kick(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_stream_takes_all_that_there_is_memory_for() {
+        let limit = Limit::new(1000 * PAGE);
+        let stream = open_under(&limit);
+        assert_eq!(stream.receive(&[7; 2 * PIECE + 1]), 2 * PIECE + 1);
+        assert_eq!(limit.starved.load(Ordering::SeqCst), 0);
+        // Told of what it could not take, its driver is kicked for it.
+        let limit = Limit::new(6 * PAGE);
+        let stream = open_under(&limit);
+        assert_eq!(stream.receive(&[7; 2 * PIECE]), 6 * PAGE);
+        assert_eq!(limit.starved.load(Ordering::SeqCst), 1);
+    }
+
+    /// Memory another gives back just before it hears who waits for some.
+    struct Late(std::sync::atomic::AtomicBool);
+    impl Memory for Late {
+        fn take(&self, _: usize) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn take_past(&self, _: usize) {}
+        fn give(&self, _: usize) {}
+        fn room(&self) -> usize {
+            0
+        }
+        fn starved(&self, _: Weak<Stream>, _: usize) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    #[test]
+    fn memory_given_back_as_a_stream_starts_to_wait_is_found() {
+        let open = || {
+            let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+            stream.set_memory(Arc::new(Late(false.into())));
+            stream.connected(None);
+            stream
+        };
+        // More than what it always takes.
+        let first = [7; FIRST];
+        assert_eq!(open().receive(&[7; 2 * FIRST]), 2 * FIRST);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tell, told) = std::sync::mpsc::channel();
+            let stream = open();
+            assert_eq!(stream.receive(&first), FIRST);
+            std::thread::spawn(move || tell.send(stream.wait_to_read()));
+            let kept = told.recv_timeout(std::time::Duration::from_secs(10));
+            assert_eq!(kept, Ok(true));
+        }
+    }
+    /// Many streams under one limit, each with a read under way of what it
+    /// might read when that began, and with bytes to send: whatever comes and
+    /// goes, when, and whoever reads it, the storage of all counts at every
+    /// step, and what came passes the limit by no more than the first bytes
+    /// of each stream.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn all_storage_counts_and_passes_the_limit_by_the_first_bytes_at_most() {
+        const MANY: usize = 12;
+        let mut random = 1u64;
+        let mut next = |below: usize| {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (random >> 33) as usize % below
+        };
+        for (max, sends) in [0, 2 * PAGE, 5 * FIRST, 1000 * PAGE]
+            .map(|max| [(max, false), (max, true)])
+            .concat()
+        {
+            let limit = Limit::new(max);
+            let streams: Vec<_> = (0..MANY).map(|_| host_under(&limit)).collect();
+            let mut under_way = [0; MANY];
+            // The sender's own copies.
+            let mut sending = [0; MANY];
+            for step in 0..20_000 {
+                let i = next(MANY);
+                let stream = &streams[i];
+                match next(if sends { 8 } else { 5 }) {
+                    // A driver that reads without waiting: some, all or none.
+                    0 | 1 if under_way[i] == 0 => {
+                        let piece = stream.keep_piece();
+                        match next(3) {
+                            _ if piece == 0 => {}
+                            0 => stream.none_came(),
+                            1 => stream.receive_all(&vec![7; piece], 0, None),
+                            _ => stream.receive_all(&vec![7; 1 + next(piece)], 0, None),
+                        }
+                        if next(20) == 0 {
+                            stream.quiet();
+                        }
+                    }
+                    // One that waits in its read: that begins, or some comes.
+                    0..=2 if under_way[i] == 0 => under_way[i] = stream.may_read().unwrap(),
+                    0..=2 => {
+                        let n = std::mem::take(&mut under_way[i]);
+                        let n = if next(2) == 0 { n } else { 1 + next(n) };
+                        stream.receive_all(&vec![7; n], 0, None);
+                    }
+                    // The guest makes its buffer smaller or larger.
+                    3 if next(8) == 0 => stream.set_limits(BUFFER, [100, FIRST, BUFFER][next(3)]),
+                    3 | 4 => {
+                        let _ = stream.read(&mut vec![0; 1 + next(2 * FIRST)], false);
+                    }
+                    5 => {
+                        let _ = stream.write(&vec![7; 1 + next(2 * PIECE)]);
+                    }
+                    6 if sending[i] == 0 && stream.queued().1 > 0 => {
+                        sending[i] = stream.lock().hand_to_sender(PIECE).len();
+                    }
+                    _ => {
+                        sending[i] = 0;
+                        stream.driver_holds(0);
+                    }
+                }
+                let has: usize = streams
+                    .iter()
+                    .zip(&sending)
+                    .map(|(stream, sent)| {
+                        let s = stream.lock();
+                        assert!(s.received.capacity() >= s.received.len());
+                        storage(&s.received) + storage(&s.sending) + pages(*sent)
+                    })
+                    .sum();
+                assert_eq!(limit.used(), has, "{max} {step}");
+                assert!(sends || has <= max + MANY * FIRST, "{max} {step}: {has}");
+            }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_stream_may_read_no_more_than_may_count() {
+        let limit = Limit::new(FIRST);
+        let stream = host_under(&limit);
+        let mut read = vec![0; 2 * FIRST];
+        // Below the limit, and at it.
+        assert_eq!(stream.may_read(), Some(FIRST));
+        stream.receive_all(&[7; 100], 0, None);
+        assert_eq!(stream.may_read(), Some(FIRST));
+        stream.receive_all(&[7; FIRST], 0, None);
+        assert_eq!(limit.used(), FIRST + PAGE);
+        // Past it, it fills its first bytes.
+        assert_eq!(stream.may_read(), Some(0));
+        assert_eq!(stream.read(&mut read[..200], false), Ok(200));
+        limit.take_past(FIRST);
+        assert_eq!(stream.may_read(), Some(100));
+        stream.receive_all(&[7; 100], 0, None);
+        assert_eq!(stream.may_read(), Some(0));
+        // Nor does it read more than its buffer has room for.
+        assert_eq!(stream.read(&mut read, false), Ok(FIRST));
+        stream.set_limits(BUFFER, 100);
+        assert_eq!(stream.may_read(), Some(100));
+        stream.close();
+        assert_eq!((stream.may_read(), stream.wait_to_read()), (None, false));
+        assert_eq!(limit.used(), FIRST);
+        // Without a limit it may read all it has room for.
+        let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+        assert_eq!(stream.may_read(), Some(BUFFER));
+        stream.receive_all(&[7; BUFFER], 0, None);
+        assert_eq!(stream.may_read(), Some(0));
+    }
+    /// However a write grows the storage, it counts whole; where twice the
+    /// storage does not fit the pages needed do, and where those do not, not
+    /// even with what is kept for bytes to come given back, nothing changes.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_storage_of_the_bytes_to_send_counts_whole() {
+        let limit = Limit::new(5 * PAGE);
+        let stream = host_under(&limit);
+        for (bytes, counts) in [(1, 1), (PAGE, 2), (PAGE, 4), (PAGE, 4), (PAGE, 5)] {
+            assert_eq!(stream.write(&vec![7; bytes]), Ok(bytes));
+            assert_eq!(limit.used(), counts * PAGE, "{bytes}");
+        }
+        assert_eq!(stream.write(&[7; PAGE]), Err(Errno::ENOMEM));
+        assert_eq!((stream.queued().1, limit.used()), (4 * PAGE + 1, 5 * PAGE));
+        // Taken by the sender, it counts there, and what is left alone here.
+        let bytes = stream.lock().hand_to_sender(3 * PAGE);
+        assert_eq!((bytes.len(), limit.used()), (3 * PAGE, 5 * PAGE));
+        stream.driver_holds(0);
+        assert_eq!(limit.used(), 2 * PAGE);
+        // What a flowing stream keeps empty goes back for a write.
+        let limit = Limit::new(AMPLE + PIECE);
+        let stream = host_under(&limit);
+        assert_eq!(stream.keep_piece(), PIECE);
+        stream.receive_all(&[7; PIECE], 0, None);
+        assert_eq!(stream.read(&mut [0; PIECE], false), Ok(PIECE));
+        assert_eq!(limit.used(), PIECE);
+        limit.take_past(AMPLE);
+        assert_eq!(stream.write(b"x"), Ok(1));
+        assert_eq!(limit.used(), AMPLE + PAGE);
+    }
+    /// Storage kept for what is to come counts, and goes back as soon as the
+    /// limit leaves no room for a piece, or none at all.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn kept_storage_goes_back_near_the_limit() {
+        const MAX: usize = AMPLE + 8 * PIECE;
+        for left in [PIECE - PAGE, 0] {
+            let limit = Limit::new(MAX);
+            let stream = host_under(&limit);
+            assert_eq!(stream.may_read(), Some(FIRST));
+            for _ in 0..2 {
+                assert_eq!(stream.keep_piece(), PIECE);
+                stream.receive_all(&[7; PIECE], 0, None);
+            }
+            let read = 2 * PIECE - 100;
+            assert_eq!(stream.read(&mut vec![0; read], false), Ok(read));
+            // With room it stays, and counts.
+            assert_eq!((stream.storage(), limit.used()), (2 * PIECE, 2 * PIECE));
+            // Others take all, or all but less than a piece.
+            limit.take_past(MAX - limit.used() - left);
+            if left > 0 {
+                assert_eq!(stream.keep_piece(), PIECE);
+                stream.none_came();
+            } else {
+                limit.take_past(PAGE);
+                assert_eq!(stream.may_read(), Some(FIRST));
+            }
+            assert_eq!(stream.storage(), PAGE, "{left}");
+            assert!(limit.used() < MAX);
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_closed_stream_reads_on_no_more() {
+        let limit = Limit::new(100 * PAGE);
+        let stream = host_under(&limit);
+        assert_eq!(stream.keep_piece(), PIECE);
+        assert_eq!(limit.used(), PIECE);
+        stream.receive_all(&[7; FIRST], 0, None);
+        assert_eq!(limit.used(), FIRST);
+        stream.close();
+        assert_eq!((stream.keep_piece(), stream.wait_to_read()), (0, false));
+        assert_eq!(limit.used(), 0);
+    }
+    #[test]
+    fn a_relief_waits_for_a_receiver_about_to_wait() {
+        let kicks = Arc::new(Kicks(AtomicUsize::new(0)));
+        let stream = open_under(&Limit::new(0));
+        stream.set_driver(Arc::clone(&kicks) as Arc<dyn Driver>);
+        let looking = stream.lock();
+        let relieved = {
+            let stream = Arc::clone(&stream);
+            std::thread::spawn(move || stream.relieve())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(kicks.0.load(Ordering::SeqCst), 0);
+        drop(looking);
+        relieved.join().unwrap();
+        assert_eq!(kicks.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_stream_takes_its_first_bytes_at_the_limit() {
+        let limit = Limit::new(0);
+        let kicks = Arc::new(Kicks(AtomicUsize::new(0)));
+        let kicked = || kicks.0.swap(0, Ordering::SeqCst);
+        let stream = open_under(&limit);
+        stream.set_driver(Arc::clone(&kicks) as Arc<dyn Driver>);
+        let bytes = vec![7; 2 * PIECE];
+        assert_eq!(stream.receive(&bytes[..10]), 10);
+        assert_eq!(limit.used(), PAGE);
+        assert_eq!(limit.starved.load(Ordering::SeqCst), 0);
+        // It fills the first; the rest waits until some is read.
+        assert_eq!(stream.receive(&bytes), FIRST - 10);
+        assert_eq!(stream.receive(&bytes), 0);
+        assert_eq!(limit.used(), FIRST);
+        assert!(limit.starved.load(Ordering::SeqCst) > 0);
+        assert_eq!(kicked(), 0);
+        let mut read = vec![0; FIRST];
+        assert_eq!(stream.read(&mut read[..10], false), Ok(10));
+        assert_eq!(kicked(), 1);
+        assert_eq!(stream.receive(&bytes), 10);
+        assert_eq!(stream.read(&mut read, false), Ok(FIRST));
+        assert_eq!((kicked(), limit.used()), (1, 0));
+        assert_eq!(stream.receive(&bytes), FIRST);
+        // Each has its own.
+        let other = open_under(&limit);
+        assert_eq!(other.receive(&bytes), FIRST);
+        assert_eq!(limit.used(), 2 * FIRST);
+        // The driver may read less than was kept for it.
+        assert_eq!(stream.read(&mut read, false), Ok(FIRST));
+        assert_eq!(stream.lock().keep(PIECE), FIRST);
+        assert_eq!(stream.receive(&bytes[..1]), 1);
+        assert_eq!(limit.used(), FIRST + PAGE);
+        // An end behind them is heard.
+        stream.end();
+        assert_eq!(stream.read(&mut read, false), Ok(1));
+        assert_eq!(stream.read(&mut read, false), Ok(0));
+        drop((stream, other));
+        assert_eq!(limit.used(), 0);
     }
 
     #[test]
@@ -1422,5 +2194,206 @@ mod tests {
         stream.set_limits(BUFFER, 0);
         assert_eq!(stream.receive_arrived(b"c", 0, 8_000), 0);
         assert_eq!(events.lock().unwrap().len(), 1);
+    }
+
+    /// Brings a stream to where `life` says, as its drivers do, with bytes
+    /// to read or none, the peer's end told or not.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn at(life: Life, bytes: usize, ended: bool) -> Arc<Stream> {
+        let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+        if life != Life::Connecting {
+            stream.connected(None);
+        }
+        stream.receive_all(&vec![7; bytes], 0, None);
+        match life {
+            // Where the end was told, a failure is told at once: a receiver
+            // still at work is needed for this one.
+            Life::Breaking(error) => {
+                assert!(!ended);
+                stream.breaks(error, std::time::Duration::ZERO);
+            }
+            _ if ended => stream.receiver_ends(Ok(true)),
+            _ => {}
+        }
+        if let Life::Failed(error) = life {
+            stream.fail(error);
+        }
+        assert_eq!(stream.lock().life, life);
+        stream
+    }
+
+    /// What each call finds in each place a connection can stand: with bytes
+    /// to read or none, the peer's end told or not, and the guest's sending
+    /// shut or not. All answers fit together: nothing says that a call would
+    /// not wait while it would.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn every_call_answers_by_where_the_connection_stands() {
+        const RESET: Errno = Errno(104);
+        const WAIT: Errno = Errno::EAGAIN;
+        let lives = [
+            Life::Connecting,
+            Life::Open,
+            Life::Breaking(RESET),
+            Life::Failed(RESET),
+        ];
+        for life in lives {
+            for bytes in [0, 3] {
+                for ended in [false, true] {
+                    for shut in [false, true] {
+                        let connecting = life == Life::Connecting;
+                        if connecting && (bytes > 0 || ended)
+                            || ended && matches!(life, Life::Breaking(_))
+                        {
+                            continue;
+                        }
+                        let case = format!("{life:?} {bytes} {ended} {shut}");
+                        let stream = at(life, bytes, ended);
+                        if shut {
+                            stream.shutdown_write();
+                        }
+                        let failed = matches!(life, Life::Failed(_));
+                        let read = match life {
+                            _ if bytes > 0 => Ok(bytes),
+                            Life::Failed(e) => Err(e),
+                            _ if ended => Ok(0),
+                            _ => Err(WAIT),
+                        };
+                        let write = match life {
+                            Life::Failed(e) => Err(e),
+                            _ if shut => Err(Errno::EPIPE),
+                            Life::Open => Ok(1),
+                            Life::Connecting | Life::Breaking(_) => Err(WAIT),
+                        };
+                        let (ready, phase) = stream.look();
+                        assert_eq!(phase, stream.phase(), "{case}");
+                        assert_eq!(matches!(phase, Phase::Failed(_)), failed, "{case}");
+                        assert_eq!(phase == Phase::Connecting, connecting, "{case}");
+                        assert_eq!(ready.failed, failed, "{case}");
+                        assert_eq!(ready.read_closed, failed || ended, "{case}");
+                        assert_eq!(ready.write_closed, shut, "{case}");
+                        assert_eq!(ready.readable, read != Err(WAIT), "{case}");
+                        // A connection still being made says of neither side
+                        // that a call would not wait.
+                        let writable = write != Err(WAIT) && !connecting;
+                        assert_eq!(ready.writable, writable, "{case}");
+                        assert_eq!(stream.check_write(), write.map(drop), "{case}");
+                        assert_eq!(stream.write(b"x"), write, "{case}");
+                        assert_eq!(stream.queued().1, usize::from(write == Ok(1)), "{case}");
+                        assert_eq!(stream.read(&mut [0; 9], true), read, "{case}");
+                        assert_eq!(stream.read(&mut [0; 9], false), read, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Where each event takes a connection from each place it can stand, and
+    /// what it tells: a failure is told once, whoever finds it and whichever
+    /// of the two threads ends first.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn every_event_moves_the_connection_once() {
+        type Move = fn(&Stream);
+        const A: Errno = Errno(104);
+        const B: Errno = Errno(32);
+        let moves: [(&str, Move); 7] = [
+            ("the sender breaks", |s| {
+                s.breaks(B, std::time::Duration::ZERO)
+            }),
+            ("the peer ended", |s| s.receiver_ends(Ok(true))),
+            ("the receiver stopped", |s| s.receiver_ends(Ok(false))),
+            ("a read failed", |s| s.receiver_ends(Err(B))),
+            ("the guest shut", Stream::shutdown_write),
+            ("the guest closed", Stream::close),
+            ("it opens", |s| s.connected(None)),
+        ];
+        for life in [Life::Open, Life::Breaking(A), Life::Failed(A)] {
+            for ended in [false, true] {
+                for closed in [false, true] {
+                    if ended && matches!(life, Life::Breaking(_)) {
+                        continue;
+                    }
+                    for (what, act) in moves {
+                        let case = format!("{life:?} {ended} {closed}: {what}");
+                        let stream = at(life, 0, ended);
+                        let events = Arc::new(Mutex::new(Vec::new()));
+                        let seen = Arc::clone(&events);
+                        stream.set_waker(Arc::new(move |event| {
+                            seen.lock().unwrap().push(event);
+                        }));
+                        if closed {
+                            stream.close();
+                            // Nor does what is set after it hear of anything.
+                            let seen = Arc::clone(&events);
+                            stream.set_waker(Arc::new(move |event| {
+                                seen.lock().unwrap().push(event);
+                            }));
+                        }
+                        act(&stream);
+                        let (to, told) = match (life, what) {
+                            (Life::Open, "the sender breaks") if ended || closed => {
+                                (Life::Failed(B), Some(Event::Failed))
+                            }
+                            (Life::Open, "the sender breaks") => (Life::Breaking(B), None),
+                            (Life::Open, "a read failed") if !closed => {
+                                (Life::Failed(B), Some(Event::Failed))
+                            }
+                            (Life::Open, "the peer ended") => (life, Some(Event::Ended)),
+                            (Life::Breaking(_), "a read failed") => {
+                                (Life::Failed(B), Some(Event::Failed))
+                            }
+                            (Life::Breaking(_), "the peer ended" | "the receiver stopped") => {
+                                (Life::Failed(A), Some(Event::Failed))
+                            }
+                            // The sender ends with the first failure it finds.
+                            (Life::Breaking(_), "the sender breaks") => {
+                                (Life::Failed(B), Some(Event::Failed))
+                            }
+                            _ => (life, None),
+                        };
+                        // A closed one still moves on, for its threads to end,
+                        // but its socket is gone.
+                        let told = told.filter(|_| !closed);
+                        assert_eq!(stream.lock().life, to, "{case}");
+                        assert_eq!(*events.lock().unwrap(), Vec::from_iter(told), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// From the break on, no write succeeds, also not between the receiver's
+    /// end and the failure the guest hears of.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn no_write_succeeds_once_the_connection_broke() {
+        for _ in 0..1_000 {
+            let stream = at(Life::Breaking(Errno(104)), 0, false);
+            // Each has found no room once before the receiver ends.
+            let ready = Arc::new(std::sync::Barrier::new(5));
+            let writers = [(); 4].map(|()| {
+                let (stream, ready) = (Arc::clone(&stream), Arc::clone(&ready));
+                std::thread::spawn(move || {
+                    let first = stream.write(b"x");
+                    ready.wait();
+                    if first != Err(Errno::EAGAIN) {
+                        return first;
+                    }
+                    loop {
+                        match stream.write(b"x") {
+                            Err(Errno::EAGAIN) => {}
+                            other => return other,
+                        }
+                    }
+                })
+            });
+            ready.wait();
+            std::thread::sleep(std::time::Duration::from_micros(20));
+            stream.receiver_ends(Ok(false));
+            for writer in writers {
+                assert_eq!(writer.join().unwrap(), Err(Errno(104)));
+            }
+        }
     }
 }

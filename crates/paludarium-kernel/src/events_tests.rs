@@ -350,6 +350,8 @@ struct TestHost {
     /// Whether a connection the guest starts is open at once, as the host's
     /// own can be before the guest's connect returns.
     open_at_once: std::sync::atomic::AtomicBool,
+    /// Whether the guest's connections are the machine's own.
+    native: std::sync::atomic::AtomicBool,
     /// What the host's routes give as the source address, once a test sets
     /// it; unset, the host cannot tell.
     route: Mutex<Option<Result<core::net::IpAddr, Errno>>>,
@@ -365,8 +367,15 @@ impl Host for TestHost {
     fn connect(
         &self,
         address: core::net::SocketAddr,
+        memory: Option<Arc<dyn paludarium_host::net::Memory>>,
     ) -> Result<Arc<paludarium_host::net::Stream>, Errno> {
+        if self.native.load(Ordering::SeqCst) {
+            return paludarium_host::NativeHost::new().connect(address, memory);
+        }
         let stream = paludarium_host::net::Stream::new(address);
+        if let Some(memory) = memory {
+            stream.set_memory(memory);
+        }
         if self.open_at_once.load(Ordering::SeqCst) {
             stream.connected(Some("127.0.0.1:40001".parse().unwrap()));
         }
@@ -6646,6 +6655,48 @@ fn an_async_tcp_socket_signals_its_owner() {
     assert_eq!(f.ret(72, [fd, 4, 0x800, 0, 0, 0]), 0);
     stream.receive(b"d");
     assert!(taken(&f).is_empty());
+}
+/// What becomes of a connection after its socket's last descriptor closed
+/// signals nobody, whatever it is: the socket has no owner any more.
+#[test]
+fn a_closed_socket_signals_no_owner() {
+    type Change = fn(&paludarium_host::net::Stream);
+    let changes: [(&str, Change); 4] = [
+        ("failed", |s| s.fail(Errno(104))),
+        ("ended", |s| s.end()),
+        ("sent", |s| drop(s.take(usize::MAX))),
+        ("received", |s| {
+            s.receive(b"abc");
+        }),
+    ];
+    for closes in [false, true] {
+        for (what, change) in changes {
+            let mut f = network_fixture(&["127.0.0.1"]);
+            f.thread.state.signal_mask = 1 << 39;
+            let signals = |f: &Fixture| {
+                std::iter::from_fn(|| f.kernel.group.take_process_signal(1 << 39)).count()
+            };
+            let fd = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+            assert_eq!(f.ret(72, [fd, 8, 1, 0, 0, 0]), 0);
+            assert_eq!(f.ret(72, [fd, 10, 40, 0, 0, 0]), 0);
+            assert_eq!(f.ret(72, [fd, 4, 0o20000 | 0x800, 0, 0, 0]), 0);
+            inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 80);
+            assert_eq!(
+                f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]),
+                Errno(115).to_syscall_return()
+            );
+            let stream = f.host.streams.lock().unwrap()[0].clone();
+            stream.connected(None);
+            // Until a write finds no room, for what is sent to signal.
+            while f.ret(44, [fd, DATA + 0x400, 4096, 0x40, 0, 0]) == 4096 {}
+            signals(&f);
+            if closes {
+                assert_eq!(f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
+            }
+            change(&stream);
+            assert_eq!(signals(&f) > 0, !closes, "{what}, closed: {closes}");
+        }
+    }
 }
 /// A DNS query for `name` of type `kind` at `at`; returns its length.
 fn dns_query(f: &Fixture, at: u64, name: &str, kind: u16) -> u64 {
