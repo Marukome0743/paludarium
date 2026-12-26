@@ -2213,7 +2213,7 @@ impl Files {
     /// error with the path so far where that is not known.
     fn up_from_links(&self, root: &[u8], mut p: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
         for _ in 0..=40 {
-            if !p.windows(3).any(|names| names == b"/..") {
+            if !goes_up_anywhere(&p) {
                 return Ok(p);
             }
             let led = self.led.borrow();
@@ -3441,18 +3441,26 @@ fn named_parent_through(c: &Context<'_>, dir: u64, raw: Vec<u8>) -> Result<Vec<u
     no_generated_link_followed(c, dir, &raw, false)?;
     Ok(found)
 }
+/// Whether a name of `p` may be `..`.
+fn goes_up_anywhere(p: &[u8]) -> bool {
+    p.windows(3).any(|names| names == b"/..")
+}
 /// [`Files::named`], also of a path that goes up from a link of a `/proc`
 /// mounted at another place (`/tmp/proc/self/cwd/../name`): by where the walk
 /// that asks for the permissions goes on ([`led_by_magic_links`]), so that the
 /// call takes the very file that was checked. The rest of the call then finds
 /// such a path there too ([`Files::led`]).
 fn named_from(c: &Context<'_>, dir: u64, raw: &[u8]) -> Result<Vec<u8>, Errno> {
+    let root = c.files.root();
+    let mut p = c.files.joined(&root, dir, raw.to_vec())?;
+    // As [`Files::named`] finds a path that goes up from nowhere.
+    if !goes_up_anywhere(&p) && c.files.led.borrow().is_empty() {
+        return Ok(c.files.kept_in(&root, p));
+    }
     let namespaced = c.files.namespaced();
     if !namespaced.shows_generated() {
         return c.files.named(dir, raw.to_vec());
     }
-    let root = c.files.root();
-    let mut p = c.files.joined(&root, dir, raw.to_vec())?;
     for _ in 0..40 {
         p = match c.files.up_from_links(&root, p) {
             Ok(p) => match led_by_own_links(c, &p)? {
@@ -14734,12 +14742,7 @@ fn resolve_scoped(
     resolve: u64,
 ) -> Result<(Vec<u8>, ProcView, bool), Errno> {
     const O_NOFOLLOW: u32 = 0o400000;
-    let join = |parts: &[Vec<u8>]| -> Vec<u8> {
-        if parts.is_empty() {
-            return b"/".to_vec();
-        }
-        parts.iter().flat_map(|p| [&b"/"[..], p].concat()).collect()
-    };
+    let join = crate::permissions::joined_names;
     let split = |p: &[u8]| -> Vec<Vec<u8>> {
         p.split(|&b| b == b'/')
             .filter(|p| !p.is_empty() && *p != b".")
@@ -16715,17 +16718,7 @@ fn resolved_stat(
     let mut parts: Vec<Vec<u8>> = Vec::new();
     let mut links = 0;
     let mut last = None;
-    let join = |parts: &[Vec<u8>]| -> Vec<u8> {
-        let joined = parts
-            .iter()
-            .flat_map(|p| [&b"/"[..], p].concat())
-            .collect::<Vec<_>>();
-        if joined.is_empty() {
-            b"/".to_vec()
-        } else {
-            joined
-        }
-    };
+    let join = crate::permissions::joined_names;
     while let Some(part) = pending.pop() {
         match &part[..] {
             b"" | b"." => continue,
@@ -17040,7 +17033,7 @@ fn links_within_limit(
             _ => {}
         }
         parts.push(part);
-        let candidate: Vec<u8> = parts.iter().flat_map(|p| [&b"/"[..], p].concat()).collect();
+        let candidate = crate::permissions::joined_names(&parts);
         if Generated::of(&candidate).mounted() {
             return Ok(());
         }
@@ -17098,14 +17091,7 @@ fn into_generated_counted(
     // The last name in a mount of the kernel's files, which may be a link
     // that a `..` goes up from where it leads ([`goes_up`]).
     let mut unnumbered = Vec::new();
-    let join = |parts: &[Vec<u8>]| -> Vec<u8> {
-        let joined: Vec<u8> = parts.iter().flat_map(|p| [&b"/"[..], p].concat()).collect();
-        if joined.is_empty() {
-            b"/".to_vec()
-        } else {
-            joined
-        }
-    };
+    let join = crate::permissions::joined_names;
     while let Some(part) = pending.pop() {
         match &part[..] {
             b"" | b"." => continue,

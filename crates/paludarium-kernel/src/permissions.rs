@@ -80,6 +80,18 @@ fn last_itself(raw: &[u8]) -> &[u8] {
         name => name,
     }
 }
+/// The path from the root through `names`.
+pub(crate) fn joined_names(names: &[Vec<u8>]) -> Vec<u8> {
+    if names.is_empty() {
+        return b"/".to_vec();
+    }
+    let mut path = Vec::with_capacity(names.iter().map(|name| name.len() + 1).sum());
+    for name in names {
+        path.push(b'/');
+        path.extend_from_slice(name);
+    }
+    path
+}
 /// The directory the last name of `raw` is in, from `dir`.
 fn directory_of(files: &Files, dir: u64, raw: &[u8]) -> Option<Vec<u8>> {
     let raw = trimmed(raw);
@@ -596,15 +608,7 @@ fn walk(
             .map(<[u8]>::to_vec)
             .collect()
     };
-    let join = |parts: &[Vec<u8>]| -> Vec<u8> {
-        if parts.is_empty() {
-            return b"/".to_vec();
-        }
-        parts
-            .iter()
-            .flat_map(|part| [&b"/"[..], part].concat())
-            .collect()
-    };
+    let join = joined_names;
     let root = components(&files.root());
     let mut parts = components(&start);
     let mut pending: Vec<Vec<u8>> = components(raw).into_iter().rev().collect();
@@ -626,7 +630,7 @@ fn walk(
         }
         if !matches!(&part[..], b"." | b"..")
             && !pending.is_empty()
-            && let below = join(&[&parts[..], std::slice::from_ref(&part)].concat())
+            && let below = [trimmed(&here), &b"/"[..], &part].concat()
             && let Some(directory) = crate::proc_nodes::directory(files, &below)
         {
             permission(creds, &directory, MAY_EXEC)?;
