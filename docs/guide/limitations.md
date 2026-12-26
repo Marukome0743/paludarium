@@ -2499,7 +2499,12 @@ still follow 7.0 and are moving to master
   (`openat` with its descriptor, a relative path in it as the working
   directory) is looked up in what covers it, where Linux opens the file of the
   covered directory. With `RESOLVE_NO_XDEV` the open gives `EXDEV` where the
-  name leads to a mount on what covers the directory. This is being implemented.
+  name leads to a mount on what covers the directory. A name from a directory
+  opened before the process took another mount namespace (`unshare`, `setns`),
+  also as the working directory since `fchdir`, is looked up by its path in the
+  new namespace, where Linux goes on in the mounts of the old one; so `mount`
+  changes the new namespace's mount there, where Linux gives `EINVAL`. This is
+  being implemented.
   Where one `--mount` lies inside another, its place shows the outer one's own
   directory after `pivot_root` to another root and back, and in the namespace
   `open_tree` makes with `OPEN_TREE_NAMESPACE | AT_RECURSIVE`, where Linux shows

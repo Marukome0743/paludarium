@@ -224,22 +224,8 @@ impl Closing {
         if !reported_open() {
             return None;
         }
-        Some(Self::open(caches, fs, whole, path, device, node, flags))
-    }
-    /// [`opened`](Self::opened), for an open known to be the guest's.
-    pub(crate) fn open(
-        caches: &Arc<PageCaches>,
-        fs: &Arc<dyn FileSystem>,
-        whole: &Arc<paludarium_vfs::NamespacedFs>,
-        path: &[u8],
-        device: u64,
-        node: &FileStat,
-        flags: u32,
-    ) -> Self {
         let place = caches.keep_place(fs, whole, (device, node.inode), path);
-        let mut opened = Self::open_at(caches, fs, place, device, node, flags);
-        opened.in_use = crate::page_cache::InUse::at(&**fs, path);
-        opened
+        Some(Self::open_at(caches, fs, place, device, node, flags))
     }
     /// Another open of this file's dentry, as through `/proc/self/fd`, with
     /// `flags`: none for an open the kernel makes on its own account.
@@ -268,6 +254,11 @@ impl Closing {
     /// This open, of a FIFO on `mount`.
     pub(crate) fn on(mut self, mount: Option<paludarium_vfs::HeldMount>) -> Self {
         self.mount = mount;
+        self
+    }
+    /// This open, which keeps `in_use` what its lookup found.
+    pub(crate) fn holding(mut self, in_use: crate::page_cache::InUse) -> Self {
+        self.in_use = in_use;
         self
     }
     /// The mount the FIFO was opened on.
