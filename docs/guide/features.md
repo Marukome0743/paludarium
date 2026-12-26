@@ -346,7 +346,11 @@ kernel.
   message queues, `memfd_secret` files, memfds of huge pages and namespace files
   hold no extended attributes (`EOPNOTSUPP` to read one). `fchmod`, `fchown` and
   `futimens` on a file with no name of its own, such as an eventfd, an epoll
-  descriptor or a pidfd, are `EOPNOTSUPP`.
+  descriptor or a pidfd, are `EOPNOTSUPP`. The nodes of `/dev`, and `/sys` with
+  its files, keep `trusted.*` and `security.*` attributes for the whole machine,
+  and `/dev` itself `user.*` ones too. A pidfd keeps `trusted.*` ones for its
+  process: every pidfd of that process shows them, and one that is still open
+  shows them after the process has been reaped.
 
 - File capabilities (`security.capability`) are checked and converted as
   Linux's capability module does. A value written must be a `vfs_cap_data` of

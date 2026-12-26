@@ -222,9 +222,12 @@ impl Changed {
     }
 }
 /// What was changed of each name, by its inode number, which every mount and
-/// open file shows.
+/// open file shows; and its extended attributes.
 #[derive(Debug, Default)]
-struct Changes(Mutex<BTreeMap<u64, Changed>>);
+struct Changes(
+    Mutex<BTreeMap<u64, Changed>>,
+    crate::kept_xattrs::KeptBy<u64>,
+);
 impl Changes {
     fn change(&self, node: Node, f: impl FnOnce(&mut Changed)) {
         let mut changes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -286,6 +289,10 @@ impl SysFs {
         let (node, _) = self.at(path).ok_or(Errno::ENOENT)?;
         self.changes.change(node, f);
         Ok(())
+    }
+    /// The memory limit its files' extended attributes count against.
+    pub(crate) fn xattrs_limit(&self) -> &crate::kept_xattrs::Limit {
+        &self.changes.1.limit
     }
     /// Takes the superblock on `/sys` from start-up, the first network
     /// namespace's.
@@ -480,6 +487,16 @@ impl HostFs for SysFs {
         );
         Ok(entries)
     }
+    fn with_xattrs(
+        &self,
+        path: &[u8],
+        _follow: bool,
+        f: &mut dyn FnMut(&mut paludarium_host::Xattrs),
+    ) -> Result<(), Errno> {
+        let (node, _) = self.at(path).ok_or(Errno::ENOENT)?;
+        self.changes.1.with(node.inode(), f);
+        Ok(())
+    }
     fn set_mode(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
         self.change(path, |changed| changed.mode = Some(mode))
     }
@@ -651,6 +668,10 @@ impl FileHandle for Opened {
     }
     fn stat(&self) -> Result<FileStat, Errno> {
         Ok(self.changes.shown(self.stat))
+    }
+    fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
+        self.changes.1.with(self.node.inode(), f);
+        Ok(())
     }
     fn set_mode(&self, mode: u32) -> Result<(), Errno> {
         self.changes

@@ -64,7 +64,8 @@ pub(super) enum Target {
         d: super::Descriptor,
         stat: FileStat,
     },
-    /// A file the kernel makes up, as under `/proc`: it holds none.
+    /// A file the kernel makes up, as under `/proc`, which holds none, or a
+    /// node of `/dev`, which holds some.
     Generated {
         path: Vec<u8>,
         follow: bool,
@@ -290,8 +291,17 @@ impl Target {
     fn with(&self, c: &Context<'_>, f: &mut dyn FnMut(&mut Xattrs)) -> Result<(), Errno> {
         match self {
             Self::Path { path, follow, .. } => c.files.fs().with_xattrs(path, *follow, f),
+            // An open FIFO is its node, while that has its name.
+            Self::File { d, stat } if super::fifo_named(c, &*d.file, &d.path, stat) => {
+                c.files.fs().with_xattrs(&d.path, false, f)
+            }
             Self::File { d, .. } => d.file.with_xattrs(f),
-            Self::Generated { .. } => Err(Errno::EOPNOTSUPP),
+            Self::Generated { path, follow, .. } => {
+                let entry = crate::devices::entry(&super::dev_followed(path, *follow));
+                c.files
+                    .dev_nodes
+                    .with_xattrs(entry.ok_or(Errno::EOPNOTSUPP)?, f)
+            }
         }
     }
     /// The attributes, of which a file that holds none has no value.
@@ -637,8 +647,10 @@ fn set(
         } else if flags & XATTR_REPLACE != 0 && !there {
             result = Err(ENODATA);
         } else {
-            map.insert(name.clone(), value.clone());
-            crate::inotify::xattrs_changed();
+            result = crate::kept_xattrs::insert(map, &name, &value).map(|()| 0);
+            if result.is_ok() {
+                crate::inotify::xattrs_changed();
+            }
         }
     })?;
     result
@@ -673,7 +685,7 @@ fn remove(
     namespace(c, &target, &name)?;
     let mut result = Err(ENODATA);
     target.with(c, &mut |map| {
-        if map.remove(&name).is_some() {
+        if crate::kept_xattrs::remove(map, &name) {
             result = Ok(0);
             crate::inotify::xattrs_changed();
         }

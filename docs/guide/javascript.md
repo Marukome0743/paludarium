@@ -94,8 +94,11 @@ when it runs from a descriptor a file larger than the limit, which it reads
 whole; a program that does not fit at all fails with `invalid-program`. The bytes
 waiting in the guest's sockets count too, but for those of a TCP connection to
 the host, and a send that does not fit ends its process the same way (for
-`AF_MCTP` and `AF_NETLINK` it fails with `ENOMEM`).
-File contents and the buffers of pipes are not counted either.
+`AF_MCTP` and `AF_NETLINK` it fails with `ENOMEM`). So do the extended
+attributes of the kernel's own files (the nodes of `/dev`, `/sys` and pidfds),
+which Linux does not limit otherwise: one that does not fit ends its process
+too. File contents, other files' attributes and the buffers of pipes are not
+counted either.
 
 `network.allow` lists the destinations the guest may reach over TCP and the
 names it may resolve: `"github.com:443"`, `"*.github.com"` (every subdomain),

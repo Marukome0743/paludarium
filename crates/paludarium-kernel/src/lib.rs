@@ -85,6 +85,7 @@ mod io_accounting;
 mod io_uring;
 mod ipc;
 mod kcmp;
+mod kept_xattrs;
 mod keys;
 mod kstrto;
 mod leases;
@@ -1800,11 +1801,18 @@ impl Kernel {
     pub fn mmap_min_addr(&self) -> paludarium_mmu::MinAddr {
         Arc::clone(&self.processes.sysctls.mmap_min_addr)
     }
-    /// Counts what the sockets' buffers hold against `meter`, as the guest's
-    /// pages count ([`paludarium_mmu::AddressSpace::with_memory_meter`]). Set
+    /// Counts what the sockets' buffers and the attributes of the kernel's
+    /// own files hold against `meter`, as the guest's pages count ([`paludarium_mmu::AddressSpace::with_memory_meter`]). Set
     /// before the first program runs.
     pub fn count_sockets(&self, meter: Arc<paludarium_mmu::MemoryMeter>) {
         let memory = Arc::new(socket_memory::SocketMemory::new(meter));
+        for limit in [
+            &self.files.dev_nodes.xattrs.limit,
+            self.files.sys.xattrs_limit(),
+            &self.processes.xattrs_limit,
+        ] {
+            let _ = limit.set(Arc::clone(&memory));
+        }
         let _ = self.files.readiness.memory.set(memory);
     }
     /// The machine's `vm.max_map_count`, which the first program's address
