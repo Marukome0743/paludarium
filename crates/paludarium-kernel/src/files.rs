@@ -8256,7 +8256,8 @@ pub(crate) fn ring_transfer(
             Memory::Pinned { .. } => &given,
         };
         let credentials = c.process.credentials.clone();
-        let result = crate::proc::as_worker(credentials, || {
+        let events = crate::io_uring::worker_events(c);
+        let result = crate::proc::as_worker(credentials, events, || {
             write_buffers(c, file, buffers, Some(&mut next))
         });
         if current
