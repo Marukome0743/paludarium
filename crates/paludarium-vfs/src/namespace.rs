@@ -1876,19 +1876,6 @@ impl NamespacedFs {
     fn fast(&self) -> bool {
         self.table.boot_only.load(Ordering::SeqCst)
     }
-    /// Whether calls go straight through but on the paths that
-    /// [`Self::fast_for`] leaves out. No spelling then leads a walk to a mount
-    /// from start-up that the lower filesystem does not find by it, so that
-    /// every call on a path, and every question about it, is on one mount.
-    fn straight(&self) -> bool {
-        self.fast()
-            || self.table.devices_only.load(Ordering::SeqCst)
-                && if self.root == b"/" {
-                    !self.lower_devices
-                } else {
-                    !generated_place(&self.root)
-                }
-    }
     /// Whether a call on `path` goes straight through, where every mount
     /// follows links: with boot mounts alone, or with mounts only in
     /// `/proc`, `/dev` and `/sys` (as from start-up) for a path that names
@@ -1900,11 +1887,16 @@ impl NamespacedFs {
         if self.fast() {
             return true;
         }
-        self.straight()
-            && (self.root != b"/"
-                || !path
-                    .split(|b| *b == b'/')
-                    .any(|name| GENERATED_NAMES.contains(&name) || name == b".."))
+        if !self.table.devices_only.load(Ordering::SeqCst) {
+            return false;
+        }
+        if self.root != b"/" {
+            return !generated_place(&self.root);
+        }
+        !self.lower_devices
+            && !path
+                .split(|b| *b == b'/')
+                .any(|name| GENERATED_NAMES.contains(&name) || name == b"..")
     }
     /// Whether a call that cannot fail (a device, a mount's ID) on `path`
     /// goes straight through: as [`Self::fast_for`], where the lower
@@ -2135,7 +2127,26 @@ impl NamespacedFs {
     }
     fn lstat(&self, entries: &[Entry], loc: &Loc) -> Result<FileStat, Errno> {
         let (fs, path) = self.backing(entries, loc);
-        match fs.metadata(&path, false) {
+        self.lstat_at(entries, loc, fs, &path)
+    }
+    /// [`Self::lstat`] on a walk's way to `loc`, which goes by the names that
+    /// lead to the mounts from start-up ([`FileSystem::point_name`]).
+    fn lstat_named(&self, entries: &[Entry], loc: &mut Loc) -> Result<FileStat, Errno> {
+        let (fs, mut path) = self.backing(entries, loc);
+        if let Some(name) = fs.point_name(&path) {
+            path = renamed_last(&path, &name);
+            loc.path = renamed_last(&loc.path, &name);
+        }
+        self.lstat_at(entries, loc, fs, &path)
+    }
+    fn lstat_at(
+        &self,
+        entries: &[Entry],
+        loc: &Loc,
+        fs: &dyn FileSystem,
+        path: &[u8],
+    ) -> Result<FileStat, Errno> {
+        match fs.metadata(path, false) {
             Err(e) if e == Errno::ENOENT || e == Errno::ENOTDIR => {
                 self.last_status(entries, loc).ok_or(e)
             }
@@ -2296,16 +2307,16 @@ impl NamespacedFs {
         }
     }
     /// Where the process's root is: its path walked from the machine's
-    /// root, stepping into each mount on the way, as [`Noted::mounts`] says.
-    fn root_loc(&self, entries: &[Entry], mounts: bool) -> Loc {
+    /// root, stepping into each mount on the way.
+    fn root_loc(&self, entries: &[Entry]) -> Loc {
         let names = self.names();
         let mut loc = Self::start(entries);
         for part in self.root.split(|b| *b == b'/').filter(|p| !p.is_empty()) {
             loc.path = child_path(&loc.path, part);
-            if let Some(names) = &names
-                && let Ok(stat) = self.lstat(entries, &loc)
+            if let Ok(stat) = self.lstat_named(entries, &mut loc)
+                && let Some(names) = &names
             {
-                self.respell(entries, names, &mut loc, stat.inode, mounts);
+                self.respell(entries, names, &mut loc, stat.inode);
             }
             loc = self.cross(entries, loc);
         }
@@ -2325,16 +2336,6 @@ impl NamespacedFs {
         cross: bool,
     ) -> Result<Loc, Errno> {
         let loc = self.walk_keeping(entries, path, follow, missing, cross)?;
-        if let Some(i) = loc.at {
-            entries[i].token.used();
-        }
-        Ok(loc)
-    }
-    /// [`Self::walk`] of a call that makes, moves or changes mounts, by the
-    /// names they are on.
-    fn walk_mounts(&self, entries: &[Entry], path: &[u8], follow: bool) -> Result<Loc, Errno> {
-        let last = Last::of(false);
-        let loc = self.walk_noting(entries, path, follow, last, true, &mut Noted::of_mounts())?;
         if let Some(i) = loc.at {
             entries[i].token.used();
         }
@@ -2371,8 +2372,9 @@ impl NamespacedFs {
         let mut current = Self::start(entries);
         // Its root as the walk spells it.
         let names = self.names();
-        let respelled = names.is_some() && self.root != b"/";
-        let own_root = respelled.then(|| self.root_loc(entries, noted.mounts).path);
+        let respelled =
+            self.root != b"/" && (names.is_some() || self.lower.may_name_points(&self.root));
+        let own_root = respelled.then(|| self.root_loc(entries).path);
         let own_root = own_root.as_ref().unwrap_or(&self.root);
         let mut links = 0;
         // Whether the path, or a last link's text, ends in slashes, however
@@ -2433,7 +2435,7 @@ impl NamespacedFs {
                 at: current.at,
                 path: child_path(&current.path, &part),
             };
-            let stat = match self.lstat(entries, &next) {
+            let stat = match self.lstat_named(entries, &mut next) {
                 Ok(stat) => stat,
                 // A mount on a name the file system below has not (`/dev`
                 // from start-up, on a root with none) is gone into.
@@ -2452,7 +2454,7 @@ impl NamespacedFs {
                 Err(e) => return Err(e),
             };
             if let Some(names) = &names {
-                self.respell(entries, names, &mut next, stat.inode, noted.mounts);
+                self.respell(entries, names, &mut next, stat.inode);
             }
             if stat.mode & S_IFMT == S_IFLNK && (follow || !queue.is_empty() || trailing) {
                 links += 1;
@@ -2471,7 +2473,7 @@ impl NamespacedFs {
                     if self.failfs {
                         return Err(Errno::EOPNOTSUPP);
                     }
-                    current = self.root_loc(entries, noted.mounts);
+                    current = self.root_loc(entries);
                 }
                 slashed |= queue.is_empty() && target.last() == Some(&b'/');
                 for component in target.split(|b| *b == b'/').filter(|p| !p.is_empty()).rev() {
@@ -2509,14 +2511,6 @@ impl NamespacedFs {
         let tables = self.table.numbers.tables();
         let tables: Vec<_> = tables.iter().map(|t| t.table().snapshot()).collect();
         Some(spellings.made(at, |old, new| {
-            let early = &self.table.lower_points;
-            for point in early.iter() {
-                let above = parent_path(point);
-                let around = early.iter().filter(|on| within(&above, on));
-                if let Some(base) = around.max_by_key(|on| on.len()) {
-                    new.fix(old, &*self.lower, base, &above);
-                }
-            }
             for entries in &tables {
                 let on: BTreeMap<u64, &Entry> = entries.iter().map(|e| (e.id(), e)).collect();
                 for e in entries.iter() {
@@ -2542,10 +2536,8 @@ impl NamespacedFs {
         }))
     }
     /// Has the last name of `loc`, a file there whose inode is `inode`, be
-    /// the one a mount knows it by, if the host takes the two for one name:
-    /// where calls go straight through, not that of a mount from start-up,
-    /// but for a call on the `mounts` themselves.
-    fn respell(&self, entries: &[Entry], names: &Names, loc: &mut Loc, inode: u64, mounts: bool) {
+    /// the one a mount knows it by, if the host takes the two for one name.
+    fn respell(&self, entries: &[Entry], names: &Names, loc: &mut Loc, inode: u64) {
         let on = self.entry(entries, loc);
         let Some(base) = on.base() else {
             return;
@@ -2553,10 +2545,7 @@ impl NamespacedFs {
         let inside = on.inside(&loc.path);
         let kept = names.kept(self.files_of(on), base, &inside, inode);
         if let Some(name) = kept {
-            let path = renamed_last(&loc.path, &name);
-            if mounts || !self.straight() || !self.table.lower_points.contains(&path) {
-                loc.path = path;
-            }
+            loc.path = renamed_last(&loc.path, &name);
         }
     }
     /// Where the resolved `path` leads, where a mount goes or whose files one
@@ -2564,7 +2553,7 @@ impl NamespacedFs {
     /// the first in a directory that takes several spellings.
     /// Neither may be a mount's root that is gone (`ENOENT`).
     fn walk_to_mount(&self, entries: &[Entry], path: &[u8], follow: bool) -> Result<Loc, Errno> {
-        let loc = self.walk_mounts(entries, path, follow)?;
+        let loc = self.walk(entries, path, follow, false, true)?;
         let on = self.entry(entries, &loc);
         if self.root_is_gone(entries, &loc) {
             return Err(Errno::ENOENT);
@@ -2579,7 +2568,7 @@ impl NamespacedFs {
             self.spellings().changed();
         }
         if first || missing {
-            return self.walk_mounts(entries, path, follow);
+            return self.walk(entries, path, follow, false, true);
         }
         Ok(loc)
     }
@@ -2854,8 +2843,7 @@ impl NamespacedFs {
     }
     fn target_crossing(&self, path: &[u8], start: bool) -> Result<Target, Errno> {
         let entries = self.table.snapshot();
-        let (last, mut noted) = (Last::of(false), Noted::of_mounts());
-        let loc = self.walk_noting(&entries, path, false, last, true, &mut noted)?;
+        let loc = self.walk_keeping(&entries, path, false, false, true)?;
         let loc = if start {
             self.cross(&entries, loc)
         } else {
@@ -3504,8 +3492,8 @@ impl NamespacedFs {
     ) -> Result<(), Errno> {
         self.swept();
         let entries = self.table.snapshot();
-        let from_loc = self.walk_mounts(&entries, from, follow_from)?;
-        let to_loc = self.walk_mounts(&entries, to, follow_to)?;
+        let from_loc = self.walk(&entries, from, follow_from, false, true)?;
+        let to_loc = self.walk(&entries, to, follow_to, false, true)?;
         let (a, b) = (
             self.entry(&entries, &from_loc),
             self.entry(&entries, &to_loc),
@@ -3690,7 +3678,7 @@ impl NamespacedFs {
     ) -> Result<Vec<Vec<u8>>, Errno> {
         self.swept();
         let entries = self.table.snapshot();
-        let from = self.walk_mounts(&entries, source, follow_source)?;
+        let from = self.walk(&entries, source, follow_source, false, true)?;
         let old = self.entry(&entries, &from);
         if old.point != from.path {
             return Err(Errno::EINVAL);
@@ -3896,11 +3884,11 @@ impl NamespacedFs {
     ) -> Result<Vec<Vec<u8>>, Errno> {
         self.swept();
         let entries = self.table.snapshot();
-        let new_loc = self.walk_mounts(&entries, new, true)?;
+        let new_loc = self.walk(&entries, new, true, false, true)?;
         let old_loc = put_old
             .map(|put_old| self.walk_to_mount(&entries, put_old, true))
             .transpose()?;
-        let root_loc = self.walk_mounts(&entries, root, true)?;
+        let root_loc = self.walk(&entries, root, true, false, true)?;
         let new_mnt = self.entry(&entries, &new_loc);
         let old = old_loc.map(|loc| (self.entry(&entries, &loc), loc.path));
         let root_mnt = self.entry(&entries, &root_loc);
@@ -5207,27 +5195,15 @@ impl FileSystem for NamespacedFs {
     }
 }
 
-/// What a walk of [`NamespacedFs`] met on its way, and how it goes.
+/// What a walk of [`NamespacedFs`] met on its way.
 #[derive(Default)]
 struct Noted {
-    /// It is for a call on the mounts, not on a file
-    /// ([`NamespacedFs::respell`]).
-    mounts: bool,
     /// Its last name is not there.
     missing: bool,
     /// It went up (`..`) in a mount of files the kernel makes.
     climbed: bool,
     /// It would have gone up from a link of the kernel's there.
     up_from_link: bool,
-}
-impl Noted {
-    /// Of a walk for a call on the mounts.
-    fn of_mounts() -> Self {
-        Self {
-            mounts: true,
-            ..Self::default()
-        }
-    }
 }
 impl HostFs for NamespacedFs {
     fn root(&self) -> &[u8] {

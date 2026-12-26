@@ -252,6 +252,17 @@ pub trait FileSystem: HostFs {
     fn uncovered(&self, _point: &[u8]) -> Option<Arc<dyn FileSystem>> {
         None
     }
+    /// The name on the way to one of its mounts, or of its mount point, that
+    /// the last name of `path` is another spelling of: every call by the one
+    /// goes by the other. The directories above it are named as they lead
+    /// there already.
+    fn point_name(&self, _path: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+    /// Whether a name of `path` may have a [`Self::point_name`], by its text.
+    fn may_name_points(&self, _path: &[u8]) -> bool {
+        false
+    }
     /// The mounts, root first, for `/proc/self/mountinfo`.
     fn mounts(&self) -> Vec<MountPoint> {
         vec![MountPoint::boot(0, b"/".to_vec(), "tmpfs")]
