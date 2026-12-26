@@ -2,7 +2,7 @@
 
 ## Catalog
 
-raw Linux ABI guestは0〜92の93件、Rust target guest timer/unixの2件、計95件を固定する。元69件のgreen source aeb7d59c8c611bc3120380ea60707e0369dfa683と品質証拠は歴史として保持する。追加67〜81はET未読追加writeとpwait一時mask境界のnative先行観測待ちであり、製品修正前にfixture-only CIで期待を取得する。保存期待fixtureは作らない。
+raw Linux ABI guestは0〜104の105件、Rust target guest timer/unixの2件、計107件を固定する。元69件のgreen source aeb7d59c8c611bc3120380ea60707e0369dfa683と品質証拠は歴史として保持する。追加67〜81はET未読追加writeとpwait一時mask境界のnative先行観測待ちであり、製品修正前にfixture-only CIで期待を取得する。保存期待fixtureは作らない。
 
 | ID | ケース | 比較 |
 | --- | --- | --- |
@@ -99,6 +99,18 @@ raw Linux ABI guestは0〜92の93件、Rust target guest timer/unixの2件、計
 | 90 | pipe_restart_alarm_nothing_written | 満杯のpipeへの4KiBのwriteを同じSIGALRMが何も書く前に中断。SA_RESTARTで再開し、読み手が読んだ後に4096を返す |
 | 91 | epoll_et_unix_listener | AF_UNIX listenerのET待ち。最初の接続、accept後の接続、もう1つの接続でそれぞれ1回通知し、acceptだけでは通知しない |
 | 92 | epoll_room_without_a_read | 満杯のpipeをF_SETPIPE_SZで、満杯のAF_UNIX streamをSO_SNDBUFで広げる。どちらも前は通知なし、後はEPOLLOUT |
+| 93 | epoll_order_eventfd | eventfd二つのET待ちが返す順。通知後に読んで空にしたもの、起きた後にMODしたもの、同じく読んで空にして書き直した後にMODしたもの、出力待ちで書いてから読んだもの |
+| 94 | epoll_order_unix_peer | 出力だけを待つAF_UNIX socketを、相手のshutdownとcloseが準備リストに入れる順。streamとseqpacket |
+| 95 | epoll_order_ends_and_errors | 同じく、pipeの読み手のclose、書き手のclose、受け付け前の接続を持つlistenerのclose、datagram socketのエラー |
+| 96 | epoll_order_tty_signalfd | 同じく、疑似端末のslaveの最後のclose、ICANONの変更、シグナル、signalfdのmaskの変更 |
+| 97 | epoll_order_own_and_tcp_shutdown | 同じく、自分のshutdown（AF_UNIX、TCP）、TCPの相手のshutdownとclose |
+| 98 | epoll_order_half_close_then_read | 相手がshutdownした後に送ったものを読む。EPOLLRDHUPを待つ場合と待たない場合、streamとseqpacket |
+| 99 | epoll_order_datagram_shutdown_and_broken_pipe | UDPとAF_UNIX datagramを出力だけのETで足した直後のイベントの数と自分のshutdown、読み手のないpipeの書き手のpollとepollのPOLLERR |
+| 100 | epoll_inet_errors_and_read_shutdown | UDPの送信時刻の記録と閉じたポートへの送信のエラーがET待ちに並ぶ位置、読み切ったTCPとUDPのSHUT_RDのイベント。97、99、100はエミュレータに127.0.0.1を許す |
+| 101 | epoll_table_of_wake_ups | ファイルの種類（eventfd、pipeの両端、AF_UNIXのstream、seqpacket、datagram、timerfd）×待つイベント7通り×LT、ET、ONESHOT×maxevents 1と4×起き方5通り。各wait 2バイトでイベント数、順、内容（イベントごとに1ビット）。パイプとソケットのEPOLLRDNORMとEPOLLWRNORMは除く（limitations.md） |
+| 102 | epoll_table_of_wake_ups_outside | 同じ表をUDP、TCP、疑似端末のslaveとパケットモードのmasterで。ソケットのEPOLLRDNORMとEPOLLWRNORM、UDPの出力をETで待つものは除く（limitations.md） |
+| 103 | epoll_wakes_whatever_it_waits_for | 未接続のUDP、listener、AF_UNIXの相手と自分のshutdown、termiosの変更、パケットモードの制御（EPOLLPRI待ちを含む）、TCXONCの停止、待つ前に二度満了したtimerfdで、入力待ちと出力待ちのETに出るイベント。102と103もエミュレータに127.0.0.1を許す |
+| 104 | epoll_wakes_of_terminal_calls | 疑似端末のどちらかの側で呼ぶTCFLSH、TIOCPKT、TIOCSWINSZ、TCSETSW、TCSETSF、TCXONC、write、readが、masterとslaveの入力待ち、出力待ち、EPOLLWRNORM待ちのETのどれを起こすか。パケットモードの有無×残りのバイトの有無。TIOCSTIはrootでだけ動くため除く |
 | timer | tokio1.54.1 multi-thread runtimeの2timer完了 | stdout/stderr/exit/timeout |
 | unix | std UnixStream::pair双方向write/read | stdout/stderr/exit/timeout |
 
@@ -116,4 +128,4 @@ raw Linux ABI guestは0〜92の93件、Rust target guest timer/unixの2件、計
 
 case66はclone共有Threadがrelease atomicを受けてpeerをdrainし、親のblocking writeを進め、clear-child-TID futexで終了を回収する。releaseはsyscall開始前なので実Host waitへの到達をこのguestだけで保証しない。実待機開始後の解除は内部Host同期テストで別に確かめた。Node/実Safariでは非threaded0〜65とunixを含め、timerと66のguest threadingはwasm境界として明示する。登録/通知競合とtimer metadataの内部同期テストは製品実装後の単体テストで検証した。現moduleのNode/実Safari結果は最終原本取得まで未検証。
 
-新しいobservable syscall動作が必要になれば追加guestをnative先行で取得し、この固定95ケースを削らず追加する。Wasmは0〜81のうち66を除く81 Cケース+unix=82件、既存21との合計103件を予定し、全新結果は未検証。DGRAM/SEQPACKETとネットワーク通信は承認済み対応範囲と区別する。固定ゲストプログラムのprobe全量、wasm guest Worker達成を有限結果から推測しない。
+新しいobservable syscall動作が必要になれば追加guestをnative先行で取得し、この固定107ケースを削らず追加する。Wasmは0〜81のうち66を除く81 Cケース+unix=82件、既存21との合計103件を予定し、全新結果は未検証。DGRAM/SEQPACKETとネットワーク通信は承認済み対応範囲と区別する。固定ゲストプログラムのprobe全量、wasm guest Worker達成を有限結果から推測しない。
