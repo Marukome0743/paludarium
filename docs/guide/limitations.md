@@ -3355,7 +3355,11 @@ still follow 7.0 and are moving to master
     by the same name to the same directory, as a bind mount of `/data/Dir/n`
     where one of `/data/Dir` shows it, `/data/Dir/N` leads into the mount from
     start-up as well, and no longer once that other mount is gone. On Linux it
-    always does (being implemented).
+    always does (being implemented). In a recursive bind mount of `/data`, the
+    copies are found by each spelling, unless the mounts there spell a directory
+    in two ways, as one from start-up on `/data/Dir/n` and one on `/data/DIR/m`
+    do: each copy is then found only by the spelling of that directory which its
+    own mount has.
 - **A lookup beside a rename above a mount**: while one thread renames a
   directory above a mount, a lookup in another thread by the new path may for a
   moment find the file that the mount covers, where Linux leads to the mount or
