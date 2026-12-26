@@ -434,73 +434,101 @@ fn every_change_of_the_mounts_is_the_same_by_every_spelling() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// What a process on a machine with a mount from start-up at `/data/Dir/m`
+/// has, with whether `/data/Dir/M` leads it there: only where another namespace
+/// has a mount by that name and it has one of its own, wherever that is.
+const MOUNTED: [(&str, bool, bool); 6] = [
+    ("none", false, false),
+    ("none", true, false),
+    ("a bind", false, false),
+    ("a bind", true, true),
+    ("a tmpfs", false, false),
+    ("a tmpfs", true, true),
+];
+/// The process and one in another namespace, which shows `/data/Dir` at
+/// `/tmp/b` and has `other` on its `m`.
+fn beside(other: &str, own: bool) -> (Env, Env) {
+    let mut e = on_host_with(false, false, Some("/data/Dir/m"));
+    let child = elsewhere(&mut e);
+    if own {
+        assert_eq!(e.on(MKDIR, "/tmp/own", [0o755, 0]), 0);
+        assert_eq!(e.mount("/tmp/own", 0), 0);
+    }
+    let child = shown(child, other);
+    (e, child)
+}
+fn shown(mut child: Env, other: &str) -> Env {
+    assert_eq!(child.bind("/data/Dir", "/tmp/b"), 0);
+    match other {
+        "a bind" => assert_eq!(child.bind("/data/Dir/m", "/tmp/b/m"), 0),
+        "a tmpfs" => assert_eq!(child.mount("/tmp/b/m", 0), 0),
+        _ => {}
+    }
+    child
+}
+
 /// Whether a call may change a file is asked of the mount that it changes the
-/// file on: with one of two mounts read-only, each call gives the same by the
-/// name listed and by another spelling where both lead to the same file, and
-/// nothing changes on the one that is read-only.
+/// file on: with one of two mounts read-only, each call by each spelling is
+/// refused where it leads to that one alone, and nothing changes there.
 #[test]
 fn a_change_is_allowed_by_the_mount_it_is_made_on() {
     const READ_ONLY: u64 = 1 | 32 | MS_BIND;
     const EROFS: i64 = -30;
     let mut wrong = Vec::new();
-    // What another namespace has there, if anything.
-    for other in ["none", "a bind", "a tmpfs"] {
+    for (other, own, leads) in MOUNTED {
         for read_only in ["/data", "/data/Dir/m"] {
-            let mut e = on_host_with(false, false, Some("/data/Dir/m"));
+            let label = format!("{other}, {own}, {read_only}");
+            let (mut e, mut child) = beside(other, own);
             assert_eq!(e.on(MKDIR, "/dev/shm/dir", [0o755, 0]), 0);
             assert_eq!(e.two(88, "/dev/shm/dir", "/data/old/out"), 0);
-            // What each of the two has: a file, one just removed and a
-            // directory.
-            let put = |e: &mut Env| {
-                let [file, gone] = ["file", "gone"].map(|name| format!("/data/Dir/M/{name}"));
-                e.make(&file);
-                e.make(&gone);
-                assert_eq!(e.on(87, &gone, [0, 0]), 0);
-                assert_eq!(e.on(MKDIR, "/data/Dir/M/sub", [0o755, 0]), 0);
-            };
-            put(&mut e);
-            let mut child = elsewhere(&mut e);
-            assert_eq!(child.bind("/data/Dir", "/tmp/b"), 0);
-            match other {
-                "a bind" => assert_eq!(child.bind("/data/Dir/m", "/tmp/b/m"), 0),
-                "a tmpfs" => assert_eq!(child.mount("/tmp/b/m", 0), 0),
-                _ => {}
-            }
-            let one = other != "none";
-            if one {
-                // Both spellings lead to the mount from start-up now.
-                assert_eq!(e.stat("/data/Dir/M/there"), 0, "{other}");
-                put(&mut e);
+            assert_eq!(e.stat("/data/Dir/M/there") == 0, leads, "{label}");
+            let spellings = if leads { &["M"][..] } else { &["M", "m"] };
+            // A file, one just removed and a directory.
+            for name in spellings {
+                let at = |last: &str| format!("/data/Dir/{name}/{last}");
+                e.make(&at("file"));
+                e.make(&at("gone"));
+                assert_eq!(e.on(87, &at("gone"), [0, 0]), 0);
+                assert_eq!(e.on(MKDIR, &at("sub"), [0o755, 0]), 0);
             }
             assert_eq!(e.mount(read_only, READ_ONLY), 0);
-            let refused = (read_only == "/data") != one;
-            let at = |name: &str| format!("/data/Dir/M/{name}");
-            let file = at("file");
-            let mut done = vec![
-                ("chmod", e.on(90, &file, [0o600, 0])),
-                ("truncate", e.on(76, &file, [0, 0])),
-                ("open to write", e.on(OPEN, &file, [1, 0]).min(0)),
-                ("open to empty", e.on(OPEN, &file, [0o1001, 0]).min(0)),
-                ("open or make", e.on(OPEN, &file, [0o102, 0o644]).min(0)),
-                ("mkdir", e.on(MKDIR, &at("new"), [0o755, 0])),
-                ("mknod", e.on(133, &at("node"), [0o100_644, 0])),
-                ("create", e.on(OPEN, &at("made"), [0o102, 0o644]).min(0)),
-                (
-                    "make what is gone",
-                    e.on(OPEN, &at("gone"), [0o102, 0o644]).min(0),
-                ),
-                ("symlink", e.two(88, "to", &at("link"))),
-                ("link", e.two(86, &file, &at("hard"))),
-                ("rename", e.two(RENAME, &file, &at("moved"))),
-                ("rmdir", e.on(RMDIR, &at("sub"), [0, 0])),
-            ];
-            if one {
-                done.push(("chmod of its own", e.on(90, &at("there"), [0o600, 0])));
-                done.push(("open its own", e.on(OPEN, &at("there"), [0o102, 0]).min(0)));
-            }
-            for (call, got) in done {
-                if got != if refused { EROFS } else { 0 } {
-                    wrong.push(format!("{other}, {read_only}: {call} gave {got}"));
+            for name in spellings {
+                let on_early = leads || *name == "m";
+                let refused = on_early == (read_only != "/data");
+                let at = |last: &str| format!("/data/Dir/{name}/{last}");
+                let file = at("file");
+                let mut done = vec![
+                    ("chmod", e.on(90, &file, [0o600, 0])),
+                    ("truncate", e.on(76, &file, [0, 0])),
+                    ("open to write", e.on(OPEN, &file, [1, 0]).min(0)),
+                    ("open to empty", e.on(OPEN, &file, [0o1001, 0]).min(0)),
+                    ("open or make", e.on(OPEN, &file, [0o102, 0o644]).min(0)),
+                    ("mkdir", e.on(MKDIR, &at("new"), [0o755, 0])),
+                    ("mknod", e.on(133, &at("node"), [0o100_644, 0])),
+                    ("create", e.on(OPEN, &at("made"), [0o102, 0o644]).min(0)),
+                    (
+                        "make what is gone",
+                        e.on(OPEN, &at("gone"), [0o102, 0o644]).min(0),
+                    ),
+                    ("symlink", e.two(88, "to", &at("link"))),
+                    ("link", e.two(86, &file, &at("hard"))),
+                    ("rename", e.two(RENAME, &file, &at("moved"))),
+                    ("rmdir", e.on(RMDIR, &at("sub"), [0, 0])),
+                ];
+                if on_early {
+                    done.push(("chmod of its own", e.on(90, &at("there"), [0o600, 0])));
+                    done.push(("open its own", e.on(OPEN, &at("there"), [0o102, 0]).min(0)));
+                } else {
+                    // What is on the other mount alone is not found.
+                    let got = e.on(90, &at("there"), [0o600, 0]);
+                    if got != -2 {
+                        wrong.push(format!("{label}: chmod of the other's gave {got}"));
+                    }
+                }
+                for (call, got) in done {
+                    if got != if refused { EROFS } else { 0 } {
+                        wrong.push(format!("{label}: {name} {call} gave {got}"));
+                    }
                 }
             }
             // Through a link to another mount, which can be written.
@@ -508,24 +536,29 @@ fn a_change_is_allowed_by_the_mount_it_is_made_on() {
             let made = e.on(OPEN, "/data/old/out/made", [0o102, 0o644]).min(0);
             let mode = e.on(90, "/data/old/out/made", [0o600, 0]);
             if (out, made, mode) != (0, 0, 0) {
-                wrong.push(format!("{other}, {read_only}: out {out} {made} {mode}"));
+                wrong.push(format!("{label}: out {out} {made} {mode}"));
             }
             // The other namespace sees what the mount covers.
-            if one {
-                assert_eq!(child.on(UMOUNT2, "/tmp/b", [DETACH, 0]), 0);
-                assert_eq!(child.bind("/data/Dir", "/tmp/b"), 0);
-            }
+            assert_eq!(child.on(UMOUNT2, "/tmp/b", [DETACH, 0]), 0);
+            assert_eq!(child.bind("/data/Dir", "/tmp/b"), 0);
             let names = [
-                "new", "node", "made", "gone", "link", "hard", "moved", "there",
+                "file", "sub", "new", "node", "made", "gone", "link", "hard", "moved",
             ];
-            let mut below = Vec::new();
-            for name in names {
-                if child.on(6, &format!("/tmp/b/m/{name}"), [OUT, 0]) == 0 {
-                    below.push(name);
+            for (mount, base) in [("/data", "/tmp/b/m"), ("/data/Dir/m", "/data/Dir/m")] {
+                let mut there = Vec::new();
+                for name in names {
+                    if child.on(6, &format!("{base}/{name}"), [OUT, 0]) == 0 {
+                        there.push(name);
+                    }
                 }
-            }
-            if below.is_empty() == (!one && !refused) {
-                wrong.push(format!("{other}, {read_only}: below are {below:?}"));
+                let expected = match (leads && mount == "/data", mount == read_only) {
+                    (true, _) => &[][..],
+                    (false, true) => &names[..2],
+                    (false, false) => &names[2..],
+                };
+                if there != expected {
+                    wrong.push(format!("{label}: {mount} has {there:?}"));
+                }
             }
         }
     }
@@ -533,33 +566,83 @@ fn a_change_is_allowed_by_the_mount_it_is_made_on() {
 }
 
 /// The flags that say whether a file may be run, or is a device, are those of
-/// the mount that it is opened on, by each spelling.
+/// the mount that a file is opened on, by each spelling.
 #[test]
 fn the_flags_of_a_path_are_those_of_the_mount_it_is_opened_on() {
     use paludarium_vfs::mount_flags::{NODEV, NOEXEC, NOSUID};
     const NOSUID_NODEV_NOEXEC: u64 = 2 | 4 | 8;
     let mut wrong = Vec::new();
-    for other in ["none", "a bind", "a tmpfs"] {
-        let mut e = on_host_with(false, false, Some("/data/Dir/m"));
-        let mut child = elsewhere(&mut e);
-        assert_eq!(child.bind("/data/Dir", "/tmp/b"), 0);
-        match other {
-            "a bind" => assert_eq!(child.bind("/data/Dir/m", "/tmp/b/m"), 0),
-            "a tmpfs" => assert_eq!(child.mount("/tmp/b/m", 0), 0),
-            _ => {}
-        }
+    for (other, own, leads) in MOUNTED {
+        let (mut e, _child) = beside(other, own);
         assert_eq!(e.mount("/data", 32 | MS_BIND | NOSUID_NODEV_NOEXEC), 0);
-        for path in ["/data/Dir/m", "/data/Dir/M", "/data/DIR/m", "/data/old"] {
+        for (path, on_data) in [
+            ("/data/Dir/m", false),
+            ("/data/Dir/M", !leads),
+            ("/data/old", true),
+        ] {
+            let expected = if on_data { NOSUID_NODEV_NOEXEC } else { 0 };
             let fs = e.k.files.fs();
             let told = fs.statfs_flags(path.as_bytes()) & NOSUID_NODEV_NOEXEC;
             let mount = fs.held_mount(path.as_bytes(), true).unwrap();
             let bits = [(NOSUID, 2), (NODEV, 4), (NOEXEC, 8)];
             let on = bits.iter().filter(|(flag, _)| mount.flags() & flag != 0);
-            let opened: u64 = on.map(|(_, bit)| bit).sum();
-            if told != opened {
-                wrong.push(format!("{other}: {path} has {told:#x}, opened {opened:#x}"));
+            let held: u64 = on.map(|(_, bit)| bit).sum();
+            let there = e.stat(&format!("{path}/there")) == 0;
+            if (told, held, there) != (expected, expected, !on_data) {
+                wrong.push(format!("{other}, {own}: {path} {told} {held} {there}"));
             }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Another namespace's mount moves no working directory, root or path of a
+/// process that has only the mounts from start-up, while it is there or after.
+#[test]
+fn another_namespaces_mount_leads_no_path_elsewhere() {
+    for other in ["a bind", "a tmpfs"] {
+        for root in [false, true] {
+            let label = format!("{other} {root}");
+            let mut e = on_host_with(false, false, Some("/data/Dir/m"));
+            e.make("/data/Dir/M/work");
+            let child = elsewhere(&mut e);
+            assert_eq!(e.on(CHDIR, "/data/Dir/M", [0, 0]), 0);
+            if root {
+                assert_eq!(e.on(CHROOT, "/data/Dir/M", [0, 0]), 0);
+            }
+            let path = if root { "/work" } else { "/data/Dir/M/work" };
+            let mut child = shown(child, other);
+            for gone in [false, true] {
+                if gone {
+                    assert_eq!(child.on(UMOUNT2, "/tmp/b", [DETACH, 0]), 0);
+                }
+                for path in ["work", path, "../M/work"] {
+                    let up = root && path.starts_with("..");
+                    let expected = if up { -2 } else { 0 };
+                    assert_eq!(e.stat(path), expected, "{label} {gone} {path}");
+                }
+                let new = if gone { "after" } else { "before" };
+                e.make(new);
+                assert_eq!(child.stat(&format!("/data/Dir/m/{new}")), -2, "{label}");
+            }
+        }
+    }
+}
+
+/// A call on the mounts goes by the names they are on, in every namespace.
+#[test]
+fn a_mount_by_another_spelling_goes_where_the_names_lead() {
+    for own in [false, true] {
+        let (mut e, _child) = beside("a bind", own);
+        assert_eq!(e.mount("/data/Dir/M", 0), 0, "{own}");
+        e.make("/data/Dir/m/above");
+        assert_eq!(e.stat("/data/Dir/M/above"), 0, "{own}");
+        assert_eq!(e.on(UMOUNT2, "/data/Dir/M", [0, 0]), 0, "{own}");
+        assert_eq!(e.stat("/data/Dir/m/there"), 0, "{own}");
+        // The one from start-up stays, and each spelling finds it.
+        for name in ["m", "M", "old"] {
+            let got = e.on(UMOUNT2, &format!("/data/Dir/{name}"), [DETACH, 0]);
+            assert_eq!(got, if name == "old" { -2 } else { -16 }, "{own} {name}");
+        }
+    }
 }
