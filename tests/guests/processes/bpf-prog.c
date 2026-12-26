@@ -5256,6 +5256,9 @@ static int case_far(void) {
     LOAD_MAPS("past the greatest number", VALUE_AND_NUMBER(8), HALF(1), PLUS(6, 1), MOV(0, 0), EXIT());
     LOAD_MAPS("far below the start", VALUE_AND_NUMBER(0), HALF(1), I(0x1f, 6, 1, 0, 0), MOV(0, 0),
               EXIT());
+    LOAD_MAPS("as far up as it likes", VALUE_AND_NUMBER(0), HALF(1), PLUS(6, 1), MOV(0, 0), EXIT());
+    LOAD_MAPS("as far up as it likes, and read", VALUE_AND_NUMBER(0), HALF(1), PLUS(6, 1), LDX_B(0, 6, 0),
+              EXIT());
     return 0;
 }
 
