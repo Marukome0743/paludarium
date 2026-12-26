@@ -116,6 +116,8 @@ mod mempolicy_tests;
 #[cfg(test)]
 mod mountpoint_tests;
 mod mounts;
+#[cfg(test)]
+mod mounts_in_use_tests;
 mod mqueue;
 #[cfg(test)]
 mod mqueue_tests;
