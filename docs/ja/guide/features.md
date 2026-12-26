@@ -293,6 +293,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （`ERANGE`）、値は 64 KiB まで（`E2BIG`）で、ほかの名前空間は `EOPNOTSUPP`
   です。Linux 6.13 以降と同じく、名前はファイルを探す前に読みます。
 
+- カーネル自身のファイルは、Linux と同じく種類ごとに答えます。`/proc` のファイル、
+  メッセージキュー、`memfd_secret` のファイル、ヒュージページの memfd、名前空間の
+  ファイルは拡張属性を持ちません（読むと `EOPNOTSUPP`）。eventfd、epoll のディスクリプタ、
+  pidfd のように自分の名前を持たないファイルの `fchmod`、`fchown`、`futimens` は
+  `EOPNOTSUPP` です。
+
 - ファイルケーパビリティ（`security.capability`）は、Linux のケーパビリティモジュールと
   同じように確かめて変換します。書く値はリビジョン 2（20 バイト）か 3（24 バイト）の
   `vfs_cap_data` でなければならず（`EINVAL`）、呼び出し元には、ファイルの持ち主とグループを
