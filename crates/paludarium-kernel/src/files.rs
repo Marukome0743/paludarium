@@ -5104,7 +5104,7 @@ pub(crate) fn watched(
     if directory && !is_directory {
         return Err(Errno::ENOTDIR);
     }
-    may_watch(c, &stat, held.as_ref())?;
+    may_watch(c, &stat, held.as_ref(), Some((&p, follow)))?;
     // `held` goes whole at the end: it may be the last of the file, whose
     // close is told by its status.
     let told = held.as_ref().and_then(|d| d.told.as_ref());
@@ -5144,13 +5144,21 @@ fn of_another_space(c: &Context<'_>, d: &Descriptor) -> bool {
         || crate::proc_mounts::viewing(d.proc_view.clone(), || crate::proc_mounts::space(c).inode);
     in_proc(&d.path) && shown() != c.pid_space().inode
 }
-/// Whether the caller may watch or mark the file of `stat`, that of `held`
-/// if a descriptor's link led to it (`path_permission`).
+/// Whether the caller may watch or mark the file of `stat` (`path_permission`),
+/// as for reading it: that of `held`, or the one `name` leads to, with whether
+/// its last link is followed.
 pub(crate) fn may_watch(
     c: &Context<'_>,
     stat: &FileStat,
     held: Option<&Descriptor>,
+    name: Option<(&[u8], bool)>,
 ) -> Result<(), Errno> {
+    if let Some((path, follow)) = name {
+        // `path` is the file's own in `/proc` already, but where a link leads
+        // there.
+        let placed = generated_place(c, path, follow);
+        task_directory_entered(c, placed.as_ref().map_or(path, |(file, _)| file))?;
+    }
     if let Some(d) = held {
         if let Some(end) = gone_directory(d) {
             return end.permission(c, stat, 4);
@@ -5200,9 +5208,11 @@ pub(crate) struct Marked {
     /// The ID of the mount it is in, by the path that named it (or the
     /// descriptor's).
     pub(crate) mount: u64,
-    /// The open file of the descriptor whose link led to it
+    /// The open file of the descriptor given, or whose link led to it, and
+    /// the path that named another with whether its last link is followed
     /// ([`may_watch`]).
     pub(crate) held: Option<Descriptor>,
+    pub(crate) name: Option<(Vec<u8>, bool)>,
 }
 pub(crate) fn marked(
     c: &Context<'_>,
@@ -5211,7 +5221,7 @@ pub(crate) fn marked(
     follow: bool,
     directory: bool,
 ) -> Result<Marked, Errno> {
-    let ((stat, device, kind), path, mount, held) = if ptr == 0 {
+    let ((stat, device, kind), path, mount, held, name) = if ptr == 0 {
         let d = *c.files.starting_descriptor(dir)?;
         if d.file.flags() & O_PATH != 0 {
             return Err(Errno::EBADF);
@@ -5222,7 +5232,8 @@ pub(crate) fn marked(
         }
         let device = descriptor_device(c, &d);
         let mount = d.file.mount_held();
-        ((stat, device, descriptor_kind(c, &d)?), d.path, mount, None)
+        let found = (stat, device, descriptor_kind(c, &d)?);
+        (found, d.path.clone(), mount, Some(d), None)
     } else {
         let (p, _) = looked_up(c, dir, ptr, follow || directory)?;
         let (found, held) = named_or_held(c, &p, follow || directory)?;
@@ -5230,8 +5241,8 @@ pub(crate) fn marked(
             return Err(Errno::ENOTDIR);
         }
         match held {
-            Some(d) => (found, d.path.clone(), d.file.mount_held(), Some(d)),
-            None => (found, p, None, None),
+            Some(d) => (found, d.path.clone(), d.file.mount_held(), Some(d), None),
+            None => (found, p.clone(), None, None, Some((p, follow || directory))),
         }
     };
     Ok(Marked {
@@ -5240,6 +5251,7 @@ pub(crate) fn marked(
         stat,
         kind,
         held,
+        name,
     })
 }
 /// The device of the file `path` names, by the mount it is in once its
