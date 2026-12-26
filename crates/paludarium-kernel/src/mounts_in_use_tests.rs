@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 use crate::nosymfollow_tests::Env;
 use crate::own_mount_tests::start_up;
+use paludarium_host::HostFs as _;
 use paludarium_types::Errno;
 use paludarium_vfs::{FileSystem as _, NamespacedFs, mount_flags};
 use std::sync::{Arc, Mutex};
@@ -283,7 +284,7 @@ fn a_scoped_open_keeps_the_bind_mount_of_proc_it_is_on() {
     const BENEATH: u64 = 8;
     const IN_ROOT: u64 = 16;
     let mut wrong = Vec::new();
-    for chroot in [false, true] {
+    for (chroot, cwd) in [(false, false), (true, false), (false, true), (true, true)] {
         for resolve in [0, NO_XDEV, NO_MAGICLINKS, BENEATH, IN_ROOT] {
             for (source, name, kept) in [
                 ("/proc", "uptime", true),
@@ -297,7 +298,7 @@ fn a_scoped_open_keeps_the_bind_mount_of_proc_it_is_on() {
                 if !kept && matches!(resolve, NO_XDEV | BENEATH | IN_ROOT) {
                     continue;
                 }
-                let label = format!("{chroot} {resolve} {source} {name}");
+                let label = format!("{chroot} {cwd} {resolve} {source} {name}");
                 let mut e = Env::new();
                 for dir in ["/tmp/r", "/tmp/r/p"] {
                     assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
@@ -310,7 +311,12 @@ fn a_scoped_open_keeps_the_bind_mount_of_proc_it_is_on() {
                     assert_eq!(e.on(CHROOT, "/tmp/r", [0, 0]), 0);
                     at = "/p";
                 }
-                let dir = opened(&mut e, at, 0);
+                let mut dir = opened(&mut e, at, 0);
+                if cwd {
+                    assert_eq!(e.on(CHDIR, at, [0, 0]), 0);
+                    close(&mut e, dir);
+                    dir = (-100i64) as u64;
+                }
                 let path = e.put(0, name);
                 let how = e.put(3, "");
                 for (i, word) in [0u64, 0, resolve].into_iter().enumerate() {
@@ -319,7 +325,11 @@ fn a_scoped_open_keeps_the_bind_mount_of_proc_it_is_on() {
                 }
                 let fd = e.call(OPENAT2, [dir, path, how, 24, 0]);
                 assert!(fd >= 0, "{label}: {fd}");
-                close(&mut e, dir);
+                if cwd {
+                    assert_eq!(e.on(CHDIR, "/", [0, 0]), 0);
+                } else {
+                    close(&mut e, dir);
+                }
                 let got = e.on(UMOUNT2, at, [0, 0]);
                 if got != if kept { EBUSY } else { 0 } {
                     wrong.push(format!("{label}: {got}"));
@@ -403,30 +413,250 @@ fn an_open_of_proc_is_refused_by_a_remount_that_comes_before_it_counts() {
     }
 }
 
-/// A file of `/proc` open for writing is on the mount of the namespace it was
-/// opened in: that of a copy of the namespace is another. A mount that covers
-/// `/proc` since takes nothing from it.
+/// A file of `/proc` open for writing is on the mount that its walk came to: one
+/// opened again by a descriptor's link, or below a folder, on the mount of the
+/// first, also once the process has a mount namespace of its own; one opened by
+/// a path on that namespace's copy. A mount that covers `/proc` since takes
+/// nothing from it.
 #[test]
-fn a_file_of_proc_open_for_writing_is_on_its_own_namespaces_mount() {
+fn a_file_of_proc_open_for_writing_is_on_the_mount_its_walk_came_to() {
+    const OPENAT: u64 = 257;
     const CLONE_NEWNS: u64 = 0x2_0000;
+    const AT_FDCWD: u64 = (-100i64) as u64;
+    let ro = |ns: &NamespacedFs, id| match ns.reconfigure_mount(id, mount_flags::READONLY) {
+        Err(Errno(16)) => true,
+        got => {
+            assert_eq!(got, Ok(()));
+            ns.reconfigure_mount(id, 0).unwrap();
+            false
+        }
+    };
+    // What is opened before, how again, and whether it counts on the old mount.
+    let ways = [
+        ("self/comm", 0, "link", true),
+        ("self/comm", O_PATH, "link", true),
+        ("self/comm", 1, "link", true),
+        (".", 0o200000, "folder", true),
+        (".", O_PATH, "folder", true),
+        (".", 0o200000, "folder/", true),
+        (".", 0o200000, "folder, no xdev", true),
+        (".", 0o200000, "folder, no magic links", true),
+        (".", O_PATH, "path", false),
+        (".", O_PATH, "cwd", false),
+        (".", O_PATH, "cwd, no magic links", false),
+    ];
+    let mut wrong = Vec::new();
+    for at in ["/proc", "/tmp/p"] {
+        for (first, flags, how, old) in ways {
+            for covered in [false, true] {
+                let label = format!("{at} {first} {flags:o} {how} {covered}");
+                let mut e = Env::new();
+                assert_eq!(e.on(MKDIR, "/tmp/p", [0o755, 0]), 0);
+                assert_eq!(e.bind("/proc", "/tmp/p"), 0);
+                let before = e.k.files.namespaced();
+                let id = before.mount_id(at.as_bytes());
+                let first = opened(&mut e, &format!("{at}/{first}"), flags);
+                if how.starts_with("cwd") {
+                    assert_eq!(e.on(CHDIR, at, [0, 0]), 0);
+                }
+                assert_eq!(e.call(UNSHARE, [CLONE_NEWNS, 0, 0, 0, 0]), 0);
+                let after = e.k.files.namespaced();
+                let copy = after.mount_id(at.as_bytes());
+                assert_ne!(copy, id);
+                let dir = if how.starts_with("folder") {
+                    first
+                } else {
+                    AT_FDCWD
+                };
+                let path = match how {
+                    "link" => format!("/proc/self/fd/{first}"),
+                    "path" => format!("{at}/self/comm"),
+                    "folder/" => "self/../self/comm".into(),
+                    _ => "self/comm".into(),
+                };
+                let path = e.put(0, &path);
+                let resolve = match how.split_once(", ") {
+                    Some((_, "no xdev")) => 1u64,
+                    Some(_) => 2,
+                    None => 0,
+                };
+                let fd = if resolve == 0 {
+                    e.call(OPENAT, [dir, path, 1, 0, 0])
+                } else {
+                    let how = e.put(3, "");
+                    for (i, word) in [1, 0, resolve].into_iter().enumerate() {
+                        let to = paludarium_types::GuestAddr(how + 8 * i as u64);
+                        e.m.write(to, &word.to_le_bytes()).unwrap();
+                    }
+                    e.call(OPENAT2, [dir, path, how, 24, 0])
+                };
+                assert!(fd >= 0, "{label}: {fd}");
+                close(&mut e, first);
+                if covered {
+                    let (at, kind) = (e.put(0, at), e.put(1, "proc"));
+                    assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+                }
+                let got = (ro(&before, id), ro(&after, copy));
+                if got != (old, !old) {
+                    wrong.push(format!("{label}: old {}, own {}", got.0, got.1));
+                }
+                close(&mut e, fd as u64);
+                assert_eq!(
+                    (ro(&before, id), ro(&after, copy)),
+                    (false, false),
+                    "{label}"
+                );
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A FIFO's open end holds the FIFO its lookup found, though the name went or
+/// is another's by the time the other end is there.
+#[test]
+fn a_fifo_opened_holds_the_one_its_name_led_to() {
+    for replaced in [false, true] {
+        let mut e = Env::new();
+        assert_eq!(e.mount("/tmp/m", 0), 0);
+        for name in ["/tmp/m/f", "/tmp/m/g"] {
+            assert_eq!(e.on(MKNOD, name, [0o010644, 0]), 0);
+        }
+        let ns = e.k.files.namespaced();
+        crate::page_cache::BEFORE_WRITER.with(|before| {
+            *before.borrow_mut() = Some(Box::new(move || {
+                if replaced {
+                    ns.rename(b"/tmp/m/g", b"/tmp/m/f").unwrap();
+                } else {
+                    ns.unlink(b"/tmp/m/f", false).unwrap();
+                }
+            }));
+        });
+        let fd = opened(&mut e, "/tmp/m/f", 2);
+        assert_eq!(e.on(UMOUNT2, "/tmp/m", [0, 0]), EBUSY, "{replaced}");
+        assert_eq!(read_only(&mut e, "/tmp/m", true), EBUSY, "{replaced}");
+        close(&mut e, fd);
+        assert_eq!(read_only(&mut e, "/tmp/m", true), 0, "{replaced}");
+    }
+}
+
+/// A remount beside an open that makes a file: one before the file is made has
+/// the open refused, with no file left; one after it is `EBUSY`. Linux may let
+/// one in between too, and leaves the file then: of 5168 opens that 7.4 refused
+/// 1788 did, but none that only read.
+#[test]
+fn an_open_refused_by_a_remount_leaves_no_new_file() {
+    const O_CREAT: u64 = 0o100;
+    const O_EXCL: u64 = 0o200;
+    type Hook = Box<dyn FnOnce()>;
+    fn at_writer(run: Hook) {
+        crate::page_cache::BEFORE_WRITER.with(|before| *before.borrow_mut() = Some(run));
+    }
+    for memory in [true, false] {
+        for flags in [O_CREAT, O_CREAT | 1, O_CREAT | O_EXCL | 2, O_CREAT | 0o1001] {
+            for there in [false, true] {
+                for late in [false, true] {
+                    // One that only reads takes no access of its own.
+                    let reads = flags & 3 == 0;
+                    if late && reads {
+                        continue;
+                    }
+                    let label = format!("{memory} {flags:o} {there} {late}");
+                    let (mut e, _folder) = start_up("making");
+                    let at = if memory { "/tmp/m" } else { "/data" };
+                    if memory {
+                        for dir in ["/tmp", "/tmp/m"] {
+                            e.on(MKDIR, dir, [0o755, 0]);
+                        }
+                        assert_eq!(e.mount(at, 0), 0);
+                    }
+                    let file = format!("{at}/new");
+                    if there {
+                        assert_eq!(e.on(MKNOD, &file, [0o100644, 0]), 0);
+                    }
+                    let ns = e.k.files.namespaced();
+                    let id = ns.mount_id(at.as_bytes());
+                    let done = Arc::new(Mutex::new(None));
+                    let tell = Arc::clone(&done);
+                    let remount: Hook = Box::new(move || {
+                        let remount = move || ns.reconfigure_mount(id, mount_flags::READONLY);
+                        *tell.lock().unwrap() = Some(std::thread::spawn(remount).join().unwrap());
+                    });
+                    at_writer(if late {
+                        Box::new(move || at_writer(remount))
+                    } else {
+                        remount
+                    });
+                    let got = e.on(OPEN, &file, [flags, 0o600]);
+                    crate::page_cache::BEFORE_WRITER.with(|before| before.borrow_mut().take());
+                    let found = e.k.files.fs().metadata(file.as_bytes(), false).is_ok();
+                    let done = *done.lock().unwrap();
+                    if there && flags & O_EXCL != 0 {
+                        assert_eq!(got, -17, "{label}");
+                    } else if late {
+                        assert_eq!(done, Some(Err(Errno(16))), "{label}");
+                        assert!(got >= 0, "{label}: {got}");
+                        assert!(found, "{label}");
+                    } else {
+                        assert_eq!(done, Some(Ok(())), "{label}");
+                        if there && reads {
+                            assert!(got >= 0, "{label}: {got}");
+                        } else {
+                            assert_eq!(got, EROFS, "{label}");
+                        }
+                        assert_eq!(found, there, "{label}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An open that finds no descriptor free leaves the next call as it was: a path
+/// in `/proc` leads to what is mounted there.
+#[test]
+fn an_open_without_a_free_descriptor_leaves_the_next_call_alone() {
+    const PRLIMIT64: u64 = 302;
+    const NOFILE: u64 = 7;
     let mut e = Env::new();
-    let before = e.k.files.namespaced();
-    let id = before.mount_id(b"/proc");
-    let ro = |ns: &NamespacedFs, id| ns.reconfigure_mount(id, mount_flags::READONLY);
-    let fd = opened(&mut e, "/proc/self/comm", 1);
-    assert_eq!(e.call(UNSHARE, [CLONE_NEWNS, 0, 0, 0, 0]), 0);
-    let after = e.k.files.namespaced();
-    let copy = after.mount_id(b"/proc");
-    assert_ne!(copy, id);
-    let own = opened(&mut e, "/proc/self/comm", 1);
-    let (at, kind) = (e.put(0, "/proc"), e.put(1, "proc"));
+    let (at, kind) = (e.put(0, "/tmp/p"), e.put(1, "proc"));
+    e.on(MKDIR, "/tmp/p", [0o755, 0]);
     assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
-    assert_ne!(after.mount_id(b"/proc"), copy);
-    assert_eq!(ro(&before, id), Err(Errno(16)));
-    assert_eq!(ro(&after, copy), Err(Errno(16)));
-    close(&mut e, own);
-    assert_eq!(ro(&after, copy), Ok(()));
-    assert_eq!(ro(&before, id), Err(Errno(16)));
-    close(&mut e, fd);
-    assert_eq!(ro(&before, id), Ok(()));
+    let dir = opened(&mut e, "/tmp/p", 0o200000);
+    let limit = e.put(3, "");
+    let set = |e: &mut Env, files: u64| {
+        for i in 0..2 {
+            let to = paludarium_types::GuestAddr(limit + 8 * i);
+            e.m.write(to, &files.to_le_bytes()).unwrap();
+        }
+        assert_eq!(e.call(PRLIMIT64, [0, NOFILE, limit, 0, 0]), 0);
+    };
+    set(&mut e, dir + 1);
+    let (path, how) = (e.put(0, "uptime"), e.put(2, ""));
+    for (i, word) in [0u64, 0, 2].into_iter().enumerate() {
+        let to = paludarium_types::GuestAddr(how + 8 * i as u64);
+        e.m.write(to, &word.to_le_bytes()).unwrap();
+    }
+    assert_eq!(e.call(OPENAT2, [dir, path, how, 24, 0]), -24);
+    assert!(!crate::proc_mounts::own_paths());
+}
+
+/// An open that may make a file gives `EISDIR` for a directory that is there on
+/// a read-only mount, from start-up or not.
+#[test]
+fn a_directory_there_is_not_made_on_a_read_only_mount() {
+    const CREAT: u64 = 0o100;
+    let (mut e, _folder) = start_up("directory-made");
+    assert_eq!(e.on(MKDIR, "/m", [0o755, 0]), 0);
+    let (at, kind) = (e.put(0, "/m"), e.put(1, "tmpfs"));
+    assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+    for mount in ["/data", "/m"] {
+        let directory = format!("{mount}/d");
+        assert_eq!(e.on(MKDIR, &directory, [0o755, 0]), 0);
+        assert_eq!(read_only(&mut e, mount, false), 0);
+        for flags in [CREAT, CREAT | 1] {
+            let got = e.on(OPEN, &directory, [flags, 0o600]);
+            assert_eq!(got, -21, "{mount} {flags:o}");
+        }
+    }
 }

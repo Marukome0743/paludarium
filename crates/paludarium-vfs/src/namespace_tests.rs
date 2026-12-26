@@ -17,6 +17,25 @@ fn machine() -> (Arc<dyn FileSystem>, NamespacedFs) {
     (lower, fs)
 }
 
+/// [`machine`] with the kernel's own mounts from start-up.
+fn started_machine() -> NamespacedFs {
+    let (_, fs) = machine();
+    let source = |kind, base| generated_source(kind, base, true);
+    let dev = fs.generated_super(false, CommonFlags::default());
+    fs.mount_devices(
+        source("proc", b"/proc"),
+        (source("devtmpfs", b"/dev"), &dev),
+        [
+            source("devpts", b"/dev/pts"),
+            source("mqueue", b"/dev/mqueue"),
+        ],
+        tmpfs(0),
+        |_| source("sysfs", b"/sys"),
+    )
+    .unwrap();
+    fs
+}
+
 pub(super) fn tmpfs(blocks: u64) -> NewTmpfs {
     let fs = MemFs::new();
     fs.set_mode(b"/", 0o1777).unwrap();
@@ -1303,6 +1322,23 @@ fn a_writer_keeps_a_mount_and_its_superblock_writable() {
     assert!(!m_line.read_only && m_line.super_read_only);
 }
 
+/// An open that makes its file through a link on a read-only mount, into one
+/// below `/dev`, makes it there.
+#[test]
+fn an_open_makes_a_file_where_a_link_leads_from_a_read_only_mount() {
+    const MAKE: u32 = 0o101;
+    let fs = started_machine();
+    fs.symlink(b"/dev/shm/new", b"/tmp/link").unwrap();
+    fs.symlink(b"/tmp/new", b"/tmp/own").unwrap();
+    assert!(fs.fast_for(b"/tmp/link") && !fs.fast());
+    let root = fs.target(b"/").unwrap().id;
+    fs.reconfigure_mount(root, mount_flags::READONLY).unwrap();
+    let error = |path: &[u8]| fs.open_held(path, MAKE, 0o600).err();
+    assert_eq!(error(b"/tmp/own"), Some(Errno(30)));
+    assert_eq!(error(b"/tmp/link"), None);
+    assert!(fs.metadata(b"/dev/shm/new", true).is_ok());
+}
+
 /// A remount that comes as an open is between its look at the mount and its
 /// count of a writer waits for the count, however it asks.
 #[test]
@@ -2448,20 +2484,7 @@ fn threads_do_not_mount_a_superblock_on_itself() {
 /// times as slow.
 #[test]
 fn a_path_outside_the_start_up_mounts_goes_straight_through() {
-    let (_, fs) = machine();
-    let source = |kind, base| generated_source(kind, base, true);
-    let dev = fs.generated_super(false, CommonFlags::default());
-    fs.mount_devices(
-        source("proc", b"/proc"),
-        (source("devtmpfs", b"/dev"), &dev),
-        [
-            source("devpts", b"/dev/pts"),
-            source("mqueue", b"/dev/mqueue"),
-        ],
-        tmpfs(0),
-        |_| source("sysfs", b"/sys"),
-    )
-    .unwrap();
+    let fs = started_machine();
     assert!(fs.fast_for(b"/tmp/f"));
     assert!(fs.fast_for(b"/tmp/m/under"));
     for path in [
