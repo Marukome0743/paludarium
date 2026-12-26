@@ -1354,8 +1354,8 @@ still follow 7.0 and are moving to master
   wrong in more than one way it may give another error first. It has
   only a privileged loader's rules (pointers may leak, the stack may be
   read before it is written, no Spectre sanitizing), so a loader without
-  `CAP_PERFMON` gets `EPERM` once the type is known. Line info,
-  CO-RE relocations and a signature are refused, and an `fd_array` holds
+  `CAP_PERFMON` gets `EPERM` once the type is known. CO-RE
+  relocations and a signature are refused, and an `fd_array` holds
   maps alone. Of a program with function info (`func_info`), a global
   function other than the main program, and `BPF_LD_ABS`, `BPF_LD_IND` or
   `bpf_tail_call` in a function, which Linux takes by the function's type,
@@ -1426,9 +1426,13 @@ still follow 7.0 and are moving to master
   conditional jump and where a jump lands. A function's return is listed as a
   change of its caller's R0, and what gave the function its result
   before it. The branches of a function called are listed too, and what
-  it did to its other registers is not; inside a function, nothing from
-  before it began is. Of a value read from the stack at a known place, what
-  happened to its slot is listed, back to what was stored there
+  it did to its other registers is not. A call takes from its caller the
+  arguments that the function reads. The list begins at the first change of
+  the register in the function whose it is, and leaves out the branches
+  before that; where nothing changed it there, it has the branches the
+  callers took before the call and nothing else of them. Of a value read
+  from the stack at a known place, what happened to its slot is listed,
+  back to what was stored there
   ("spilled: stack slot") and from there to the register it came from; so
   is a write that broke it, and a store at an offset not known that may
   have. A slot's value is forgotten as a register's is, by whether its
@@ -1457,8 +1461,8 @@ still follow 7.0 and are moving to master
   event shown how many older ones it left out ("older causal-history
   events not retained"), as is done here; of a register not readable that
   no event kept tells of, it says that it may never have been initialized
-  or may have been invalidated. The `latest` cases bpf-prog-long-paths and
-  bpf-prog-long-paths-before check it. Other refusals (of a direct access
+  or may have been invalidated. The `latest` cases bpf-prog-long-paths,
+  bpf-prog-long-paths-before and bpf-prog-long-paths-branches check it. Other refusals (of a direct access
   to the stack or the context,
   an access not aligned, a map the program may not read or write, an
   instruction's fields) have the line alone, as on master; but memory
@@ -1503,7 +1507,7 @@ still follow 7.0 and are moving to master
   Linux has that is not here; a number Linux has no command for is
   `EINVAL`, as there. A BTF can be loaded, asked about and found by its ID,
   and a program takes one for its functions, but a map takes none yet
-  (`EINVAL`): that and line info are being added. There is no BTF of the kernel's own, so the IDs of
+  (`EINVAL`): that is being added. There is no BTF of the kernel's own, so the IDs of
   BTFs start at 1 with the first one loaded, where Linux has its own and
   its modules' first. A log level that there is not is `EINVAL` before a
   token or a missing `CAP_BPF` is looked at, as in master; the test
