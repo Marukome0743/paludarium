@@ -1157,6 +1157,30 @@ fn poll_and_sigaltstack() {
     assert_eq!(u16::from_le_bytes(rev), 0x20);
     assert_eq!(f.ret(nr::POLL, &[DATA, 2000, 0]), errno(Errno::EINVAL));
     assert_eq!(f.ret(nr::POLL, &[0x1000, 1, 0]), errno(Errno::EFAULT));
+    // As many as the RLIMIT_NOFILE soft limit lets the process have, an
+    // `unsigned int` of them.
+    for limit in [16, 1024, 4096] {
+        for (i, word) in [limit, 4096].into_iter().enumerate() {
+            f.mem
+                .write_u64(GuestAddr(DATA + 0x100 + 8 * i as u64), word)
+                .unwrap();
+        }
+        assert_eq!(f.ret(160, &[7, DATA + 0x100]), 0);
+        f.mem.write(GuestAddr(DATA + 0x100), &[0; 16]).unwrap();
+        for (poll, timeout) in [(nr::POLL, 0), (271, DATA + 0x100)] {
+            let of = |f: &mut Fixture, count| f.ret(poll, &[0x1000, count, timeout, 0, 8]);
+            assert_eq!(of(&mut f, limit), errno(Errno::EFAULT), "{limit}");
+            assert_eq!(of(&mut f, limit + 1), errno(Errno::EINVAL), "{limit}");
+            assert_eq!(of(&mut f, 1 << 32), 0, "{limit}");
+            // Without room for them all in the host, ENOMEM and no crash.
+            crate::syscalls::MOST_WATCHED.set(2);
+            let entries = |f: &mut Fixture, count| f.ret(poll, &[DATA, count, timeout, 0, 8]);
+            assert_eq!(entries(&mut f, 3), errno(Errno::ENOMEM), "{limit}");
+            assert_eq!(entries(&mut f, 1), 0, "{limit}");
+            crate::syscalls::MOST_WATCHED.set(usize::MAX);
+            assert_eq!(entries(&mut f, 3), 2, "{limit}");
+        }
+    }
 
     // sigaltstack: query (disabled), set, query again, too small.
     assert_eq!(f.ret(nr::SIGALTSTACK, &[0, DATA + 0x200]), 0);

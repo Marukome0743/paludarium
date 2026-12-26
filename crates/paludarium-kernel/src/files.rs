@@ -10110,7 +10110,9 @@ fn descriptor_kind(c: &Context<'_>, d: &Descriptor) -> Result<u64, Errno> {
     Ok(descriptor_statfs(c, d)?.kind)
 }
 /// The file system (`f_type`) of the file path `p` names, as `statfs` of it
-/// gives it, or of its directory for a symbolic link not followed.
+/// gives it, or of its directory for a symbolic link not followed. The proc
+/// file system the call came through stays, also where a descriptor's link
+/// leads into another.
 fn path_kind(c: &Context<'_>, p: &[u8], follow: bool) -> u64 {
     let link = !follow
         && c.files
@@ -10121,7 +10123,8 @@ fn path_kind(c: &Context<'_>, p: &[u8], follow: bool) -> u64 {
         Some(at) if link => &p[..at.max(1)],
         _ => p,
     };
-    path_statfs(c, place).map_or(0, |s| s.kind)
+    let kind = || path_statfs(c, place).map_or(0, |s| s.kind);
+    crate::proc_mounts::viewing(crate::proc_mounts::current(), kind)
 }
 /// What `statfs` reports for path `p`, which it follows: /proc's, a
 /// descriptor's for a link in `fd`, the `mqueue` file system's, or that of

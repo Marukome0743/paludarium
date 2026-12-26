@@ -559,6 +559,48 @@ fn a_link_with_a_slash_after_it_is_the_directory() {
         }
     }
 }
+/// A file of a proc file system of a PID namespace the caller is not in, by
+/// the link of the caller's own descriptor: every call that tells what the
+/// file is finds it.
+#[test]
+fn a_link_out_of_the_callers_pid_namespace_tells_its_file() {
+    const STATX: u64 = 332;
+    let mut e = Env::new();
+    let pid = e.call(39, [0; 5]);
+    assert_eq!(e.call(272, [0x2000_0000, 0, 0, 0, 0]), 0);
+    assert!(e.call(57, [0; 5]) > 0);
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let mut child = Env { k, t, m };
+    mounted(&mut child, "/tmp/n");
+    let mut wrong = Vec::new();
+    for file in ["/tmp/n", "/tmp/n/sysvipc", "/tmp/n/version"] {
+        let fd = e.on(OPEN, file, [0, 0]);
+        assert!(fd >= 0, "{file}");
+        for link in [
+            format!("/proc/self/fd/{fd}"),
+            format!("/proc/{pid}/fd/{fd}"),
+        ] {
+            let mut modes = Vec::new();
+            // `st_mode` and `stx_mode`.
+            for (place, at) in [(&link[..], 24), (file, 24), (&link, 28), (file, 28)] {
+                let done = if at == 24 {
+                    e.on(4, place, [OUT, 0])
+                } else {
+                    let name = e.put(4, place);
+                    e.call(STATX, [(-100i64) as u64, name, 0, 0x7ff, OUT])
+                };
+                let mut mode = [0; 2];
+                e.m.read(GuestAddr(OUT + at), &mut mode).unwrap();
+                modes.push((done, u16::from_le_bytes(mode)));
+            }
+            if modes.iter().any(|&one| one != modes[1] || one.0 != 0) {
+                wrong.push(format!("{link} to {file}: {modes:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
 /// The directory of a process and that of a thread take no new times.
 #[test]
 fn the_directory_of_a_process_is_immutable() {

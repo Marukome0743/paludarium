@@ -1701,6 +1701,7 @@ mod linux {
         processes_pkey => ("pkey", "process"),
         processes_poll => ("poll", "process"),
         processes_poll_default => ("poll-default", "process"),
+        processes_poll_limit => ("poll-limit", "process"),
         processes_port_access => ("port-access", "process"),
         processes_posix_timer => ("posix-timer", "process"),
         processes_prctl => ("prctl", "process"),

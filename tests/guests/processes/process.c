@@ -45209,6 +45209,27 @@ static void procm_read_only_bind(const char *dir) {
     umount2(dir, 0);
     unlink(file);
 }
+/* The most descriptors `poll` and `ppoll` take, by RLIMIT_NOFILE. */
+static int poll_limit_case(void) {
+    static const unsigned long limits[] = {16, 1024, 4096}, counts[] = {16, 17, 1024, 1025, 4096, 4097, 1UL << 32};
+    static struct pollfd fds[4097];
+    for (int i = 0; i < 4097; i++) fds[i].fd = -1;
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_NOFILE, &limit) || limit.rlim_max < 4096) return cut_short(__LINE__);
+    for (int l = 0; l < 3; l++) {
+        limit.rlim_cur = limits[l];
+        if (setrlimit(RLIMIT_NOFILE, &limit)) return cut_short(__LINE__);
+        printf("limit %lu:", limits[l]);
+        for (int i = 0; i < 7; i++) {
+            const struct timespec now = {0, 0};
+            printf(" %d", procm_result(syscall(SYS_poll, fds, counts[i], 0) < 0));
+            printf(",%d", procm_result(syscall(SYS_ppoll, fds, counts[i], &now, NULL, 8) < 0));
+        }
+        printf(" unreadable: %d", procm_result(syscall(SYS_poll, 8L, 4097UL, 0) < 0));
+        printf(",%d\n", procm_result(syscall(SYS_poll, 8L, 1UL, 0) < 0));
+    }
+    return 0;
+}
 static int procm_inner(void) {
     const unsigned long quiet = MS_NOSUID | MS_NODEV | MS_NOEXEC;
     if (syscall(SYS_unshare, CLONE_NEWNS)) return 80;
@@ -45733,6 +45754,10 @@ static int proc_modes_reached_case(void) {
         printf(" now=%d", procm_result(utimensat(AT_FDCWD, path, NULL, 0)));
         printf(" fstat=%d", procm_result(fstat(held, &st)));
         printf(" %o %d:%d", (unsigned)st.st_mode, (int)st.st_uid, (int)st.st_gid);
+        struct statx x = {0};
+        printf(" statx=%d", procm_result(statx(AT_FDCWD, path, 0, STATX_BASIC_STATS, &x)));
+        printf(" %o %d:%d", (unsigned)x.stx_mode, (int)x.stx_uid, (int)x.stx_gid);
+        printf(" same=%d", x.stx_ino == st.st_ino);
         /* The mount of the rows below keeps the owner it saw first. */
         printf(" back=%d\n", procm_result(chown(path, 0, 0)));
         fflush(stdout);
@@ -63492,6 +63517,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "proc-net-modes")) return whole(proc_net_modes_case);
     if (!strcmp(mode, "proc-modes-reached")) return pmode_put_back(proc_modes_reached_case);
     if (!strcmp(mode, "proc-mount")) return whole(proc_mount_case);
+    if (!strcmp(mode, "poll-limit")) return whole(poll_limit_case);
     if (!strcmp(mode, "slash-names")) return whole(slash_names);
     if (!strcmp(mode, "slash-regular")) return whole(slash_regular);
     if (!strcmp(mode, "proc-remount")) return proc_remount_case();

@@ -873,7 +873,8 @@ kernel.
   the descriptor on a Unix host), as a Linux terminal or pipe is. At its end
   it is also hung up (`POLLHUP`), and `read` returns 0. A `read` with
   nothing to read waits in the kernel, so a signal ends it with `EINTR`,
-  or restarts it with `SA_RESTART`, as on Linux. `poll`, `ppoll`,
+  or restarts it with `SA_RESTART`, as on Linux. `poll` and `ppoll` take as
+  many descriptors as the soft `RLIMIT_NOFILE` (`EINVAL` past it). `poll`, `ppoll`,
   `select`, `pselect6` and `epoll`, which can watch it, all see it so. A
   host that cannot tell (Windows) keeps it always readable. The output
   streams are always writable. A pipe's read end is readable only with unread data, and only hung up once
