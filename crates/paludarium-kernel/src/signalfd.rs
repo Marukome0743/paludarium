@@ -331,9 +331,11 @@ fn next(c: &mut Context<'_>, file: &SignalFile) -> Result<Option<signals::Pendin
     }
     c.group.drain_process(c.process);
     c.inbox.drain(c.process);
-    // What taking would drop, as the signal of a timer set again since, goes
-    // now and counts no wake-up: left there, one sent later would join it.
-    if c.group.finds_own(c.process, mask) || c.group.finds_process_signal(mask) {
+    // Also one that taking drops, as the signal of a timer set again since:
+    // it woke the reader as it came.
+    if signals::lowest_in(&c.process.pending, mask).is_some()
+        || c.group.process_pending_set().0 & mask != 0
+    {
         crate::waits::moves()?;
     }
     Ok(None)

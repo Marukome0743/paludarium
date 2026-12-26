@@ -14,6 +14,7 @@
 #include <mqueue.h>
 #include <net/if.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -292,6 +293,100 @@ static int see_signal(void) {
     NEED((line = strstr(status, "ShdPnd:")));
     return !!strtoull(line + 7, NULL, 16);
 }
+/* Signals that come one after another as the task waits for its period. The
+   call gives the number of the one it read. A thread of the task that is no
+   deadline task has its timer: it goes off, and is set again at once. */
+static int ask[2], answer[2];
+static timer_t alarm_timer;
+static int shared_pending(void) {
+    sigset_t set;
+    NEED(!sigpending(&set));
+    return sigismember(&set, SIGALRM);
+}
+static void *set_again(void *unused) {
+    struct itimerspec past = {.it_value = {0, 1}}, far = {.it_value = {3600, 0}};
+    char c;
+    for (;;) {
+        NEED(read(ask[0], &c, 1) == 1 && !timer_settime(alarm_timer, TIMER_ABSTIME, &past, NULL));
+        int64_t until = now() + 20000000;
+        while (!shared_pending() && now() < until) sched_yield();
+        c = shared_pending() ? 'p' : 'n';
+        NEED(!timer_settime(alarm_timer, 0, &far, NULL) && write(answer[1], &c, 1) == 1);
+    }
+    return unused;
+}
+static void three_signals(void) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    sigaddset(&set, SIGALRM);
+    sigaddset(&set, SIGTERM);
+    NEED(!sigprocmask(SIG_BLOCK, &set, NULL) && (in = signalfd(-1, &set, 0)) >= 0);
+    NEED(!pipe(ask) && !pipe(answer));
+}
+static void call_which(void) {
+    static int calls;
+    struct signalfd_siginfo one;
+    if (!calls++) {
+        pthread_t thread;
+        NEED(!timer_create(CLOCK_MONOTONIC, NULL, &alarm_timer));
+        NEED(!pthread_create(&thread, NULL, set_again, NULL));
+    }
+    NEED(read(in, &one, sizeof one) == sizeof one);
+    *gave = (int)one.ssi_signo;
+}
+static void a_little(void) {
+    int64_t spin = at(CLOCK_THREAD_CPUTIME_ID) + 1000000;
+    while (at(CLOCK_THREAD_CPUTIME_ID) < spin) sched_yield();
+}
+static void old_alarm(void) {
+    char c;
+    NEED(write(ask[1], "x", 1) == 1 && read(answer[0], &c, 1) == 1);
+    if (c != 'p') printf("(the timer's signal was gone) ");
+    a_little();
+}
+static void one_then_lower(void) {
+    NEED(!kill(task, SIGTERM));
+    if (nth < 2) return;
+    a_little();
+    NEED(!kill(task, SIGALRM));
+}
+static void one_then_higher(void) {
+    if (nth < 2) one_then_lower();
+    else {
+        NEED(!kill(task, SIGALRM));
+        a_little();
+        NEED(!kill(task, SIGTERM));
+    }
+}
+static void old_then_one(void) {
+    if (nth > 1) old_alarm();
+    NEED(!kill(task, SIGTERM));
+}
+static void old_then_lower(void) {
+    if (nth > 1) old_alarm();
+    one_then_lower();
+}
+static void old_then_same(void) {
+    if (nth > 1) old_alarm();
+    NEED(!kill(task, nth > 1 ? SIGALRM : SIGTERM));
+}
+static void old_alone(void) {
+    if (nth < 2) one_then_lower();
+    else old_alarm();
+}
+/* The set of what waits for the process. */
+static int see_signals(void) {
+    char path[32], status[4096], *line;
+    snprintf(path, sizeof path, "/proc/%d/status", (int)task);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t n = read(fd, status, sizeof status - 1);
+    close(fd);
+    NEED(n > 0);
+    status[n] = 0;
+    NEED((line = strstr(status, "ShdPnd:")));
+    return (int)strtoull(line + 7, NULL, 16);
+}
 static void terminal(void) {
     int no = 0;
     struct termios raw;
@@ -417,6 +512,9 @@ static const struct kind {
     void (*make)(void), (*call)(void), (*event)(void);
     int (*see)(void);
     void (*end)(void);
+    /* Tells something only of a task that waits for its period: one that runs
+       at once reads the alarm before it is old, or after. */
+    int early_only;
 } kinds[] = {
     {"pipe read", pipes, call_read, give_byte, see_bytes, NULL},
     {"pipe write", full_pipe, call_write, take_all, see_bytes, NULL},
@@ -434,6 +532,12 @@ static const struct kind {
     {"inotify read", watch, call_read, give_byte, see_in, NULL},
     {"fanotify read", watch_mark, call_read, give_byte, see_in, NULL},
     {"signalfd read", signals, call_read, send_signal, see_signal, NULL},
+    {"signalfd, a lower signal after", three_signals, call_which, one_then_lower, see_signals, NULL},
+    {"signalfd, a higher signal after", three_signals, call_which, one_then_higher, see_signals, NULL},
+    {"signalfd, an old alarm, a signal", three_signals, call_which, old_then_one, see_signals, NULL, 1},
+    {"signalfd, an old alarm, a signal, a lower", three_signals, call_which, old_then_lower, see_signals, NULL, 1},
+    {"signalfd, an old alarm, an alarm", three_signals, call_which, old_then_same, see_signals, NULL, 1},
+    {"signalfd, an old alarm", three_signals, call_which, old_alone, see_signals, NULL, 1},
     {"terminal read", terminal, call_read, give_byte, see_in, NULL},
     {"unix accept", unix_listener, call_accept, call_connect, see_in, NULL},
     {"unix connect", full_listener, call_connect, call_accept, see_in, NULL},
@@ -569,7 +673,7 @@ int main(int argc, char **argv) {
     int again = 24;
     size_t rows = sizeof kinds / sizeof *kinds;
     for (size_t i = 0; i < rows; i++)
-        for (;;) {
+        for (; !later || !kinds[i].early_only;) {
             fflush(stdout);
             int status, last = again-- <= 0;
             doing = kinds[i].name;
