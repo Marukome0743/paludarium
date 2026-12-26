@@ -1993,13 +1993,17 @@ pub(crate) fn permission(
 }
 
 /// [`permission`] for the open `file`, by the namespaces it was opened in;
-/// `None` if it is not a setting.
+/// `None` if it is not a setting. Those of a network device go with it
+/// (`ENOENT`).
 pub(crate) fn opened_permission(
     file: &Arc<dyn FileHandle>,
     credentials: &crate::credentials::Credentials,
     mode: u64,
 ) -> Option<Result<(), Errno>> {
     let file = file.as_any()?.downcast_ref::<SettingFile>()?;
+    if matches!(&file.value, Value::Net(net) if net.gone()) {
+        return Some(Err(Errno::ENOENT));
+    }
     Some(allows(&file.value, &file.writers, credentials, mode))
 }
 
@@ -2845,6 +2849,20 @@ struct NetFile {
 }
 
 impl NetFile {
+    /// Whether it is a setting of a device that is no longer there.
+    fn gone(&self) -> bool {
+        let index = match self.file {
+            Net::Forwarding(Target::Device(index))
+            | Net::RpFilter(Target::Device(index))
+            | Net::DisableIpv6(Target::Device(index))
+            | Net::Forwarding6(Target::Device(index))
+            | Net::AcceptDad(Target::Device(index))
+            | Net::HopLimit(Target::Device(index))
+            | Net::Neigh(_, Some(index), _) => index,
+            _ => return false,
+        };
+        self.network.devices().by_index(index).is_none()
+    }
     /// What a write of `buf` at `position` to one of ICMP's limits sets, as
     /// `parse` reads it: none past the start (`proc_first_pos_non_zero_ignore`).
     fn icmp_parsed(

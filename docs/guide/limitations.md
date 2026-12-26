@@ -2373,6 +2373,12 @@ still follow 7.0 and are moving to master
   The extended attributes of what a `cwd`, `root` or `map_files` link of `/proc`
   leads to are not reached by the link itself: reading one finds none, and a
   change is `EOPNOTSUPP`, where Linux takes those of the file (in progress).
+  Three more differences of attributes in `/proc` are in progress. A new time by
+  the link of an open directory of `/proc/sys/net` goes by its path, not by the
+  open directory. An extended attribute by a descriptor of a file of `/proc`
+  asks the mode the file was opened with, not one changed since. And
+  `getxattrat` and its kind with an empty path, from a working directory in a
+  `proc` mounted elsewhere than `/proc`, answer as for an ordinary directory.
   `fspick` through a link of `/proc` into another mount namespace
   (`/proc/PID/cwd`) is `EINVAL`, where Linux gives a context of that mount's
   superblock; this is being implemented.
