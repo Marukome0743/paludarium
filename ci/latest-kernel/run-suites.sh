@@ -25,7 +25,7 @@ cp tests.list /vm/logs/
 # Trial: the cases of links, slashes, exe and mounts alone, one at a time.
 binary="$(awk '$1 == "diff_processes" { print $2 }' tests.list)"
 "./$binary" --list 2> /dev/null | sed -n 's/: test$//p' |
-  grep -E 'deadline_' > /vm/logs/diff_processes.cases
+  grep -E 'deadline_|processes_socket_timeouts|proc_ring$' > /vm/logs/diff_processes.cases
 say "$(wc -l < /vm/logs/diff_processes.cases) cases"
 # shellcheck disable=SC2016,SC2046
 (cd crates/paludarium-harness && exec perl -e '$SIG{INT} = $SIG{QUIT} = "DEFAULT"; exec @ARGV or die' \
