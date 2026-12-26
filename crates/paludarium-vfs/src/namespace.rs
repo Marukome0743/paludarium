@@ -274,6 +274,9 @@ struct Token {
     /// For a mount made of a file or directory, what `stat` tells of its
     /// root once that is removed.
     last: std::sync::OnceLock<Arc<LastSeen>>,
+    /// For a mount of files the kernel makes, the kernel's own path of its
+    /// root, which it keeps wherever it is.
+    shows: std::sync::OnceLock<Vec<u8>>,
 }
 /// Anything a detached tree keeps.
 type WhileDetached = Arc<dyn std::any::Any + Send + Sync>;
@@ -320,6 +323,7 @@ impl Token {
             unmounted: AtomicBool::new(false),
             kept: Mutex::default(),
             last: std::sync::OnceLock::new(),
+            shows: std::sync::OnceLock::new(),
         })
     }
 }
@@ -485,6 +489,20 @@ impl HeldMount {
         }
         flags
     }
+    /// Whether it is read-only now, wherever it is.
+    #[must_use]
+    pub fn read_only(&self) -> ReadOnly {
+        ReadOnly {
+            mount: self.flags() & mount_flags::READONLY != 0,
+            superblock: self.0.token().state.read_only.load(Ordering::SeqCst),
+        }
+    }
+    /// For a mount of files the kernel makes, the kernel's own path of the one
+    /// at its root, wherever the mount is.
+    #[must_use]
+    pub fn kernels_root(&self) -> Option<&[u8]> {
+        self.0.token().shows.get().map(Vec::as_slice)
+    }
     /// What `statfs` reports of it, wherever it is: the statistics of its
     /// file system, none for one of the lower filesystem or whose files the
     /// kernel alone makes, and its `f_flags`.
@@ -513,6 +531,9 @@ impl HeldMount {
         );
         let flags = token.flags.load(Ordering::SeqCst);
         copy.flags.store(flags, Ordering::SeqCst);
+        if let Some(root) = token.shows.get() {
+            let _ = copy.shows.set(root.clone());
+        }
         Self(copy)
     }
     /// What an open file on it holds while it lasts.
@@ -541,11 +562,12 @@ impl HeldMount {
     /// What an open with `flags` that may make a file on the mount holds of it
     /// until its description does, and the flags to go on with: on a read-only
     /// mount one that is `there` is opened, but for a directory (`EISDIR`), and
-    /// none is made (`EROFS`).
+    /// none is made (`EROFS`) where its last name alone is missing (`None`). A
+    /// walk that fails before that tells its own error.
     fn to_make(
         &self,
         flags: u32,
-        there: impl FnOnce() -> Result<FileStat, Errno>,
+        there: impl FnOnce() -> Result<Option<FileStat>, Errno>,
     ) -> Result<(u32, Option<MountPin>), Errno> {
         const O_CREAT: u32 = 0o100;
         const O_EXCL: u32 = 0o200;
@@ -557,7 +579,7 @@ impl HeldMount {
             Ok(held) => return Ok((flags, Some(held))),
             Err(error) => error,
         };
-        let found = there().map_err(|_| error)?;
+        let found = there()?.ok_or(error)?;
         if flags & O_EXCL != 0 {
             Err(Errno::EEXIST)
         } else if is_directory(&found) {
@@ -889,6 +911,12 @@ impl Entry {
             _ => None,
         }
     }
+    /// Has its mount know what it shows ([`HeldMount::kernels_root`]).
+    fn tell_shown(&self) {
+        if let Backing::Generated(fs) = &self.backing {
+            let _ = self.token.shows.set(joined(&fs.0.base, &self.root));
+        }
+    }
     /// The path in its file system of `path`, a path in the mount.
     fn inside(&self, path: &[u8]) -> Vec<u8> {
         joined(&self.root, &relative(&self.point, path))
@@ -955,6 +983,7 @@ impl Entry {
         if let Some(last) = last {
             let _ = copy.token.last.set(Arc::clone(last));
         }
+        copy.tell_shown();
         copy
     }
     /// Whether it shows the same file system as `other`.
@@ -1395,6 +1424,7 @@ impl MountTable {
             if let (Some(copy), Some(last)) = (entries.last(), e.token.last.get()) {
                 let _ = copy.token.last.set(Arc::clone(last));
             }
+            entries.last().inspect(|copy| copy.tell_shown());
             copies.extend(
                 entries
                     .last()
@@ -2018,7 +2048,12 @@ impl NamespacedFs {
         }
         let (fs, at) = self.backing(&entries, &loc);
         let mount = HeldMount(Arc::clone(&self.entry(&entries, &loc).token) as Arc<dyn Pinned>);
-        let (flags, making) = mount.to_make(flags, || fs.metadata(&at, false))?;
+        // The walk found the directory it is in.
+        let there = || match fs.metadata(&at, false) {
+            Err(Errno::ENOENT) => Ok(None),
+            found => found.map(Some),
+        };
+        let (flags, making) = mount.to_make(flags, there)?;
         let file = fs.open(&at, flags, mode)?;
         let pin = loc.at.is_some().then(|| mount.pin());
         let device = self.device_of(&entries, &loc);
@@ -2042,6 +2077,18 @@ impl NamespacedFs {
             )
         });
         reached.unwrap_or_else(|| self.table.boot_index(entries, path))
+    }
+    /// Whether `path`, which is not there, has a directory that its last name,
+    /// or that of the last link's text with `follow`, could be made in.
+    fn last_missing(&self, path: &[u8], follow: bool) -> bool {
+        if let Some((_, there)) = self.view.walk_end(path, follow) {
+            return !there;
+        }
+        // It fails before the last name, unless the file system does not tell.
+        let name = path.iter().rposition(|&b| b != b'/').unwrap_or(0);
+        let slash = path[..=name].iter().rposition(|&b| b == b'/').unwrap_or(0);
+        self.view.walk_end(b"/", true).is_none()
+            && (self.view.metadata(&path[..slash.max(1)], true)).is_ok_and(|s| is_directory(&s))
     }
     /// The device of the mount that holds `loc`.
     fn device_of(&self, entries: &[Entry], loc: &Loc) -> u64 {
@@ -5179,7 +5226,10 @@ impl FileSystem for NamespacedFs {
                 let end = end.as_ref().map_or(path, |(end, _)| end);
                 let token = &entries[self.table.boot_index(&entries, end)].token;
                 let mount = HeldMount(Arc::clone(token) as Arc<dyn Pinned>);
-                let there = || self.view.metadata(path, follow);
+                let there = || match self.view.metadata(path, follow) {
+                    Err(Errno::ENOENT) if self.last_missing(path, follow) => Ok(None),
+                    found => found.map(Some),
+                };
                 // The walk tells then of one that a link leads to in `/dev`.
                 mount.to_make(flags, there).map_err(|error| match error {
                     Errno(30) if !self.fast() => Errno::ENOENT,

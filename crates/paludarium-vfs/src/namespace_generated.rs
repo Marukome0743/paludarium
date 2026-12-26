@@ -828,7 +828,7 @@ impl NamespacedFs {
         let numbers = &self.table.numbers;
         let names = source.backing.clone();
         let holds = names.map_or(Holds::Nothing, Holds::Generated);
-        Entry {
+        let entry = Entry {
             token: Token::new(Numbers::take(&numbers.ids, 21), numbers, holds, state),
             parent,
             point,
@@ -843,7 +843,9 @@ impl NamespacedFs {
             hidden: false,
             start_up: false,
             backing: Backing::Generated(Arc::new(GeneratedFs(source))),
-        }
+        };
+        entry.tell_shown();
+        entry
     }
     /// The mounts Linux has from start-up of the kernel's own files:
     /// `proc` on `/proc`, `devices` on `/dev`, `pts` on `/dev/pts` and
