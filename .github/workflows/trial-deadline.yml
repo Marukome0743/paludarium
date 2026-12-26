@@ -1,0 +1,49 @@
+name: deadline rows over and over (trial)
+on:
+  push:
+    branches: ["try/deadline-twenty"]
+permissions:
+  contents: read
+jobs:
+  rows:
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [plain, coverage]
+        shard: [1, 2]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/guest-toolchain
+        with:
+          packages: musl-tools
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        if: matrix.build == 'coverage'
+        with:
+          install_args: aqua:taiki-e/cargo-llvm-cov
+          cache: false
+      - name: Build
+        env:
+          BUILD: ${{ matrix.build }}
+        run: |
+          if [ "$BUILD" = coverage ]; then
+            source <(cargo llvm-cov show-env --sh)
+          fi
+          cargo build --locked -p paludarium --target-dir target/trial
+          cp tests/guests/processes/deadline-moves.c trial/new.c
+          for name in old new; do
+            sed -e 's/^            over\[i\] = now();/            { int64_t t = now() + 8000000; while (now() < t); } over[i] = now();/' \
+                -e 's/^    int seen = kind->see();/    { int64_t t = now() + 33000000; while (now() < t); } int seen = kind->see();/' trial/$name.c > trial/$name-slow.c
+            ! cmp -s trial/$name.c trial/$name-slow.c
+          done
+          for name in old new old-slow new-slow; do
+            musl-gcc -static -pthread -O1 -fno-stack-protector -fcf-protection=none -fno-pie -no-pie -o trial/$name trial/$name.c
+          done
+      - name: Run
+        env:
+          LLVM_PROFILE_FILE: /tmp/profile-%p.profraw
+        run: python3 -B trial/run.py target/trial/debug/paludarium 5
