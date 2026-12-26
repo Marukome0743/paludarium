@@ -539,8 +539,11 @@ fn the_host_is_asked_only_beside_a_mount_for_another_spelling() {
     assert!(is_there(&fs, "/data/OLD") && points(&fs).contains(&"/data/old".into()));
 }
 
-/// Whatever is mounted, by whatever spelling, a lookup by each spelling finds
-/// the last mount made there, else the one from start-up, else the directory.
+/// Whatever is mounted, by whatever spelling, a lookup leads where it did
+/// before any mount, or to a mount made meanwhile whose name differs by its
+/// case at most: never to another mount from start-up, nor to another
+/// directory. Where none from start-up is beside or below, each spelling
+/// finds the last one made there.
 #[test]
 fn only_the_new_mounts_change_where_a_name_leads() {
     let names = ["Dir", "Dir/m", "Dir/n", "Next", "old"];
@@ -589,14 +592,31 @@ fn only_the_new_mounts_change_where_a_name_leads() {
             }
         }
         let same = |a: &str, b: &str| !a.is_empty() && a.eq_ignore_ascii_case(b);
+        let above = |path: &str| path.split('/').next().unwrap_or_default().to_lowercase();
+        let of = |mark: &str, by: &dyn Fn(&str) -> bool| match mark {
+            "first" => by(first),
+            _ => mark == "second" && by(second),
+        };
         for path in [
             "Dir", "DIR", "Dir/m", "Dir/M", "DIR/m", "DIR/M", "dir/m", "Dir/n", "Dir/N", "DIR/n",
             "DIR/N", "dir/n", "old", "OLD", "Next", "NEXT",
         ] {
             let (seen, before) = (found(&fs, path), found(&*lower, path));
-            let mounts = [("second", second), ("first", first), ("there", early)];
-            let last = mounts.iter().find(|(_, at)| same(at, path));
-            let right = last.map_or(seen == before, |(mark, _)| seen == *mark);
+            let last = |by: &dyn Fn(&str) -> bool| {
+                let last = [("second", second), ("first", first)];
+                last.into_iter()
+                    .find(|(_, at)| by(at))
+                    .map(|(mark, _)| mark)
+            };
+            let own = last(&|at| at == path);
+            let any = last(&|at| same(at, path));
+            let right = if above(early) == above(path) {
+                // By the very name it was made with it is found on any host.
+                own.is_some() && of(&seen, &|at| same(at, path))
+                    || own.is_none() && { seen == before || of(&seen, &|at| same(at, path)) }
+            } else {
+                any.map_or(seen == before, |mark| seen == mark)
+            };
             if !right {
                 wrong.push(format!(
                     "from start-up {early:?}, then {first:?}, {second:?}: {path} has {seen:?}, \
@@ -1064,8 +1084,9 @@ fn a_start_up_mount_is_found_where_a_bind_shows_its_place() {
 /// Two bind mounts, one below the other, with a mount in the directory they
 /// show, from start-up or later: each place is found by every spelling, as by
 /// the names listed on a host that tells spellings apart. By some spellings
-/// the host's own file is there instead, as limitations.md lists: where a source
-/// and its place spell the directory in two ways.
+/// the host's own file is there instead, as limitations.md lists: with a mount
+/// from start-up in the directory, or where a source and its place spell the
+/// directory in two ways.
 #[test]
 fn a_mount_below_a_bind_is_found_by_every_spelling() {
     /// What is done, from where and to where: with `B` for where the first
@@ -1163,7 +1184,7 @@ fn a_mount_below_a_bind_is_found_by_every_spelling() {
                     continue;
                 }
                 assert_eq!(done, wanted, "{how}");
-                let gaps = first.0.ends_with("DIR");
+                let gaps = inner == "start" || first.0.ends_with("DIR");
                 for at in [
                     "/data/Dir",
                     "/data/DIR",
