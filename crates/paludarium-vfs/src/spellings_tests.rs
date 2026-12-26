@@ -1217,3 +1217,50 @@ fn a_mount_below_a_bind_is_found_by_every_spelling() {
     assert!(listed_gaps > 0);
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
+
+/// A change is made where the walk that told its mount ended: with several
+/// mounts the host is asked no more than by a call with none to tell.
+#[test]
+fn a_change_asks_the_host_for_one_walk() {
+    type Change = fn(&dyn FileSystem) -> Result<(), Errno>;
+    let changes: [(&str, Change); 9] = [
+        ("mkdir", |fs| fs.mkdir(b"/data/d/new", 0o755)),
+        ("symlink", |fs| fs.symlink(b"to", b"/data/d/to")),
+        ("link", |fs| fs.link(b"/data/d/f", b"/data/d/g")),
+        ("rename", |fs| fs.rename(b"/data/d/f", b"/data/d/g")),
+        ("unlink", |fs| fs.unlink(b"/data/d/f", false)),
+        ("rmdir/", |fs| fs.unlink(b"/data/d/e/", true)),
+        ("chmod", |fs| fs.set_mode(b"/data/l/f", 0o600)),
+        ("chown", |fs| {
+            fs.set_owner(b"/data/l/f", true, Some(1), None)
+        }),
+        ("times", |fs| {
+            fs.set_times(b"/data/l/f", true, None, Some(1))
+        }),
+    ];
+    for (name, change) in changes {
+        let looks = |mounts: bool| {
+            let host = Folding::new(MemFs::new(), true);
+            let looked = Arc::clone(&host.looked);
+            let mut mounted = MountedFs::new(MemFs::new());
+            mounted.mount(b"/data".to_vec(), Arc::new(host)).unwrap();
+            let lower: Arc<dyn FileSystem> = Arc::new(mounted);
+            lower.mkdir(b"/data/d", 0o755).unwrap();
+            lower.mkdir(b"/data/d/e", 0o755).unwrap();
+            lower.symlink(b"d", b"/data/l").unwrap();
+            drop(lower.open(b"/data/d/f", 0o102, 0o644).unwrap());
+            let fs = NamespacedFs::new(Arc::clone(&lower), MountTable::new(&*lower));
+            looked.store(0, Ordering::SeqCst);
+            change(if mounts { &fs } else { &*lower }).unwrap();
+            looked.load(Ordering::SeqCst)
+        };
+        let (alone, through) = (looks(false), looks(true));
+        assert!(alone > 0, "{name}");
+        if name == "rmdir/" {
+            // The slash asks for a walk of its own.
+            assert!(through > alone, "{name}: {through}, {alone}");
+        } else {
+            assert_eq!(through, alone, "{name}");
+        }
+    }
+}
