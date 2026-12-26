@@ -1986,25 +1986,44 @@ pub(crate) fn permission(
     mode: u64,
 ) -> Result<(), Errno> {
     match setting(c, entry) {
-        None if mode & 2 != 0 => Err(Errno::EACCES),
-        None => Ok(()),
+        None => directory_permission(mode),
         Some((value, writers)) => allows(&value, &writers, credentials, mode),
     }
 }
 
+/// Whether what the open file or directory `file` of `/proc/sys` shows is
+/// gone, asked in the network namespace it was opened in, wherever the caller
+/// is now: `None` for any other file.
+pub(crate) fn opened_gone(file: &dyn FileHandle) -> Option<bool> {
+    let file = file.as_any()?;
+    if let Some(directory) = file.downcast_ref::<crate::proc::OwnDirectory>() {
+        return directory.settings_gone();
+    }
+    let file = file.downcast_ref::<SettingFile>()?;
+    Some(matches!(&file.value, Value::Net(net) if net.gone()))
+}
 /// [`permission`] for the open `file`, by the namespaces it was opened in;
-/// `None` if it is not a setting. Those of a network device go with it
+/// `None` if it is none of `/proc/sys`. Those of a network device go with it
 /// (`ENOENT`).
 pub(crate) fn opened_permission(
     file: &Arc<dyn FileHandle>,
     credentials: &crate::credentials::Credentials,
     mode: u64,
 ) -> Option<Result<(), Errno>> {
-    let file = file.as_any()?.downcast_ref::<SettingFile>()?;
-    if matches!(&file.value, Value::Net(net) if net.gone()) {
+    if opened_gone(&**file)? {
         return Some(Err(Errno::ENOENT));
     }
+    let Some(file) = file.as_any()?.downcast_ref::<SettingFile>() else {
+        return Some(directory_permission(mode));
+    };
     Some(allows(&file.value, &file.writers, credentials, mode))
+}
+/// `proc_sys_permission` of a directory, whose mode is 0555 for root too.
+fn directory_permission(mode: u64) -> Result<(), Errno> {
+    if mode & 2 != 0 {
+        return Err(Errno::EACCES);
+    }
+    Ok(())
 }
 
 fn allows(
@@ -2571,10 +2590,8 @@ pub(crate) fn open(
         if crate::files::opens_to_write(flags) {
             return Err(Errno::EISDIR);
         }
-        return Ok(Arc::new(crate::proc::OwnDirectory::opened(
-            flags,
-            stat(c, entry),
-        )));
+        let directory = crate::proc::OwnDirectory::opened(flags, stat(c, entry));
+        return Ok(Arc::new(directory.of_settings(directory_gone(c, entry))));
     };
     // Mode 0200: `test_perm` gives root the owner's bits, which do not let
     // it read, and everyone else none.
@@ -2837,6 +2854,33 @@ enum Value {
     /// How many of an item each user of a user namespace may have: that of
     /// who opened it, or the first.
     User(Arc<Ledger>, Arc<Namespace>, Item),
+}
+
+/// What tells whether the directory `entry` that the caller opens is gone:
+/// one of `/proc/sys/net` with its network namespace, which it does not keep,
+/// and one of a device with the device.
+fn directory_gone(c: &Context<'_>, entry: Entry) -> crate::proc::LiveGone {
+    let (network, device) = match entry {
+        Entry::Directory(directory) if directory.net() => {
+            let device = match directory {
+                Directory::Device4(Target::Device(index))
+                | Directory::Device6(Target::Device(index))
+                | Directory::NeighOf(_, Some(index)) => Some(index),
+                _ => None,
+            };
+            (c.network().map(|network| Arc::downgrade(&network)), device)
+        }
+        _ => (None, None),
+    };
+    Arc::new(move || {
+        let Some(network) = &network else {
+            return false;
+        };
+        let Some(network) = network.upgrade() else {
+            return true;
+        };
+        device.is_some_and(|index| network.devices().by_index(index).is_none())
+    })
 }
 
 /// A file of `/proc/sys/net` as opened: of the opener's network

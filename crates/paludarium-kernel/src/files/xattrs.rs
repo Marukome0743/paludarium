@@ -263,7 +263,7 @@ impl Target {
     }
     /// Whether the caller may read or write it, as its file system's
     /// `permission` says: by its mode, but for a setting of `/proc/sys` and
-    /// for a process's own `fd`.
+    /// for a process's own `fd` that is open.
     fn permission(&self, c: &Context<'_>, mask: u32) -> Result<(), Errno> {
         let (path, opened) = match self {
             Self::Path { path, .. } | Self::Generated { path, .. } => (path, None),

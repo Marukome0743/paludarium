@@ -297,27 +297,24 @@ fn an_open_setting_keeps_who_may_write_it() {
     }
 }
 
-/// The settings of a network device go with it: who may write one is asked in
-/// vain, and only its owner still sets its time.
-#[test]
-fn an_open_setting_of_a_removed_device_is_not_there() {
-    let mut e = Env::new();
-    assert_eq!(e.call(272, [0x4000_0000, 0, 0, 0, 0]), 0);
+/// Sends `body` to rtnetlink as a message of the type and flags `kind`.
+fn link_message(e: &mut Env, kind: u32, body: &[u32]) {
     let netlink = e.call(41, [16, 3, 0, 0, 0]) as u64;
-    let send = |e: &mut Env, kind: u32, body: &[u32]| {
-        let size = 16 + 4 * body.len() as u32;
-        let bytes: Vec<u8> = [size, kind, 1, 0]
-            .iter()
-            .chain(body)
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        e.m.write(GuestAddr(OUT), &bytes).unwrap();
-        assert_eq!(
-            e.call(1, [netlink, OUT, size.into(), 0, 0]),
-            i64::from(size)
-        );
-    };
-    // RTM_NEWLINK of `va`, a veth whose other end is `vb`, then RTM_DELLINK.
+    let size = 16 + 4 * body.len() as u32;
+    let bytes: Vec<u8> = [size, kind, 1, 0]
+        .iter()
+        .chain(body)
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    e.m.write(GuestAddr(OUT), &bytes).unwrap();
+    let sent = e.call(1, [netlink, OUT, size.into(), 0, 0]);
+    assert_eq!(sent, i64::from(size));
+}
+
+/// Makes a veth `va` whose other end is `vb`, and opens two of its settings
+/// and their directories.
+fn a_veth_and_its_settings(e: &mut Env) -> [u64; 4] {
+    // RTM_NEWLINK of `va`, a veth whose other end is `vb`.
     let (va, vb) = (0x6176, 0x6276);
     let name = 3 << 16 | 7;
     #[rustfmt::skip]
@@ -325,23 +322,33 @@ fn an_open_setting_of_a_removed_device_is_not_there() {
         0, 1000, 0, 0, name, va, 18 << 16 | 48, 1 << 16 | 9, 0x6874_6576, 0,
         2 << 16 | 32, 1 << 16 | 28, 0, 1001, 0, 0, name, vb,
     ];
-    send(&mut e, 0x0601_0010, &made);
-    let open = |e: &mut Env, path| {
+    link_message(e, 0x0601_0010, &made);
+    [
+        "/proc/sys/net/ipv4/conf/va/forwarding",
+        "/proc/sys/net/ipv4/neigh/va/app_solicit",
+        "/proc/sys/net/ipv4/conf/va",
+        "/proc/sys/net/ipv4/neigh/va",
+    ]
+    .map(|path| {
         let fd = e.on(2, path, [0, 0]);
         assert!(fd >= 0, "{path}: {fd}");
         fd as u64
-    };
-    let fds = [
-        open(&mut e, "/proc/sys/net/ipv4/conf/va/forwarding"),
-        open(&mut e, "/proc/sys/net/ipv4/neigh/va/app_solicit"),
-        open(&mut e, "/proc/sys/net/ipv4/conf/va"),
-        open(&mut e, "/proc/sys/net/ipv4/neigh/va"),
-    ];
+    })
+}
+
+/// The settings of a network device go with it: who may write one is asked in
+/// vain, and only its owner still sets its time.
+#[test]
+fn an_open_setting_of_a_removed_device_is_not_there() {
+    let mut e = Env::new();
+    assert_eq!(e.call(272, [0x4000_0000, 0, 0, 0, 0]), 0);
+    let fds = a_veth_and_its_settings(&mut e);
     let given: Vec<u8> = [1u64, 5, 2, 6]
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
-    send(&mut e, 0x0001_0011, &[0, 1000, 0, 0]);
+    // RTM_DELLINK of `va`.
+    link_message(&mut e, 0x0001_0011, &[0, 1000, 0, 0]);
     let cwd = -100i64 as u64;
     for fd in fds {
         assert_eq!(e.call(280, [fd, 0, 0, 0, 0]), 0);
@@ -358,5 +365,49 @@ fn an_open_setting_of_a_removed_device_is_not_there() {
         let empty = e.put(0, "");
         assert_eq!(e.call(439, [fd, empty, 4, 0x1000, 0]), -2);
         assert_eq!(e.call(280, [fd, 0, OUT, 0, 0]), -1);
+    }
+}
+
+/// An open setting or directory of a device that lives on is of the network
+/// namespace it was opened in, wherever the caller is by now.
+#[test]
+fn an_open_setting_is_there_from_another_network_namespace() {
+    let mut e = Env::new();
+    assert_eq!(e.call(272, [0x4000_0000, 0, 0, 0, 0]), 0);
+    let fds = a_veth_and_its_settings(&mut e);
+    // Its namespace lives on with this.
+    assert!(e.on(2, "/proc/self/ns/net", [0, 0]) >= 0);
+    assert_eq!(e.call(272, [0x4000_0000, 0, 0, 0, 0]), 0);
+    assert_eq!(e.on(2, "/proc/sys/net/ipv4/conf/va", [0, 0]), -2);
+    let given: Vec<u8> = [1u64, 5, 2, 6]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let cwd = -100i64 as u64;
+    for who in [0, NOBODY] {
+        assert_eq!(e.call(105, [who.into(), 0, 0, 0, 0]), 0);
+        for fd in fds {
+            let (empty, name) = (e.put(0, ""), e.put(1, "user.t"));
+            let link = e.put(2, &format!("/proc/self/fd/{fd}"));
+            // `faccessat2` with AT_EMPTY_PATH.
+            for (mode, answer) in [(0, 0), (4, 0), (2, -13)] {
+                if who != 0 || fd == fds[2] || fd == fds[3] {
+                    assert_eq!(e.call(439, [fd, empty, mode, 0x1000, 0]), answer);
+                    assert_eq!(e.call(21, [link, mode, 0, 0, 0]), answer);
+                }
+            }
+            assert_eq!(e.call(193, [fd, name, 0, 0, 0]), -95);
+            assert_eq!(e.call(191, [link, name, 0, 0, 0]), -95);
+            let now = if who == 0 { 0 } else { -13 };
+            assert_eq!(e.call(280, [fd, 0, 0, 0, 0]), now);
+            assert_eq!(e.call(280, [cwd, link, 0, 0, 0]), now);
+            e.m.write(GuestAddr(OUT), &given).unwrap();
+            let set = if who == 0 { 0 } else { -1 };
+            assert_eq!(e.call(280, [fd, 0, OUT, 0, 0]), set);
+            assert_eq!(e.call(5, [fd, OUT, 0, 0, 0]), 0);
+            let mut mtime = [0; 8];
+            e.m.read(GuestAddr(OUT + 88), &mut mtime).unwrap();
+            assert_eq!(u64::from_le_bytes(mtime), 2);
+        }
     }
 }
