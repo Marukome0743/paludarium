@@ -312,6 +312,7 @@ int main(int argc, char **argv) {
     if (mkdir("dir", 0755) || mkfifo("fifo", 0666) || symlink("file", "link")) return 2;
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (!first) both_wrong();
+    int missed = 0;
     for (unsigned who = 0; who < COUNT(callers); who++)
         for (unsigned part = first; part < end; part++) {
             printf("== %s %u\n", callers[who], part);
@@ -328,12 +329,14 @@ int main(int argc, char **argv) {
                 _exit(failed);
             }
             int status;
-            waitpid(child, &status, 0);
+            if (waitpid(child, &status, 0) != child) status = -1;
             printf("== %d\n", status);
+            /* A part that asked nothing must not pass for one that did. */
+            missed |= status;
         }
     unlink("file"), unlink("link"), unlink("fifo"), rmdir("dir");
     chdir("/");
     rmdir(base);
     printf("the end\n");
-    return 0;
+    return missed ? 3 : 0;
 }

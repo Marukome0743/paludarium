@@ -342,6 +342,12 @@ kernel.
   other namespace gives `EOPNOTSUPP`. The name is read before the file is
   found, as since Linux 6.13.
 
+- The kernel's own files answer by their kind, as on Linux. Files of `/proc`,
+  message queues, `memfd_secret` files, memfds of huge pages and namespace files
+  hold no extended attributes (`EOPNOTSUPP` to read one). `fchmod`, `fchown` and
+  `futimens` on a file with no name of its own, such as an eventfd, an epoll
+  descriptor or a pidfd, are `EOPNOTSUPP`.
+
 - File capabilities (`security.capability`) are checked and converted as
   Linux's capability module does. A value written must be a `vfs_cap_data` of
   revision 2 (20 bytes) or 3 (24 bytes) (`EINVAL`), and the caller needs
