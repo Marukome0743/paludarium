@@ -229,6 +229,13 @@ fn shown(
     })
 }
 
+/// How many threads process `pid` of `group` has as Linux counts them: a
+/// leader that ended before the others until they all have, and one for a
+/// zombie.
+fn threads_of(group: &crate::ThreadGroup, pid: u32) -> usize {
+    let leader_gone = !group.has_member(pid);
+    (group.active_threads() + usize::from(leader_gone)).max(1)
+}
 impl Task {
     /// Its process has not ended.
     fn live(&self) -> bool {
@@ -274,8 +281,7 @@ impl Task {
     /// zombie process counts as one.
     fn threads(&self) -> usize {
         if self.live() {
-            let leader_gone = !self.view.group.has_member(self.pid);
-            (self.view.group.active_threads() + usize::from(leader_gone)).max(1)
+            threads_of(&self.view.group, self.pid)
         } else {
             1
         }
@@ -579,6 +585,16 @@ pub(super) fn live_descriptors(held: crate::proc::Held) -> crate::proc::LiveCoun
         processes.descriptors_of(pid, tid)
     })
 }
+/// How many threads the process `held` keeps has at each `fstat` of its
+/// `task`; none once it was reaped.
+pub(super) fn live_threads(held: crate::proc::Held) -> crate::proc::LiveCount {
+    std::sync::Arc::new(move || {
+        let processes = held.upgrade()?;
+        let (pid, _) = held.ids();
+        let view = processes.view(pid)?;
+        Some(threads_of(&view.group, pid) as u64)
+    })
+}
 /// The task's open descriptors, none once it has ended.
 pub(super) fn descriptors(task: &Task) -> Vec<(u32, super::Descriptor)> {
     if task.holds() {
@@ -588,8 +604,7 @@ pub(super) fn descriptors(task: &Task) -> Vec<(u32, super::Descriptor)> {
     }
 }
 
-/// The contents of `status`, `statm`, `limits`, `auxv`, `cmdline`
-/// or `comm`, and the others made of the task; `None` for any other entry.
+/// The contents of `status`, `statm`, `limits`, `auxv` or `comm`, and the others made of the task; `None` for any other entry.
 pub(super) fn content(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Option<Vec<u8>> {
     let cpus = crate::cpus::possible(c.host);
     text(task, entry, &c.process.credentials.user, c.processes, cpus)
@@ -674,15 +689,10 @@ fn text(
         TaskEntry::Mounts(table) => mounts(task).map_or_else(Vec::new, |view| {
             crate::proc::render(&view.fs.mounts(), table, &view.root)
         }),
-        // The argument or environment strings as they are in its memory now;
-        // nothing for a zombie.
-        TaskEntry::Cmdline | TaskEntry::Environ => {
-            let (arguments, environment) = task.string_ranges();
-            let (start, end) = if entry == TaskEntry::Cmdline {
-                arguments
-            } else {
-                environment
-            };
+        // The environment strings as they are in its memory now; nothing for
+        // a zombie.
+        TaskEntry::Environ => {
+            let (_, (start, end)) = task.string_ranges();
             let length = usize::try_from(end - start).unwrap_or(0);
             let mut bytes = vec![0; length];
             if !task.read(start, &mut bytes) {
@@ -874,39 +884,21 @@ pub(super) fn mounts(task: &Task) -> Option<super::MountView> {
 /// `flags`, its files named from the reader's `root` as Linux's
 /// `seq_file_path` names them; empty once it has ended, as Linux's
 /// `m_start` finds no `mm` (`smaps_rollup`'s open is `ESRCH` then,
-/// [`check`]).
+/// [`check`]), and `ESRCH` once `held` finds it reaped.
 pub(super) fn maps(
-    task: &Task,
+    (task, held): (&Task, crate::proc::Held),
     kind: crate::proc::MapsKind,
     flags: u32,
     root: crate::proc::ReaderRoot,
     owner: crate::proc::Owner,
 ) -> std::sync::Arc<dyn paludarium_host::FileHandle> {
-    match task.memory() {
-        Some(memory) if kind == crate::proc::MapsKind::NumaMaps => {
-            std::sync::Arc::new(crate::proc::numa_maps_file(
-                memory.clone(),
-                task.start_stack(),
-                flags,
-                root,
-                policies(&task.view.group, task.tid),
-                owner,
-            ))
-        }
-        Some(memory) => std::sync::Arc::new(crate::proc::maps_file(
-            memory.clone(),
-            task.start_stack(),
-            flags,
-            root,
-            kind,
-            owner,
-        )),
-        None => std::sync::Arc::new(
-            crate::proc::GeneratedFile::open(Vec::new(), flags)
-                .with_stat(crate::proc::stat(0))
-                .with_owner(owner),
-        ),
-    }
+    let of = (task.memory().cloned(), held);
+    std::sync::Arc::new(if kind == crate::proc::MapsKind::NumaMaps {
+        let policies = policies(&task.view.group, task.tid);
+        crate::proc::numa_maps_file(of, task.start_stack(), flags, root, policies, owner)
+    } else {
+        crate::proc::maps_file(of, task.start_stack(), flags, root, kind, owner)
+    })
 }
 /// The memory policies of thread `tid` of `group` and of its address
 /// space's ranges, as `numa_maps` shows them at each read.
@@ -1187,7 +1179,7 @@ pub(super) fn gone_stat(
         _ => return None,
     };
     let (stat, root) = match last {
-        None => (crate::proc::directory_stat(), true),
+        None => (crate::proc::task_directory_stat(!below.is_empty()), true),
         Some(b"task") if below.len() == 1 => (crate::proc::directory_stat(), false),
         Some(b"net" | b"fdinfo") => (crate::proc::directory_stat(), false),
         Some(b"map_files") => (crate::proc::descriptors_stat(), false),
@@ -1637,6 +1629,10 @@ pub(super) fn timens_offsets(
         let weak = weak.clone();
         std::sync::Arc::new(move || {
             let now = AtRead::find(&weak, which)?;
+            // One that ended, though not reaped, has no `nsproxy`.
+            if now.view.zombie || !now.view.group.has_member(tid) {
+                return Ok(Vec::new());
+            }
             let (monotonic, boottime) = namespace(&now).offsets.get();
             let line = |name: &str, offset: i64| {
                 let seconds = offset.div_euclid(1_000_000_000);
@@ -1927,9 +1923,8 @@ pub(super) fn stat_file(
     std::sync::Arc::new(crate::proc::single_file(text, flags, stat, owner))
 }
 /// Whether `entry` is one [`text_file`] makes at each read: `status`,
-/// `statm`, `limits`, `cmdline` and `comm`, which Linux's
-/// `proc_single_show`, `proc_pid_cmdline_read` and `comm_show` make from
-/// the task as it is then.
+/// `statm`, `limits` and `comm`, which Linux's `proc_single_show` and
+/// `comm_show` make from the task as it is then.
 pub(super) fn made_at_read(entry: TaskEntry) -> bool {
     matches!(
         entry,
@@ -1941,7 +1936,6 @@ pub(super) fn made_at_read(entry: TaskEntry) -> bool {
             | TaskEntry::PatchState
             | TaskEntry::Schedstat
             | TaskEntry::Ksm(_)
-            | TaskEntry::Cmdline
             | TaskEntry::Comm
             | TaskEntry::Cgroup
             | TaskEntry::LoginUid
@@ -2045,6 +2039,7 @@ pub(super) fn at_read_file(
     Some(match entry {
         TaskEntry::Stat => stat_file(c.processes, task, flags, stat, owner),
         TaskEntry::Environ => environ_file(task, flags, stat, owner),
+        TaskEntry::Cmdline => cmdline_file(c.processes, task, (flags, stat, owner)),
         TaskEntry::TimerSlack => timer_slack(c.processes, task, (flags, stat, owner)),
         TaskEntry::TimensOffsets => timens_offsets(c, task, (flags, stat, owner)),
         TaskEntry::Children => children(c.processes, task, (flags, stat, owner)),
@@ -2084,8 +2079,7 @@ pub(super) fn text_file(
         })
     });
     let file = crate::proc::single_file(text, flags, stat, owner);
-    // `comm` renames its thread when written, as Linux's `comm_write`;
-    // `cmdline` has a read operation of its own, `proc_pid_cmdline_read`.
+    // `comm` renames its thread when written, as Linux's `comm_write`.
     std::sync::Arc::new(match entry {
         TaskEntry::Comm => {
             let (group, pid, tid) = comm(task);
@@ -2097,7 +2091,7 @@ pub(super) fn text_file(
             ))
             .reading(|count, _| Ok(count.min(15)))
         }
-        TaskEntry::Cmdline | TaskEntry::SessionId => file.not_seq_opened(),
+        TaskEntry::SessionId => file.not_seq_opened(),
         TaskEntry::LoginUid => {
             let (group, tid) = (std::sync::Arc::clone(&task.view.group), task.tid);
             file.not_seq_opened()
@@ -2198,6 +2192,45 @@ pub(super) fn environ_file(
         };
         let read = |at: u64, buf: &mut [u8]| memory.read(at, buf);
         let (_, (start, end)) = crate::coredump::string_ranges_in(&read, start_stack);
+        let mut bytes = vec![0; usize::try_from(end - start).unwrap_or(0)];
+        if !read(start, &mut bytes) {
+            bytes.clear();
+        }
+        Ok(bytes)
+    });
+    std::sync::Arc::new(crate::proc::single_file(text, flags, stat, owner).not_seq_opened())
+}
+/// `cmdline` of the task: its argument strings, read at each read, the one
+/// that finds the end too, from the memory it has then; nothing once it has
+/// ended and `ESRCH` once it was reaped. It looks for no more of the task than
+/// these take, as a program that lists processes reads it of each.
+fn cmdline_file(
+    processes: &std::sync::Arc<crate::processes::Processes>,
+    task: &Task,
+    (flags, stat, owner): (u32, FileStat, crate::proc::Owner),
+) -> std::sync::Arc<dyn paludarium_host::FileHandle> {
+    const ESRCH: Errno = Errno(3);
+    let (held, (pid, tid, thread)) = at_read(processes, task);
+    let text: crate::proc::Text = std::sync::Arc::new(move || {
+        let processes = held.upgrade().ok_or(ESRCH)?;
+        let (group, ended) = processes.threads_and_ended(pid).ok_or(ESRCH)?;
+        let member = group.has_member(tid);
+        if thread && !member && tid != pid {
+            return Err(ESRCH);
+        }
+        // Neither a zombie nor a leader that ended before its other threads
+        // has any memory.
+        if ended || !member && tid == pid {
+            return Ok(Vec::new());
+        }
+        let memory = group
+            .public_memory(tid)
+            .or_else(|| group.public_memory(pid));
+        let Some(memory) = memory.flatten() else {
+            return Ok(Vec::new());
+        };
+        let read = |at: u64, buf: &mut [u8]| memory.read(at, buf);
+        let (start, end) = crate::coredump::argument_range_in(&read, group.start_stack());
         let mut bytes = vec![0; usize::try_from(end - start).unwrap_or(0)];
         if !read(start, &mut bytes) {
             bytes.clear();
@@ -2380,8 +2413,9 @@ pub(super) fn stat(
     follow: bool,
 ) -> Result<(FileStat, u64, u32), Errno> {
     let stat = match entry {
-        TaskEntry::Directory | TaskEntry::Threads => crate::proc::directory_stat(),
-        TaskEntry::ThreadLink if follow => crate::proc::directory_stat(),
+        TaskEntry::Directory => crate::proc::task_directory_stat(task.thread),
+        TaskEntry::ThreadLink if follow => crate::proc::task_directory_stat(true),
+        TaskEntry::Threads => crate::proc::threads_stat(task.threads() as u64),
         TaskEntry::Net => crate::proc::directory_stat(),
         TaskEntry::NetLink if follow => crate::proc::directory_stat(),
         // Root's, as Linux's `proc_symlink` makes it.

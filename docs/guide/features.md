@@ -6842,7 +6842,8 @@ kernel.
   `status`, `statm`, `limits`, `cmdline` and `comm` are made at each read
   the same way, as Linux's `proc_single_show`, `proc_pid_cmdline_read` and
   `comm_show` make them, with the IDs in `status` as the opener's user
-  namespace sees them; `environ` reads the address space it was opened on,
+  namespace sees them; `cmdline`, `coredump_filter`, `loginuid`, `oom_adj`,
+  `oom_score_adj` and `sessionid` at a read that goes on too; `environ` reads the address space it was opened on,
   as Linux's `environ_read` reads the `mm` its open took, so nothing after
   the process's `execve` or exit, and `auxv` what the `execve` of that
   address space saved (`auxv_read`). This process's own are made so too,
@@ -7637,8 +7638,9 @@ kernel.
   `/proc/<pid>/fd`, `exe` and `NT_FILE` alike, a locked mount's too; one on
   the namespace's root mount keeps its name.
   It is made as it is read, as Linux's `seq_file` makes it: a read gathers
-  whole lines up to a page, goes on from the VMA it found next, and sees the
-  mappings of that moment, `lseek` goes from the start or the current
+  whole lines up to a page, goes on from the end of the last VMA it showed
+  (or with the gate area, where none was left), and sees the mappings of that
+  moment, one new in a gap too, `lseek` goes from the start or the current
   position only (`EINVAL` from the end), and its size is 0. A descriptor
   shows the address space it was opened on, which a forked child reading it
   sees too, and nothing once no thread uses that space, as after an `execve`.

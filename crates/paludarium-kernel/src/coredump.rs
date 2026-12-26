@@ -462,43 +462,75 @@ pub(crate) fn string_ranges_in(
     memory: &dyn Fn(u64, &mut [u8]) -> bool,
     start_stack: u64,
 ) -> ((u64, u64), (u64, u64)) {
-    let read = |at: u64| {
-        let mut word = [0; 8];
-        memory(at, &mut word).then(|| u64::from_le_bytes(word))
-    };
-    let end_of = |start: u64| {
-        let mut end = start;
-        let mut byte = [1u8];
-        while byte[0] != 0 && end - start < 1 << 17 {
-            if !memory(end, &mut byte) {
-                return None;
-            }
-            end += 1;
-        }
-        Some(end)
-    };
-    // A vector of pointers from `at` to its NULL: its first and last string.
-    let vector = |at: u64| -> Option<(u64, u64)> {
-        let first = read(at)?;
-        if first == 0 {
-            return None;
-        }
-        let mut last = first;
-        for i in 1..(1 << 16) {
-            match read(at + 8 * i)? {
-                0 => break,
-                pointer => last = pointer,
-            }
-        }
-        Some((first, end_of(last)?))
-    };
-    let Some(count) = read(start_stack).filter(|&count| count <= 1 << 20) else {
+    let Some(count) = string_count(memory, start_stack) else {
         return ((0, 0), (0, 0));
     };
-    let arguments = vector(start_stack + 8).unwrap_or((0, 0));
+    let arguments = strings_of(memory, start_stack + 8).unwrap_or((0, 0));
     // With no environment, Linux's range is empty where the arguments end.
-    let environment = vector(start_stack + 8 * (count + 2)).unwrap_or((arguments.1, arguments.1));
+    let environment =
+        strings_of(memory, start_stack + 8 * (count + 2)).unwrap_or((arguments.1, arguments.1));
     (arguments, environment)
+}
+/// The range of the arguments alone, of [`string_ranges_in`].
+pub(crate) fn argument_range_in(
+    memory: &dyn Fn(u64, &mut [u8]) -> bool,
+    start_stack: u64,
+) -> (u64, u64) {
+    string_count(memory, start_stack)
+        .and_then(|_| strings_of(memory, start_stack + 8))
+        .unwrap_or((0, 0))
+}
+fn word_at(memory: &dyn Fn(u64, &mut [u8]) -> bool, at: u64) -> Option<u64> {
+    let mut word = [0; 8];
+    memory(at, &mut word).then(|| u64::from_le_bytes(word))
+}
+/// How many arguments the initial stack says there are, if it can be read
+/// and be right.
+fn string_count(memory: &dyn Fn(u64, &mut [u8]) -> bool, start_stack: u64) -> Option<u64> {
+    word_at(memory, start_stack).filter(|&count| count <= 1 << 20)
+}
+/// The range of the strings that a vector of pointers at `at` names, up to
+/// its NULL: from the first one to past the last one's NUL.
+///
+/// Each read takes as much as there is up to the end of its page, all of
+/// which can be read or none, so that few reads find them.
+fn strings_of(memory: &dyn Fn(u64, &mut [u8]) -> bool, at: u64) -> Option<(u64, u64)> {
+    const PAGE: u64 = 4096;
+    const LONGEST: u64 = 1 << 17;
+    let mut bytes = [0; 128];
+    let (mut first, mut last) = (None, 0);
+    let mut next = at;
+    'vector: while next - at < 8 << 16 {
+        // Of whole words, and of one where it is across the end of the page.
+        let count = (PAGE - next % PAGE).min(bytes.len() as u64) / 8;
+        let words = &mut bytes[..8 * count.max(1) as usize];
+        if !memory(next, words) {
+            return None;
+        }
+        for word in words.as_chunks::<8>().0 {
+            let pointer = u64::from_le_bytes(*word);
+            if pointer == 0 {
+                break 'vector;
+            }
+            first.get_or_insert(pointer);
+            last = pointer;
+        }
+        next += words.len() as u64;
+    }
+    let first = first?;
+    let mut end = last;
+    while end - last < LONGEST {
+        let count = (PAGE - end % PAGE).min(bytes.len() as u64);
+        let string = &mut bytes[..count as usize];
+        if !memory(end, string) {
+            return None;
+        }
+        if let Some(nul) = string.iter().position(|&byte| byte == 0) {
+            return Some((first, end + nul as u64 + 1));
+        }
+        end += count;
+    }
+    Some((first, end))
 }
 
 /// The bytes from the first argument to the end of the last one, each
@@ -823,5 +855,57 @@ mod coredump_tests {
         let word = |i: usize| u64::from_le_bytes(note[8 * i..8 * i + 8].try_into().unwrap());
         assert_eq!(word(0), 1);
         assert_eq!((word(2), word(3), word(4)), (low.0, low.0 + 2 * PAGE, 1));
+    }
+
+    /// The strings are found wherever their vector and the last of them lie
+    /// in their pages, and not where a page they reach cannot be read.
+    #[test]
+    fn strings_are_found_across_pages() {
+        const PAGE: u64 = 4096;
+        // Four pages from 1 on; the ones from `limit` on cannot be read.
+        let find = |bytes: &[u8], limit: u64, at: u64| {
+            let read = |from: u64, buf: &mut [u8]| {
+                let end = from.checked_add(buf.len() as u64);
+                let inside = from >= PAGE && end.is_some_and(|end| end <= limit);
+                if inside {
+                    let from = (from - PAGE) as usize;
+                    buf.copy_from_slice(&bytes[from..from + buf.len()]);
+                }
+                inside
+            };
+            strings_of(&read, at)
+        };
+        for strings in [1_u64, 2, 15, 16, 17, 40] {
+            for vector in [PAGE, 2 * PAGE - 8, 2 * PAGE - 64, 2 * PAGE - 4] {
+                for (last, length) in [
+                    (3 * PAGE, 0),
+                    (3 * PAGE, 300),
+                    (4 * PAGE - 3, 2),
+                    (4 * PAGE - 3, 3),
+                    (4 * PAGE - 3, 303),
+                ] {
+                    let mut bytes = vec![b'x'; 4 * PAGE as usize];
+                    for i in 0..=strings {
+                        let word = match i {
+                            i if i == strings => 0,
+                            i if i == strings - 1 => last,
+                            i => 0x100 + i,
+                        };
+                        let to = (vector - PAGE + 8 * i) as usize;
+                        bytes[to..to + 8].copy_from_slice(&word.to_le_bytes());
+                    }
+                    let nul = last + length;
+                    bytes[(nul - PAGE) as usize] = 0;
+                    let first = if strings == 1 { last } else { 0x100 };
+                    let found = Some((first, nul + 1));
+                    assert_eq!(find(&bytes, 5 * PAGE, vector), found);
+                    // Without the last page, only one that ends before it.
+                    let found = found.filter(|&(_, end)| end <= 4 * PAGE);
+                    assert_eq!(find(&bytes, 4 * PAGE, vector), found);
+                }
+            }
+        }
+        assert_eq!(find(&[0; 4096], 2 * PAGE, PAGE), None);
+        assert_eq!(find(&[0xff; 4096], 2 * PAGE, PAGE), None);
     }
 }

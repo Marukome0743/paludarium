@@ -1303,6 +1303,8 @@ mod linux {
         // Lowers its OOM score, takes other users' credentials and makes user
         // namespaces.
         proc_ring => ("proc-ring", "proc-ring", root),
+        // An ended task's files are root's.
+        proc_task_gone => ("proc-task-gone", "proc-task-gone", root),
         // Writes files of /proc that only root may, and makes user namespaces.
         proc_vectors => ("proc-vectors", "proc-vectors", root),
         // Mounts proc file systems in PID namespaces of its own, which
@@ -1566,6 +1568,7 @@ mod linux {
         processes_map_count => ("map-count", "process", root),
         // Becomes nobody, without CAP_IPC_LOCK.
         processes_map_locked_order => ("map-locked-order", "process", root),
+        processes_maps_in_pieces => ("maps-in-pieces", "process"),
         // Reads maps across a chroot.
         processes_maps_root => ("maps-root", "process", root),
         processes_max_map_count => ("max-map-count", "process"),

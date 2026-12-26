@@ -1650,6 +1650,23 @@ pub(crate) fn directory_stat() -> FileStat {
         ..FileStat::default()
     }
 }
+/// The `stat` of the directory of a process, or of a `thread`: beside `.` and
+/// its name above, each directory in it links it, `fd`, `fdinfo`, `net` and
+/// `ns`, and a process's `map_files` and `task`.
+pub(crate) fn task_directory_stat(thread: bool) -> FileStat {
+    FileStat {
+        links: if thread { 6 } else { 8 },
+        ..directory_stat()
+    }
+}
+/// The `stat` of a process's `task` with the directories of `threads`, none
+/// once the process was reaped.
+pub(crate) fn threads_stat(threads: u64) -> FileStat {
+    FileStat {
+        links: 2 + threads,
+        ..directory_stat()
+    }
+}
 
 /// The links in [`root_stat`], which stand for as many as there are when a
 /// program is told of them (`files::shown`), however it names the root.
@@ -1867,6 +1884,8 @@ pub(crate) struct OwnDirectory {
     /// How many descriptors its task has open, for a task's `fd`
     /// ([`Self::counting`]).
     counting: Option<LiveCount>,
+    /// How many threads its process has, for `task` ([`Self::with_threads`]).
+    threads: Option<LiveCount>,
     /// Whether it is one of `/dev` or `/dev/pts` ([`Self::of_devices`]).
     devices: bool,
     /// Its inode ([`Self::of_inode`]).
@@ -1874,7 +1893,8 @@ pub(crate) struct OwnDirectory {
 }
 /// The owner of a process's directory as it is now.
 pub(crate) type LiveOwner = Arc<dyn Fn() -> (u32, u32) + Send + Sync>;
-/// How many descriptors a task has open now, none once it is gone.
+/// How many descriptors a task has open now, or how many threads a process
+/// has, none once it is gone.
 pub(crate) type LiveCount = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 /// The `stat` of a directory as it is now.
 pub(crate) type LiveStat = Arc<dyn Fn() -> FileStat + Send + Sync>;
@@ -1891,6 +1911,7 @@ impl OwnDirectory {
             live: None,
             task: None,
             counting: None,
+            threads: None,
             inode: None,
             devices: false,
         }
@@ -1929,6 +1950,13 @@ impl OwnDirectory {
     pub(crate) fn counting(self, count: LiveCount) -> Self {
         Self {
             counting: Some(count),
+            ..self
+        }
+    }
+    /// The same, a process's `task`, whose `fstat` counts its threads.
+    pub(crate) fn with_threads(self, count: LiveCount) -> Self {
+        Self {
+            threads: Some(count),
             ..self
         }
     }
@@ -2003,8 +2031,13 @@ impl FileHandle for OwnDirectory {
             Some(owner) => owner(),
             None => (stat.uid, stat.gid),
         };
+        let links = match &self.threads {
+            Some(count) => threads_stat(count().unwrap_or(0)).links,
+            None => stat.links,
+        };
         Ok(FileStat {
             size,
+            links,
             uid,
             gid,
             ..stat
@@ -2428,6 +2461,16 @@ impl Held {
             tasks: [process, processes.task_ref(tid)],
             named: process,
             owners: [(0, 0); 2],
+        }
+    }
+    /// Of no table: never gone.
+    #[cfg(test)]
+    pub(crate) fn of_none() -> Self {
+        Self {
+            processes: std::sync::Weak::new(),
+            tasks: Default::default(),
+            named: Default::default(),
+            owners: Default::default(),
         }
     }
     /// The same, below the directory at the top of `/proc` of `named`.
@@ -3121,7 +3164,10 @@ pub(crate) type Policies = Box<dyn Fn(u64, u64) -> Vec<(u64, u64, String)> + Sen
 /// they were when it was opened. `smaps_rollup` is one record, made at its
 /// first read, as Linux's `single_open` makes it.
 struct Maps {
-    memory: MemoryView,
+    /// None for one opened of a task with no memory left.
+    memory: Option<MemoryView>,
+    /// The task it was opened of.
+    task: Held,
     start_stack: u64,
     kind: MapsKind,
     /// The root of whoever reads, from which file names are shown.
@@ -3130,23 +3176,60 @@ struct Maps {
     policies: Option<Policies>,
 }
 impl crate::seq::Records for Maps {
-    /// The line of the VMA at `next` or after it, and where the next starts.
+    /// `ESRCH` once the task was reaped, but for what is past its end;
+    /// `smaps_rollup` once its memory is gone too.
+    fn start(&self, next: u64) -> Result<(), Errno> {
+        const ESRCH: Errno = Errno(3);
+        if next == MAPS_END {
+            return Ok(());
+        }
+        let empty = || match &self.memory {
+            Some(memory) => memory.mappings().is_none(),
+            None => true,
+        };
+        if self.task.gone() || self.kind == MapsKind::Rollup && empty() {
+            return Err(ESRCH);
+        }
+        Ok(())
+    }
+    /// The lines of the VMA at `next` or after it, and where the next is
+    /// looked for: from this one's end, so that one that has come in between
+    /// by then is shown, but for the gate area, which is the next once none
+    /// is after this one, whatever comes then.
     fn record(&self, next: u64) -> Result<Option<(Vec<u8>, u64)>, Errno> {
         if next == MAPS_END {
             return Ok(None);
         }
+        let Some(memory) = &self.memory else {
+            return Ok(None);
+        };
         if self.kind == MapsKind::Rollup {
-            return Ok((next == 0).then(|| (rollup_lines(&self.memory), MAPS_END)));
+            return Ok((next == 0).then(|| (rollup_lines(memory), MAPS_END)));
         }
-        // `numa_maps` shows none of the gate area, which has no `mm`
-        // (`show_numa_map`).
+        // The gate area comes after the last VMA, while there is a space
+        // (`proc_get_vma`).
+        let (vma, after) = match memory.vma_from(next) {
+            Some(vma) => {
+                let more = memory.any_from(vma.end);
+                let after = if more {
+                    vma.end
+                } else {
+                    crate::vsyscall::START
+                };
+                (vma, after)
+            }
+            None if memory.mappings().is_some() => (crate::vsyscall::vma(), MAPS_END),
+            None => return Ok(None),
+        };
         if let (MapsKind::NumaMaps, Some(policies)) = (self.kind, &self.policies) {
-            let Some(vma) = self.memory.vma_from(next) else {
-                return Ok(None);
-            };
             let mut lines = Vec::new();
+            // It shows nothing of the gate area, which has no `mm`
+            // (`show_numa_map`).
+            if after == MAPS_END {
+                return Ok(Some((lines, after)));
+            }
             for (start, end, policy) in policies(vma.start, vma.end) {
-                let usage = self.memory.usage(start, end).unwrap_or_default();
+                let usage = memory.usage(start, end).unwrap_or_default();
                 lines.extend_from_slice(&numa_line(
                     &vma,
                     start,
@@ -3156,21 +3239,11 @@ impl crate::seq::Records for Maps {
                     usage,
                 ));
             }
-            return Ok(Some((lines, vma.end)));
+            return Ok(Some((lines, after)));
         }
-        // The gate area comes after the last VMA, while there is a space
-        // (`proc_get_vma`).
-        let (vma, after) = match self.memory.vma_from(next) {
-            Some(vma) => {
-                let after = self.memory.vma_from(vma.end);
-                (vma, after.map_or(crate::vsyscall::START, |v| v.start))
-            }
-            None if self.memory.mappings().is_some() => (crate::vsyscall::vma(), MAPS_END),
-            None => return Ok(None),
-        };
         let mut line = map_line(&vma, self.start_stack, &(self.root)());
         if self.kind == MapsKind::Smaps {
-            let usage = self.memory.usage(vma.start, vma.end).unwrap_or_default();
+            let usage = memory.usage(vma.start, vma.end).unwrap_or_default();
             line.extend_from_slice(&smap_lines(&vma, usage));
         }
         Ok(Some((line, after)))
@@ -3186,7 +3259,7 @@ pub(crate) type ReaderRoot = Box<dyn Fn() -> Vec<u8> + Send + Sync>;
 /// from the root `root` gives at each read, the reader's, as Linux's
 /// `seq_file_path` takes `current`'s root.
 pub(crate) fn maps_file(
-    memory: MemoryView,
+    (memory, task): (Option<MemoryView>, Held),
     start_stack: u64,
     flags: u32,
     root: ReaderRoot,
@@ -3195,6 +3268,7 @@ pub(crate) fn maps_file(
 ) -> crate::seq::SeqFile {
     let maps = Maps {
         memory,
+        task,
         start_stack,
         kind,
         root,
@@ -3206,7 +3280,7 @@ pub(crate) fn maps_file(
 /// `/proc/<pid>/numa_maps` of `memory`, as [`maps_file`] makes the others,
 /// with the task's memory `policies`.
 pub(crate) fn numa_maps_file(
-    memory: MemoryView,
+    (memory, task): (Option<MemoryView>, Held),
     start_stack: u64,
     flags: u32,
     root: ReaderRoot,
@@ -3215,6 +3289,7 @@ pub(crate) fn numa_maps_file(
 ) -> crate::seq::SeqFile {
     let maps = Maps {
         memory,
+        task,
         start_stack,
         kind: MapsKind::NumaMaps,
         root,
@@ -3831,7 +3906,7 @@ mod tests {
         mem.map(at(0x7fff0000), 0x1000, Prot::READ_WRITE, MappingKind::Stack)
             .unwrap();
         let file = maps_file(
-            mem.view(),
+            (Some(mem.view()), Held::of_none()),
             0x7fff0800,
             0,
             Box::new(|| b"/".to_vec()),
@@ -4175,7 +4250,7 @@ mod tests {
         mem.write(GuestAddr(0x7000), b"x").unwrap();
         // The last page has a policy of its own, which cuts the line.
         let file = numa_maps_file(
-            mem.view(),
+            (Some(mem.view()), Held::of_none()),
             0x7fff0800,
             0,
             Box::new(|| b"/".to_vec()),
@@ -4233,7 +4308,7 @@ mod tests {
         )
         .unwrap();
         let file = maps_file(
-            mem.view(),
+            (Some(mem.view()), Held::of_none()),
             0x7fff0800,
             0,
             Box::new(|| b"/".to_vec()),
@@ -4318,7 +4393,7 @@ mod tests {
         .unwrap();
         let rollup = |mem: &AddressSpace| {
             let file = maps_file(
-                mem.view(),
+                (Some(mem.view()), Held::of_none()),
                 0x7fff0800,
                 0,
                 Box::new(|| b"/".to_vec()),
@@ -4448,7 +4523,7 @@ mod tests {
         map(0x10000);
         map(0x30000);
         let file = maps_file(
-            mem.view(),
+            (Some(mem.view()), Held::of_none()),
             0,
             0,
             Box::new(|| b"/".to_vec()),
@@ -4457,13 +4532,14 @@ mod tests {
         );
         let mut buf = [0; 10];
         assert_eq!(file.read(&mut buf).unwrap(), 10);
-        // The reader goes on from the VMA it found next, as Linux's does:
-        // one made before that is passed by, and one after it is seen.
+        // The reader goes on from the end of the VMA it was in, as Linux's
+        // does: one made after that is seen, before the next one was too.
         map(0x20000);
         map(0x40000);
         let lines = String::from_utf8(read_all(&file, 7)).unwrap();
         let starts: Vec<&str> = lines.lines().map(|line| &line[..8]).collect();
-        assert_eq!(starts[1..], ["00030000", "00040000", "ffffffff"], "{lines}");
+        let rest = ["00020000", "00030000", "00040000", "ffffffff"];
+        assert_eq!(starts[1..], rest, "{lines}");
         // Going back reads them all.
         assert_eq!(file.seek(0, 0).unwrap(), 0);
         let all = read_all(&file, 4096);
@@ -4484,7 +4560,7 @@ mod tests {
             .unwrap();
         }
         let file = maps_file(
-            mem.view(),
+            (Some(mem.view()), Held::of_none()),
             0,
             0,
             Box::new(|| b"/".to_vec()),
@@ -4512,7 +4588,7 @@ mod tests {
         assert_eq!(file.write(b"x"), Err(Errno::EBADF));
         assert_eq!(
             maps_file(
-                mem.view(),
+                (Some(mem.view()), Held::of_none()),
                 0,
                 2,
                 Box::new(|| b"/".to_vec()),
@@ -4524,13 +4600,110 @@ mod tests {
         );
     }
 
+    /// What a read shows after one that ended with a VMA is looked for from
+    /// that one's end, but for the gate area, once no VMA was left.
+    #[test]
+    fn maps_read_in_pieces_show_what_has_come_in_between() {
+        type Change = fn(&mut AddressSpace);
+        fn add(mem: &mut AddressSpace, at: u64, pages: u64, prot: Prot) {
+            let at = Some(GuestAddr(at));
+            mem.map(at, pages * 0x1000, prot, MappingKind::Anonymous)
+                .unwrap();
+        }
+        // The VMAs are at 0x5000 to 0x7000, 0xa000 and 0x10000: how many
+        // were read, what changes and where those of the rest start.
+        let rows: [(usize, Change, &[u64]); 10] = [
+            (1, |_| (), &[0xa000, 0x1_0000]),
+            (
+                1,
+                |m| add(m, 0x7000, 1, Prot::NONE),
+                &[0x7000, 0xa000, 0x1_0000],
+            ),
+            (
+                1,
+                |m| add(m, 0x8000, 1, Prot::NONE),
+                &[0x8000, 0xa000, 0x1_0000],
+            ),
+            // The one it ended with again, as it is longer now.
+            (
+                1,
+                |m| add(m, 0x7000, 1, Prot::READ),
+                &[0x5000, 0xa000, 0x1_0000],
+            ),
+            (1, |m| add(m, 0x9000, 1, Prot::READ), &[0x9000, 0x1_0000]),
+            (1, |m| add(m, 0x4000, 1, Prot::NONE), &[0xa000, 0x1_0000]),
+            (
+                1,
+                |m| m.unmap(GuestAddr(0xa000), 0x1000).unwrap(),
+                &[0x1_0000],
+            ),
+            (2, |m| add(m, 0x8000, 1, Prot::NONE), &[0x1_0000]),
+            (
+                2,
+                |m| add(m, 0x2_0000, 1, Prot::READ),
+                &[0x1_0000, 0x2_0000],
+            ),
+            // The gate area was the next.
+            (3, |m| add(m, 0x2_0000, 1, Prot::READ), &[]),
+        ];
+        let starts = |text: &[u8]| -> Vec<u64> {
+            let lines = std::str::from_utf8(text).unwrap().lines();
+            lines
+                .filter_map(|line| line.split([' ', '-']).next())
+                .filter(|word| word.len() >= 8)
+                .filter_map(|word| u64::from_str_radix(word, 16).ok())
+                .filter(|&start| start != crate::vsyscall::START)
+                .collect()
+        };
+        for kind in [MapsKind::Maps, MapsKind::Smaps, MapsKind::NumaMaps] {
+            for (row, (read, change, rest)) in rows.into_iter().enumerate() {
+                let mut mem = AddressSpace::new();
+                add(&mut mem, 0x5000, 2, Prot::READ);
+                add(&mut mem, 0xa000, 1, Prot::READ);
+                add(&mut mem, 0x1_0000, 1, Prot::READ);
+                let of = (Some(mem.view()), Held::of_none());
+                let root: ReaderRoot = Box::new(|| b"/".to_vec());
+                let file = if kind == MapsKind::NumaMaps {
+                    let policies: Policies =
+                        Box::new(|start, end| vec![(start, end, "default".into())]);
+                    numa_maps_file(of, 0, 0, root, policies, Owner::default())
+                } else {
+                    maps_file(of, 0, 0, root, kind, Owner::default())
+                };
+                // Those of each VMA in one read, which makes no more then.
+                let whole = read_all(&file, 1 << 16);
+                file.seek(0, 0).unwrap();
+                let mut ends = (1..=whole.len()).filter(|&end| {
+                    end == whole.len()
+                        || whole[end - 1] == b'\n' && {
+                            let line = whole[end..].split(|&b| b == b'\n').next();
+                            line.is_some_and(|line| {
+                                !starts(line).is_empty() || line.starts_with(b"ffffffff")
+                            })
+                        }
+                });
+                let mut from = 0;
+                for _ in 0..read {
+                    let end = ends.next().unwrap();
+                    let mut lines = vec![0; end - from];
+                    assert_eq!(file.read(&mut lines), Ok(end - from));
+                    assert_eq!(lines, whole[from..end]);
+                    from = end;
+                }
+                change(&mut mem);
+                let left = read_all(&file, 1 << 16);
+                assert_eq!(starts(&left), rest, "{kind:?}, row {row}");
+            }
+        }
+    }
+
     #[test]
     fn maps_reads_nothing_once_its_space_is_gone() {
         let mem = AddressSpace::new();
         mem.map_shared(None, 0x1000, Prot::READ, MappingKind::Anonymous)
             .unwrap();
         let file = maps_file(
-            mem.view(),
+            (Some(mem.view()), Held::of_none()),
             0,
             0,
             Box::new(|| b"/".to_vec()),
