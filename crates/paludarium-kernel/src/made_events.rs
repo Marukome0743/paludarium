@@ -12,6 +12,7 @@ use crate::processes::TaskRef;
 use crate::syscalls::Context;
 use paludarium_vfs::FileHandle;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 /// Tells the watches of an open file of what is done with it. A descriptor
@@ -27,10 +28,21 @@ pub(crate) trait Tell: Send + Sync {
     /// The device of the mount the file was opened on, whatever is mounted
     /// over its place since.
     fn device(&self) -> u64;
-    /// The task whose file it is, for an open of the same file again.
-    fn task(&self) -> Option<InodeOf> {
-        None
-    }
+    /// What an open of the same file again takes from this one.
+    fn again(&self) -> Again;
+    /// A watch was added by the link of a descriptor that holds the file.
+    fn watched_by_link(&self);
+}
+/// What the opens of one inode have in common, however its path is looked up
+/// by now.
+#[derive(Clone, Default)]
+pub(crate) struct Again {
+    /// The task whose file it is, if it knows.
+    task: Option<InodeOf>,
+    /// Whether a watch was added by a descriptor's link: of a file whose
+    /// name leads to another inode each time, that watch alone hears of
+    /// this one.
+    linked: Arc<AtomicBool>,
 }
 impl Tell for Opened {
     fn tell(&self, mask: u32) {
@@ -42,11 +54,17 @@ impl Tell for Opened {
     fn device(&self) -> u64 {
         self.device
     }
-    fn task(&self) -> Option<InodeOf> {
-        match self.of {
-            Of::Task(process, thread) => Some((process, thread)),
-            _ => None,
+    fn again(&self) -> Again {
+        Again {
+            task: match self.of {
+                Of::Task(process, thread) => Some((process, thread)),
+                _ => None,
+            },
+            linked: Arc::clone(&self.linked),
         }
+    }
+    fn watched_by_link(&self) {
+        self.linked.store(true, Ordering::SeqCst);
     }
 }
 /// An open file description of such a file, which its descriptors share:
@@ -60,32 +78,38 @@ pub(crate) struct Opened {
     path: Vec<u8>,
     view: Option<Arc<View>>,
     of: Of,
+    linked: Arc<AtomicBool>,
     writing: bool,
+    /// It was opened with `O_PATH`, and tells nothing.
+    path_only: bool,
 }
 /// Whose the file is, as the open found it: another may have the number, or
-/// the names of `/proc/sys/net`, by the close.
+/// the names of `/proc/sys`, by the close.
 enum Of {
     /// A process's, or its thread's below `task`.
     Task(TaskRef, Option<TaskRef>),
-    /// Of `/proc/sys/net`, whose names are those of the opener's network: its
-    /// directory's inode.
-    NetworkSysctl(Option<u64>),
-    /// Another of `/proc/sys`.
-    Sysctl,
-    /// The whole machine's.
+    /// Of `/proc/sys`, some of whose names are those of the opener's
+    /// namespaces: its directory's inode.
+    Sysctl(Option<u64>),
+    /// Of `/proc/sysvipc`, or of the top of `/proc` or `/dev`.
     Machine,
+    /// Of a task that was gone before it could be told which.
+    Gone,
 }
 impl Opened {
     /// The open of `d` with `flags`, by the link of a descriptor that keeps
-    /// a file of the task `again`, if of one.
-    pub(crate) fn new(c: &Context<'_>, d: &Descriptor, flags: u32, again: Option<InodeOf>) -> Self {
+    /// the same file, `again` from that one.
+    pub(crate) fn new(c: &Context<'_>, d: &Descriptor, flags: u32, again: Option<Again>) -> Self {
+        let again = again.unwrap_or_default();
         let view = d.proc_view.clone();
-        let of = if d.path.starts_with(b"/proc/sys/net/") {
+        let of = if d.path.starts_with(b"/proc/sys/") {
             let directory = above(crate::permissions::trimmed(&d.path));
-            Of::NetworkSysctl(crate::sysctl::entry(c, directory).map(crate::sysctl::inode))
-        } else if d.path.starts_with(b"/proc/sys/") {
-            Of::Sysctl
-        } else if let Some((pid, tid)) = crate::proc::task_of(&*d.file, &d.path).or(again) {
+            let numbers = crate::sysctl::Numbers::of(c);
+            Of::Sysctl(
+                crate::sysctl::entry(c, directory)
+                    .map(|entry| crate::sysctl::inode(entry, &numbers)),
+            )
+        } else if let Some((pid, tid)) = crate::proc::task_of(&*d.file, &d.path).or(again.task) {
             // A task that is gone has no number to find it by.
             Of::Task(pid, tid)
         } else if let Some((pid, tid)) = numbers(&d.path) {
@@ -96,23 +120,29 @@ impl Opened {
                 };
                 Some(c.processes.task_ref(id))
             };
-            task(pid).map_or(Of::Machine, |pid| Of::Task(pid, tid.and_then(task)))
+            task(pid).map_or(Of::Gone, |pid| Of::Task(pid, tid.and_then(task)))
         } else {
             Of::Machine
         };
         Self {
             caches: Arc::clone(&c.files.caches),
-            device: crate::files::descriptor_device(c, d),
+            device: if crate::files::in_proc(&d.path) {
+                crate::proc_mounts::device(c.files, view.as_deref())
+            } else {
+                crate::files::descriptor_device(c, d)
+            },
             file: Arc::downgrade(&d.file),
             path: d.path.clone(),
             view,
             of,
+            linked: again.linked,
             writing: paludarium_host::fs::lets_write(flags),
+            path_only: flags & crate::files::O_PATH != 0,
         }
     }
     fn told(&self, mask: u32, opened: bool) {
         let notify = &self.caches.notify;
-        if !notify.watching() {
+        if self.path_only || !notify.watching() {
             return;
         }
         let Some(file) = self.file.upgrade() else {
@@ -127,7 +157,9 @@ impl Opened {
         notify.made_event(
             self.directory().map(|inode| ((device, inode), name)),
             (device, &stat),
-            matches!(self.of, Of::Task(..)) && crate::files::in_net(&self.path),
+            matches!(self.of, Of::Task(..) | Of::Gone)
+                && crate::files::in_net(&self.path)
+                && !self.linked.load(Ordering::SeqCst),
             mask,
             (opened, crate::files::name_gone(&*file, &self.path)),
         );
@@ -155,8 +187,8 @@ impl Opened {
         crate::proc_mounts::restore(self.view.clone());
         let inode = match &self.of {
             Of::Machine => Some(crate::files::sysvipc_stat().inode),
-            Of::NetworkSysctl(inode) => *inode,
-            Of::Sysctl => crate::sysctl::lookup(directory, None).map(crate::sysctl::inode),
+            Of::Sysctl(inode) => *inode,
+            Of::Gone => None,
             Of::Task(pid, tid) => crate::proc::dentry(path, 0, 0)
                 .map(|(_, _, below)| crate::proc_inodes::above(&(*pid, *tid, below))),
         };
@@ -178,36 +210,39 @@ thread_local! {
     /// this thread, by their descriptors; none while no call runs.
     static HELD: RefCell<Option<Vec<(u32, Descriptor)>>> = const { RefCell::new(None) };
 }
-/// While a system call runs, which keeps the files [`hold`] is given.
-pub(crate) struct Holding(());
+/// While a system call runs, or a part of one that has files of its own,
+/// which keeps the files [`hold`] is given; with those of the call around it.
+pub(crate) struct Holding(Option<Vec<(u32, Descriptor)>>);
 impl Holding {
     pub(crate) fn new() -> Self {
-        HELD.with(|held| *held.borrow_mut() = Some(Vec::new()));
-        Self(())
+        Self(HELD.with(|held| held.borrow_mut().replace(Vec::new())))
     }
 }
 impl Drop for Holding {
     fn drop(&mut self) {
         // Their closes are told with the list free again.
-        let held = HELD.with(|held| held.borrow_mut().take());
+        let around = self.0.take();
+        let held = HELD.with(|held| std::mem::replace(&mut *held.borrow_mut(), around));
         drop(held);
     }
 }
-/// Keeps `d`, the open file of `fd`, until the running system call ends.
+/// Keeps `d`, the open file of `fd`, until the running system call ends: also
+/// after another that `fd` was before `dup2` in another thread.
 pub(crate) fn hold(fd: u32, d: &Descriptor) {
     HELD.with(|held| {
         if let Some(held) = &mut *held.borrow_mut()
-            && !held.iter().any(|(n, _)| *n == fd)
+            && (held.iter().rev().find(|(n, _)| *n == fd))
+                .is_none_or(|(_, last)| !Arc::ptr_eq(&last.file, &d.file))
         {
             held.push((fd, d.clone()));
         }
     });
 }
-/// The file [`hold`] keeps of `fd`.
+/// The file [`hold`] keeps of `fd`, the last the call looked up.
 pub(crate) fn held(fd: u32) -> Option<Descriptor> {
     HELD.with(|held| {
         let held = held.borrow();
-        let (_, d) = held.as_ref()?.iter().find(|(n, _)| *n == fd)?;
+        let (_, d) = held.as_ref()?.iter().rfind(|(n, _)| *n == fd)?;
         Some(d.clone())
     })
 }

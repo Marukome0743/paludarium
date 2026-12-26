@@ -254,6 +254,8 @@ struct Poll {
     /// The keyrings of the credentials that opened the file, which it keeps
     /// with it (`f_cred`).
     _opener: Option<crate::keys::Keyrings>,
+    /// What tells of the file's close, once the poll lets go of it.
+    _told: Told,
     /// What it waits for, `POLLERR` and `POLLHUP` always among them.
     events: u32,
     eventfd: Option<Arc<dyn FileHandle>>,
@@ -714,13 +716,15 @@ fn transfers(file: &Arc<dyn FileHandle>, write: bool) -> bool {
                 .is_some_and(|d| d.kind() == crate::devices::Kind::Full)))
 }
 
+/// [`crate::files::Descriptor::told`].
+type Told = Option<Arc<dyn crate::made_events::Tell>>;
 /// What `__io_submit_one` makes of a request.
 enum Started {
     /// It ran: its result, for the event.
     Done(i64),
     /// It waits for its file (`IOCB_CMD_POLL`).
     Waiting(
-        (Arc<dyn FileHandle>, Option<crate::keys::Keyrings>),
+        (Arc<dyn FileHandle>, Option<crate::keys::Keyrings>, Told),
         u32,
         Option<(u64, u64)>,
     ),
@@ -792,12 +796,13 @@ fn submit_one(c: &mut Context<'_>, ring: &Arc<Ring>, user_iocb: u64) -> Result<(
             c.files.readiness.changed();
             Ok(())
         }
-        Ok(Started::Waiting((file, opener), events, key)) => {
+        Ok(Started::Waiting((file, opener, told), events, key)) => {
             let poll = Poll {
                 obj: user_iocb,
                 data: iocb.data,
                 file,
                 _opener: opener,
+                _told: told,
                 events,
                 eventfd,
                 key,
@@ -835,7 +840,9 @@ fn start(
     user_iocb: u64,
     eventfd: &mut Option<Arc<dyn FileHandle>>,
 ) -> Result<Started, Errno> {
-    let crate::files::Descriptor { file, opener, .. } = fget(c, iocb.fildes)?;
+    let crate::files::Descriptor {
+        file, opener, told, ..
+    } = fget(c, iocb.fildes)?;
     if iocb.flags & FLAG_RESFD != 0 {
         let counter = fget(c, iocb.resfd)?.file;
         if !counter
@@ -884,7 +891,7 @@ fn start(
             if mask != 0 {
                 Ok(Started::Done(i64::from(mask)))
             } else if queues == 1 {
-                Ok(Started::Waiting((file, opener), events, key))
+                Ok(Started::Waiting((file, opener, told), events, key))
             } else {
                 Err(Errno::EINVAL)
             }
