@@ -2070,7 +2070,9 @@ impl NamespacedFs {
         &self.table
     }
     fn fast(&self) -> bool {
-        self.below.is_none() && self.table.boot_only.load(Ordering::SeqCst)
+        self.below.is_none()
+            && self.table.boot_only.load(Ordering::SeqCst)
+            && !self.names().is_some_and(|names| names.lead())
     }
     /// Whether a call on `path` goes straight through, where every mount
     /// follows links: with boot mounts alone, or with mounts only in
@@ -2078,12 +2080,17 @@ impl NamespacedFs {
     /// no `proc`, no `dev`, no `sys` and no `..`, under a root outside them,
     /// where the lower filesystem has no `/proc`, `/dev` or `/sys` a link
     /// could lead into (a link into the kernel's then fails there, and
-    /// [`Self::quick`] walks it).
+    /// [`Self::quick`] walks it). While the walk finds a mount from start-up
+    /// by spellings that the lower filesystem does not ([`Names::lead`]),
+    /// every call walks, for all of them to end on one mount.
     fn fast_for(&self, path: &[u8]) -> bool {
         if self.fast() {
             return true;
         }
-        if self.below.is_some() || !self.table.devices_only.load(Ordering::SeqCst) {
+        if self.below.is_some()
+            || !self.table.devices_only.load(Ordering::SeqCst)
+            || self.names().is_some_and(|names| names.lead())
+        {
             return false;
         }
         if self.root != b"/" {
@@ -2819,6 +2826,12 @@ impl NamespacedFs {
                     if let Some(base) = e.base().filter(|_| e.runtime()) {
                         new.add_shown(old, self.files_of(e), base, &e.root);
                     }
+                }
+            }
+            for point in early.iter() {
+                let above = |on: &&Vec<u8>| *on != point && within(point, on);
+                if let Some(base) = early.iter().filter(above).max_by_key(|on| on.len()) {
+                    new.lead_to(base, point);
                 }
             }
         }))

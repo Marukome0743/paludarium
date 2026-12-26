@@ -43,6 +43,8 @@ pub(crate) struct Names {
     /// The directories a name was left out of, as there was no such file, each
     /// with its base.
     missing: Vec<(Vec<u8>, Vec<u8>)>,
+    /// [`Self::lead`].
+    lead: bool,
 }
 impl Names {
     fn directory(&self, base: &[u8], directory: &[u8]) -> Option<&Directory> {
@@ -98,6 +100,24 @@ impl Names {
             }
             at = next;
         }
+    }
+    /// Whether a walk by another spelling is led to a mount from start-up,
+    /// which the lower file system finds by the names it was given alone.
+    pub(crate) fn lead(&self) -> bool {
+        self.lead
+    }
+    /// Sees whether that is so for the one at `point`, in the files of the one
+    /// at `base`.
+    pub(crate) fn lead_to(&mut self, base: &[u8], point: &[u8]) {
+        let mut at = base.to_vec();
+        self.lead |= below(base, point).any(|name| {
+            let names = self.directories.get(base).and_then(|there| there.get(&at));
+            at = child(&at, name);
+            names.is_some_and(|names| {
+                let number = names.numbers.get(name).copied().flatten();
+                number.is_some_and(|number| !names.fixed.contains(&number))
+            })
+        });
     }
     /// Whether `path` is one of the names.
     pub(crate) fn has_path(&self, base: &[u8], path: &[u8]) -> bool {
