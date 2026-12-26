@@ -661,7 +661,7 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let unlinked_copy = raw.is_empty()
         && empty_from
         && a[0] as i32 != -100
-        && crate::files::DetachedRoot::is(&*c.files.descriptor(a[0])?.file);
+        && crate::files::DetachedRoot::is(&*c.files.starting_descriptor(a[0])?.file);
     let from = if unmovable || unlinked_copy {
         None
     } else {
@@ -675,7 +675,7 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     }
     if unlinked_copy {
         let directory = |mode: u32| mode & 0o170000 == 0o040000;
-        let source = c.files.descriptor(a[0])?.file.stat()?.mode;
+        let source = c.files.starting_descriptor(a[0])?.file.stat()?.mode;
         let target = to.as_deref().map(|to| c.files.fs().metadata(to, true));
         return Err(match target {
             Some(Ok(target)) if directory(source) != directory(target.mode) => Errno::EINVAL,

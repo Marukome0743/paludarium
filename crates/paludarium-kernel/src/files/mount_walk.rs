@@ -470,8 +470,8 @@ impl Walk<'_, '_> {
                 return Ok(self.program(&c.group.program()));
             }
             Some(OwnEntry::Descriptor(n)) => {
-                let d = c.files.descriptor(u64::from(n));
-                return self.descriptor(d.map_err(|_| Errno::ENOENT)?);
+                let d = c.files.starting_descriptor(u64::from(n));
+                return self.descriptor(*d.map_err(|_| Errno::ENOENT)?);
             }
             Some(_) => return Ok(Link::Other),
             None => {}

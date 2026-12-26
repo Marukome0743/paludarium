@@ -6758,7 +6758,9 @@ impl Kernel {
         // `FAN_ACCESS_PERM` of their reads), gathered until the program is
         // loaded and then asked in their order, before exec commits.
         let mut gathering = Some(crate::fanotify::gather());
+        self.files.call_begins();
         let done = self.exec_opening(thread, mem, n, a, &mut gathering, &mut opens);
+        self.files.call_ends();
         // Its reads of the files count for the thread that ran it, which
         // keeps its counts as the leader, whether the exec failed or not.
         self.group.account_io(thread.tid, opens.reads());

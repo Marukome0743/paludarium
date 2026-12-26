@@ -2929,10 +2929,22 @@ fn give_back(ring: &Ring, chosen: &Chosen, result: &Result<u64, Errno>) -> u32 {
     }
 }
 
+/// [`run_in_call`] with the request a call of its own to its paths: what
+/// another request of the same `io_uring_enter` read is not known to it.
+fn run(c: &mut Context<'_>, ring: &Ring, work: &mut Work) -> (i32, u32, bool, Option<Waits>) {
+    let aside = c.files.request_begins();
+    let ran = run_in_call(c, ring, work);
+    c.files.request_ends(aside);
+    ran
+}
 /// Runs a request and gives its result, its completion's flags and
 /// whether it failed (`req_set_fail`), which a negative result does, or
 /// what a transfer that would wait waits for.
-fn run(c: &mut Context<'_>, ring: &Ring, work: &mut Work) -> (i32, u32, bool, Option<Waits>) {
+fn run_in_call(
+    c: &mut Context<'_>,
+    ring: &Ring,
+    work: &mut Work,
+) -> (i32, u32, bool, Option<Waits>) {
     let result = |r: Result<u64, Errno>| r.map_or_else(|e| -e.0, |v| v as i32);
     match work {
         Work::Net(net) => return net::run(c, ring, net),

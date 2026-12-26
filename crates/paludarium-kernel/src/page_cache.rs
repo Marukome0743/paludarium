@@ -662,6 +662,16 @@ impl PageCaches {
     pub(crate) fn setting_path(&self) -> std::sync::RwLockReadGuard<'_, ()> {
         self.paths.read().unwrap_or_else(PoisonError::into_inner)
     }
+    /// [`Self::setting_path`], or none while a change of those paths is made,
+    /// maybe by the caller itself.
+    pub(crate) fn try_setting_path(&self) -> Option<std::sync::RwLockReadGuard<'_, ()>> {
+        use std::sync::TryLockError;
+        match self.paths.try_read() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(guard)) => Some(guard.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
     /// The place of an open of file `key` the kernel keeps itself, at
     /// `path` in `fs`, a root of mount namespace view `whole`, which renames
     /// and removals move from now on, and which holds the file while it
