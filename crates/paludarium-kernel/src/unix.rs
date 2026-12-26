@@ -717,11 +717,11 @@ impl UnixSocket {
         validate(address)?;
         let file: Arc<dyn FileHandle> = self.this.upgrade().ok_or(Errno::EBADF)? as _;
         let wait = crate::sockets::deadline(c, &file, false)?;
-        let mut slept = crate::waits::Slept::default();
+        let mut slept = crate::waits::Slept::signals_first();
         loop {
             let ticket = c.files.readiness.token.value();
             // Another may have the name by the time it has woken.
-            let taken = slept.attempt(c.host, || {
+            let taken = slept.attempt_in(c, |c| {
                 find(c, &self.names, address, self.end.kind())?.take(self, c)
             });
             match taken {
@@ -733,8 +733,7 @@ impl UnixSocket {
                     let Some(deadline) = wait.deadline(c)? else {
                         return Err(e);
                     };
-                    crate::events::wait(c, ticket, deadline)?;
-                    slept.waited();
+                    slept.wait(c, ticket, deadline)?;
                 }
                 Err(e) => return Err(e),
             }
@@ -1104,8 +1103,7 @@ impl UnixSocket {
             let Some(deadline) = wait.deadline(c)? else {
                 return Err(Errno::EAGAIN);
             };
-            crate::events::wait(c, ticket, deadline)?;
-            slept.waited();
+            slept.wait(c, ticket, deadline)?;
         }
     }
 }

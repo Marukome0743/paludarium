@@ -307,8 +307,7 @@ fn read_signals(
         if crate::events::signalled(c) {
             return Err(Errno(4));
         }
-        crate::events::wait(c, ticket, None)?;
-        slept.waited();
+        slept.wait(c, ticket, None)?;
     }
     observe(c.process, c.inbox, c.group);
     Ok(taken * RECORD)

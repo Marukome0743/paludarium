@@ -7698,8 +7698,7 @@ impl InetSocket {
             let Some(deadline) = wait.deadline(c)? else {
                 return Err(Errno::EAGAIN);
             };
-            crate::events::wait(c, ticket, deadline)?;
-            slept.waited();
+            slept.wait(c, ticket, deadline)?;
         }
     }
     /// Sends again the dropped handshakes whose time has come, in the
