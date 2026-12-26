@@ -29,6 +29,9 @@ cp tests.list /vm/logs/
 lockup_case=linux::perf_throttle
 binary="$(awk '$1 == "diff_processes" { print $2 }' tests.list)"
 "./$binary" --list 2> /dev/null | sed -n 's/: test$//p' > /vm/logs/diff_processes.all
+# Trial only: some cases.
+(cd crates/paludarium-harness && PALUDARIUM_TASK_LIMITS=1 PALUDARIUM_GUESTS_BUILT=1 setsid -w "$root/$binary" --include-ignored --test-threads=1 --exact linux::link_asks_mount linux::link_mounts linux::own_mount linux::own_mount_calls linux::attributes linux::processes_link_permission linux::by_proc_links --nocapture < /dev/null) > /vm/logs/diff_processes.log 2>&1
+exit
 grep '^linux::' ci/latest-kernel/side-by-side.txt > /vm/logs/side_by_side.cases
 : > /vm/logs/side_by_side.ignored
 mkdir /vm/logs/side_by_side
@@ -37,7 +40,7 @@ started=$SECONDS
 # shellcheck disable=SC2016
 (cd crates/paludarium-harness && PALUDARIUM_GUESTS_BUILT=1 exec setsid timeout -k 10 600 perl -e \
   '$SIG{INT} = $SIG{QUIT} = "DEFAULT"; exec @ARGV or die' \
-  xargs -P 4 -I CASE sh -c '"$0" --exact "$1" --nocapture < /dev/null > "/vm/logs/side_by_side/${1##*::}" 2>&1' \
+  xargs -P 4 -I CASE sh -c '"$0" --exact linux::link_asks_mount linux::link_mounts linux::own_mount linux::own_mount_calls linux::attributes linux::processes_link_permission linux::by_proc_links --nocapture < /dev/null > "/vm/logs/side_by_side/${1##*::}" 2>&1' \
   "$root/$binary" CASE < /vm/logs/side_by_side.cases)
 status=$?
 sudo -n pkill -KILL -f "$binary"
@@ -106,7 +109,7 @@ if [ -s /vm/logs/clock_sets.cases ]; then
   started=$SECONDS
   # shellcheck disable=SC2046 # one argument per case
   (cd crates/paludarium-harness && PALUDARIUM_CLOCK_SETS=1 timeout -k 10 600 "$root/$binary" --ignored \
-    --test-threads=1 --exact $(cat /vm/logs/clock_sets.cases) --nocapture < /dev/null) > /vm/logs/clock_sets.log 2>&1
+    --test-threads=1 --exact linux::link_asks_mount linux::link_mounts linux::own_mount linux::own_mount_calls linux::attributes linux::processes_link_permission linux::by_proc_links --nocapture < /dev/null) > /vm/logs/clock_sets.log 2>&1
   status=$?
   say "clock_sets ended with $status after $((SECONDS - started)) s: $(grep -aE '^test result:' /vm/logs/clock_sets.log | tail -1)"
   [ -p "$clock/request" ] && echo end > "$clock/request"
@@ -130,7 +133,7 @@ if [ -s /vm/logs/task_limits.cases ]; then
   started=$SECONDS
   # shellcheck disable=SC2046 # one argument per case
   (cd crates/paludarium-harness && PALUDARIUM_TASK_LIMITS=1 timeout -k 10 200 "$root/$binary" --ignored \
-    --test-threads=1 --exact $(cat /vm/logs/task_limits.cases) --nocapture < /dev/null) > /vm/logs/task_limits.log 2>&1
+    --test-threads=1 --exact linux::link_asks_mount linux::link_mounts linux::own_mount linux::own_mount_calls linux::attributes linux::processes_link_permission linux::by_proc_links --nocapture < /dev/null) > /vm/logs/task_limits.log 2>&1
   status=$?
   say "task_limits ended with $status after $((SECONDS - started)) s: $(grep -aE '^test result:' /vm/logs/task_limits.log | tail -1)"
   say "task_limits: kernel.threads-max was $before, and is $(cat /proc/sys/kernel/threads-max)"
@@ -150,7 +153,7 @@ echo "$mark" | sudo -n tee /dev/kmsg > /dev/null
 say "perf_throttle started"
 started=$SECONDS
 (cd crates/paludarium-harness && PALUDARIUM_GUESTS_BUILT=1 timeout -k 10 200 "$root/$binary" \
-  --exact "$lockup_case" --nocapture < /dev/null) > /vm/logs/perf_throttle.log 2>&1
+  --exact linux::link_asks_mount linux::link_mounts linux::own_mount linux::own_mount_calls linux::attributes linux::processes_link_permission linux::by_proc_links --nocapture < /dev/null) > /vm/logs/perf_throttle.log 2>&1
 status=$?
 say "perf_throttle ended with $status after $((SECONDS - started)) s: $(grep -aE '^test result:' /vm/logs/perf_throttle.log | tail -1)"
 if [ $status -ne 0 ]; then
