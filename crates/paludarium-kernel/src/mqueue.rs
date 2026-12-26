@@ -206,6 +206,10 @@ struct Table {
     /// The root's permission bits: sticky and anyone's to write (01777)
     /// until a `chmod` of `/dev/mqueue` changes them.
     mode: AtomicU32,
+    /// The kernel's own mount of its filesystem (`mq_mnt`), which `mq_open`
+    /// and `mq_unlink` go by whatever mounts show it, for one that a mount
+    /// shows: no other can become read-only.
+    mount: std::sync::OnceLock<paludarium_vfs::HeldMount>,
 }
 
 impl Default for Table {
@@ -217,6 +221,7 @@ impl Default for Table {
             root: Default::default(),
             mtime: AtomicI64::new(0),
             mode: AtomicU32::new(0o1777),
+            mount: std::sync::OnceLock::new(),
         }
     }
 }
@@ -246,6 +251,17 @@ impl Default for Limits {
 }
 
 impl Queues {
+    /// Records that `mount` shows its filesystem.
+    pub(crate) fn shown_on(&self, mount: &paludarium_vfs::HeldMount) {
+        let own = crate::files::MQUEUE_MOUNT;
+        let _ = self.0.mount.set(mount.internal(own));
+    }
+    /// What a call by a queue's name holds of the filesystem until it is
+    /// through (`mnt_want_write`): `EROFS` while that is read-only.
+    fn writer(&self) -> Result<Option<paludarium_vfs::MountPin>, Errno> {
+        let mount = self.0.mount.get();
+        mount.map(paludarium_vfs::HeldMount::writer).transpose()
+    }
     /// Records the filesystem IDs of the thread that made the namespace,
     /// whose `mqueue` root becomes theirs, and the time of day in
     /// nanoseconds `at`, which stamps the root as `mqueue_fill_super` makes
@@ -816,7 +832,10 @@ fn as_queue(file: &Arc<dyn FileHandle>) -> &QueueFile {
 /// bytes, or past the limits, `EINVAL`, and past `RLIMIT_MSGQUEUE`
 /// `EMFILE`. A name in use is `EEXIST` with
 /// `O_CREAT | O_EXCL`, an access mode of 3 `EINVAL`, and a mode its
-/// permissions do not grant `EACCES`.
+/// permissions do not grant `EACCES`. While the namespace's `mqueue`
+/// filesystem is read-only a queue is neither made nor opened for writing
+/// (`EROFS`, before the permissions), and one opened for writing keeps it
+/// from becoming so.
 pub(crate) fn sys_mq_open(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     result(mq_open(c, a[0], a[1] as u32, a[2] as u32 & 0o7777, a[3]))
 }
@@ -837,8 +856,8 @@ fn mq_open(c: &mut Context<'_>, at: u64, flags: u32, mode: u32, attr: u64) -> Re
     // `get_unused_fd_flags`: a descriptor, before anything else.
     let fd = c.files.reserve(c.group.nofile())?;
     let opened = open_queue(c, &name, flags, mode, attr);
-    let queue = match opened {
-        Ok(queue) => queue,
+    let (queue, keeps) = match opened {
+        Ok(opened) => opened,
         Err(error) => {
             c.files.unreserve(fd);
             return Err(error);
@@ -853,23 +872,39 @@ fn mq_open(c: &mut Context<'_>, at: u64, flags: u32, mode: u32, attr: u64) -> Re
         mounted: b"",
         largefile: false,
     });
-    c.files.fill_opened(fd, file, Vec::new(), true);
+    let mut opened = crate::files::Descriptor::unnamed(file, true);
+    opened.keeps = keeps.map(Arc::new);
+    c.files.fill(fd, opened);
     Ok(u64::from(fd))
 }
 
-/// The queue `name` names, made with `O_CREAT` if there is none.
+/// The queue `name` names, made with `O_CREAT` if there is none, and what its
+/// description keeps of the filesystem's mount.
 fn open_queue(
     c: &Context<'_>,
     name: &[u8],
     flags: u32,
     mode: u32,
     attr: Option<(i64, i64)>,
-) -> Result<Arc<Queue>, Errno> {
+) -> Result<(Arc<Queue>, Option<paludarium_vfs::MountPin>), Errno> {
     look_up(name)?;
-    open_in(c, &queues(c), name, flags, mode, attr)
+    let queues = queues(c);
+    let writer = queues.writer();
+    #[cfg(test)]
+    crate::page_cache::before_writer();
+    let read_only = writer.as_ref().err().copied();
+    let queue = open_in(c, &queues, name, flags, mode, attr, read_only)?;
+    // Taken while what the whole call holds still keeps the mount writable.
+    let keeps = if paludarium_host::fs::lets_write(flags) {
+        writer?
+    } else {
+        queues.0.mount.get().map(paludarium_vfs::HeldMount::pin)
+    };
+    Ok((queue, keeps))
 }
 
-/// [`open_queue`] in `queues`.
+/// A queue of `queues`, made with `O_CREAT` if there is none: with
+/// `read_only` it is neither made nor opened for writing.
 fn open_in(
     c: &Context<'_>,
     queues: &Queues,
@@ -877,7 +912,12 @@ fn open_in(
     flags: u32,
     mode: u32,
     attr: Option<(i64, i64)>,
+    read_only: Option<Errno>,
 ) -> Result<Arc<Queue>, Errno> {
+    let refused = |changes: bool| match read_only {
+        Some(error) if changes => Err(error),
+        _ => Ok(()),
+    };
     let root = queues.root_stat(c);
     let mut names = queues.0.names();
     if let Some(queue) = names.get(name) {
@@ -889,12 +929,14 @@ fn open_in(
         }
         // `inode_permission` with MAY_READ, MAY_WRITE or both.
         let mask = [4, 2, 6][(flags & O_ACCMODE) as usize];
+        refused(mask & 2 != 0)?;
         crate::permissions::permission(&c.process.credentials, &queue.stat(), mask)?;
         return Ok(Arc::clone(queue));
     }
     if flags & O_CREAT == 0 {
         return Err(Errno::ENOENT);
     }
+    refused(true)?;
     // `vfs_mkobj`'s `may_create`: writing and searching the root.
     crate::permissions::permission(&c.process.credentials, &root, 3)?;
     // `vfs_mkobj` keeps the set-ID and sticky bits.
@@ -971,7 +1013,8 @@ fn create(
     })
 }
 
-/// `mq_unlink(name)`: the name ([`name`]), `ENOENT` for one not in use,
+/// `mq_unlink(name)`: the name ([`name`]), `EROFS` while the `mqueue`
+/// filesystem is read-only, `ENOENT` for a name not in use,
 /// then `vfs_unlink`'s checks on the sticky root, which only the queue's
 /// owner, the root's (root) or `CAP_FOWNER` passes (`EPERM`). The queue
 /// lasts while it is open.
@@ -981,8 +1024,10 @@ pub(crate) fn sys_mq_unlink(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 
 fn mq_unlink(c: &Context<'_>, at: u64) -> Result<u64, Errno> {
     let name = name(c, at)?;
+    let queues = queues(c);
+    let _held = queues.writer()?;
     look_up(&name)?;
-    unlink_in(c, &queues(c), &name)
+    unlink_in(c, &queues, &name)
 }
 
 /// [`mq_unlink`] of `name` in `queues`.
@@ -1300,7 +1345,7 @@ pub(crate) fn open_mounted(
     } else {
         flags
     };
-    let queue = open_in(c, &queues, name, asked, mode & 0o7777, None)?;
+    let queue = open_in(c, &queues, name, asked, mode & 0o7777, None, None)?;
     let truncates = exists && flags & O_TRUNC != 0;
     if truncates {
         crate::permissions::permission(&c.process.credentials, &queue.stat(), 2)?;
@@ -1410,7 +1455,15 @@ pub(crate) fn make_mounted(
             return Err(error);
         }
     };
-    open_in(c, &mounted(c), name, O_CREAT | O_EXCL, mode & 0o7777, None)?;
+    open_in(
+        c,
+        &mounted(c),
+        name,
+        O_CREAT | O_EXCL,
+        mode & 0o7777,
+        None,
+        None,
+    )?;
     Ok(0)
 }
 

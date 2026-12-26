@@ -2051,32 +2051,6 @@ impl Files {
         fds.insert(n, d);
         self.unreserve(n);
     }
-    /// [`Self::fill`] with a description opened as `path`.
-    pub(crate) fn fill_opened(
-        &self,
-        n: u32,
-        file: Arc<dyn FileHandle>,
-        path: Vec<u8>,
-        cloexec: bool,
-    ) {
-        self.fill(
-            n,
-            Descriptor {
-                shown: None,
-                proc_view: None,
-                keeps: None,
-                told: None,
-                opener: None,
-                mount_namespace: None,
-                file,
-                path,
-                cloexec,
-                opened: None,
-                listed: Arc::default(),
-                landlock: crate::landlock::FS,
-            },
-        );
-    }
     /// `d`, with the keyrings of the thread these files are and their mount
     /// namespace if it is a new open file description
     /// ([`Descriptor::opener`], [`Descriptor::mount_namespace`]); a copy of
@@ -10722,6 +10696,9 @@ impl Internal {
         minor & 0xff | (minor & !0xff) << 12
     }
 }
+/// The number of the `mqueue` filesystem's internal mount (`mq_mnt`), after
+/// those of [`Internal`].
+pub(crate) const MQUEUE_MOUNT: u64 = Internal::ALL.len() as u64 + 1;
 /// The number of the inode Linux's `anon_inode_getfile` and
 /// `anon_inode_getfd` share among all the files they make (eventfds,
 /// epolls, timerfds, signalfds, inotify and fanotify instances, perf
