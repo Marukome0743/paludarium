@@ -3750,9 +3750,32 @@ impl ThreadGroup {
             current
         })
     }
+    /// Whether [`Self::take_own`] would take a signal, which stays: only what
+    /// that drops on the way to it goes.
+    pub(crate) fn finds_own(&self, local: &mut ThreadState, set: u64) -> bool {
+        while let Some(index) = signals::lowest_in(&local.pending, set) {
+            if self.would_deliver(&local.pending[index]) {
+                return true;
+            }
+            signals::take_pending(local, index);
+        }
+        false
+    }
+    /// Whether [`Self::take_process_signal`] would take a signal, which
+    /// stays: only what that drops on the way to it goes.
+    pub(crate) fn finds_process_signal(&self, set: u64) -> bool {
+        let mut pending = self.waiting();
+        while let Some(index) = signals::lowest_in(&pending.pending, set) {
+            if self.would_deliver(&pending.pending[index]) {
+                return true;
+            }
+            pending.pending.remove(index);
+        }
+        false
+    }
     /// Whether `signal`, still pending, would be delivered if it were taken
     /// ([`Self::delivers`]).
-    pub(crate) fn would_deliver(&self, signal: &signals::PendingSignal) -> bool {
+    fn would_deliver(&self, signal: &signals::PendingSignal) -> bool {
         signal.timer.is_none_or(|timer| {
             self.timers
                 .lock()
