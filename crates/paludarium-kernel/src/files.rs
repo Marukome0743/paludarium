@@ -2048,15 +2048,17 @@ impl Files {
         path: Vec<u8>,
         cloexec: bool,
     ) {
-        self.fill_shown(n, file, (path, None), cloexec);
+        self.fill_shown(n, file, (path, None), None, cloexec);
     }
     /// [`Self::fill_opened`] of a file the kernel generates at `path`, opened
-    /// through another mount at the place `shown`, if any.
+    /// through another mount at the place `shown`, if any, on the mount that it
+    /// `keeps`.
     pub(crate) fn fill_shown(
         &self,
         n: u32,
         file: Arc<dyn FileHandle>,
         (path, shown): (Vec<u8>, Option<Vec<u8>>),
+        keeps: Option<Arc<paludarium_vfs::MountPin>>,
         cloexec: bool,
     ) {
         self.fill(
@@ -2064,7 +2066,7 @@ impl Files {
             Descriptor {
                 shown,
                 proc_view: None,
-                keeps: None,
+                keeps,
                 opener: None,
                 mount_namespace: None,
                 file,
@@ -16414,7 +16416,7 @@ fn kept_for(
 /// process's directory leads away from the mount, unless a bind mount of the
 /// file it leads to is at `shown`; one of `/dev` leads into the `/proc` below
 /// the caller's root. The dots that `p` may still have are walked first.
-fn mount_reached(
+pub(crate) fn mount_reached(
     c: &Context<'_>,
     folder: Option<Arc<paludarium_vfs::MountPin>>,
     p: &[u8],
@@ -16455,6 +16457,10 @@ fn mount_reached(
             let shown = shown.filter(|_| in_proc(&walked) == in_proc(p));
             mount_reached(c, folder, &walked, shown, flags)
         };
+    }
+    // A link on the way is followed whatever the flags are.
+    if let Some(target) = crate::devices::through_link(p) {
+        return led(&target);
     }
     if (flags & O_NOFOLLOW == 0 || p.ends_with(b"/"))
         && let Some(crate::devices::Entry::Link(target)) =

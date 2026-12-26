@@ -2536,8 +2536,10 @@ fn terminal_ioctl(
                     let path = format!("/dev/pts/{}", terminal.index).into_bytes();
                     let shown = devpts
                         .map(|dir| [&dir[..], format!("/{}", terminal.index).as_bytes()].concat());
+                    let keeps =
+                        crate::files::mount_reached(c, None, &path, shown.as_deref(), flags);
                     c.files
-                        .fill_shown(fd, slave, (path, shown), flags & 0x80000 != 0);
+                        .fill_shown(fd, slave, (path, shown), keeps, flags & 0x80000 != 0);
                     Ok(u64::from(fd))
                 }
                 Err(e) => {
