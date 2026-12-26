@@ -1048,6 +1048,9 @@ impl FileHandle for Device {
     fn stat(&self) -> Result<FileStat, Errno> {
         Ok(self.node.stat())
     }
+    fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
+        self.node.with_xattrs(f)
+    }
     fn set_mode(&self, mode: u32) -> Result<(), Errno> {
         self.node.set_mode(mode)
     }
