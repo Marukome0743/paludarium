@@ -10,7 +10,7 @@ defaults:
     shell: bash
 env:
   GCC: gcc -static -nostdlib -O2 -ffreestanding -fno-stack-protector -fno-pic -no-pie -mno-red-zone -mno-sse -fcf-protection=none -w
-  MAIN: 5be91633
+  MAIN: 2edecf821df2
   RUSTFLAGS_ALIGNED: -Cllvm-args=-align-all-functions=6 -Cllvm-args=-align-loops=64
 jobs:
   native:
@@ -38,9 +38,6 @@ jobs:
           cp bin/base bin/same; sha256sum bin/*
       - name: Cost
         run: |
-          export SIZES="getpid=300000 Read=60000 Bread=60000 Write=60000 Pread=60000 Lseek=60000 Qread=60000 I=15000 qread=60000 i=15000"
           s=(); for v in base same new; do s+=("$v=taskset -c 1 bin/$v --no-jit --mount $PWD/shared:/m bin/files"); done
-          echo "== as given"; python3 .github/proccost/calls.py 31 "${s[@]}"
-          export SIZES="qread=60000 i=15000"
-          echo "== /dev/null"; python3 .github/proccost/calls.py 31 "${s[@]}" < /dev/null
-          echo "== a file"; python3 .github/proccost/calls.py 31 "${s[@]}" < README.md
+          export SIZES="getpid=300000 Ostat=20000 Vloadavg=20000 znull=40000 E/tmp=40000 Zero=100000 Aopen=40000 Gsend=60000 Hmake=20000"
+          python3 .github/proccost/calls.py 25 "${s[@]}" < README.md
