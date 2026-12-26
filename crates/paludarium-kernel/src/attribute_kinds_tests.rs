@@ -198,10 +198,82 @@ fn a_descriptor_that_is_not_open_comes_before_a_time_that_is_none() {
         (&link, 0, -22),
         (&link, 0x100, -22),
         ("/proc/self/fd/99", 0, -2),
+        ("", 0, -2),
+        ("", 0x1000, -22),
     ] {
         let at = e.put(1, path);
         e.m.write(GuestAddr(OUT), &bad).unwrap();
         let got = e.call(280, [-100i64 as u64, at, OUT, flags, 0]);
         assert_eq!(got, answer, "{path} {flags:#x}");
     }
+}
+
+/// An empty path from the working directory changes its times, as
+/// `fchownat` its owner.
+#[test]
+fn an_empty_path_from_the_working_directory_is_that_directory() {
+    let mut e = Env::new();
+    assert_eq!(e.on(80, "/tmp/m", [0, 0]), 0);
+    let times: Vec<u8> = [1u64, 5, 1_000_000_002, 6]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    e.m.write(GuestAddr(OUT), &times).unwrap();
+    let empty = e.put(1, "");
+    let cwd = -100i64 as u64;
+    assert_eq!(e.call(280, [cwd, empty, OUT, 0x1000, 0]), 0);
+    assert_eq!(e.on(4, "/tmp/m", [OUT + 0x100, 0]), 0);
+    let mut mtime = [0; 16];
+    e.m.read(GuestAddr(OUT + 0x100 + 88), &mut mtime).unwrap();
+    assert_eq!(mtime, times[16..]);
+    // Only its owner gives a time, and only one who may write sets now.
+    assert_eq!(e.on(90, "/tmp/m", [0o755, 0]), 0);
+    assert_eq!(e.call(105, [NOBODY.into(), 0, 0, 0, 0]), 0);
+    let empty = e.put(1, "");
+    assert_eq!(e.call(280, [cwd, empty, OUT, 0x1000, 0]), -1);
+    assert_eq!(e.call(280, [cwd, empty, 0, 0x1000, 0]), -13);
+}
+/// `cwd` and `root` of a process lead to a directory of whatever file
+/// system, whose attributes they are.
+#[test]
+fn the_links_of_a_process_to_a_directory_show_its_attributes() {
+    let mut e = Env::new();
+    assert_eq!(e.on(80, "/tmp/m", [0, 0]), 0);
+    let get = |e: &mut Env, path: &str, name: &str| {
+        let (path, name) = (e.put(0, path), e.put(1, name));
+        e.call(191, [path, name, OUT, 8, 0])
+    };
+    for link in ["/proc/self/cwd", "/proc/thread-self/cwd", "/proc/self/root"] {
+        for (name, answer) in [
+            ("user.t", -61),
+            ("trusted.t", -61),
+            ("user.", -22),
+            ("other.t", -95),
+        ] {
+            assert_eq!(get(&mut e, link, name), answer, "{link} {name}");
+        }
+    }
+    let (path, name) = (e.put(0, "/proc/self/cwd"), e.put(1, "user.t"));
+    assert_eq!(e.call(188, [path, name, name, 3, 0]), 0);
+    for path in ["/proc/self/cwd", "/proc/self/cwd/", "/tmp/m"] {
+        assert_eq!(get(&mut e, path, "user.t"), 3, "{path}");
+    }
+}
+/// A setting's file asks the network namespace it was opened in, by its
+/// link too.
+#[test]
+fn an_open_setting_keeps_who_may_write_it() {
+    let mut e = Env::new();
+    assert_eq!(e.call(272, [0x4000_0000, 0, 0, 0, 0]), 0);
+    let fd = e.on(2, "/proc/sys/net/ipv4/ip_forward", [0, 0]);
+    assert!(fd >= 0, "{fd}");
+    assert_eq!(e.call(105, [NOBODY.into(), 0, 0, 0, 0]), 0);
+    assert_eq!(e.call(272, [0x5000_0000, 0, 0, 0, 0]), 0);
+    let link = format!("/proc/self/fd/{fd}");
+    let (path, name) = (e.put(0, &link), e.put(1, "plain"));
+    let fd = fd as u64;
+    assert_eq!(e.call(190, [fd, name, name, 3, 0]), -13);
+    assert_eq!(e.call(188, [path, name, name, 3, 0]), -13);
+    assert_eq!(e.call(280, [fd, 0, 0, 0, 0]), -13);
+    assert_eq!(e.call(280, [-100i64 as u64, path, 0, 0, 0]), -13);
 }

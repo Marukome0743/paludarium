@@ -3357,6 +3357,11 @@ fn jumped_to(target: Vec<u8>) -> Result<Vec<u8>, Errno> {
     }
     Ok(target)
 }
+/// Whether `path` is the link of a mapping in a process's `map_files`.
+fn mapped_file(c: &Context<'_>, path: &[u8]) -> bool {
+    task_path(c, path)
+        .is_some_and(|path| matches!(path.entry, crate::proc::TaskEntry::MappedFile(..)))
+}
 /// The directory magic link `path` leads to, for [`through_magic_links`],
 /// or `None` when `path` is not one.
 fn magic_link_directory(c: &Context<'_>, path: &[u8]) -> Option<Result<Vec<u8>, Errno>> {
@@ -5329,7 +5334,9 @@ fn own_file_system_at(path: &[u8]) -> Option<u64> {
 /// Whether the caller may use the file at `path`, which `stat` describes,
 /// in the ways of `mask`: a setting of `/proc/sys` by its own rule
 /// (`proc_sys_permission`), `opened` as it was opened, a process's own `fd`
-/// always (`proc_fd_permission`), and any other by its mode.
+/// always (`proc_fd_permission`; of an `opened` one, that of the task it was
+/// opened for, whose number another may have by now), and any other by its
+/// mode.
 fn kernels_permission(
     c: &Context<'_>,
     path: &[u8],
@@ -5347,10 +5354,18 @@ fn kernels_permission(
     if let Some(allowed) = setting {
         return allowed;
     }
-    let own = dentry(c, path).is_some_and(|(pid, _, rest)| {
-        pid == c.process.pid && matches!(&rest[..], b"fd" | b"map_files")
-    });
-    if own {
+    let pid = c.process.pid;
+    let descriptors = crate::proc::dentry(path, pid, c.tid)
+        .is_some_and(|(.., rest)| matches!(&rest[..], b"fd" | b"map_files"));
+    let own = || match opened {
+        Some(d) => d
+            .file
+            .as_any()
+            .and_then(crate::proc::task_inode)
+            .is_some_and(|inode| inode.is_of(pid, c.processes)),
+        None => dentry(c, path).is_some_and(|(of, ..)| of == pid),
+    };
+    if descriptors && own() {
         return Ok(());
     }
     crate::permissions::permission(creds, stat, mask)
@@ -5647,7 +5662,7 @@ fn times_refused(c: &Context<'_>, a: [u64; 6]) -> Result<(), Errno> {
         return times_descriptor(c, a).map(|_| ());
     }
     let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
-    let (p, _) = looked_up_linked(c, a[0], a[1], follow)?;
+    let (p, _) = times_path(c, a, follow)?;
     if follow && linked_descriptor(c, &p)?.is_some() {
         return Ok(());
     }
@@ -5656,6 +5671,21 @@ fn times_refused(c: &Context<'_>, a: [u64; 6]) -> Result<(), Errno> {
         Some(Followed::File(_)) => Ok(()),
         None => path_stat(c, &p, follow).map(|_| ()),
     }
+}
+/// The path `utimensat` with the arguments `a` changes, and what the walk to
+/// it found: the working directory for an empty one from it.
+fn times_path(
+    c: &Context<'_>,
+    a: [u64; 6],
+    follow: bool,
+) -> Result<(Vec<u8>, crate::permissions::Found), Errno> {
+    let raw = path(c, a[1])?;
+    if !raw.is_empty() || a[3] & AT_EMPTY_PATH == 0 {
+        return lookup_linked(c, a[0], raw, follow);
+    }
+    let cwd = c.files.cwd_reached()?;
+    let stat = path_stat(c, &cwd, true)?;
+    Ok((cwd, crate::permissions::Found::of(stat)))
 }
 /// Whether `utimensat` with the arguments `a` changes the file of the
 /// descriptor `a[0]`, once its flags are ones it knows.
@@ -5670,7 +5700,7 @@ fn times_of_descriptor(c: &Context<'_>, a: [u64; 6]) -> Result<bool, Errno> {
         }
         return Ok(true);
     }
-    Ok(a[3] & AT_EMPTY_PATH != 0 && path(c, a[1])?.is_empty())
+    Ok(a[3] & AT_EMPTY_PATH != 0 && path(c, a[1])?.is_empty() && a[0] as i32 != -100)
 }
 /// That descriptor: `futimens` takes it as `fdget` does, which an `O_PATH`
 /// one is not; `AT_EMPTY_PATH` takes it as a path.
@@ -5701,7 +5731,7 @@ fn set_times_at(
         return set_descriptor_times(c, &d, &stat, atime, mtime).map(|()| 0);
     }
     let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
-    let (p, found) = looked_up_linked(c, a[0], a[1], follow)?;
+    let (p, found) = times_path(c, a, follow)?;
     match reached_to_change(c, &p, follow, false)? {
         Some(Followed::Path { path, follow }) => {
             let change = Change::Times { touch, set, mtime };
@@ -5716,6 +5746,9 @@ fn set_times_at(
             return Ok(0);
         }
         Some(Followed::File(d)) => {
+            if let Some(changed) = change_open(c, &d, Change::Times { touch, set, mtime }) {
+                return changed;
+            }
             crate::permissions::want_write_opened(c.files, &d)?;
             let stat = d.file.stat()?;
             opened_times(c, &d, &stat, (touch, set))?;
@@ -18349,7 +18382,8 @@ pub(crate) fn new_socket_name(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>,
 /// descriptor when only the other one is. An open file of `/proc/net` is
 /// reached through its descriptor for a new mode or owner (`inode`), as its
 /// path may name that of another network namespace by now, and so is any
-/// file of a task, whose open file has its inode, for the times too. A
+/// file of a task, whose open file has its inode, for the times too, and an
+/// open setting of `/proc/sys`, which keeps who may write it. A
 /// symbolic link itself whose name is gone, or another file's, is reached
 /// through its descriptor too. The link of the descriptor is looked up once: the proc file
 /// system its file is in may have no `self` for the caller.
@@ -18367,14 +18401,15 @@ fn reached_to_change(
     let Some(d) = d else {
         return reached(c, p, false);
     };
-    let of_a_task = d.file.as_any().and_then(crate::proc::task_inode).is_some();
-    if of_a_task
+    enter_own(&d);
+    let any = d.file.as_any();
+    if any.and_then(crate::proc::task_inode).is_some()
+        || !inode && any.is_some_and(crate::sysctl::is_file)
         || inode
             && (crate::seq::keeps(&*d.file) || proc_task_gone(&d) || left_behind(c, &d).is_some())
     {
         return Ok(Some(Followed::File(d)));
     }
-    enter_own(&d);
     let (target, named) = descriptor_named(c.files, d.clone())?;
     let Followed::Path { path, .. } = &target else {
         return Ok(Some(target));

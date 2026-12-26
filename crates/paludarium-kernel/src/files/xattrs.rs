@@ -79,7 +79,18 @@ impl Target {
     fn at_name(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result<Self, Errno> {
         let (path, found) = super::lookup_linked(c, dir, raw, follow)?;
         // A link in `/proc/self/fd` leads to the descriptor's file, whatever
-        // its access, as an `O_PATH` one has none.
+        // its access, as an `O_PATH` one has none; one of `/proc` by the
+        // descriptor, as its path may name another file by now.
+        if follow
+            && let Some(d) = super::linked_descriptor(c, &path)?
+            && super::in_proc(&d.path)
+            && !d.file.as_any().is_some_and(|v| v.is::<super::LinkPath>())
+        {
+            super::enter_own(&d);
+            // An `fd` whose task is gone has an inode still, though no `stat`.
+            let stat = super::descriptor_stat(c, &d).or_else(|_| d.file.stat())?;
+            return Ok(Self::File { d, stat });
+        }
         match super::followed(c, &path, follow)? {
             Some(Followed::Path { path, follow }) => return Self::found(c, path, follow, None),
             Some(Followed::File(d)) => {
@@ -87,6 +98,10 @@ impl Target {
                 return Ok(Self::File { d, stat });
             }
             None => {}
+        }
+        // `cwd` and `root` lead to a directory of whatever file system.
+        if follow && let Some(Ok(directory)) = super::magic_link_directory(c, &path) {
+            return Self::found(c, directory, follow, None);
         }
         Self::found(c, path, follow, found.file)
     }
@@ -222,6 +237,8 @@ impl Target {
                     && (d.keeps.is_some() || d.file.mount_statfs().is_some());
                 super::own_file_system(c, d, mounted, stat.mode)
             }
+            // The link of a mapping, followed to its file, is not procfs's.
+            Self::Generated { path, follow, .. } if *follow && super::mapped_file(c, path) => None,
             Self::Generated { path, .. } => super::own_file_system_at(path),
         };
         match own {

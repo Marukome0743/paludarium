@@ -2636,7 +2636,8 @@ still follow 7.0 and are moving to master
   sockets keep `user.*` attributes (dc0876b9846d, edc664da652c), where the
   CI runners' Linux 7.0 gives `EPERM` and `ENODATA`, and an empty
   `security.capability` value is `EINVAL` (0f4a9e682f7f), which 7.0 stores.
-  The differential tests do not compare these; unit tests cover them.
+  The differential tests compare a socket's attributes on the latest kernel
+  alone; unit tests cover the empty value and who may change a socket's.
 - **Landlock**: the version query gives 12, as in Linux master. Linux 7.0 has
   version 8, so unit tests cover what came later:
   version 9's `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` (ae97330d1bd6), version 10's

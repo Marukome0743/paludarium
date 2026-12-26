@@ -534,6 +534,15 @@ pub(crate) struct Found {
     /// directory takes, whether or not the walk came as far as `parent`.
     link_slash: bool,
 }
+impl Found {
+    /// The file `stat` describes, found with no walk.
+    pub(crate) fn of(stat: FileStat) -> Self {
+        Self {
+            file: Some(stat),
+            ..Self::default()
+        }
+    }
+}
 
 /// What a walk ([`walk`]) goes through: the files of a call, and for a call
 /// that has them, where the links of `/proc` lead.

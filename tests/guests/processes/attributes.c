@@ -1,16 +1,19 @@
 /* Which attributes (mode, owner, times and extended ones) each kind of file
    takes by a descriptor, by its path and by its link in /proc/self/fd, and what
    the file shows of them afterwards by each of the three. What
-   a file of the machine's own had is put back at once. The rows of values that
+   a file of the machine's own had is put back at once, and the times that a
+   caller without rights may only set to now once its rows end. The rows of values that
    the emulator does not keep yet are left out (docs/guide/limitations.md). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -229,11 +232,15 @@ static int own(void) {
     one_without(at("task fd", "/proc/self/fd", O_RDONLY | O_DIRECTORY), SHOWS);
     one(at("namespace", "/proc/self/ns/uts", O_RDONLY));
     struct { long flags, maxmsg, msgsize, curmsgs, pad[4]; } attr = {.maxmsg = 1, .msgsize = 8};
-    int queue = (int)syscall(SYS_mq_open, "attributes", O_RDWR | O_CREAT | O_CLOEXEC, 0644, &attr);
+    /* A name that nothing else on the machine has. */
+    char name[32];
+    snprintf(name, sizeof name, "attributes-%d", getpid());
+    int queue = (int)syscall(SYS_mq_open, name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644, &attr);
     struct file f = of("queue", queue);
-    snprintf(f.path, sizeof f.path, "/dev/mqueue/attributes");
+    if (queue < 0) return 1;
+    snprintf(f.path, sizeof f.path, "/dev/mqueue/%s", name);
     one(f);
-    syscall(SYS_mq_unlink, "attributes");
+    syscall(SYS_mq_unlink, name);
     return 0;
 }
 /* Files that the whole machine uses: these rows change them, and put them back. */
@@ -287,6 +294,140 @@ static int nameless(void) {
     return 0;
 }
 
+/* The nodes of `machine` that anyone may write, whose times go back as root. */
+static const char *const nodes[] = {"/dev/null", "/dev/ptmx"};
+static struct stat had[COUNT(nodes)];
+static int remember(void) {
+    for (unsigned i = 0; i < COUNT(nodes); i++)
+        if (stat(nodes[i], &had[i])) return 1;
+    return 0;
+}
+static int put_back(void) {
+    int failed = 0;
+    for (unsigned i = 0; i < COUNT(nodes); i++) {
+        const struct timespec times[2] = {had[i].st_atim, had[i].st_mtim};
+        struct stat now;
+        failed |= do_times(AT_FDCWD, nodes[i], times, 0) || stat(nodes[i], &now) ||
+                  now.st_mtim.tv_sec != had[i].st_mtim.tv_sec || now.st_mtim.tv_nsec != had[i].st_mtim.tv_nsec;
+    }
+    printf("put back: %d\n", failed);
+    return failed;
+}
+
+/* Runs `f` in a child: whether it failed. */
+static int apart(int (*f)(void)) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (!child) {
+        int failed = f();
+        fflush(stdout);
+        _exit(failed);
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child || status) {
+        printf("apart: %d\n", status);
+        return 1;
+    }
+    return 0;
+}
+static int nobodys(void) { return setgid(65534) || setuid(65534); }
+
+/* A file by the two links of a process that lead to a directory. */
+static int directories(void) {
+    static const char *const links[] = {"/proc/self/cwd", "/proc/thread-self/cwd", "/proc/self/root"};
+    if (syscall(SYS_setxattr, ".", "user.here", "abc", 3, 0)) printf("here: %d\n", -errno);
+    for (unsigned i = 0; i < COUNT(links); i++) {
+        struct file f = {.name = links[i], .fd = -1};
+        snprintf(f.path, sizeof f.path, "%s", links[i]);
+        printf("%s:", links[i]);
+        say("here", i < 2 ? get(&f, BY_PATH, "user.here") : 0);
+        for (unsigned n = 0; n < COUNT(names); n++) say(names[n], get(&f, BY_PATH, names[n]));
+        if (i < 2) say("set", set(&f, BY_PATH, "user.here", "abcd", 0));
+        printf("\n");
+    }
+    say("here", (int)syscall(SYS_getxattr, ".", "user.here", NULL, 0));
+    say("drop", told(syscall(SYS_removexattr, ".", "user.here")));
+    printf("\n");
+    return 0;
+}
+
+/* A `fd` directory whose number, not whose task, is the caller's. */
+static void whose(const char *what, int fd) {
+    struct file f = {.name = what, .fd = fd};
+    snprintf(f.link, sizeof f.link, "/proc/self/fd/%d", fd);
+    for (int way = 0; way < WAYS; way += BY_LINK) {
+        printf("%s %s:", what, ways[way]);
+        say("now", change_times(&f, way, NULL));
+        say("get", get(&f, way, "user.t"));
+        say("set", set(&f, way, "plain", "abc", 0));
+        printf("\n");
+    }
+}
+/* The process that has the number of the one whose directory `fd` was. */
+static int reused(void) {
+    int hold[2];
+    if (pipe(hold)) return 1;
+    pid_t child = fork();
+    if (!child) {
+        close(hold[1]);
+        char byte;
+        if (read(hold[0], &byte, 1) < 0) _exit(1);
+        _exit(0);
+    }
+    char path[32];
+    snprintf(path, sizeof path, "/proc/%d/fd", child);
+    int fd = open(path, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return 2;
+    whose("a child's", fd);
+    close(hold[1]);
+    waitpid(child, NULL, 0);
+    unsigned long args[11] = {[4] = SIGCHLD, [8] = (unsigned long)&child, [9] = 1};
+    fflush(stdout);
+    long next = syscall(SYS_clone3, args, sizeof args);
+    if (!next) {
+        if (getpid() != child || nobodys()) _exit(3);
+        whose("an earlier one's", fd);
+        int own = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
+        whose("its own", own);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status;
+    return next < 0 || waitpid((pid_t)next, &status, 0) != next || status;
+}
+/* The init of a namespace, of the first init's directory. */
+static int first_init(void) {
+    if (unshare(CLONE_NEWNS | CLONE_NEWPID) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 1;
+    pid_t init = fork();
+    if (!init) {
+        if (mkdir("proc", 0755) || mount("proc", "proc", "proc", 0, NULL)) _exit(1);
+        if (getpid() != 1) _exit(2);
+        int outer = open("/proc/1/fd", O_PATH | O_DIRECTORY), inner = open("proc/1/fd", O_RDONLY | O_DIRECTORY);
+        if (outer < 0 || inner < 0 || nobodys()) _exit(3);
+        const int fds[] = {outer, inner};
+        for (unsigned i = 0; i < COUNT(fds); i++) {
+            char link[32];
+            snprintf(link, sizeof link, "proc/self/fd/%d", fds[i]);
+            printf("%s:", i ? "its own directory" : "the first init's");
+            say("now", do_times(AT_FDCWD, link, NULL, 0));
+            say("set", told(syscall(SYS_setxattr, link, "plain", "abc", 3, 0)));
+            printf("\n");
+        }
+        fflush(stdout);
+        _exit(0);
+    }
+    int status;
+    int failed = waitpid(init, &status, 0) != init || status;
+    return umount2("proc", MNT_DETACH) || rmdir("proc") || failed;
+}
+/* A setting of the network namespace it was opened in, for one who has another. */
+static int setting(void) {
+    int fd = unshare(CLONE_NEWNET) ? -1 : open("/proc/sys/net/ipv4/ip_forward", O_RDONLY);
+    if (fd < 0 || nobodys() || unshare(CLONE_NEWUSER | CLONE_NEWNET)) return 1;
+    whose("setting", fd);
+    return 0;
+}
+
 /* Which of two faults a call tells of. */
 static void both_wrong(void) {
     const struct timespec bad[2] = {{0, SECONDS}, {0, 0}};
@@ -294,6 +435,20 @@ static void both_wrong(void) {
     say("no descriptor", do_times(-1, NULL, bad, 0));
     say("no file", do_times(AT_FDCWD, "missing", bad, 0));
     say("no flag", do_times(AT_FDCWD, "missing", bad, 1));
+    say("no path", do_times(AT_FDCWD, NULL, bad, 0));
+    say("empty", do_times(AT_FDCWD, "", bad, 0));
+    printf("\n");
+    /* The working directory by an empty path. */
+    const struct timespec given[2] = {{SECONDS + 1, 5}, {SECONDS + 2, 6}};
+    struct file here = {.name = "here", .fd = -1, .path = ".", .link = "/proc/self/cwd"};
+    printf("here:");
+    say("bad", do_times(AT_FDCWD, "", bad, AT_EMPTY_PATH));
+    say("now", do_times(AT_FDCWD, "", NULL, AT_EMPTY_PATH));
+    say("itself", do_times(AT_FDCWD, "", NULL, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW));
+    say("given", do_times(AT_FDCWD, "", given, AT_EMPTY_PATH));
+    struct stat st;
+    say("set", !stat_of(&here, BY_PATH, &st) && st.st_mtim.tv_sec == SECONDS + 2 && st.st_mtim.tv_nsec == 6);
+    say("no path", do_times(AT_FDCWD, NULL, bad, AT_EMPTY_PATH));
     printf("\n");
 }
 
@@ -311,8 +466,11 @@ int main(int argc, char **argv) {
     close(open("file", O_CREAT | O_WRONLY, 0666));
     if (mkdir("dir", 0755) || mkfifo("fifo", 0666) || symlink("file", "link")) return 2;
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (!first) both_wrong();
-    int missed = 0;
+    int missed = first == 3 && remember();
+    if (!first) {
+        both_wrong();
+        missed |= apart(directories) | apart(reused) | apart(first_init) | apart(setting);
+    }
     for (unsigned who = 0; who < COUNT(callers); who++)
         for (unsigned part = first; part < end; part++) {
             printf("== %s %u\n", callers[who], part);
@@ -331,6 +489,7 @@ int main(int argc, char **argv) {
             int status;
             if (waitpid(child, &status, 0) != child) status = -1;
             printf("== %d\n", status);
+            if (first == 3) status |= put_back();
             /* A part that asked nothing must not pass for one that did. */
             missed |= status;
         }
