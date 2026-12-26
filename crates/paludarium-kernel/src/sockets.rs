@@ -2118,7 +2118,11 @@ pub(crate) fn look(file: &Arc<dyn FileHandle>, reads: bool) -> Found {
         } else {
             open && pipe.room() != 0
         };
-        return found(ready, open);
+        return if ready {
+            Found::First
+        } else {
+            found(false, open)
+        };
     }
     if !reads {
         return Found::Other;

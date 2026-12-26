@@ -12,8 +12,8 @@
    Not here, as the emulator counts the wake-up of these only once they have
    moved something (docs/guide/limitations.md): reads of datagram, sequenced and
    netlink sockets, a timerfd, a signalfd and a terminal, writes to all but a
-   pipe, an accept from TCP, a connect, msgsnd, and a tee or splice into a full
-   pipe. */
+   pipe, an accept from TCP, a connect, msgsnd, and a tee, or a splice from another
+   pipe, into a full pipe. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -394,8 +394,84 @@ static int row(const struct kind *kind, int beyond, int stalls, int last) {
     return TOLD;
 }
 
+/* Two wait for the same: another, no deadline task, which lay down first, and
+   the task. There is something for one of them 28 ms after the task's period
+   began, past its deadline, and again after 150 ms. Linux wakes the first
+   alone, and the task goes at once the second time; had its wake-up counted
+   the first time, it would have a new deadline in its next period, past by
+   then, and wait for one more.
+
+   Not here, as the emulator does not always do as Linux: the task lying down
+   first, and files that wake all that wait. */
+static int two(const struct kind *kind, int stalls, int last) {
+    int start_task[2], start_other[2];
+    char c;
+    kind->make();
+    NEED(!pipe(start_task) && !pipe(start_other));
+    over[0] = over[1] = over[2] = -1;
+    pid_t other_one = fork();
+    NEED(other_one >= 0);
+    if (!other_one) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        NEED(read(start_other[0], &c, 1) == 1);
+        kind->call();
+        over[2] = now();
+        for (;;) pause();
+    }
+    pid_t pid = fork();
+    NEED(pid >= 0);
+    if (!pid) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        NEED(read(start_task[0], &c, 1) == 1);
+        over[0] = now();
+        kind->call();
+        over[1] = now();
+        for (;;) pause();
+    }
+    task = pid;
+    sleeps(pid), sleeps(other_one);
+    NEED(set_deadline(pid));
+    NEED(write(start_other[1], "x", 1) == 1);
+    usleep(4000);
+    sleeps(other_one);
+    int64_t began = now();
+    NEED(write(start_task[1], "x", 1) == 1);
+    while (over[0] < 0) usleep(500);
+    usleep(2000);
+    sleeps(pid);
+    int64_t start = over[0];
+    sleep_until(start + 28000000);
+    int waits = over[1] < 0 && over[2] < 0;
+    kind->event();
+    sleep_until(start + 40000000);
+    int64_t looked = now();
+    int soon = over[2] >= 0 ? 1 : over[1] >= 0 ? 2 : 0;
+    sleep_until(start + PERIOD + 12000000);
+    int then = over[2] >= 0 ? 1 : over[1] >= 0 ? 2 : 0;
+    sleep_until(start + PERIOD + 30000000);
+    int64_t event = now();
+    kind->event();
+    for (int i = 0; i < 80 && (over[1] < 0 || over[2] < 0); i++) usleep(2000);
+    int64_t took = (then == 2 ? over[2] : over[1]) - event;
+    kill(pid, SIGKILL), kill(other_one, SIGKILL);
+    waitpid(pid, NULL, 0), waitpid(other_one, NULL, 0);
+    if (kind->end) kind->end();
+    if (looked >= began + PERIOD || start - began > 8000000 || event - start > PERIOD + 40000000) {
+        if (last) cut("a look in time", __LINE__);
+        return LATE;
+    }
+    if (over[1] < 0 && stalls < 2 && !last) return STALLED;
+    static const char *const who[] = {"no one", "the other", "the task"};
+    printf("%s, another first: waits=%d", kind->name, waits);
+    printf(" soon=%s by the next period=%s", who[soon], who[then]);
+    printf(" the second %s\n", took < 0 ? "stays" : took < LONG ? "goes at once" : "goes a period later");
+    fflush(stdout);
+    return TOLD;
+}
+
 int main(int argc, char **argv) {
     int later = argc > 1 && !strcmp(argv[1], "deadline-moves-later");
+    int both = argc > 1 && !strcmp(argv[1], "deadline-moves-two");
     signal(SIGALRM, late);
     /* Sooner than the harness ends a run, which tells no row. */
     alarm(25);
@@ -411,14 +487,18 @@ int main(int argc, char **argv) {
     size_t rows = sizeof kinds / sizeof *kinds;
     for (size_t i = 0; i < rows; i++)
         for (int stalls = 0;;) {
+            const struct kind *kind = &kinds[i];
+            if (both && strcmp(kind->name, "pipe read") && strcmp(kind->name, "pipe write") &&
+                strcmp(kind->name, "unix accept"))
+                break;
             fflush(stdout);
             int status, last = again-- <= 0;
-            doing = kinds[i].name;
+            doing = kind->name;
             pid_t pid = fork();
             NEED(pid >= 0);
             if (!pid) {
                 prctl(PR_SET_PDEATHSIG, SIGKILL);
-                _exit(row(&kinds[i], later, stalls, last));
+                _exit(both ? two(kind, stalls, last) : row(kind, later, stalls, last));
             }
             NEED(waitpid(pid, &status, 0) == pid);
             NEED(WIFEXITED(status) && WEXITSTATUS(status) != CUT);

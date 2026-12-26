@@ -116,6 +116,9 @@ pub(crate) fn woken(host: &dyn Host) {
 pub(crate) enum Found {
     /// There are bytes to take, or room to give some.
     Ready,
+    /// The same, of a file for which Linux wakes only the first of the tasks
+    /// that wait: one that finds nothing after all was not woken.
+    First,
     /// Nothing yet: the call sleeps on.
     Nothing,
     /// Another end, such as an error or the end of the file, or a file whose
@@ -144,7 +147,9 @@ impl Slept {
         self.0 && WAKER.with(|waker| waker.borrow().is_some())
     }
     /// Makes `attempt`, the wake-up counted before it if `look` finds the
-    /// file ready. What it found may be gone by then: the attempt tells.
+    /// file ready. What it found may be gone by then: the attempt tells. Of a
+    /// file that wakes only the first ([`Found::First`]) the task then sleeps
+    /// on, as if it had not woken.
     pub(crate) fn attempt<T>(
         &mut self,
         host: &dyn Host,
@@ -154,6 +159,22 @@ impl Slept {
         if self.counts() {
             match look() {
                 Found::Ready => self.over(host),
+                Found::First => {
+                    let asleep = waker().and_then(|(group, tid, base)| {
+                        let asleep = group.deadline_asleep(tid);
+                        throttle(host, &group, tid, Some(base));
+                        Some((group, tid, asleep?))
+                    });
+                    let result = attempt();
+                    let again = matches!(result, Err(e) if e == Errno::EAGAIN);
+                    self.0 = again
+                        && asleep
+                            .is_some_and(|(group, tid, was)| group.deadline_sleeps_on(tid, &was));
+                    if !self.0 {
+                        switches::over();
+                    }
+                    return result;
+                }
                 // Not the attempt: something may have come since the look.
                 Found::Nothing => return Err(Errno::EAGAIN),
                 Found::Other => {}
@@ -693,6 +714,56 @@ mod tests {
             assert_eq!(host.clock(ClockId::Monotonic), Ok(clock * MS), "{found:?}");
             assert_eq!(group.sched(5).dl == before, found != Found::Ready);
             assert_eq!(slept.counts(), found != Found::Ready, "{found:?}");
+        }
+    }
+
+    /// A task that sat out the rest of its period for what another task took
+    /// meanwhile was not woken, where Linux wakes only the first that waits:
+    /// it runs at once for what comes in the next period, which its new
+    /// deadline would have made it wait for too. Of a file that wakes all,
+    /// the wake-up counts, as it does where something was left.
+    #[test]
+    fn a_wake_up_for_what_another_took_is_none_where_only_the_first_wakes() {
+        for (found, left, waits) in [
+            (Found::First, false, false),
+            (Found::First, true, true),
+            (Found::Ready, false, true),
+        ] {
+            for measured in [false, true] {
+                let host = RecordingHost::new();
+                let group = throttled_group(&host);
+                let base = if measured {
+                    host.step_cpu_time(0);
+                    0
+                } else {
+                    1000 * MS
+                };
+                let used = crate::Usage::default();
+                used.deadline
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let _entered = Deadline::enter(&group, 5, &used, Some(base));
+                let cancel = AtomicBool::new(false);
+                let mut slept = Slept::default();
+                until(&host, ClockId::Monotonic, 1050 * MS, &cancel).unwrap();
+                slept.waited();
+                let before = group.sched(5).dl;
+                let attempt = || if left { Ok(()) } else { Err(Errno::EAGAIN) };
+                let result = slept.attempt(&host, || found, attempt);
+                let row = format!("{found:?} left={left} measured={measured}");
+                assert_eq!(result.is_ok(), left, "{row}");
+                assert_eq!(host.clock(ClockId::Monotonic), Ok(1100 * MS), "{row}");
+                assert_eq!(slept.counts(), !waits, "{row}");
+                let after = group.sched(5).dl;
+                let same = (after.deadline, after.runtime, after.wake)
+                    == (before.deadline, before.runtime, before.wake);
+                assert_eq!(same, !waits, "{row}");
+                until(&host, ClockId::Monotonic, 1150 * MS, &cancel).unwrap();
+                slept.waited();
+                let result = slept.attempt(&host, || found, || Ok(()));
+                assert_eq!(result, Ok(()), "{row}");
+                let clock = if waits { 1200 } else { 1150 };
+                assert_eq!(host.clock(ClockId::Monotonic), Ok(clock * MS), "{row}");
+            }
         }
     }
 
