@@ -22,6 +22,10 @@ dump() {
   done
 }
 cp tests.list /vm/logs/
+# Probe only: some cases.
+binary="$(awk '$1 == "diff_files" { print $2 }' tests.list)"
+(cd crates/paludarium-harness && PALUDARIUM_GUESTS_BUILT=1 timeout -k 10 400 "$root/$binary" truncate --nocapture < /dev/null) 2>&1 | tee /vm/logs/diff_processes.log
+exit
 # First the cases of diff_processes that mostly sleep (side-by-side.txt), a few at
 # a time, each in a process of its own with a log of its own. The suite itself
 # then runs all the others, one at a time, but for $lockup_case, which runs at the
@@ -147,6 +151,7 @@ mark="paludarium: $lockup_case starts"
 echo "$mark" | sudo -n tee /dev/kmsg > /dev/null
 say "perf_throttle started"
 started=$SECONDS
+binary="$(awk '$1 == "diff_processes" { print $2 }' tests.list)"
 (cd crates/paludarium-harness && PALUDARIUM_GUESTS_BUILT=1 timeout -k 10 200 "$root/$binary" \
   --exact "$lockup_case" --nocapture < /dev/null) > /vm/logs/perf_throttle.log 2>&1
 status=$?
