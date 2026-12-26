@@ -2078,17 +2078,41 @@ impl NamespacedFs {
         });
         reached.unwrap_or_else(|| self.table.boot_index(entries, path))
     }
-    /// Whether `path`, which is not there, has a directory that its last name,
-    /// or that of the last link's text with `follow`, could be made in.
-    fn last_missing(&self, path: &[u8], follow: bool) -> bool {
-        if let Some((_, there)) = self.view.walk_end(path, follow) {
-            return !there;
+    /// What an open that may make the file at `path` finds before it does, on
+    /// the mounts from start-up: the file, or none where its last name alone,
+    /// or that of the last link with `follow`, is missing. As in the open's own
+    /// walk ([`Last::Made`]) the directory comes first, then a slash after the
+    /// name (`EISDIR`), and only then what the name is.
+    fn there_to_make(&self, path: &[u8], follow: bool) -> Result<Option<FileStat>, Errno> {
+        let mut path = path.to_vec();
+        for _ in 0..=40 {
+            let end = path.iter().rposition(|&b| b != b'/').map_or(0, |at| at + 1);
+            let slash = path[..end].iter().rposition(|&b| b == b'/').unwrap_or(0);
+            if end != 0 && !is_directory(&self.view.metadata(&path[..slash.max(1)], true)?) {
+                return Err(Errno::ENOTDIR);
+            }
+            if end != path.len() {
+                return Err(Errno::EISDIR);
+            }
+            let found = match self.view.metadata(&path, false) {
+                Err(Errno::ENOENT) => return Ok(None),
+                found => found?,
+            };
+            if !follow || found.mode & 0o170000 != 0o120000 {
+                return Ok(Some(found));
+            }
+            let text = self.view.follow_link(&path)?;
+            if text.first() == Some(&b'/') {
+                path = match self.view.root() {
+                    b"/" => text,
+                    root => [root, &text].concat(),
+                };
+            } else {
+                path.truncate(slash + 1);
+                path.extend_from_slice(&text);
+            }
         }
-        // It fails before the last name, unless the file system does not tell.
-        let name = path.iter().rposition(|&b| b != b'/').unwrap_or(0);
-        let slash = path[..=name].iter().rposition(|&b| b == b'/').unwrap_or(0);
-        self.view.walk_end(b"/", true).is_none()
-            && (self.view.metadata(&path[..slash.max(1)], true)).is_ok_and(|s| is_directory(&s))
+        Err(Errno(40)) // ELOOP
     }
     /// The device of the mount that holds `loc`.
     fn device_of(&self, entries: &[Entry], loc: &Loc) -> u64 {
@@ -5226,10 +5250,7 @@ impl FileSystem for NamespacedFs {
                 let end = end.as_ref().map_or(path, |(end, _)| end);
                 let token = &entries[self.table.boot_index(&entries, end)].token;
                 let mount = HeldMount(Arc::clone(token) as Arc<dyn Pinned>);
-                let there = || match self.view.metadata(path, follow) {
-                    Err(Errno::ENOENT) if self.last_missing(path, follow) => Ok(None),
-                    found => found.map(Some),
-                };
+                let there = || self.there_to_make(path, follow);
                 // The walk tells then of one that a link leads to in `/dev`.
                 mount.to_make(flags, there).map_err(|error| match error {
                     Errno(30) if !self.fast() => Errno::ENOENT,

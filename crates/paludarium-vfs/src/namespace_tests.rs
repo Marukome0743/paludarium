@@ -1345,12 +1345,31 @@ fn an_open_makes_a_file_where_a_link_leads_from_a_read_only_mount() {
 #[test]
 fn a_walk_that_fails_is_told_before_a_read_only_mount() {
     const MAKE: u32 = 0o101;
+    const SLASHES: [&[u8]; 6] = [
+        b"/tmp/loop/",
+        b"/tmp/new/",
+        b"/tmp/file/",
+        b"/tmp/folder//",
+        b"/tmp/slash",
+        b"/tmp/file-slash",
+    ];
     for (fs, fast) in [(machine().1, true), (started_machine(), false)] {
         assert_eq!(fs.fast(), fast);
         fs.symlink(b"/tmp/loop", b"/tmp/loop").unwrap();
         fs.symlink(b"/tmp/absent/child", b"/tmp/link").unwrap();
         fs.symlink(b"/tmp/new", b"/tmp/own").unwrap();
+        fs.symlink(b"new/", b"/tmp/slash").unwrap();
+        fs.symlink(b"file/", b"/tmp/file-slash").unwrap();
+        fs.symlink(b"absent/new/", b"/tmp/absent-slash").unwrap();
+        fs.mkdir(b"/tmp/folder", 0o700).unwrap();
         fs.open(b"/tmp/file", MAKE, 0o600).unwrap();
+        // What the walk of the open itself finds first is told on a writable
+        // mount too.
+        for path in SLASHES {
+            let name = String::from_utf8_lossy(path);
+            let error = fs.open_held(path, MAKE, 0o600).err();
+            assert_eq!(error, Some(Errno::EISDIR), "{name}, fast {fast}");
+        }
         let root = fs.target(b"/").unwrap().id;
         fs.reconfigure_mount(root, mount_flags::READONLY).unwrap();
         let error = |path: &[u8]| fs.open_held(path, MAKE, 0o600).err();
@@ -1363,7 +1382,16 @@ fn a_walk_that_fails_is_told_before_a_read_only_mount() {
             (b"/tmp/link", Errno::ENOENT),
             (b"/tmp/file/child", Errno::ENOTDIR),
             (b"/tmp/loop", Errno(40)),
-        ] {
+            (b"/tmp/loop/child", Errno(40)),
+            (b"/tmp/absent/new/", Errno::ENOENT),
+            (b"/tmp/absent-slash", Errno::ENOENT),
+            (b"/tmp/file/new/", Errno::ENOTDIR),
+            (b"/tmp/folder", Errno::EISDIR),
+            (b"/", Errno::EISDIR),
+        ]
+        .into_iter()
+        .chain(SLASHES.map(|path| (path, Errno::EISDIR)))
+        {
             let name = String::from_utf8_lossy(path);
             assert_eq!(error(path), Some(wanted), "{name}, fast {fast}");
         }
