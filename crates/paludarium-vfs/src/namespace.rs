@@ -369,6 +369,12 @@ impl MountPin {
     pub fn unique(&self) -> u64 {
         self.0.token().unique
     }
+    /// Whether it keeps the mount from becoming read-only
+    /// ([`HeldMount::writer`]).
+    #[must_use]
+    pub fn writes(&self) -> bool {
+        self.1
+    }
     /// Whether it was unmounted while a working directory or a root was on it,
     /// and is alone since: nothing is above its root.
     #[must_use]
@@ -445,6 +451,10 @@ pub struct FoundMount {
     pub pin: Option<MountPin>,
     /// Its device ([`FileSystem::device`]).
     pub device: u64,
+    /// What an open that may make its file holds of the mount since before it
+    /// did (`mnt_want_write`), so that no remount read-only comes between the
+    /// new file and the write access of its description.
+    pub making: Option<MountPin>,
 }
 
 /// The mount a file was opened on, which stays its own once the mount is
@@ -527,6 +537,34 @@ impl HeldMount {
         let pin = MountPin(Arc::clone(&self.0), true);
         pin.take();
         Ok(pin)
+    }
+    /// What an open with `flags` that may make a file on the mount holds of it
+    /// until its description does, and the flags to go on with: on a read-only
+    /// mount one that is `there` is opened, but for a directory (`EISDIR`), and
+    /// none is made (`EROFS`).
+    fn to_make(
+        &self,
+        flags: u32,
+        there: impl FnOnce() -> Result<FileStat, Errno>,
+    ) -> Result<(u32, Option<MountPin>), Errno> {
+        const O_CREAT: u32 = 0o100;
+        const O_EXCL: u32 = 0o200;
+        const O_PATH: u32 = 0o10000000;
+        if flags & O_CREAT == 0 || flags & O_PATH != 0 {
+            return Ok((flags, None));
+        }
+        let error = match self.writer() {
+            Ok(held) => return Ok((flags, Some(held))),
+            Err(error) => error,
+        };
+        let found = there().map_err(|_| error)?;
+        if flags & O_EXCL != 0 {
+            Err(Errno::EEXIST)
+        } else if is_directory(&found) {
+            Err(Errno::EISDIR)
+        } else {
+            Ok((flags & !O_CREAT, None))
+        }
     }
 }
 
@@ -1979,11 +2017,18 @@ impl NamespacedFs {
             entries[i].token.used();
         }
         let (fs, at) = self.backing(&entries, &loc);
-        let file = fs.open(&at, flags, mode)?;
         let mount = HeldMount(Arc::clone(&self.entry(&entries, &loc).token) as Arc<dyn Pinned>);
+        let (flags, making) = mount.to_make(flags, || fs.metadata(&at, false))?;
+        let file = fs.open(&at, flags, mode)?;
         let pin = loc.at.is_some().then(|| mount.pin());
         let device = self.device_of(&entries, &loc);
-        Ok((file, FoundMount { mount, pin, device }))
+        let found = FoundMount {
+            mount,
+            pin,
+            device,
+            making,
+        };
+        Ok((file, found))
     }
     /// The boot mount a call on `path` that goes straight through
     /// ([`Self::fast_found`]) reaches, a link into another one followed: the
@@ -5107,9 +5152,33 @@ impl FileSystem for NamespacedFs {
         flags: u32,
         mode: u32,
     ) -> Result<(Arc<dyn FileHandle>, Option<FoundMount>), Errno> {
+        const O_CREAT: u32 = 0o100;
+        const O_EXCL: u32 = 0o200;
+        const O_NOFOLLOW: u32 = 0o400000;
         // Those before the open, as the walk takes them.
         let entries = self.table.snapshot();
-        let quick = self.quick(&[path], || self.view.open_on_device(path, flags, mode));
+        let mut making = None;
+        let quick = self.quick(&[path], || {
+            let (flags, held) = if flags & O_CREAT == 0 {
+                (flags, None)
+            } else {
+                let follow = flags & O_NOFOLLOW == 0 && flags & O_EXCL == 0;
+                // Where a last link leads, with several to choose from.
+                let several = entries.iter().filter(|e| !e.runtime()).nth(1).is_some();
+                let end = several.then(|| self.view.walk_end(path, follow)).flatten();
+                let end = end.as_ref().map_or(path, |(end, _)| end);
+                let token = &entries[self.table.boot_index(&entries, end)].token;
+                let mount = HeldMount(Arc::clone(token) as Arc<dyn Pinned>);
+                let there = || self.view.metadata(path, follow);
+                // The walk tells then of one that a link leads to in `/dev`.
+                mount.to_make(flags, there).map_err(|error| match error {
+                    Errno(30) if !self.fast() => Errno::ENOENT,
+                    _ => error,
+                })?
+            };
+            making = held;
+            self.view.open_on_device(path, flags, mode)
+        });
         let Some(opened) = quick else {
             let (file, on) = self.open_walked(path, flags, mode)?;
             return Ok((file, Some(on)));
@@ -5121,6 +5190,7 @@ impl FileSystem for NamespacedFs {
                     mount: HeldMount(Arc::clone(&e.token) as Arc<dyn Pinned>),
                     pin: None,
                     device,
+                    making: making.take(),
                 })
             }
             _ => None,

@@ -2923,6 +2923,10 @@ impl HostFs for CoherentFs {
         if truncation.is_some() {
             before_writer();
         }
+        #[cfg(test)]
+        if truncation.is_none() && flags & O_CREAT != 0 {
+            before_writer();
+        }
         let writes = truncation.is_some();
         let writes = writes.then(|| self.inner.mount_writer(path, follow));
         let writes = writes.transpose()?;
@@ -2932,9 +2936,18 @@ impl HostFs for CoherentFs {
         let asked = if later { flags & !O_TRUNC } else { flags };
         let opened = self.inner.open_held(path, asked, mode);
         drop(truncating);
-        let (inner, on) = match opened {
+        let (inner, mut on) = match opened {
             Err(Errno::EISDIR) if quiet.is_some() => {
                 self.inner.open_held(path, flags & !3, mode)?
+            }
+            // No file is made of a name with a slash after it, which is found
+            // before the mount is asked.
+            Err(EROFS)
+                if flags & O_CREAT != 0
+                    && follow
+                    && crate::permissions::slash_ends(&*self.inner, path) =>
+            {
+                return Err(Errno::EISDIR);
             }
             result => result?,
         };
@@ -2946,6 +2959,8 @@ impl HostFs for CoherentFs {
             Some(found) => found.device,
             None => self.inner.device_at(path, follow),
         };
+        // Until the description holds write access of its own.
+        let made = on.as_mut().and_then(|found| found.making.take());
         let on = match on {
             Some(found) => OnMount::on(Some(found.mount), found.pin.map(|pin| pin.unique())),
             None => OnMount::at(&*self.inner, path, follow),
@@ -2975,7 +2990,7 @@ impl HostFs for CoherentFs {
             quiet: quiet_now(),
         }
         .writing(flags)?;
-        drop(writes);
+        drop((writes, made));
         if later {
             let file = file.emptying(flags)?.opened(flags);
             // `handle_truncate`, after the open: at once where nobody was
