@@ -396,7 +396,8 @@ fn signalfd_leaves_out_an_immutable_actions_signal() {
 }
 
 /// A signal of a timer's earlier setting, which taking drops, is none that a
-/// read's wake-up could count for: the attempt finds nothing.
+/// read's wake-up could count for: the attempt finds nothing. It drops it all
+/// the same, or the next of that number would join it and be lost.
 #[test]
 fn a_held_read_passes_over_a_signal_of_an_earlier_setting() {
     const TIMER_CREATE: u64 = 222;
@@ -425,7 +426,15 @@ fn a_held_read_passes_over_a_signal_of_an_earlier_setting() {
     arm(&mut e, 3600);
     let held = crate::waits::hold(|| e.call(READ, read));
     assert_eq!(held, -11);
-    assert_eq!(e.call(READ, read), -11);
+    e.kill_self(14);
+    e.records(fd, 1);
+    assert_eq!(
+        e.lines,
+        [
+            "read 128 bytes",
+            "  signo 14 errno 0 code 0 pid-match 1 uid-match 1 status 0 int 0 tid 0 overrun 0",
+        ]
+    );
 }
 
 /// A read of a signal file, an eventfd or a timerfd whose copy meets a page
