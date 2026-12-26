@@ -1075,18 +1075,18 @@ impl UnixSocket {
         let mut slept = crate::waits::Slept::default();
         loop {
             let ticket = c.files.readiness.token.value();
-            let child = {
-                let mut s = self.lock();
-                let waiting = s.listen.as_ref().is_some_and(|l| !l.queue.is_empty());
-                if slept.counts() && waiting {
-                    drop(s);
-                    slept.over(c.host);
-                    s = self.lock();
-                }
-                let listen = s.listen.as_mut().ok_or(Errno::EINVAL)?;
-                listen.queue.pop_front()
+            let look = || match &self.lock().listen {
+                Some(listen) if listen.queue.is_empty() => crate::waits::Found::Nothing,
+                Some(_) => crate::waits::Found::First,
+                None => crate::waits::Found::Other,
             };
-            if let Some(child) = child {
+            let child = slept.attempt(c.host, look, || {
+                let mut s = self.lock();
+                let listen = s.listen.as_mut().ok_or(Errno::EINVAL)?;
+                listen.queue.pop_front().ok_or(Errno::EAGAIN)
+            });
+            if !matches!(child, Err(e) if e == Errno::EAGAIN) {
+                let child = child?;
                 // A connect waiting for room may now find it.
                 self.hub.changed();
                 // The socket accept makes is the caller's (`sock_alloc`).

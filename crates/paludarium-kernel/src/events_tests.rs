@@ -12917,7 +12917,7 @@ mod looks {
                 assert_eq!(f.ret(1, [into, FULL[0], 1, 0, 0, 0]), 1);
                 (0, [out, FULL[0], FULL[1], 0, 0, 0])
             },
-            found: Found::Ready,
+            found: Found::First,
         },
         Case {
             name: "pipe, full",
@@ -12935,7 +12935,7 @@ mod looks {
                 assert_eq!(f.ret(0, [out, FULL[0], FULL[1], 0, 0, 0]), FULL[1]);
                 write
             },
-            found: Found::Ready,
+            found: Found::First,
         },
         Case {
             name: "stream, full",
@@ -13016,7 +13016,7 @@ mod looks {
                 assert_eq!(f.ret(3, [into, 0, 0, 0, 0, 0]), 0);
                 (0, [out, FULL[0], FULL[1], 0, 0, 0])
             },
-            found: Found::Ready,
+            found: Found::First,
         },
         Case {
             name: "pipe, no reader",

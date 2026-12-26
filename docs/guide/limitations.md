@@ -2786,17 +2786,17 @@ still follow 7.0 and are moving to master
   100,000 instructions: usually within a few milliseconds, but up to about a
   second in a loop of long repeated string instructions that the native JIT
   runs, where a step counts as one instruction.
-- **A signal right after what a call waits for**: most blocked calls that
-  find both as they run again do their work on Linux: a read of a pipe, TCP,
-  UDP, an `AF_UNIX` datagram socket, a terminal, inotify, fanotify, an
-  eventfd, a timerfd or a signalfd, an `accept`, a `splice` from a pipe, and
-  a write to a pipe, an eventfd or an `AF_UNIX` stream. Here they may give
-  `EINTR`, and what they waited for stays for the next call. A read of an
+- **A signal right after what a call waits for**: a blocked call that finds
+  both as it runs again may do its work here, or give `EINTR` and leave what it
+  waited for to the next call. On Linux the kind of call decides. These were
+  compared with it. They do their work: a read of a pipe, TCP, UDP, an
+  `AF_UNIX` datagram socket, a terminal, inotify, fanotify, an eventfd, a
+  timerfd or a signalfd, an `accept`, a `splice` from a pipe, and a write to a
+  pipe, an eventfd or an `AF_UNIX` stream. These give `EINTR`: a read of an
   `AF_UNIX` stream, a `connect` to an `AF_UNIX` listener without room, and a
-  write to TCP or a terminal are the other way round: Linux gives `EINTR`,
-  and here they may do their work. A read of a netlink socket may give `EINTR`
-  here too, which is not compared with Linux. Linux's order is being
-  implemented.
+  write to TCP or a terminal. No other call was compared, such as `poll`,
+  `select` or `epoll_wait`, a `tee`, a `splice` that waits for room, or a read
+  of a netlink or sequenced-packet socket. Linux's order is being implemented.
 - **Notification pipes**: there are no watch queues, so `pipe2` and
   io_uring's `IORING_OP_PIPE` with `O_NOTIFICATION_PIPE` give `EINVAL`,
   where Linux built with `CONFIG_WATCH_QUEUE` makes a pipe that key and
@@ -2887,17 +2887,20 @@ still follow 7.0 and are moving to master
   counts as a voluntary context switch, where Linux counts an involuntary
   one. A task made another policy while it waits goes on up to 1 ms later,
   where Linux runs it at once.
-  Being implemented too: some blocked calls count their wakeup only once they
-  have done their work. A task that has to wait for its next period then waits
-  after it took or gave something, or took a pending error, where Linux makes
-  it wait before. A call on a pipe, a read of an `AF_UNIX` stream, TCP or an
-  eventfd, a read of inotify or fanotify, and an `accept` on an `AF_UNIX`
-  listener wait before, as on Linux. The others do not: a call that ends with
-  an error or at the end of the file, a read past a byte sent with `MSG_OOB`,
-  reads of datagram, sequenced-packet and netlink sockets, a timerfd, a
-  signalfd, a terminal, a userfaultfd, a seccomp listener and the host's
-  standard input, writes to anything but a pipe, `accept` on TCP, `connect`,
-  `msgsnd`, and a `tee` or `splice` that waits for room in a pipe.
+  Being implemented too: only these blocked calls count their wakeup before
+  they do their work, as Linux does: a read or write of a pipe, a `splice`,
+  `tee` or `vmsplice` that waits for bytes in a pipe, a `splice` from a file or
+  a socket, a `sendfile` or a `vmsplice` that waits for room in one, a read of an `AF_UNIX` stream, of TCP,
+  of an eventfd, of inotify or of fanotify, and an `accept` on an `AF_UNIX`
+  listener. Any other blocked call may do its work first, and so may these
+  where they end with an error or at the end of the file, or read a stream that
+  has a byte sent with `MSG_OOB` in its queue or `SO_PEEK_OFF` set. A task that
+  has to wait for its next period then waits after it took or gave something, or
+  took a pending error, where Linux makes it wait before. Where another task
+  took first what the task waited for too, Linux counts the wakeup if the file
+  wakes all that wait, as TCP, an eventfd, inotify and fanotify do; here it may
+  not count. Which of the tasks that wait for one pipe or listener gets what
+  comes is not settled here either: on Linux it is the one that waited longest.
 - **Priority-inheritance futexes**: the locks and unlocks work (see
   Features), with these differences from Linux:
   - The raised priority shows only in `/proc/<pid>/stat`: the emulator
