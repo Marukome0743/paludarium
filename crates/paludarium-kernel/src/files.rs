@@ -5320,9 +5320,8 @@ fn own_file_system_at(path: &[u8]) -> Option<u64> {
         Some(Entry::Pts | Entry::Slave(_) | Entry::Ptmx { devpts: true }) => {
             Some(DEVPTS_SUPER_MAGIC)
         }
-        Some(Entry::Mqueue) => Some(MQUEUE_MAGIC),
+        Some(Entry::Mqueue | Entry::Queue) => Some(MQUEUE_MAGIC),
         Some(_) => None,
-        None if queue_name(path).is_some() => Some(MQUEUE_MAGIC),
         // A namespace's file too, whose nsfs has no attributes either.
         None => Some(PROC_SUPER_MAGIC),
     }

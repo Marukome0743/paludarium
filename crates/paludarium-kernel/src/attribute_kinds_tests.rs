@@ -147,6 +147,29 @@ fn every_kind_of_file_answers_as_linux_does() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A queue's file has no attributes by its path either.
+#[test]
+fn a_queue_has_no_attributes_by_its_path() {
+    let mut e = Env::new();
+    let fd = descriptor(&mut e, "queue");
+    for (at, value) in [(0, 0), (8, 1), (16, 8), (24, 0)] {
+        e.m.write(GuestAddr(OUT + at), &u64::to_le_bytes(value))
+            .unwrap();
+    }
+    let name = e.put(0, "named");
+    assert!(e.call(240, [name, 0o102, 0o644, OUT, 0]) > 0);
+    for name in ["user.t", "trusted.t"] {
+        let (name, value) = (e.put(6, name), e.put(7, "abc"));
+        assert_eq!(e.call(193, [fd, name, OUT, 64, 0]), -95);
+        for path in ["/dev/mqueue/named", "/dev/mqueue"] {
+            let path = e.put(5, path);
+            assert_eq!(e.call(191, [path, name, OUT, 64, 0]), -95);
+            assert_eq!(e.call(197, [path, name, 0, 0, 0]), -95);
+            assert_eq!(e.call(188, [path, name, value, 3, 0]), -95);
+        }
+    }
+}
+
 /// `futimens` tells of a descriptor it cannot use before a time that is none.
 #[test]
 fn a_descriptor_that_is_not_open_comes_before_a_time_that_is_none() {

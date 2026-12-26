@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,7 +39,11 @@ static const char *const ways[] = {"fd", "path", "link"};
    and NAMES_BY_FD them by the descriptor alone; what a change shows, the
    changes by the descriptor, and new times by it. What is left out of the names
    and of the changes by the descriptor, root alone could do. */
-enum { USER = 1, TRUSTED = 2, SECURITY = 4, NAMES_BY_FD = 8, SHOWS = 16, FD_CHANGES = 32, FD_TIMES = 64 };
+enum {
+    USER = 1, TRUSTED = 2, SECURITY = 4, NAMES_BY_FD = 8, SHOWS = 16, FD_CHANGES = 32, FD_TIMES = 64,
+    /* The two `user.` names, which only the newest kernels take of a socket, and all others. */
+    NEW_NAMES = 128, ALL_BUT_NEW = 256,
+};
 static int root;
 
 struct file {
@@ -82,6 +87,7 @@ static const char *const names[] = {"user.t", "trusted.t", "security.t", "system
 static void extended(const struct file *f, enum way way) {
     for (unsigned i = 0; i < COUNT(names); i++) {
         const char *name = names[i];
+        if (f->without & (i == 0 || i == 6 ? NEW_NAMES : ALL_BUT_NEW)) continue;
         if (root && i < 3 && f->without >> i & 1 && (way == BY_FD || !(f->without & NAMES_BY_FD))) continue;
         printf("%s %s %s:", f->name, ways[way], name);
         say("get", get(f, way, name));
@@ -210,41 +216,57 @@ static int files(void) {
     one(at("fifo O_PATH", "fifo", O_PATH));
     return 0;
 }
-static int devices(void) {
+/* Files that are the caller's own, though the kernel's. */
+static int own(void) {
+    int master = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC), unlock = 0;
+    if (master >= 0 && !syscall(SYS_ioctl, master, 0x40045431, &unlock)) {
+        int slave = (int)syscall(SYS_ioctl, master, 0x5441, O_RDWR | O_NOCTTY | O_CLOEXEC);
+        /* Each machine mounts its devpts with a mode of its own. */
+        do_fchmod(slave, 0620);
+        one_without(of("terminal", slave), SHOWS | FD_TIMES);
+    }
+    one_without(at("task file", "/proc/self/comm", O_RDWR), SHOWS);
+    one_without(at("task fd", "/proc/self/fd", O_RDONLY | O_DIRECTORY), SHOWS);
+    one(at("namespace", "/proc/self/ns/uts", O_RDONLY));
+    struct { long flags, maxmsg, msgsize, curmsgs, pad[4]; } attr = {.maxmsg = 1, .msgsize = 8};
+    int queue = (int)syscall(SYS_mq_open, "attributes", O_RDWR | O_CREAT | O_CLOEXEC, 0644, &attr);
+    struct file f = of("queue", queue);
+    snprintf(f.path, sizeof f.path, "/dev/mqueue/attributes");
+    one(f);
+    syscall(SYS_mq_unlink, "attributes");
+    return 0;
+}
+/* Files that the whole machine uses: these rows change them, and put them back. */
+static int machine(void) {
     one_without(at("null", "/dev/null", O_RDWR), TRUSTED | SECURITY);
     one_without(at("null O_PATH", "/dev/null", O_PATH), TRUSTED | SECURITY);
     one_without(at("ptmx", "/dev/ptmx", O_RDWR), TRUSTED | SECURITY);
     one_without(at("pts", "/dev/pts", O_RDONLY | O_DIRECTORY), SHOWS | FD_CHANGES);
-    int master = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC), unlock = 0;
-    if (master >= 0 && !syscall(SYS_ioctl, master, 0x40045431, &unlock))
-        one_without(of("terminal", (int)syscall(SYS_ioctl, master, 0x5441, O_RDWR | O_NOCTTY | O_CLOEXEC)), SHOWS | FD_TIMES);
     one_without(at("dev", "/dev", O_RDONLY | O_DIRECTORY), USER | TRUSTED | SECURITY | FD_CHANGES);
-    return 0;
-}
-static int proc(void) {
     one(at("proc", "/proc", O_RDONLY | O_DIRECTORY));
     one(at("proc file", "/proc/uptime", O_RDONLY));
     one(at("sysctl", "/proc/sys/kernel/ostype", O_RDONLY));
-    one_without(at("task file", "/proc/self/comm", O_RDWR), SHOWS);
-    one_without(at("task fd", "/proc/self/fd", O_RDONLY | O_DIRECTORY), SHOWS);
-    one(at("namespace", "/proc/self/ns/uts", O_RDONLY));
-    return 0;
-}
-static int others(void) {
     one_without(at("sys", "/sys", O_RDONLY | O_DIRECTORY), TRUSTED | SECURITY);
     one_without(at("sys file", "/sys/devices/system/cpu/online", O_RDONLY), TRUSTED | SECURITY);
     one_without(at("sys file O_PATH", "/sys/devices/system/cpu/online", O_PATH), TRUSTED | SECURITY);
-    struct { long flags, maxmsg, msgsize, curmsgs, pad[4]; } attr = {.maxmsg = 1, .msgsize = 8};
-    int queue = (int)syscall(SYS_mq_open, "attributes", O_RDWR | O_CREAT | O_CLOEXEC, 0644, &attr);
-    one(of("queue", queue));
-    syscall(SYS_mq_unlink, "attributes");
+    return 0;
+}
+/* The names that only the newest kernels take of a socket, alone. */
+static int sockets_names(void) {
+    int sockets[2];
+    if (syscall(SYS_socketpair, 1, 1, 0, sockets)) return 1;
+    struct file f = of("socket", sockets[0]);
+    snprintf(f.link, sizeof f.link, "/proc/self/fd/%d", f.fd);
+    f.without = ALL_BUT_NEW;
+    extended(&f, BY_FD);
+    extended(&f, BY_LINK);
     return 0;
 }
 static int nameless(void) {
     int pipes[2], sockets[2];
     if (syscall(SYS_pipe2, pipes, O_CLOEXEC) || syscall(SYS_socketpair, 1, 1, 0, sockets)) return 1;
     one(of("pipe", pipes[0]));
-    one(of("socket", sockets[0]));
+    one_without(of("socket", sockets[0]), NEW_NAMES);
     one(of("memfd", (int)syscall(SYS_memfd_create, "attributes", 1)));
     one(of("eventfd", (int)syscall(SYS_eventfd2, 0, O_CLOEXEC)));
     one(of("epoll", (int)syscall(SYS_epoll_create1, O_CLOEXEC)));
@@ -275,23 +297,31 @@ static void both_wrong(void) {
     printf("\n");
 }
 
-int main(void) {
-    static int (*const parts[])(void) = {files, devices, proc, others, nameless};
+int main(int argc, char **argv) {
+    static int (*const parts[])(void) = {files, own, nameless, machine, sockets_names};
+    const char *mode = argc > 1 ? argv[1] : "";
+    unsigned first, end;
+    if (!strcmp(mode, "attributes")) first = 0, end = 3;
+    else if (!strcmp(mode, "attributes-machine")) first = 3, end = 4;
+    else if (!strcmp(mode, "attributes-socket")) first = 4, end = 5;
+    else return 64;
     static const char *const callers[] = {"root", "nobody"};
     umask(0);
     if (!mkdtemp(base) || chmod(base, 0755) || chdir(base)) return 1;
     close(open("file", O_CREAT | O_WRONLY, 0666));
     if (mkdir("dir", 0755) || mkfifo("fifo", 0666) || symlink("file", "link")) return 2;
     setvbuf(stdout, NULL, _IOLBF, 0);
-    both_wrong();
+    if (!first) both_wrong();
     for (unsigned who = 0; who < COUNT(callers); who++)
-        for (unsigned part = 0; part < COUNT(parts); part++) {
+        for (unsigned part = first; part < end; part++) {
             printf("== %s %u\n", callers[who], part);
             fflush(stdout);
             pid_t child = fork();
             if (!child) {
                 umask(022);
                 root = !who;
+                /* So that the file of its namespace is its own too. */
+                if (unshare(CLONE_NEWUTS)) _exit(8);
                 if (who && (setgid(65534) || setuid(65534))) _exit(9);
                 int failed = parts[part]();
                 fflush(stdout);
