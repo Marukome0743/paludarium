@@ -29,6 +29,9 @@ cp tests.list /vm/logs/
 lockup_case=linux::perf_throttle
 binary="$(awk '$1 == "diff_processes" { print $2 }' tests.list)"
 "./$binary" --list 2> /dev/null | sed -n 's/: test$//p' > /vm/logs/diff_processes.all
+# Trial only: some cases.
+(cd crates/paludarium-harness && PALUDARIUM_TASK_LIMITS=1 PALUDARIUM_GUESTS_BUILT=1 setsid -w "$root/$binary" --include-ignored --exact linux::task_limits::attribute_limits --nocapture < /dev/null) > /vm/logs/diff_processes.log 2>&1
+exit
 grep '^linux::' ci/latest-kernel/side-by-side.txt > /vm/logs/side_by_side.cases
 : > /vm/logs/side_by_side.ignored
 mkdir /vm/logs/side_by_side

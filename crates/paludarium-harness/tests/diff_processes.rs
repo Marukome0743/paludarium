@@ -613,6 +613,17 @@ mod linux {
     mod task_limits {
         #[test]
         #[ignore = "changes the host's /dev, /proc and /sys: run only by ci/latest-kernel/run-suites.sh"]
+        fn attribute_limits() {
+            super::case(
+                "linux::task_limits::attribute_limits",
+                "attribute-limits",
+                "attribute-limits",
+                &["root"],
+            );
+        }
+
+        #[test]
+        #[ignore = "changes the host's /dev, /proc and /sys: run only by ci/latest-kernel/run-suites.sh"]
         fn attributes_machine() {
             assert_eq!(
                 std::env::var("PALUDARIUM_TASK_LIMITS").as_deref(),
