@@ -1903,6 +1903,16 @@ impl Kernel {
         self.terminate(thread, signal::SIGKILL)
     }
 
+    /// How the thread ends with its process, which `get_signal` asks before
+    /// each signal it takes (`SIGNAL_GROUP_EXIT`): another thread may have
+    /// begun the end, or a fatal signal been sent, while this one was in a
+    /// tracer's stop with a signal of its own.
+    fn group_exit(&mut self, thread: &mut Thread, mem: &AddressSpace) -> Option<Next> {
+        let status = self.group.status()?;
+        self.fixup_robust_unlock(thread, mem);
+        Some(Next::Exit(status))
+    }
+
     fn terminate(&mut self, thread: &mut Thread, signal: i32) -> Next {
         let siginfo = coredump::kernel_siginfo(&thread.state, signal);
         self.terminate_with(thread, signal, siginfo)
@@ -1911,22 +1921,29 @@ impl Kernel {
     /// Ends the process by `signal`, whose siginfo is `siginfo`, and starts
     /// its core dump when the signal dumps core and the process may.
     fn terminate_with(&mut self, thread: &mut Thread, signal: i32, siginfo: [u8; 128]) -> Next {
+        let status = ExitStatus::Signaled(signal);
         if coredump::dumps_core(signal)
             && let Some(limit) = self.processes.core_limit(self.process.pid)
         {
-            self.group.begin_core(coredump::Dump {
+            let dump = coredump::Dump {
                 signal,
                 dumper: thread.tid,
                 siginfo,
                 limit,
                 threads: Vec::new(),
-                credentials: thread.state.credentials.clone(),
+                file: None,
                 clear_tids: Vec::new(),
                 robust_lists: Vec::new(),
                 futex_owners: Vec::new(),
-            });
+            };
+            if self.group.begin_core(dump) {
+                // The other threads end while the file is made.
+                self.group.stop(status);
+                let file = self.files.create_core(&thread.state.credentials);
+                self.group.open_core(file.ok());
+                self.processes.changed().notify();
+            }
         }
-        let status = ExitStatus::Signaled(signal);
         thread.state.exit_status = Some(status);
         self.group.stop(status);
         Next::Exit(status)
@@ -2598,6 +2615,9 @@ impl Kernel {
             self.fixup_robust_unlock(thread, mem);
         }
         while let Some(index) = signals::next_pending(&thread.state, false) {
+            if let Some(next) = self.group_exit(thread, mem) {
+                return next;
+            }
             let mut signal = signals::take_pending(&mut thread.state, index);
             // A timer's signal of an earlier setting is dropped as it is
             // taken, before a tracer sees it (`dequeue_signal`).

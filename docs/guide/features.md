@@ -10914,6 +10914,16 @@ one only with an `--allow-net`.
   for is from the tracer (`si_pid`, `si_uid`), and with `PTRACE_DETACH` from
   the parent's thread that made the process. While traced, a process takes
   no fatal signal but `SIGKILL` as it is sent: its tracer sees each first.
+- `SIGKILL` ends a traced process whatever stop its threads are in, and none
+  stops again, not even for a signal of its own that waits; a wait reports
+  no stop it had not reported by then. It ends the process also when it is
+  sent to a thread about to exit, but one sent to a thread that has exited
+  does nothing, and a fatal signal sent before it stays what ended the
+  process. Only a process
+  that exits already takes it no more: a thread in the `PTRACE_EVENT_EXIT`
+  stop for its exit with its process stays there until its tracer resumes it.
+  `wait4` and `waitid` for a traced thread that exited
+  give its process's end once that has begun.
 - `wait4` and `waitid` report a tracee's ptrace stops to its tracer whatever
   their options ask for (`CLD_TRAPPED`, the event above the signal in the
   status), a traced thread without `__WALL` too, and with `__WNOTHREAD` only
@@ -10980,7 +10990,7 @@ one only with an `--allow-net`.
   A `vfork` parent reports `PTRACE_EVENT_VFORK_DONE` once its child has
   exited or run another program. The thread that ends its process reports
   `PTRACE_EVENT_EXIT`, its status with 0x80 when a fatal signal dumps a
-  core; the threads that end with it do not.
+  core, and so does each thread that ends with it, its status without 0x80.
 - A tracer sets hardware breakpoints in the debug registers with
   `PTRACE_POKEUSER`, as Linux's `ptrace_set_debugreg` takes them: DR0–DR3
   hold the addresses, which must be in user space and aligned to the
@@ -11128,7 +11138,11 @@ one only with an `--allow-net`.
   thread that takes a signal in takes every other of the process's it does
   not block; those it then blocks, or leaves as it exits, go to another
   (`retarget_shared_pending`), and one no thread wants waits until one
-  unblocks it. `rt_sigtimedwait` counts as unblocking what it waits for.
+  unblocks it. `rt_sigtimedwait` counts as unblocking what it waits for. A
+  signal whose action is to end the process without a core ends it as it is
+  sent when the thread chosen for it leaves it open, and before a `SIGKILL`
+  sent after it; one that waits for it in `rt_sigtimedwait` takes it, and the
+  process goes on, though another thread leaves it open.
 
 ## Filesystem
 

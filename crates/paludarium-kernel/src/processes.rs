@@ -5,6 +5,7 @@ use crate::inotify::reported_open;
 use crate::namespaces::Namespace;
 use crate::scheduling;
 use crate::targets::Sent;
+use crate::threads::Fate;
 use crate::{Kernel, Next, SignalInbox, Thread, ThreadGroup, ThreadState, signals};
 use paludarium_cpu::{CpuState, reg};
 use paludarium_host::blocked::Look;
@@ -3500,14 +3501,14 @@ impl Processes {
         {
             return Ok(());
         }
-        let send = |group: &ThreadGroup| match thread {
+        let send = |group: &ThreadGroup, signal| match thread {
             Some(tid) => group.send_thread_signal(tid, signal),
             None => group.send_process_signal_to(signal, Sent::Thread(named)),
         };
         // SIGCONT resumes a stopped process at once, as Linux's
         // prepare_signal does, and its parent's wait can see that.
         if number == 18 && entry.status.is_none() && entry.group.is_stopped() {
-            send(&entry.group)?;
+            send(&entry.group, signal)?;
             entry.group.job_continue();
             Self::report_continue(entries, pid);
             return Ok(());
@@ -3515,12 +3516,19 @@ impl Processes {
         // Whether it ends the whole process from the moment it is sent, as
         // Linux's complete_signal marks it, depends on the process as it
         // takes it.
-        let fatal = entry.status.is_none() && entry.group.fatal_at_send(number, thread);
-        send(&entry.group)?;
-        if fatal {
-            entry.group.set_killed();
+        let fate = if entry.status.is_none() {
+            let sent = Sent::Thread(receiver);
+            entry
+                .group
+                .end_at_send(&mut signal, sent, thread.is_some())?
+        } else {
+            Fate::Goes
+        };
+        if fate == Fate::Dropped {
+            return Ok(());
         }
-        Ok(())
+        // It has ended the process, queued or not.
+        send(&entry.group, signal).or_else(|e| if fate == Fate::Ends { Ok(()) } else { Err(e) })
     }
 }
 

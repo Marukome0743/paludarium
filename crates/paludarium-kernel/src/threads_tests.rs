@@ -1,5 +1,6 @@
 use super::*;
 use crate::credentials::TaskIds;
+use crate::threads::{Core, Fate};
 use paludarium_mmu::{MappingKind, Prot};
 use paludarium_types::{Errno, GuestAddr};
 use std::sync::atomic::Ordering;
@@ -1700,6 +1701,205 @@ fn takers(group: &ThreadGroup, threads: &mut [(Arc<SignalInbox>, ThreadState)]) 
             !state.pending.change(std::mem::take).is_empty()
         })
         .collect()
+}
+/// SIGKILL ends the process as it is sent, also through a thread that begins
+/// to exit and takes it no more. One that has left takes none, and a fatal
+/// signal sent before stays what ended the process.
+#[test]
+fn sigkill_ends_the_process_whichever_thread_it_is_sent_to() {
+    let ended = |by| Some(ExitStatus::Signaled(by));
+    for (exits, left, before, expected) in [
+        (false, false, None, ended(9)),
+        (true, false, None, ended(9)),
+        (true, true, None, None),
+        (false, false, Some(15), ended(15)),
+    ] {
+        let (group, threads) = sleepers(&[1, 2]);
+        if exits {
+            group.begin_exit(1);
+        }
+        if left {
+            threads[0].0.leave();
+        }
+        if let Some(number) = before {
+            group.set_killed(number);
+        }
+        group.send(1, 9, 7, 0).unwrap();
+        assert_eq!(group.status(), expected, "{exits} {left} {before:?}");
+    }
+}
+/// A fatal signal ends its process as it is sent when the thread chosen for
+/// it leaves it open: not one that waits for it, blocked, as `rt_sigtimedwait`
+/// does, though another leaves it open, nor one that blocks it.
+#[test]
+fn a_signal_is_fatal_as_the_thread_chosen_for_it_takes_it() {
+    #[derive(Clone, Copy, Debug)]
+    enum Does {
+        Leaves,
+        Blocks,
+        Waits,
+    }
+    use Does::{Blocks, Leaves, Waits};
+    // What the leader and the other thread do, and whether it is fatal for
+    // the process, for the leader alone and for the other alone.
+    for (does, expected) in [
+        ([Leaves, Leaves], [true, true, true]),
+        ([Leaves, Blocks], [true, true, false]),
+        ([Leaves, Waits], [true, true, false]),
+        ([Blocks, Leaves], [true, false, true]),
+        ([Blocks, Blocks], [false, false, false]),
+        ([Blocks, Waits], [false, false, false]),
+        ([Waits, Leaves], [false, false, true]),
+        ([Waits, Blocks], [false, false, false]),
+        ([Waits, Waits], [false, false, false]),
+    ] {
+        let (group, mut threads) = sleepers(&[1, 2]);
+        for ((inbox, state), does) in threads.iter_mut().zip(does) {
+            if !matches!(does, Leaves) {
+                state.signal_mask = signals::bit(15);
+                group.settle_mask(state);
+            }
+            if matches!(does, Waits) {
+                inbox.tif().wait_for(signals::bit(15));
+            }
+        }
+        let fatal =
+            |sent, alone| group.fatal_at_send(15, crate::targets::Sent::Thread(sent), alone);
+        assert_eq!(
+            [fatal(1, false), fatal(1, true), fatal(2, true)],
+            expected,
+            "{does:?}"
+        );
+        // One sent from inside the process does the same.
+        group.send(2, 15, 7, 0).unwrap();
+        let ended = expected[2].then_some(ExitStatus::Signaled(15));
+        assert_eq!(group.status(), ended, "{does:?}");
+    }
+}
+/// One who asks how a process ends while another thread begins its core and
+/// makes the file never hears of the end without the core.
+#[test]
+fn the_end_of_a_process_and_its_core_are_told_together() {
+    use paludarium_host::testing::RecordingHost;
+    let kernel = Kernel::new(Arc::new(RecordingHost::new()));
+    let credentials = crate::credentials::Credentials::default();
+    let file = kernel.files.create_core(&credentials).ok();
+    for _ in 0..500 {
+        let (group, _threads) = sleepers(&[1, 2]);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(group.begin_core(dump()));
+                group.open_core(file.clone());
+            });
+            loop {
+                match group.ending() {
+                    None | Some((_, Core::Opens)) => std::hint::spin_loop(),
+                    ended => {
+                        assert_eq!(ended, Some((ExitStatus::Signaled(3), Core::Left)));
+                        break;
+                    }
+                }
+            }
+        });
+    }
+}
+/// A standard signal ends nothing while one of its number waits, wherever it
+/// waits; a real-time one does. The first came when it had a handler.
+#[test]
+fn a_second_signal_is_one_with_the_first_that_waits() {
+    use crate::targets::Sent;
+    // Nor does one for a thread alone while that thread has one of its own to
+    // take: it is not chosen then (`wants_signal`).
+    for (number, alone, taken_in, waits, ends) in [
+        (15, false, false, true, false),
+        (15, false, true, true, false),
+        (15, true, false, true, false),
+        (15, true, true, true, false),
+        (15, false, false, false, true),
+        (15, true, false, false, true),
+        (35, false, false, true, true),
+        (35, true, false, true, false),
+    ] {
+        let (group, mut threads) = sleepers(&[1, 2]);
+        let handler = |handler| {
+            let action = crate::SignalAction {
+                handler,
+                ..Default::default()
+            };
+            group
+                .shared_actions()
+                .lock()
+                .unwrap()
+                .insert(number, action);
+        };
+        handler(0x1000);
+        if waits && alone {
+            group.send(2, number, 7, 0).unwrap();
+        } else if waits {
+            group.send_process_from(number, 7, 0).unwrap();
+        }
+        if taken_in {
+            let (inbox, state) = &mut threads[usize::from(alone)];
+            if alone {
+                inbox.drain(state);
+            } else {
+                group.drain_process(state);
+            }
+            assert!(!state.pending.is_empty());
+        }
+        handler(0);
+        let mut signal = signals::PendingSignal::user(number, 0);
+        let fate = group.end_at_send(&mut signal, Sent::Thread(2), alone);
+        let case = (number, alone, taken_in, waits);
+        assert_eq!(fate == Ok(Fate::Ends), ends, "{case:?}: {fate:?}");
+        if waits && number < 32 && !alone {
+            assert_eq!(fate, Ok(Fate::Dropped), "{case:?}");
+        }
+        let ended = ends.then_some(ExitStatus::Signaled(number));
+        assert_eq!(group.status(), ended, "{case:?}");
+    }
+}
+/// The signal of [`a_core_is_of_the_signal_that_ends_the_process`]'s dumps.
+fn dump() -> crate::coredump::Dump {
+    crate::coredump::Dump {
+        signal: 3,
+        dumper: 1,
+        siginfo: [0; 128],
+        limit: u64::MAX,
+        threads: Vec::new(),
+        file: None,
+        clear_tids: Vec::new(),
+        robust_lists: Vec::new(),
+        futex_owners: Vec::new(),
+    }
+}
+/// The signal a core is begun for ends the process, whatever is sent while
+/// its file is made, and none is begun for a process that is ending. A core
+/// with a file gives 0x80, also once the dump is over, and one without none.
+#[test]
+fn a_core_is_of_the_signal_that_ends_the_process() {
+    use paludarium_host::testing::RecordingHost;
+    let kernel = Kernel::new(Arc::new(RecordingHost::new()));
+    let credentials = crate::credentials::Credentials::default();
+    for made in [false, true] {
+        let (group, _threads) = sleepers(&[1, 2]);
+        assert!(group.begin_core(dump()));
+        assert_eq!(group.ending(), Some((ExitStatus::Signaled(3), Core::Opens)));
+        group.send(2, 9, 7, 0).unwrap();
+        group.set_killed(9);
+        let file = kernel.files.create_core(&credentials).ok();
+        group.open_core(file.filter(|_| made));
+        let core = if made { Core::Left } else { Core::None };
+        assert_eq!(group.ending(), Some((ExitStatus::Signaled(3), core)));
+        assert_eq!((group.dumping_core(), group.leaves_core()), (true, made));
+        group.core.lock().unwrap().take();
+        assert_eq!((group.dumping_core(), group.leaves_core()), (false, made));
+    }
+    let (group, _threads) = sleepers(&[1, 2]);
+    group.send(2, 9, 7, 0).unwrap();
+    assert!(!group.begin_core(dump()));
+    assert_eq!(group.status(), Some(ExitStatus::Signaled(9)));
+    assert_eq!((group.dumping_core(), group.leaves_core()), (false, false));
 }
 #[test]
 fn a_signal_wakes_the_thread_complete_signal_chooses() {

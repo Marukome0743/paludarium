@@ -185,6 +185,28 @@ impl GroupStops {
     }
 }
 
+/// What becomes of a signal as it is sent ([`ThreadGroup::end_at_send`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fate {
+    /// It ends the process at once.
+    Ends,
+    /// It is one with another that waits already.
+    Dropped,
+    /// It is queued for a thread to take.
+    Goes,
+}
+
+/// The core of a process that ends ([`ThreadGroup::ending`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Core {
+    /// It leaves none.
+    None,
+    /// Whether it leaves one is not known yet: its file is being made.
+    Opens,
+    /// It leaves one, written yet or not: its exit code has 0x80.
+    Left,
+}
+
 pub struct ThreadGroup {
     exec_owner: AtomicU32,
     retired: Mutex<BTreeSet<u32>>,
@@ -299,6 +321,11 @@ pub struct ThreadGroup {
     /// `members`, the process table (`Processes::entries`) and more, so
     /// whoever locks it holds none of them.
     pub(crate) core: Mutex<Option<crate::coredump::Dump>>,
+    /// The process ends with a core dump that has a file, begun or written,
+    /// which anyone may ask, whatever lock it holds.
+    dumps: std::sync::atomic::AtomicBool,
+    /// It ends with a core dump whose file is being made.
+    opens_core: std::sync::atomic::AtomicBool,
     /// The initial stack pointer of the running program (argc, argv, envp
     /// and the auxiliary vector), for a core dump.
     start_stack: AtomicU64,
@@ -334,8 +361,9 @@ pub struct ThreadGroup {
     /// The system time of its reaped children and theirs (Linux's
     /// `signal->cstime`); the processes keep their CPU time.
     children_system: AtomicU64,
-    /// A SIGKILL was sent to the process, which Linux's `complete_signal`
-    /// marks as the whole group's exit (SIGNAL_GROUP_EXIT) as it sends it.
+    /// A fatal signal was sent to the process, which Linux's
+    /// `complete_signal` marks as the whole group's exit (SIGNAL_GROUP_EXIT)
+    /// as it sends it.
     killed: std::sync::atomic::AtomicBool,
     /// How many of its threads are traced ([`crate::ptrace`]).
     traced: AtomicU32,
@@ -457,6 +485,8 @@ impl Default for ThreadGroup {
             cpu_watched_as: Mutex::default(),
             cpu_watched: std::sync::atomic::AtomicBool::new(false),
             core: Mutex::default(),
+            dumps: std::sync::atomic::AtomicBool::new(false),
+            opens_core: std::sync::atomic::AtomicBool::new(false),
             start_stack: AtomicU64::new(0),
             auxv: Mutex::default(),
             code: Mutex::default(),
@@ -516,37 +546,100 @@ impl ThreadGroup {
     pub(crate) fn blocked(&self, tid: u32) -> u64 {
         self.public(tid).map_or(0, |thread| thread.blocked)
     }
-    /// Whether signal `number`, sent now to thread `thread` or to the
-    /// process, ends the whole process at once, as Linux's
+    /// Whether signal `number`, sent now to `sent` for the process, or for
+    /// that thread `alone`, ends the whole process at once, as Linux's
     /// `complete_signal` starts a group exit as it sends it: its action is
     /// the default (`sig_fatal`: neither ignored nor stopping), which
-    /// writes no core (`sig_kernel_coredump`), and a thread wants it
-    /// (`thread`, or any of the process's: [`crate::targets::Targets::wanted`]);
-    /// a stopped or traced process takes none but SIGKILL then.
-    pub(crate) fn fatal_at_send(&self, number: i32, thread: Option<u32>) -> bool {
+    /// writes no core (`sig_kernel_coredump`), and the thread chosen for it
+    /// leaves it open ([`crate::targets::Targets::open`]); a stopped or
+    /// traced process takes none but SIGKILL then.
+    ///
+    /// No action and no mask changes while it looks, so that they were all
+    /// as it says at one moment, which is when the signal counts as sent: a
+    /// process that sets a handler, then unblocks the signal, is never taken
+    /// for one without.
+    pub(crate) fn fatal_at_send(&self, number: i32, sent: Sent, alone: bool) -> bool {
         if number == 9 {
-            return true;
+            // A thread past its last signal is sent none, nor its process.
+            let left = match sent {
+                Sent::Thread(tid) if alone => self.member(tid).is_none_or(|inbox| inbox.left()),
+                _ => false,
+            };
+            return !self.past(number) && !left;
         }
+        if !signals::kills_at_send(number) {
+            return false;
+        }
+        let actions = self.shared_actions();
+        let actions = actions.lock().unwrap_or_else(PoisonError::into_inner);
         // A traced process takes every other signal at its tracer's word
         // (`complete_signal` asks `!p->ptrace`).
-        if self.traced() {
-            return false;
-        }
-        if !signals::kills_at_send(number) || self.is_stopped() {
-            return false;
-        }
-        let default = self
-            .shared_actions()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        actions
             .get(&number)
-            .is_none_or(|action| action.handler == 0);
-        default && self.targets.wanted(number, thread)
+            .is_none_or(|action| action.handler == 0)
+            && self.targets.open(number, sent, alone)
+            && !self.is_stopped()
+            && !self.traced()
     }
-    /// Marks the process as killed: a fatal signal was sent to it
-    /// ([`Self::fatal_at_send`]).
-    pub(crate) fn set_killed(&self) {
+    /// Ends the process at once if `signal`, sent as [`Self::fatal_at_send`]
+    /// has it, is fatal then, and says what becomes of the signal.
+    ///
+    /// How a signal ends the process, in this order:
+    /// 1. [`Self::fatal_at_send`] chooses the thread and decides, at one
+    ///    moment, which is when the signal counts as sent.
+    /// 2. A standard signal that already waits there, in a queue or in the
+    ///    hands of a thread that did not take it yet, is one with it: the
+    ///    new one is dropped (`legacy_queue`), and ends nothing. Asked last,
+    ///    it answers also for one sent while the first step looked.
+    /// 3. It is counted, for the thread that [`Self::counts_for`] gives, as
+    ///    it is when it is queued. `EAGAIN` is told here, and changes nothing.
+    /// 4. [`Self::set_killed`] fixes how the process ends. The first to do
+    ///    so has it.
+    /// 5. It is queued, which can fail or drop it and matters no more. Queued
+    ///    first, a thread could take it and go on, and be ended all the same.
+    ///
+    /// One that dumps core is decided as a thread takes it, not here:
+    /// [`Self::begin_core`] fixes the end with it as step 4 does, and only
+    /// then is the core's file made ([`Self::open_core`]).
+    pub(crate) fn end_at_send(
+        &self,
+        signal: &mut signals::PendingSignal,
+        sent: Sent,
+        alone: bool,
+    ) -> Result<Fate, Errno> {
+        if !self.fatal_at_send(signal.number, sent, alone) {
+            return Ok(Fate::Goes);
+        }
+        // Not SIGKILL: the first has ended the process.
+        if signal.number < 32 && signal.number != 9 {
+            let waits = match sent {
+                Sent::Thread(tid) if alone => self.own_pending(tid),
+                _ => self.shared_pending(),
+            };
+            if waits & signals::bit(signal.number) != 0 {
+                return Ok(Fate::Dropped);
+            }
+        }
+        self.counts_for(sent).account().queue(signal)?;
+        self.set_killed(signal.number);
+        Ok(Fate::Ends)
+    }
+    /// The inbox whose account a signal sent to `sent` counts in: its
+    /// thread's, and the process's once that thread is gone.
+    fn counts_for(&self, sent: Sent) -> Arc<SignalInbox> {
+        let named = match sent {
+            Sent::Leader => None,
+            Sent::Thread(tid) => self.member(tid),
+            Sent::Alive(_) => self.targets.named(sent).and_then(|tid| self.member(tid)),
+        };
+        named.unwrap_or_else(|| self.inbox_of_process())
+    }
+    /// Ends the process by the fatal signal `number` that was sent to it
+    /// ([`Self::fatal_at_send`]), whichever thread takes it, or none: the one
+    /// it was sent to may be about to exit. The first one ends it.
+    pub(crate) fn set_killed(&self, number: i32) {
         self.killed.store(true, Ordering::SeqCst);
+        self.stop(ExitStatus::Signaled(number));
     }
     /// Whether a fatal signal was sent to the process ([`Self::set_killed`]):
     /// for a traced process, only SIGKILL.
@@ -558,7 +651,7 @@ impl ThreadGroup {
     /// ([`Self::fatal_at_send`]) or it has begun to exit, and it is not
     /// writing a core dump, which still reads its memory.
     pub(crate) fn will_free_memory(&self) -> bool {
-        let ending = self.killed.load(Ordering::SeqCst) || self.status().is_some();
+        let ending = self.killed() || self.status().is_some();
         ending
             && self
                 .core
@@ -729,6 +822,12 @@ impl ThreadGroup {
             let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
             members.values().all(|inbox| inbox.exits())
         }
+    }
+    /// Whether signal `number` is sent to the process no more, as it exits
+    /// (`prepare_signal`): a SIGKILL does not end it again, nor the stop for
+    /// its exit a thread of it is in.
+    fn past(&self, number: i32) -> bool {
+        number == 9 && self.exiting()
     }
     pub(crate) fn begin_exec(&self, tid: u32) -> Result<(), Errno> {
         self.exec_owner
@@ -1571,6 +1670,9 @@ impl ThreadGroup {
         if !(1..=64).contains(&number) {
             return true;
         }
+        if self.past(number) {
+            return false;
+        }
         match number {
             18 => (19..=22).for_each(|stop| self.flush(stop)),
             19..=22 => self.flush(18),
@@ -1724,7 +1826,7 @@ impl ThreadGroup {
             return;
         }
         let tif = Arc::clone(tif);
-        tif.set_blocked(mask);
+        self.targets.block(&tif, mask);
         let looked = tif.looks();
         if old & !mask != 0 {
             tif.set_look();
@@ -1780,12 +1882,7 @@ impl ThreadGroup {
             return Ok(());
         }
         let inbox = self.inbox_of_process();
-        // It counts for the thread it is sent through.
-        let named = match sent {
-            Sent::Leader => None,
-            Sent::Thread(tid) => self.member(tid),
-            Sent::Alive(_) => self.targets.named(sent).and_then(|tid| self.member(tid)),
-        };
+        let receiver = self.counts_for(sent);
         let process = self
             .process_pending
             .lock()
@@ -1809,7 +1906,7 @@ impl ThreadGroup {
                 ..signal
             },
             sent,
-            named.as_ref().unwrap_or(&inbox),
+            &receiver,
         )?;
         drop(process);
         if queued {
@@ -3223,20 +3320,56 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
-    /// Whether the process is ending with a core dump ([`Self::begin_core`]).
+    /// Whether a core dump is under way ([`Self::begin_core`]).
     pub(crate) fn dumping_core(&self) -> bool {
         self.core
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .is_some()
     }
-    /// Starts a core dump for the fatal signal that ends the process, unless
-    /// the process is already ending.
-    pub(crate) fn begin_core(&self, dump: crate::coredump::Dump) {
+    /// Whether the process ends with a core that has a file, written yet or
+    /// not: its exit code has 0x80, which each of its threads gives.
+    pub(crate) fn leaves_core(&self) -> bool {
+        self.dumps.load(Ordering::SeqCst)
+    }
+    /// Ends the process by the signal of `dump`, unless it is ending already,
+    /// and starts its core dump; whether it did. From here no other signal
+    /// ends it, and [`Self::open_core`] must follow.
+    pub(crate) fn begin_core(&self, dump: crate::coredump::Dump) -> bool {
         let mut core = self.core.lock().unwrap_or_else(PoisonError::into_inner);
-        if core.is_none() && self.status().is_none() {
-            *core = Some(dump);
+        let mut status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        if status.is_some() {
+            return false;
         }
+        *status = Some(ExitStatus::Signaled(dump.signal));
+        self.opens_core.store(true, Ordering::SeqCst);
+        *core = Some(dump);
+        true
+    }
+    /// Gives the dump begun its file, or none if none could be made. It is
+    /// made with no lock held, as its path may lead through `/proc`, which
+    /// asks about the dump.
+    pub(crate) fn open_core(&self, file: Option<crate::coredump::File>) {
+        let mut core = self.core.lock().unwrap_or_else(PoisonError::into_inner);
+        let _status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        self.dumps.store(file.is_some(), Ordering::SeqCst);
+        if let Some(dump) = core.as_mut() {
+            dump.file = file;
+        }
+        self.opens_core.store(false, Ordering::SeqCst);
+    }
+    /// How the process ends, if it does, and what its core adds to that, as
+    /// they are at one moment.
+    pub(crate) fn ending(&self) -> Option<(ExitStatus, Core)> {
+        let status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        let core = if self.opens_core.load(Ordering::SeqCst) {
+            Core::Opens
+        } else if self.leaves_core() {
+            Core::Left
+        } else {
+            Core::None
+        };
+        status.map(|status| (status, core))
     }
     pub fn stop(&self, status: ExitStatus) {
         let mut current = self.status.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3270,7 +3403,19 @@ impl ThreadGroup {
         {
             return Ok(());
         }
-        inbox.send_thread_from(number, sender, uid)
+        let mut signal = signals::PendingSignal {
+            sender: Some(sender),
+            sender_uid: Some(uid),
+            ..signals::PendingSignal::thread(number, -6)
+        };
+        let fate = self.end_at_send(&mut signal, Sent::Thread(tid), true)?;
+        if fate == Fate::Dropped {
+            return Ok(());
+        }
+        // It has ended the process, queued or not.
+        inbox
+            .send_pending(signal)
+            .or_else(|e| if fate == Fate::Ends { Ok(()) } else { Err(e) })
     }
     pub(crate) fn set_process_inbox(&self, inbox: Arc<SignalInbox>) {
         inbox.join(Arc::clone(&self.targets));
@@ -3996,7 +4141,7 @@ impl Kernel {
         ) else {
             return;
         };
-        let Ok(file) = self.files.create_core(&dump.credentials) else {
+        let Some(file) = &dump.file else {
             return;
         };
         self.processes.set_dumped(pid);

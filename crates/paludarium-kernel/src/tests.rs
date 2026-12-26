@@ -7444,17 +7444,20 @@ mod kernel_faults {
         f.kernel
             .group
             .register_cpu(f.thread.tid + 1, Arc::clone(&dumper));
-        f.kernel.group.begin_core(crate::coredump::Dump {
+        let dump = crate::coredump::Dump {
             signal: 6,
             dumper: f.thread.tid + 1,
             siginfo: crate::coredump::kernel_siginfo(&f.thread.state, 6),
             limit: u64::MAX,
             threads: Vec::new(),
-            credentials: f.thread.state.credentials.clone(),
+            file: None,
             clear_tids: Vec::new(),
             robust_lists: Vec::new(),
             futex_owners: Vec::new(),
-        });
+        };
+        assert!(f.kernel.group.begin_core(dump));
+        let file = f.kernel.files.create_core(&f.thread.state.credentials);
+        f.kernel.group.open_core(file.ok());
         bound(&f);
         let before = all_counts(&f);
         f.kernel.finish_thread(&mut f.thread, &f.mem);
@@ -20073,7 +20076,8 @@ mod inotify {
             ]
         );
         // Broken by a writer, it is to go; SIGIO stays blocked.
-        f.thread.state.signal_mask |= 1 << 28;
+        f.mem.write_u64(GuestAddr(DATA + 0x140), 1 << 28).unwrap();
+        assert_eq!(f.ret(14, &[0, DATA + 0x140, 0, 8]), 0);
         assert_eq!(f.ret(2, &[path, 0o4001, 0]), errno(Errno::EAGAIN));
         assert_eq!(
             read(&mut f),
