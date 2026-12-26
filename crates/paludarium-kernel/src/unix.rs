@@ -717,14 +717,10 @@ impl UnixSocket {
         validate(address)?;
         let file: Arc<dyn FileHandle> = self.this.upgrade().ok_or(Errno::EBADF)? as _;
         let wait = crate::sockets::deadline(c, &file, false)?;
-        let mut slept = crate::waits::Slept::default();
         loop {
             let ticket = c.files.readiness.token.value();
-            // Another may have the name by the time it has woken.
-            let taken = slept.attempt(c.host, || {
-                find(c, &self.names, address, self.end.kind())?.take(self, c)
-            });
-            match taken {
+            let listener = find(c, &self.names, address, self.end.kind())?;
+            match listener.take(self, c) {
                 Ok(()) => return Ok(0),
                 Err(e) if e == Errno::EAGAIN => {
                     if nowait || self.flags() & NONBLOCK != 0 {
@@ -734,7 +730,6 @@ impl UnixSocket {
                         return Err(e);
                     };
                     crate::events::wait(c, ticket, deadline)?;
-                    slept.waited();
                 }
                 Err(e) => return Err(e),
             }
@@ -780,7 +775,6 @@ impl UnixSocket {
         if listen.queue.len() > listen.backlog {
             return Err(Errno::EAGAIN);
         }
-        crate::waits::moves()?;
         if theirs.peer.is_some() {
             return Err(EISCONN);
         }
@@ -979,16 +973,6 @@ impl UnixSocket {
         passed: &mut crate::sockets::Passed,
         from: &crate::sockets::Sender,
     ) -> Result<usize, Errno> {
-        // A held send runs no filter, which may count or change something.
-        if crate::waits::held() {
-            let own = sender.unix();
-            let own = own.as_deref().map_or(std::ptr::null(), std::ptr::from_ref);
-            let free = std::ptr::eq(self, own) || self.lock().to.is_some();
-            if self.end.refuses_more((!free).then_some(MAX_DGRAM_QLEN)) {
-                return Err(Errno::EAGAIN);
-            }
-            return Err(crate::waits::WAKES);
-        }
         // sk_filter, before the checks of this socket: a datagram it drops
         // is sent as far as the sender knows.
         let Some(keep) = self.end.filtered(buf, from) else {
@@ -1091,14 +1075,17 @@ impl UnixSocket {
         let mut slept = crate::waits::Slept::default();
         loop {
             let ticket = c.files.readiness.token.value();
-            let child = slept.attempt(c.host, || {
+            let child = {
                 let mut s = self.lock();
-                let listen = s.listen.as_mut().ok_or(Errno::EINVAL)?;
-                if !listen.queue.is_empty() {
-                    crate::waits::moves()?;
+                let waiting = s.listen.as_ref().is_some_and(|l| !l.queue.is_empty());
+                if slept.counts() && waiting {
+                    drop(s);
+                    slept.over(c.host);
+                    s = self.lock();
                 }
-                Ok(listen.queue.pop_front())
-            })?;
+                let listen = s.listen.as_mut().ok_or(Errno::EINVAL)?;
+                listen.queue.pop_front()
+            };
             if let Some(child) = child {
                 // A connect waiting for room may now find it.
                 self.hub.changed();

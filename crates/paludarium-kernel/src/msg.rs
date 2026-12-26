@@ -444,22 +444,9 @@ fn msgsnd(c: &mut Context<'_>, id: i32, at: u64, size: u64, flag: i32) -> Result
             waker
         };
         let ticket = waker.token.value();
-        let mut waited = wait(c, &waker.token, ticket, &|| {
+        let waited = wait(c, &waker.token, ticket, &|| {
             waker.woken.load(Ordering::SeqCst)
         });
-        // A deadline task goes on in its next period, also after a signal,
-        // and finds then what came meanwhile, one of its timers' too.
-        crate::waits::woken(c.host);
-        if waited.is_ok() {
-            if crate::waits::may_sit_out() {
-                let now = c.host.clock(paludarium_host::ClockId::Monotonic)?;
-                c.group.expire_timer(c.process, now);
-            }
-            c.group.drain_process(c.process);
-            if c.inbox.drain(c.process).interrupted || crate::events::signalled(c) {
-                waited = Err(EINTR);
-            }
-        }
         // As `do_msgsnd` after its sleep: the queue's removal first, then
         // the sender leaves the list, then a signal ends the send.
         {

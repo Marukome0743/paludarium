@@ -4,6 +4,7 @@ use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, PRI, ReadinessHub};
 use crate::fasync::{FileOwner, Notice, O_ASYNC, Reason, Registration};
 use crate::socket_memory::HeldBytes;
 use crate::syscalls::{Context, Outcome};
+use crate::waits::Found;
 use paludarium_host::net::fit;
 use paludarium_host::{FileHandle, FileStat, wake_key};
 use paludarium_types::Errno;
@@ -1011,7 +1012,6 @@ impl PipeEnd {
                 Ok(0)
             };
         }
-        crate::waits::moves()?;
         let mut piece = Vec::new();
         let total = lens.iter().sum();
         piece.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
@@ -1061,7 +1061,6 @@ impl PipeEnd {
         if lens.is_empty() {
             return Err(Errno::EAGAIN);
         }
-        crate::waits::moves()?;
         let mut bytes = Vec::new();
         bytes
             .try_reserve(lens.iter().sum())
@@ -2099,6 +2098,47 @@ pub(crate) fn endpoint(file: &Arc<dyn FileHandle>) -> Option<&SocketPairEnd> {
         any.downcast_ref::<PipeEnd>()
             .map(|pipe| pipe.endpoint.as_ref())
     })
+}
+/// What there is for a call that slept on `file`, a read (`reads`) or a
+/// write: of a pipe, or a read of an `AF_UNIX` stream, of TCP or of an
+/// eventfd. Any other is [`Found::Other`].
+pub(crate) fn look(file: &Arc<dyn FileHandle>, reads: bool) -> Found {
+    let Some(any) = file.as_any() else {
+        return Found::Other;
+    };
+    if let Some(pipe) = any.downcast_ref::<PipeEnd>() {
+        // The bytes last: none come once the writers are gone.
+        let open = if reads {
+            pipe.has_writers()
+        } else {
+            pipe.has_readers()
+        };
+        let ready = if reads {
+            pipe.unread_bytes() != 0
+        } else {
+            open && pipe.room() != 0
+        };
+        return found(ready, open);
+    }
+    if !reads {
+        return Found::Other;
+    }
+    if any.is::<crate::events::EventCounter>() {
+        let readable = |(mask, ..): (u32, u64, u64)| found(mask & IN != 0, true);
+        return file.readiness().map_or(Found::Other, readable);
+    }
+    match any.downcast_ref::<SocketPairEnd>() {
+        Some(socket) => socket.look(),
+        None => crate::inet::of(file).map_or(Found::Other, crate::inet::InetSocket::look),
+    }
+}
+/// [`Found`] of a file that is `ready`, or may get so while it is `open`.
+pub(crate) fn found(ready: bool, open: bool) -> Found {
+    match (ready, open) {
+        (true, _) => Found::Ready,
+        (false, true) => Found::Nothing,
+        (false, false) => Found::Other,
+    }
 }
 /// Signals the other end of `file`, if it is a pipe, for `reason`: its
 /// read end for data (`POLL_IN`), its write end for room (`POLL_OUT`).
@@ -5146,6 +5186,21 @@ impl SocketPairEnd {
             .bytes
             .len()
     }
+    /// [`look`] for a read. Where an urgent byte is, or was, or a peek has an
+    /// offset, whether there is something to take depends on the call.
+    fn look(&self) -> Found {
+        let sides = self.lock_sides();
+        let (own, peer) = (&sides[self.side], &sides[1 - self.side]);
+        if self.pair.kind != SOCK_STREAM
+            || own.read_shutdown
+            || own.peek_offset >= 0
+            || own.writes.iter().any(|write| write.piece != Piece::Data)
+        {
+            return Found::Other;
+        }
+        let open = own.error.is_none() && !peer.closed && !peer.write_shutdown;
+        found(!own.bytes.is_empty(), open)
+    }
     /// The inode of this end's socket.
     pub(crate) fn inode(&self) -> u64 {
         self.inode
@@ -5385,7 +5440,7 @@ impl SocketPairEnd {
             // nothing is queued (`unix_stream_read_generic`).
             let queued = !own.bytes.is_empty() || !own.writes.is_empty();
             if (self.pair.messages() || !queued)
-                && let Some(error) = crate::waits::take_error(&mut own.error)
+                && let Some(error) = own.error.take()
             {
                 return Err(error);
             }
@@ -5662,9 +5717,6 @@ impl SocketPairEnd {
             !past
         });
         let timestamps = own.timestamps;
-        if found.is_some() || !peek && !own.writes.is_empty() {
-            crate::waits::moves()?;
-        }
         if peek && let Some(message) = found.and_then(|index| own.writes.get_mut(index)) {
             message.peeked = true;
             let timestamp = self.timestamp(&mut message.sent, timestamps);
@@ -5798,12 +5850,6 @@ impl SocketPairEnd {
                 ..Received::default()
             });
         }
-        // Before anything goes, also the descriptors of the places below,
-        // whose files may take this lock as they close.
-        let skip = usize::try_from(own.peek_offset).unwrap_or(0);
-        if !peek && !own.bytes.is_empty() {
-            crate::waits::moves()?;
-        }
         // The empty places out-of-band bytes were taken from go first.
         let mut discarded = Passed::new();
         if !peek {
@@ -5828,23 +5874,24 @@ impl SocketPairEnd {
             };
         }
         if peek {
+            let skip = usize::try_from(own.peek_offset).unwrap_or(0);
             let received = Self::peek_stream(own, buf, skip, inline, glue, room);
-            if received.count == 0
+            Self::peeked(own, received.count);
+            return if received.count == 0
                 && received.passed.is_empty()
                 && !buf.is_empty()
                 && !received.at_mark
                 && !received.other_sender
                 && !received.faulted
             {
-                return if eof {
+                if eof {
                     Ok(Received::default())
                 } else {
                     Err(Errno::EAGAIN)
-                };
-            }
-            crate::waits::moves()?;
-            Self::peeked(own, received.count);
-            return Ok(received);
+                }
+            } else {
+                Ok(received)
+            };
         }
         let mut received = Received {
             discarded,
@@ -6658,7 +6705,7 @@ impl SocketPairEnd {
     }
     /// The pending error, which goes with this (`sock_error`).
     pub(crate) fn take_error(&self) -> Option<Errno> {
-        crate::waits::take_error(&mut self.lock_sides()[self.side].error)
+        self.lock_sides()[self.side].error.take()
     }
     /// Makes `error` this end's pending error without reporting it, as
     /// `do_recvmmsg` writes `sk_err`: no wake, and no `POLL_ERR`.
@@ -6743,7 +6790,6 @@ impl SocketPairEnd {
         if limit.is_some_and(|limit| own.writes.len() > limit) {
             return Err(Errno::EAGAIN);
         }
-        crate::waits::moves()?;
         let credentials = from.credentials(sender_passes || passes(own));
         // First what the memory limit has room for.
         let taken = sender.charge(charge)?;
@@ -6770,12 +6816,6 @@ impl SocketPairEnd {
         self.pair.hub.changed();
         self.notify(self.side, Reason::In);
         Ok(whole)
-    }
-    /// Whether [`Self::enqueue`] would find more than `limit` messages here,
-    /// and nothing before that to refuse the datagram for.
-    pub(crate) fn refuses_more(&self, limit: Option<usize>) -> bool {
-        let own = &self.lock_sides()[self.side];
-        !own.read_shutdown && limit.is_some_and(|limit| own.writes.len() > limit)
     }
     /// `sk_filter` of a message `sender` sends to this end: the bytes of
     /// `buf` its filter keeps, all of them with none attached, or `None`
@@ -6901,7 +6941,6 @@ impl SocketPairEnd {
             if full {
                 return Err(Errno::EAGAIN);
             }
-            crate::waits::moves()?;
             // sk_filter: a message it drops is sent as far as the sender
             // knows, and one it trims keeps the bytes it says. It runs
             // outside the lock, after which the peer is checked again, as
@@ -7008,7 +7047,6 @@ impl SocketPairEnd {
         if count == 0 && !buf.is_empty() {
             return Err(Errno::EAGAIN);
         }
-        crate::waits::moves()?;
         // The first part, which takes the descriptors, finds the peer
         // refusing them (unix_stream_sendmsg); no bytes, no part.
         if count > 0 && !passed.is_empty() && peer.refuses_rights {
@@ -7129,7 +7167,6 @@ impl SocketPairEnd {
         if full {
             return Err(Errno::EAGAIN);
         }
-        crate::waits::moves()?;
         let peer = &mut sides[1 - self.side];
         if !passed.is_empty() && peer.refuses_rights {
             return Err(Errno::EPERM);
@@ -7673,29 +7710,6 @@ mod events_tests {
         // A read moves it back by the whole message.
         assert_eq!(b.receive(&mut buf[..1], true, false).unwrap().length, 3);
         assert_eq!(peek_offset(&b), 2);
-    }
-    /// An attempt that ends for a wake-up to count drops nothing: a file
-    /// closed under the pair's lock may take that lock again.
-    #[test]
-    fn a_held_read_keeps_what_came_with_a_byte_taken() {
-        let [a, b] = pair();
-        let [file, _other] = pair();
-        let gone = Arc::downgrade(&file);
-        let file: Arc<dyn FileHandle> = file;
-        let mut passed = vec![crate::files::Descriptor::unnamed(file, false)];
-        assert_eq!(
-            a.send_out_of_band(b'x', &mut passed, &Sender::default()),
-            Ok(1)
-        );
-        assert!(passed.is_empty());
-        let mut buf = [0; 4];
-        assert_eq!(b.receive_out_of_band(&mut buf, false).unwrap().count, 1);
-        send(&a, b"ab");
-        let read = crate::waits::hold(|| b.receive(&mut buf, false, false));
-        assert_eq!(read.err(), Some(crate::waits::WAKES));
-        assert!(gone.upgrade().is_some());
-        assert_eq!(b.receive(&mut buf, false, false).unwrap().count, 2);
-        assert!(gone.upgrade().is_none());
     }
     #[test]
     fn a_stream_keeps_its_out_of_band_byte_at_the_mark() {

@@ -10809,30 +10809,6 @@ fn an_async_loopback_socket_signals_room_below_its_low_water_mark() {
     }
     assert!(left < held && left * 2 >= 1000, "{held} {left}");
     assert_eq!(room_signals(&f), 0);
-    // Between half the mark and the mark a write goes in though a poll finds
-    // no room: a wake-up counts before each that does, and before none that
-    // does not.
-    assert_eq!(option(&mut f, client, 6, 25, left as i32 + 1), 0);
-    assert_eq!(readable(&mut f, client) & crate::events::OUT, 0);
-    let file = Arc::clone(&f.kernel.files.descriptor(client).unwrap().file);
-    let mut went = 0;
-    loop {
-        let before = unsent(&mut f, client);
-        let held = crate::waits::hold(|| file.write(&[7; 4096]));
-        assert_eq!(unsent(&mut f, client), before);
-        match file.write(&[7; 4096]) {
-            Ok(_) => assert_eq!(held, Err(crate::waits::WAKES)),
-            full => {
-                assert_eq!((held, full), (full, Err(Errno::EAGAIN)));
-                break;
-            }
-        }
-        went += 1;
-        assert!(went < 64);
-    }
-    assert!(went > 0);
-    assert_eq!(option(&mut f, client, 6, 25, 1000), 0);
-    room_signals(&f);
     // It reads the rest, and the last bytes go.
     let mut read = 0;
     while unsent(&mut f, client) > 0 && read < 64 {
@@ -12678,18 +12654,16 @@ fn a_change_beside_a_wait_is_not_lost() {
     }
     assert_eq!(rows, (8 + 8 + 3) * 4);
 }
-
-mod held_attempts {
+mod looks {
     use super::*;
+    use crate::waits::Found;
 
-    /// A call that may block, made on a file ready for it or not, or ready for
-    /// less than it wants.
-    struct Attempt {
+    /// A call that may block, and what a look at its file finds.
+    struct Case {
         name: &'static str,
         /// Makes the files, nonblocking, and gives the call and its arguments.
         make: fn(&mut Fixture) -> (u64, [u64; 6]),
-        /// Whether the call has something to take, give or tell.
-        ready: bool,
+        found: Found,
     }
     const FULL: [u64; 2] = [DATA + 0x1000, 0x1000];
     /// Two connected `AF_UNIX` sockets of `kind`, which do not block.
@@ -12745,40 +12719,40 @@ mod held_attempts {
     const STREAM: u64 = 1;
     const DATAGRAM: u64 = 2;
     const PACKET: u64 = 5;
-    const ATTEMPTS: &[Attempt] = &[
-        Attempt {
+    const CASES: &[Case] = &[
+        Case {
             name: "stream",
             make: |f| receive(unix_pair(f, STREAM)[0], 0),
-            ready: false,
+            found: Found::Nothing,
         },
-        Attempt {
+        Case {
             name: "stream, a byte",
             make: |f| {
                 let [a, b] = unix_pair(f, STREAM);
                 sent(f, b, b"x", 0);
                 receive(a, 0)
             },
-            ready: true,
+            found: Found::Ready,
         },
-        Attempt {
+        Case {
             name: "stream, a byte to peek at",
             make: |f| {
                 let [a, b] = unix_pair(f, STREAM);
                 sent(f, b, b"x", 0);
                 receive(a, PEEK)
             },
-            ready: true,
+            found: Found::Ready,
         },
-        Attempt {
+        Case {
             name: "stream, a peek at an urgent byte",
             make: |f| {
                 let [a, b] = unix_pair(f, STREAM);
                 sent(f, b, b"x", URGENT);
                 receive(a, PEEK)
             },
-            ready: false,
+            found: Found::Other,
         },
-        Attempt {
+        Case {
             name: "stream, a peek past an urgent byte",
             make: |f| {
                 let [a, b] = unix_pair(f, STREAM);
@@ -12786,9 +12760,9 @@ mod held_attempts {
                 sent(f, b, b"y", 0);
                 receive(a, PEEK)
             },
-            ready: true,
+            found: Found::Other,
         },
-        Attempt {
+        Case {
             name: "stream, a peek past what was seen and an urgent byte",
             make: |f| {
                 let [a, b] = unix_pair(f, STREAM);
@@ -12800,9 +12774,9 @@ mod held_attempts {
                 sent(f, b, b"x", URGENT);
                 peek
             },
-            ready: false,
+            found: Found::Other,
         },
-        Attempt {
+        Case {
             name: "stream, an error",
             make: |f| {
                 let [a, b] = unix_pair(f, STREAM);
@@ -12810,146 +12784,68 @@ mod held_attempts {
                 assert_eq!(f.ret(3, [b, 0, 0, 0, 0, 0]), 0);
                 receive(a, 0)
             },
-            ready: true,
+            found: Found::Other,
         },
-        Attempt {
-            name: "stream, full",
-            make: |f| {
-                let [a, _] = unix_pair(f, STREAM);
-                filled(f, (1, [a, FULL[0], FULL[1], 0, 0, 0]))
-            },
-            ready: false,
-        },
-        Attempt {
-            name: "stream, room",
-            make: |f| {
-                let [a, b] = unix_pair(f, STREAM);
-                let write = filled(f, (1, [a, FULL[0], FULL[1], 0, 0, 0]));
-                for _ in 0..64 {
-                    let read = receive(b, 0);
-                    f.ret(read.0, read.1);
-                }
-                write
-            },
-            ready: true,
-        },
-        Attempt {
-            name: "datagram",
-            make: |f| receive(unix_pair(f, DATAGRAM)[0], 0),
-            ready: false,
-        },
-        Attempt {
+        Case {
             name: "datagram, one",
             make: |f| {
                 let [a, b] = unix_pair(f, DATAGRAM);
                 sent(f, b, b"x", 0);
                 receive(a, 0)
             },
-            ready: true,
+            found: Found::Other,
         },
-        Attempt {
-            name: "datagram, a peek past the last",
-            make: |f| {
-                let [a, b] = unix_pair(f, DATAGRAM);
-                f.mem.write(GuestAddr(DATA + 0x80), &[0; 4]).unwrap();
-                assert_eq!(f.ret(54, [a, 1, 42, DATA + 0x80, 4, 0]), 0);
-                sent(f, b, b"x", 0);
-                let peek = receive(a, PEEK);
-                assert_eq!(f.ret(peek.0, peek.1), 1);
-                peek
-            },
-            ready: false,
-        },
-        Attempt {
+        Case {
             name: "datagram, an error",
             make: |f| {
                 let [a, _] = unix_pair(f, DATAGRAM);
                 failed(f, a);
                 receive(a, 0)
             },
-            ready: true,
+            found: Found::Other,
         },
-        Attempt {
-            name: "datagram, full",
-            make: |f| {
-                let [a, _] = unix_pair(f, DATAGRAM);
-                filled(f, (1, [a, FULL[0], FULL[1], 0, 0, 0]))
-            },
-            ready: false,
-        },
-        Attempt {
-            name: "datagram, room",
-            make: |f| {
-                let [a, b] = unix_pair(f, DATAGRAM);
-                let write = filled(f, (1, [a, FULL[0], FULL[1], 0, 0, 0]));
-                for _ in 0..64 {
-                    let read = receive(b, 0);
-                    f.ret(read.0, read.1);
-                }
-                write
-            },
-            ready: true,
-        },
-        Attempt {
-            name: "datagram, an error to send",
-            make: |f| {
-                let [a, _] = unix_pair(f, DATAGRAM);
-                failed(f, a);
-                (1, [a, FULL[0], 1, 0, 0, 0])
-            },
-            ready: true,
-        },
-        Attempt {
+        Case {
             name: "packet, one",
             make: |f| {
                 let [a, b] = unix_pair(f, PACKET);
                 sent(f, b, b"x", 0);
                 receive(a, 0)
             },
-            ready: true,
+            found: Found::Other,
         },
-        Attempt {
-            name: "packet, an error",
-            make: |f| {
-                let [a, _] = unix_pair(f, PACKET);
-                failed(f, a);
-                receive(a, 0)
-            },
-            ready: true,
-        },
-        Attempt {
+        Case {
             name: "TCP",
             make: |f| receive(tcp_pair(f)[0], 0),
-            ready: false,
+            found: Found::Nothing,
         },
-        Attempt {
+        Case {
             name: "TCP, a byte",
             make: |f| {
                 let [a, b] = tcp_pair(f);
                 sent(f, b, b"x", 0);
                 receive(a, 0)
             },
-            ready: true,
+            found: Found::Ready,
         },
-        Attempt {
+        Case {
             name: "TCP, a byte to peek at",
             make: |f| {
                 let [a, b] = tcp_pair(f);
                 sent(f, b, b"x", 0);
                 receive(a, PEEK)
             },
-            ready: true,
+            found: Found::Ready,
         },
-        Attempt {
+        Case {
             name: "TCP, a peek at an urgent byte",
             make: |f| {
                 let [a, b] = tcp_pair(f);
                 sent(f, b, b"x", URGENT);
                 receive(a, PEEK)
             },
-            ready: false,
+            found: Found::Other,
         },
-        Attempt {
+        Case {
             name: "TCP, a peek past an urgent byte",
             make: |f| {
                 let [a, b] = tcp_pair(f);
@@ -12957,9 +12853,9 @@ mod held_attempts {
                 sent(f, b, b"y", 0);
                 receive(a, PEEK)
             },
-            ready: true,
+            found: Found::Other,
         },
-        Attempt {
+        Case {
             name: "TCP, an error",
             make: |f| {
                 let [a, b] = tcp_pair(f);
@@ -12967,41 +12863,14 @@ mod held_attempts {
                 assert_eq!(f.ret(3, [b, 0, 0, 0, 0, 0]), 0);
                 receive(a, 0)
             },
-            ready: true,
+            found: Found::Other,
         },
-        Attempt {
-            name: "TCP, full",
-            make: |f| {
-                let [a, _] = tcp_pair(f);
-                filled(f, (1, [a, FULL[0], FULL[1], 0, 0, 0]))
-            },
-            ready: false,
-        },
-        Attempt {
-            name: "TCP accept",
-            make: |f| {
-                let (listener, _) = loopback_listener(f, 8);
-                assert_eq!(f.ret(72, [listener, 4, 0x800, 0, 0, 0]), 0);
-                (43, [listener, 0, 0, 0, 0, 0])
-            },
-            ready: false,
-        },
-        Attempt {
-            name: "TCP accept, one",
-            make: |f| {
-                let (listener, port) = loopback_listener(f, 8);
-                loopback_client(f, port);
-                assert_eq!(f.ret(72, [listener, 4, 0x800, 0, 0, 0]), 0);
-                (43, [listener, 0, 0, 0, 0, 0])
-            },
-            ready: true,
-        },
-        Attempt {
+        Case {
             name: "UDP",
             make: |f| receive(f.ret(41, [2, 0x802, 0, 0, 0, 0]), 0),
-            ready: false,
+            found: Found::Other,
         },
-        Attempt {
+        Case {
             name: "UDP, an error",
             make: |f| {
                 let fd = f.ret(41, [2, 0x802, 0, 0, 0, 0]);
@@ -13009,14 +12878,14 @@ mod held_attempts {
                 crate::inet::of(&file).unwrap().store_error(Errno(111));
                 receive(fd, 0)
             },
-            ready: true,
+            found: Found::Other,
         },
-        Attempt {
+        Case {
             name: "netlink",
             make: |f| receive(f.ret(41, [16, 0x803, 0, 0, 0, 0]), 0),
-            ready: false,
+            found: Found::Other,
         },
-        Attempt {
+        Case {
             name: "netlink, an error",
             make: |f| {
                 let fd = f.ret(41, [16, 0x803, 0, 0, 0, 0]);
@@ -13024,56 +12893,41 @@ mod held_attempts {
                 crate::netlink::of(&file).unwrap().store_error(Errno(105));
                 receive(fd, 0)
             },
-            ready: true,
+            found: Found::Other,
         },
-        Attempt {
-            name: "netlink, full",
-            make: |f| (1, [netlink_full(f)[0], FULL[0], FULL[1], 0, 0, 0]),
-            ready: false,
-        },
-        Attempt {
-            name: "netlink, room",
-            make: |f| {
-                let [a, b] = netlink_full(f);
-                let read = receive(b, 0);
-                while f.ret(read.0, read.1) != Errno::EAGAIN.to_syscall_return() {}
-                (1, [a, FULL[0], FULL[1], 0, 0, 0])
-            },
-            ready: true,
-        },
-        Attempt {
+        Case {
             name: "eventfd",
             make: |f| (0, [f.event(0), FULL[0], 8, 0, 0, 0]),
-            ready: false,
+            found: Found::Nothing,
         },
-        Attempt {
+        Case {
             name: "eventfd, one",
             make: |f| (0, [f.event(1), FULL[0], 8, 0, 0, 0]),
-            ready: true,
+            found: Found::Ready,
         },
-        Attempt {
+        Case {
             name: "pipe",
             make: |f| (0, [pipes(f)[0], FULL[0], FULL[1], 0, 0, 0]),
-            ready: false,
+            found: Found::Nothing,
         },
-        Attempt {
+        Case {
             name: "pipe, a byte",
             make: |f| {
                 let [out, into] = pipes(f);
                 assert_eq!(f.ret(1, [into, FULL[0], 1, 0, 0, 0]), 1);
                 (0, [out, FULL[0], FULL[1], 0, 0, 0])
             },
-            ready: true,
+            found: Found::Ready,
         },
-        Attempt {
+        Case {
             name: "pipe, full",
             make: |f| {
                 let into = pipes(f)[1];
                 filled(f, (1, [into, FULL[0], FULL[1], 0, 0, 0]))
             },
-            ready: false,
+            found: Found::Nothing,
         },
-        Attempt {
+        Case {
             name: "pipe, room",
             make: |f| {
                 let [out, into] = pipes(f);
@@ -13081,60 +12935,161 @@ mod held_attempts {
                 assert_eq!(f.ret(0, [out, FULL[0], FULL[1], 0, 0, 0]), FULL[1]);
                 write
             },
-            ready: true,
+            found: Found::Ready,
+        },
+        Case {
+            name: "stream, full",
+            make: |f| {
+                let [a, _] = unix_pair(f, STREAM);
+                filled(f, (1, [a, FULL[0], FULL[1], 0, 0, 0]))
+            },
+            found: Found::Other,
+        },
+        Case {
+            name: "datagram, full",
+            make: |f| {
+                let [a, _] = unix_pair(f, DATAGRAM);
+                filled(f, (1, [a, FULL[0], FULL[1], 0, 0, 0]))
+            },
+            found: Found::Other,
+        },
+        Case {
+            name: "TCP, full",
+            make: |f| {
+                let [a, _] = tcp_pair(f);
+                filled(f, (1, [a, FULL[0], FULL[1], 0, 0, 0]))
+            },
+            found: Found::Other,
+        },
+        Case {
+            name: "stream, the end",
+            make: |f| {
+                let [a, b] = unix_pair(f, STREAM);
+                assert_eq!(f.ret(3, [b, 0, 0, 0, 0, 0]), 0);
+                receive(a, 0)
+            },
+            found: Found::Other,
+        },
+        Case {
+            name: "stream, a byte and the end",
+            make: |f| {
+                let [a, b] = unix_pair(f, STREAM);
+                sent(f, b, b"x", 0);
+                assert_eq!(f.ret(3, [b, 0, 0, 0, 0, 0]), 0);
+                receive(a, 0)
+            },
+            found: Found::Ready,
+        },
+        Case {
+            name: "TCP, the end",
+            make: |f| {
+                let [a, b] = tcp_pair(f);
+                assert_eq!(f.ret(3, [b, 0, 0, 0, 0, 0]), 0);
+                receive(a, 0)
+            },
+            found: Found::Other,
+        },
+        Case {
+            name: "TCP, a byte and the end",
+            make: |f| {
+                let [a, b] = tcp_pair(f);
+                sent(f, b, b"x", 0);
+                assert_eq!(f.ret(3, [b, 0, 0, 0, 0, 0]), 0);
+                receive(a, 0)
+            },
+            found: Found::Ready,
+        },
+        Case {
+            name: "pipe, the end",
+            make: |f| {
+                let [out, into] = pipes(f);
+                assert_eq!(f.ret(3, [into, 0, 0, 0, 0, 0]), 0);
+                (0, [out, FULL[0], FULL[1], 0, 0, 0])
+            },
+            found: Found::Other,
+        },
+        Case {
+            name: "pipe, a byte and the end",
+            make: |f| {
+                let [out, into] = pipes(f);
+                assert_eq!(f.ret(1, [into, FULL[0], 1, 0, 0, 0]), 1);
+                assert_eq!(f.ret(3, [into, 0, 0, 0, 0, 0]), 0);
+                (0, [out, FULL[0], FULL[1], 0, 0, 0])
+            },
+            found: Found::Ready,
+        },
+        Case {
+            name: "pipe, no reader",
+            make: |f| {
+                let [out, into] = pipes(f);
+                assert_eq!(f.ret(3, [out, 0, 0, 0, 0, 0]), 0);
+                (1, [into, FULL[0], FULL[1], 0, 0, 0])
+            },
+            found: Found::Other,
         },
     ];
-    /// A netlink socket whose sends to another no longer fit there.
-    fn netlink_full(f: &mut Fixture) -> [u64; 2] {
-        let [a, b] = [(); 2].map(|()| f.ret(41, [16, 0x803, 0, 0, 0, 0]));
-        let mut name = [0; 12];
-        name[0] = 16;
-        f.mem.write(GuestAddr(DATA + 0x90), &name).unwrap();
-        assert_eq!(f.ret(49, [b, DATA + 0x90, 12, 0, 0, 0]), 0);
-        f.mem
-            .write(GuestAddr(DATA + 0x80), &12u32.to_le_bytes())
-            .unwrap();
-        assert_eq!(f.ret(51, [b, DATA + 0x90, DATA + 0x80, 0, 0, 0]), 0);
-        assert_eq!(f.ret(42, [a, DATA + 0x90, 12, 0, 0, 0]), 0);
-        filled(f, (1, [a, FULL[0], FULL[1], 0, 0, 0]));
-        [a, b]
-    }
-    /// The one rule of a deadline task's call that has slept: an attempt that is
-    /// held tells whether the call has something to do ([`crate::waits::WAKES`])
-    /// or not, and does nothing, however often it is made: the call, and the
-    /// ones after it, then give what they give where none was held.
+    /// What comes with it: nothing, a signal, or a timer that is due.
+    const WITH: [&str; 3] = ["nothing", "a signal", "a timer"];
+    /// A look tells what there is for the call and changes nothing, however
+    /// often it is made: the call, the ones after it, the file's readiness
+    /// and epochs, its error and the pending signals are what they are where
+    /// nothing looked.
     #[test]
-    fn a_held_attempt_tells_whether_the_call_is_ready_and_does_nothing() {
-        let wakes = crate::waits::WAKES.to_syscall_return();
-        let nothing = Errno::EAGAIN.to_syscall_return();
+    fn a_look_tells_what_there_is_and_changes_nothing() {
         let mut wrong = Vec::new();
-        for attempt in ATTEMPTS {
-            // What the call gives four times, and what it left in its buffer.
-            let run = |held: bool| {
-                let mut f = network_fixture(&[]);
-                let (number, args) = (attempt.make)(&mut f);
-                let mut told = Vec::new();
-                let mut gave = Vec::new();
-                for _ in 0..4 {
-                    if held {
-                        told.push(crate::waits::hold(|| f.ret(number, args)));
-                        told.push(crate::waits::hold(|| f.ret(number, args)));
+        for case in CASES {
+            for with in WITH {
+                let run = |looks: bool| {
+                    let mut f = network_fixture(&[]);
+                    let (number, args) = (case.make)(&mut f);
+                    let file = Arc::clone(&f.kernel.files.descriptor(args[0]).unwrap().file);
+                    // SIGUSR1 and SIGALRM stay pending.
+                    f.mem
+                        .write(GuestAddr(DATA + 0x100), &0x2200u64.to_le_bytes())
+                        .unwrap();
+                    assert_eq!(f.ret(14, [0, DATA + 0x100, 0, 8, 0, 0]), 0);
+                    match with {
+                        "a signal" => assert_eq!(f.ret(62, [1, 10, 0, 0, 0, 0]), 0),
+                        "a timer" => {
+                            let soon = [0u64, 0, 0, 1].map(u64::to_le_bytes).concat();
+                            f.mem.write(GuestAddr(DATA + 0x100), &soon).unwrap();
+                            assert_eq!(f.ret(38, [0, DATA + 0x100, 0, 0, 0, 0]), 0);
+                            f.host.now.fetch_add(1_000_000, Ordering::SeqCst);
+                        }
+                        _ => {}
                     }
-                    let result = f.ret(number, args);
-                    let mut bytes = [0; 64];
-                    f.mem.read(GuestAddr(FULL[0]), &mut bytes).unwrap();
-                    gave.push((result, bytes));
+                    let mut found = Vec::new();
+                    let mut gave = Vec::new();
+                    for _ in 0..4 {
+                        if looks {
+                            let reads = number != 1;
+                            found.push(crate::sockets::look(&file, reads));
+                            found.push(crate::sockets::look(&file, reads));
+                        }
+                        let ready = file.readiness();
+                        let result = f.ret(number, args);
+                        let mut bytes = [0; 64];
+                        f.mem.read(GuestAddr(FULL[0]), &mut bytes).unwrap();
+                        gave.push((ready, result, bytes));
+                    }
+                    assert_eq!(f.ret(127, [DATA + 0x100, 8, 0, 0, 0, 0]), 0);
+                    let error = int_option(&mut f, args[0], 1, 4);
+                    (found, gave, word(&f, DATA + 0x100), error)
+                };
+                let (looked, plain) = (run(true), run(false));
+                if looked.0[..2] != [case.found; 2] {
+                    wrong.push(format!("{}: found {:?}", case.name, &looked.0[..2]));
                 }
-                (told, gave)
-            };
-            let ((told, after), (_, plain)) = (run(true), run(false));
-            let wanted = if attempt.ready { wakes } else { nothing };
-            if told[..2] != [wanted; 2] || (plain[0].0 != nothing) != attempt.ready {
-                let (told, plain) = (&told[..2], plain[0].0);
-                wrong.push(format!("{}: held {told:x?}, plain {plain:x}", attempt.name));
-            }
-            if after != plain {
-                wrong.push(format!("{}: changed by the held ones", attempt.name));
+                // The call agrees with what the look said.
+                let slept = plain.1[0].1 == Errno::EAGAIN.to_syscall_return();
+                if case.found != Found::Other && slept != (case.found == Found::Nothing) {
+                    wrong.push(format!("{}: gave {:x}", case.name, plain.1[0].1));
+                }
+                if (&looked.1, looked.2, looked.3) != (&plain.1, plain.2, plain.3) {
+                    wrong.push(format!("{} with {with}: changed by the looks", case.name));
+                }
+                let pending = [0, 0x200, 0x2000][WITH.iter().position(|&w| w == with).unwrap()];
+                assert_eq!(plain.2, pending, "{}, {with}", case.name);
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");

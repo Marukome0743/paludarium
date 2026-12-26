@@ -372,11 +372,6 @@ impl Userfaultfd {
             hub.changed();
         }
     }
-    /// Whether [`Self::take`] has something to take.
-    fn waits_to_be_read(&self) -> bool {
-        let state = self.state();
-        !state.pending.is_empty() || !state.events.is_empty()
-    }
     /// Takes the oldest fault not read yet, which stays waiting, as
     /// Linux's `userfaultfd_ctx_read` moves it to `fault_wqh`; with none,
     /// the oldest event, whose thread goes on unless it is a fork's.
@@ -923,12 +918,8 @@ fn read_messages(
                 Err(Errno::EINVAL)
             };
         }
-        let mut slept = false;
         let message = loop {
             let ticket = c.files.readiness.token.value();
-            if slept && context.waits_to_be_read() {
-                crate::waits::woken(c.host);
-            }
             match context.take() {
                 Some(Taken::Message(message)) => break message,
                 Some(Taken::Fork(event)) => match hand_over(c, context, &event) {
@@ -950,7 +941,6 @@ fn read_messages(
             if let Err(e) = crate::events::wait(c, ticket, None) {
                 return if done > 0 { Ok(done) } else { Err(e) };
             }
-            slept = true;
         };
         if let Err(e) = put(c, &message) {
             return if done > 0 { Ok(done) } else { Err(e) };
@@ -1832,8 +1822,9 @@ impl FileHandle for UserfaultFile {
         if !context.initialized() || self.status.load(Ordering::SeqCst) & O_NONBLOCK == 0 {
             return Ok((ERR, 0, 0));
         }
-        let ready = context.waits_to_be_read();
-        Ok((u32::from(ready) * IN, context.state().epoch, 0))
+        let state = context.state();
+        let ready = !state.pending.is_empty() || !state.events.is_empty();
+        Ok((u32::from(ready) * IN, state.epoch, 0))
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)

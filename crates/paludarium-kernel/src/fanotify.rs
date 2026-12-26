@@ -2462,13 +2462,12 @@ fn read_events(
         let mut error = None;
         loop {
             let event = {
-                let mut queue = slept.attempt(c.host, || {
-                    let queue = group.queue();
-                    if !queue.events.is_empty() {
-                        crate::waits::moves()?;
-                    }
-                    Ok(queue)
-                })?;
+                let mut queue = group.queue();
+                if slept.counts() && !queue.events.is_empty() {
+                    drop(queue);
+                    slept.over(c.host);
+                    queue = group.queue();
+                }
                 let Some(size) = queue.events.front().map(|e| e.len(info_mode)) else {
                     break;
                 };

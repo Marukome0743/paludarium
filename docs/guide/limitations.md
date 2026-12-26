@@ -2887,6 +2887,17 @@ still follow 7.0 and are moving to master
   counts as a voluntary context switch, where Linux counts an involuntary
   one. A task made another policy while it waits goes on up to 1 ms later,
   where Linux runs it at once.
+  Being implemented too: some blocked calls count their wakeup only once they
+  have done their work. A task that has to wait for its next period then waits
+  after it took or gave something, or took a pending error, where Linux makes
+  it wait before. A call on a pipe, a read of an `AF_UNIX` stream, TCP or an
+  eventfd, a read of inotify or fanotify, and an `accept` on an `AF_UNIX`
+  listener wait before, as on Linux. The others do not: a call that ends with
+  an error or at the end of the file, a read past a byte sent with `MSG_OOB`,
+  reads of datagram, sequenced-packet and netlink sockets, a timerfd, a
+  signalfd, a terminal, a userfaultfd, a seccomp listener and the host's
+  standard input, writes to anything but a pipe, `accept` on TCP, `connect`,
+  `msgsnd`, and a `tee` or `splice` that waits for room in a pipe.
 - **Priority-inheritance futexes**: the locks and unlocks work (see
   Features), with these differences from Linux:
   - The raised priority shows only in `/proc/<pid>/stat`: the emulator

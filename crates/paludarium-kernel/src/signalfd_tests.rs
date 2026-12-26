@@ -110,11 +110,7 @@ struct Env {
 
 impl Env {
     fn new() -> Self {
-        Self::on(Arc::new(paludarium_host::testing::RecordingHost::new()))
-    }
-
-    fn on(host: Arc<paludarium_host::testing::RecordingHost>) -> Self {
-        let k = Kernel::new(host);
+        let k = Kernel::new(Arc::new(paludarium_host::testing::RecordingHost::new()));
         k.enter_thread(1);
         let t = Thread::new(
             1,
@@ -391,52 +387,6 @@ fn signalfd_leaves_out_an_immutable_actions_signal() {
         [
             "read 128 bytes",
             "  signo 10 errno 0 code 0 pid-match 1 uid-match 1 status 0 int 0 tid 0 overrun 0",
-        ]
-    );
-}
-
-/// A signal of a timer's earlier setting woke the reader as it came: its
-/// wake-up counts, and the signal stays until the reader runs, which drops
-/// it. One of its number sent before that joins it and goes with it, and one
-/// sent later is read, as on Linux 7.4 (`deadline-moves`).
-#[test]
-fn a_held_read_counts_a_signal_of_an_earlier_setting() {
-    const TIMER_CREATE: u64 = 222;
-    const TIMER_SETTIME: u64 = 223;
-    let host = Arc::new(paludarium_host::testing::RecordingHost::new());
-    let mut e = Env::on(Arc::clone(&host));
-    e.set(&[14]);
-    e.block();
-    let fd = e.signalfd(-1, SFD_NONBLOCK);
-    assert!(fd >= 0, "{fd}");
-    assert_eq!(e.call(TIMER_CREATE, [1, 0, INFO, 0, 0, 0]), 0);
-    let timer = u64::from(e.word(INFO));
-    let arm = |e: &mut Env, seconds: u64| {
-        let spec = [0, 0, seconds, 0].map(u64::to_le_bytes).concat();
-        e.put(INFO, &spec);
-        assert_eq!(e.call(TIMER_SETTIME, [timer, 0, INFO, 0, 0, 0]), 0);
-    };
-    let read = [fd as u64, BUFFER, RECORD as u64, 0, 0, 0];
-    arm(&mut e, 1);
-    host.set_clock(paludarium_host::ClockId::Monotonic, 2_000_000_000);
-    // The timer goes off as a call ends.
-    e.call(GETPID, [0; 6]);
-    assert_eq!(e.pending(14), 1);
-    let held = crate::waits::hold(|| e.call(READ, read));
-    assert_eq!(held, crate::waits::WAKES.to_syscall_return() as i64);
-    arm(&mut e, 3600);
-    let held = crate::waits::hold(|| e.call(READ, read));
-    assert_eq!(held, crate::waits::WAKES.to_syscall_return() as i64);
-    e.kill_self(14);
-    assert_eq!(e.call(READ, read), -11);
-    assert_eq!(e.pending(14), 0);
-    e.kill_self(14);
-    e.records(fd, 1);
-    assert_eq!(
-        e.lines,
-        [
-            "read 128 bytes",
-            "  signo 14 errno 0 code 0 pid-match 1 uid-match 1 status 0 int 0 tid 0 overrun 0",
         ]
     );
 }
