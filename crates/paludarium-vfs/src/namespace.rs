@@ -1202,7 +1202,7 @@ impl MountTable {
             })
             .collect::<Vec<Entry>>();
         // A copy of a mount with one on it has that one too, in a directory
-        // that may take several spellings.
+        // that may take several spellings. What `seen` notes is all this is for.
         for e in &entries {
             let on = entries.iter().find(|on| on.id() == e.parent);
             if let Some((on, files)) = on.and_then(|on| Some((on, lower.uncovered(&on.point)?)))
