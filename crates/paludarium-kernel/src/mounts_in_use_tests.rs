@@ -381,6 +381,60 @@ fn a_file_of_proc_open_for_writing_keeps_its_bind_mount_writable() {
     }
 }
 
+/// An open of a queue by its path on a read-only bind mount of `/dev/mqueue`
+/// makes none and empties none, and one that asks for neither is let through.
+#[test]
+fn a_queue_is_neither_made_nor_emptied_on_a_read_only_mount() {
+    const CREAT: u64 = 0o100;
+    const EXCL: u64 = 0o200;
+    const TRUNC: u64 = 0o1000;
+    let mut wrong = Vec::new();
+    let at = "/tmp/q";
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, at, [0o755, 0]), 0);
+    assert_eq!(e.bind("/dev/mqueue", at), 0);
+    let (there, new) = (format!("{at}/there"), format!("{at}/new"));
+    let fd = opened(&mut e, &there, CREAT);
+    assert_eq!(read_only(&mut e, at, false), 0);
+    let stat = e.k.files.descriptor(fd).unwrap().file.stat().unwrap();
+    let before = stat.size;
+    let link = format!("/proc/self/fd/{fd}");
+    for (path, flags, expected) in [
+        (&new, CREAT, EROFS),
+        (&new, CREAT | 1, EROFS),
+        (&new, CREAT | EXCL, EROFS),
+        (&new, 1, -2),
+        (&there, 0, 0),
+        (&there, CREAT, 0),
+        (&there, CREAT | EXCL, -17),
+        (&there, 1, EROFS),
+        (&there, CREAT | 2, EROFS),
+        (&there, TRUNC, EROFS),
+        (&there, TRUNC | 1, EROFS),
+        (&link, 0, 0),
+        (&link, 1, EROFS),
+        (&link, TRUNC, EROFS),
+    ] {
+        let got = e.on(OPEN, path, [flags, 0o600]);
+        if got.min(0) != expected {
+            wrong.push(format!("{path} {flags:o}: {got}, not {expected}"));
+        }
+        if got >= 0 {
+            close(&mut e, u64::try_from(got).unwrap());
+        }
+        let stat = e.k.files.descriptor(fd).unwrap().file.stat().unwrap();
+        if stat.size != before {
+            wrong.push(format!("{path} {flags:o}: emptied"));
+        }
+    }
+    let at = e.put(1, at);
+    assert_eq!(e.call(MOUNT, [0, at, 0, MS_REMOUNT | MS_BIND, 0]), 0);
+    if e.on(OPEN, &new, [0, 0]) != -2 {
+        wrong.push(format!("{new} was made"));
+    }
+    assert_eq!(wrong, [""; 0]);
+}
+
 /// Another thread's remount that comes once an open of a file of `/proc` found
 /// the mount writable is through first, and the open is `EROFS`.
 #[test]
