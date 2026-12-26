@@ -17,12 +17,9 @@ use std::collections::BTreeSet;
 const SHOWN_IN_A_MOUNT: u64 = 1 << 52 | 1 << 47;
 pub struct MountedFs {
     shared: Arc<Shared>,
-    /// The root of the process that sees the filesystem through this view,
-    /// as it was named ([`HostFs::root`]).
+    /// Where absolute paths and links start and `..` stops for the process
+    /// that sees the filesystem through this view ([`HostFs::root`]).
     root: Vec<u8>,
-    /// Where absolute links start and `..` stops for it: that root by the
-    /// names that lead to the mounts ([`Self::point_named`]).
-    start: Vec<u8>,
     /// The mount point below which this view has no mounts, so the
     /// directories they cover show ([`FileSystem::uncovered`]).
     above: Option<Vec<u8>>,
@@ -34,8 +31,6 @@ pub struct MountedFs {
 pub struct Shared {
     base: MemFs,
     mounts: Vec<(Vec<u8>, Arc<dyn HostFs>)>,
-    /// Each name on the way to a mount point, its own too, with its directory.
-    on_the_way: Vec<(Vec<u8>, Vec<u8>)>,
     private_files: BTreeSet<Vec<u8>>,
     private_dirs: BTreeSet<Vec<u8>>,
     // Host storage uses confined relative targets; guests retain their namespace.
@@ -97,13 +92,11 @@ impl MountedFs {
             shared: Arc::new(Shared {
                 base,
                 mounts: Vec::new(),
-                on_the_way: Vec::new(),
                 private_files: files,
                 private_dirs: dirs,
                 targets: Mutex::new(BTreeMap::new()),
             }),
             root: b"/".to_vec(),
-            start: b"/".to_vec(),
             above: None,
             failfs: false,
         }
@@ -118,11 +111,6 @@ impl MountedFs {
         }
         let mut prefix = Vec::new();
         for part in path.split(|b| *b == b'/').filter(|p| !p.is_empty()) {
-            let directory = if prefix.is_empty() { b"/" } else { &prefix[..] };
-            let named = (directory.to_vec(), part.to_vec());
-            if !shared.on_the_way.contains(&named) {
-                shared.on_the_way.push(named);
-            }
             prefix.push(b'/');
             prefix.extend_from_slice(part);
             match shared.base.mkdir(&prefix, 0o755) {
@@ -177,39 +165,6 @@ impl MountedFs {
             }
         }
         Ok((self.mounts.len(), &self.base, p.to_vec()))
-    }
-    /// The name on the way to a mount point that `name` in `directory` is
-    /// another spelling of, where the host takes the two for one: as on Linux,
-    /// whose mounts are on dentries, each spelling then leads to the mount.
-    fn point_named(&self, directory: &[u8], name: &[u8]) -> Option<&[u8]> {
-        let mut there = self.on_the_way.iter().filter(|(at, _)| at == directory);
-        let first = there.clone().next()?;
-        if there.clone().any(|(_, point)| point == name) {
-            return None;
-        }
-        let may = |point: &[u8]| may_be_one(point, name);
-        if !there.clone().any(|(_, point)| may(point)) {
-            return None;
-        }
-        let (_, fs, inside) = self.route(&first.0).ok()?;
-        let in_it = |name: &[u8]| match &inside[..] {
-            b"." => name.to_vec(),
-            inside => [inside, b"/", name].concat(),
-        };
-        let path = in_it(name);
-        let file = fs.metadata(&path, false).ok()?;
-        there
-            .find(|(_, point)| {
-                may(point)
-                    && file.inode != 0
-                    && fs
-                        .metadata(&in_it(point), false)
-                        .is_ok_and(|of| of.inode == file.inode)
-                    && (file.mode & 0o170_000 == 0o040_000
-                        || file.links <= 1
-                        || fs.listed_name(&path).as_ref() == Some(point))
-            })
-            .map(|(_, point)| &point[..])
     }
     /// [`FileSystem::device`] of `p`, a path with every link followed: that
     /// of the longest mount point above it, which are the first ones here.
@@ -269,7 +224,7 @@ impl MountedFs {
                 continue;
             }
             if *part == *b".." {
-                if current != b"/" && current != self.start {
+                if current != b"/" && current != self.root {
                     let at = current.iter().rposition(|b| *b == b'/').ok_or(Errno::EIO)?;
                     current.truncate(at.max(1));
                 }
@@ -278,12 +233,11 @@ impl MountedFs {
             if last == Last::Made && slashed && queue.is_empty() {
                 return Err(Errno::EISDIR);
             }
-            let name = self.point_named(&current, &part).unwrap_or(&part);
             let mut next = current.clone();
             if next.last() != Some(&b'/') {
                 next.push(b'/')
             }
-            next.extend_from_slice(name);
+            next.extend_from_slice(&part);
             let s = match self.raw_metadata(&next) {
                 Ok(s) => s,
                 Err(e) if e == Errno::ENOENT && queue.is_empty() && last != Last::There => {
@@ -304,7 +258,7 @@ impl MountedFs {
                     if self.failfs {
                         return Err(Errno::EOPNOTSUPP);
                     }
-                    current.clone_from(&self.start);
+                    current.clone_from(&self.root);
                 }
                 slashed |= queue.is_empty() && target.last() == Some(&b'/');
                 for component in target.split(|b| *b == b'/').filter(|p| !p.is_empty()).rev() {
@@ -320,15 +274,6 @@ impl MountedFs {
         Ok((current, true))
     }
 }
-/// Whether a host may take `name` and `other` for one, by their text: it may
-/// fold more than ASCII's letters, and Windows has short names (`LONGNA~1`)
-/// and leaves out dots and spaces at the end.
-fn may_be_one(name: &[u8], other: &[u8]) -> bool {
-    let plain = |name: &[u8]| {
-        name.iter().all(|&b| b.is_ascii() && b != b'~') && !matches!(name.last(), Some(b'.' | b' '))
-    };
-    name.eq_ignore_ascii_case(other) || !plain(name) || !plain(other)
-}
 /// Whether the mount point `root` is below `above`, not `above` itself.
 fn covered(root: &[u8], above: &[u8]) -> bool {
     root != above
@@ -336,18 +281,9 @@ fn covered(root: &[u8], above: &[u8]) -> bool {
 }
 impl FileSystem for MountedFs {
     fn rooted(&self, root: &[u8]) -> Option<Arc<dyn FileSystem>> {
-        let mut start = b"/".to_vec();
-        for part in root.split(|b| *b == b'/').filter(|p| !p.is_empty()) {
-            let name = self.point_named(&start, part).unwrap_or(part);
-            if start != b"/" {
-                start.push(b'/');
-            }
-            start.extend_from_slice(name);
-        }
         Some(Arc::new(MountedFs {
             shared: Arc::clone(&self.shared),
             root: root.to_vec(),
-            start,
             above: self.above.clone(),
             failfs: false,
         }))
@@ -356,7 +292,6 @@ impl FileSystem for MountedFs {
         Some(Arc::new(MountedFs {
             shared: Arc::clone(&self.shared),
             root: b"/".to_vec(),
-            start: b"/".to_vec(),
             above: self.above.clone(),
             failfs: true,
         }))
@@ -365,7 +300,6 @@ impl FileSystem for MountedFs {
         Some(Arc::new(MountedFs {
             shared: Arc::clone(&self.shared),
             root: self.root.clone(),
-            start: self.start.clone(),
             above: Some(point.to_vec()),
             failfs: self.failfs,
         }))
@@ -379,18 +313,6 @@ impl FileSystem for MountedFs {
             return None;
         }
         lock(&self.base.tree).path_of(inode, &|p| self.route(p).is_ok_and(|(i, _, _)| i == base))
-    }
-    fn point_name(&self, path: &[u8]) -> Option<Vec<u8>> {
-        let at = path.iter().rposition(|b| *b == b'/')?;
-        self.point_named(&path[..at.max(1)], &path[at + 1..])
-            .map(<[u8]>::to_vec)
-    }
-    fn may_name_points(&self, path: &[u8]) -> bool {
-        let mut names = path.split(|b| *b == b'/').filter(|name| !name.is_empty());
-        names.any(|name| {
-            let mut points = self.on_the_way.iter();
-            points.any(|(_, point)| point != name && may_be_one(point, name))
-        })
     }
     fn mounts(&self) -> Vec<MountPoint> {
         let mut out = Vec::new();
