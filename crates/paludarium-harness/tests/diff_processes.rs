@@ -660,6 +660,8 @@ mod linux {
         aio_signalfd => ("aio-signalfd", "aio"),
         aio_streams => ("aio-streams", "aio"),
         aio_timer => ("aio-timer", "aio"),
+        // Gives files another owner and trusted attributes (CAP_CHOWN, CAP_SYS_ADMIN).
+        attributes => ("attributes", "attributes", root),
         bad_elf => ("bad-elf", "process"),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         bind_gone => ("bind-gone", "bind-gone", root),
