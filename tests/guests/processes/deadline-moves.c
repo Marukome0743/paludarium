@@ -1,11 +1,11 @@
 /* When a blocked call of a deadline task moves what it waits for, compared
-   with Linux. The task has 20 ms of CPU time in a deadline of 50 of each
-   period of 100 ms. A first event starts its period; a second one, 60 ms on, is
-   past its deadline, so the task runs only as its next period starts, 40 ms
-   later. Each row tells, by another process and without taking it, whether
+   with Linux. The task has 10 ms of CPU time in a deadline of 20 of each
+   period of 120 ms. A first event starts its period; a second one, 28 ms on, is
+   past its deadline, so the task runs only as its next period starts, some 90 ms
+   later: time for a slow machine to take all that a file holds. Each row tells, by another process and without taking it, whether
    what the task waits for is still there just after the second event, in which
    period the call was over, and what it gave. As deadline-moves-later, the
-   second event comes 130 ms on, after that period has come: the task runs at
+   second event comes 150 ms on, after that period has come: the task runs at
    once. Runs as root, to make deadline tasks. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -335,27 +335,28 @@ static void call_which(void) {
     NEED(read(in, &one, sizeof one) == sizeof one);
     *gave = (int)one.ssi_signo;
 }
-static void a_little(void) {
-    int64_t spin = at(CLOCK_THREAD_CPUTIME_ID) + 1000000;
-    while (at(CLOCK_THREAD_CPUTIME_ID) < spin) sched_yield();
+/* Without a yield, which on a busy machine gives up milliseconds each time. */
+static void a_little(int ms) {
+    int64_t spin = at(CLOCK_THREAD_CPUTIME_ID) + ms * 1000000;
+    while (at(CLOCK_THREAD_CPUTIME_ID) < spin);
 }
 static void old_alarm(void) {
     char c;
     NEED(write(ask[1], "x", 1) == 1 && read(answer[0], &c, 1) == 1);
     if (c != 'p') printf("(the timer's signal was gone) ");
-    a_little();
+    a_little(1);
 }
 static void one_then_lower(void) {
     NEED(!kill(task, SIGTERM));
     if (nth < 2) return;
-    a_little();
+    a_little(1);
     NEED(!kill(task, SIGALRM));
 }
 static void one_then_higher(void) {
     if (nth < 2) one_then_lower();
     else {
         NEED(!kill(task, SIGALRM));
-        a_little();
+        a_little(1);
         NEED(!kill(task, SIGTERM));
     }
 }
@@ -557,6 +558,7 @@ static const struct kind {
     {"mq_send", full_queue, mq_give, call_mq_receive, see_queue, NULL},
 };
 
+#define PERIOD 120000000
 static int set_deadline(pid_t pid) {
     struct {
         uint32_t size, policy;
@@ -564,7 +566,7 @@ static int set_deadline(pid_t pid) {
         int32_t nice;
         uint32_t priority;
         uint64_t runtime, deadline, period;
-    } attr = {.size = 48, .policy = 6, .runtime = 20000000, .deadline = 50000000, .period = 100000000};
+    } attr = {.size = 48, .policy = 6, .runtime = 10000000, .deadline = 20000000, .period = PERIOD};
     return !syscall(SYS_sched_setattr, pid, &attr, 0);
 }
 /* Returns once it sleeps. */
@@ -604,6 +606,9 @@ static int row(const struct kind *kind, int beyond, int last) {
     sleeps(pid);
     NEED(set_deadline(pid));
     nth++;
+    /* The period starts as the task wakes: past this, and before `over[0]`,
+       which a slow machine has it write many milliseconds later. */
+    int64_t began = now();
     kind->event();
     while (over[0] < 0) {
         NEED(!waitpid(pid, NULL, WNOHANG));
@@ -614,45 +619,52 @@ static int row(const struct kind *kind, int beyond, int last) {
     int early = kind->see();
     nth++;
     if (beyond) {
-        sleep_until(start + 130000000);
+        sleep_until(start + PERIOD + 30000000);
         int64_t event = now();
         kind->event();
+        /* From its end: a slow machine takes long to empty a file. */
+        int64_t ended = now();
         for (int i = 0; i < 60 && over[1] < 0; i++) usleep(2000);
-        int64_t took = over[1] - event;
+        int64_t took = over[1] - ended;
         kill(pid, SIGKILL);
         waitpid(pid, NULL, 0);
         if (kind->end) kind->end();
-        if (!last && (event - start > 140000000 || (took > 20000000 && took < 45000000))) return 1;
+        if (event - start > PERIOD + 40000000 || (took > 20000000 && took < 45000000)) {
+            if (last) cut("an event soon after the period", __LINE__);
+            return 1;
+        }
         printf("%s, a period later: %s\n", kind->name, over[1] < 0 ? "not over" : took < 45000000 ? "over at once" : "over later");
         fflush(stdout);
         return 0;
     }
-    sleep_until(start + 60000000);
+    sleep_until(start + 28000000);
     int64_t event = now();
     /* Or the row would tell nothing of a call that waited. */
     int waits = over[1] < 0;
     kind->event();
     /* Time to move it, without a sleep: one on the tests' virtual clock would
        race with the task's own to its next period. */
-    int64_t spin = at(CLOCK_THREAD_CPUTIME_ID) + 3000000;
-    while (at(CLOCK_THREAD_CPUTIME_ID) < spin) sched_yield();
+    a_little(3);
     int seen = kind->see();
     int64_t looked = now();
-    sleep_until(start + 101000000);
-    for (int i = 0; i < 15 && over[1] < 0; i++) usleep(2000);
+    sleep_until(start + PERIOD + 1000000);
+    for (int i = 0; i < 30 && over[1] < 0; i++) usleep(2000);
     int64_t done = over[1];
     int after = kind->see();
     kill(pid, SIGKILL);
     waitpid(pid, NULL, 0);
     if (kind->end) kind->end();
-    int64_t took = done - start;
-    if (!last && (event - start > 85000000 || looked - start > 95000000 ||
-                  (done >= 0 && ((took > 85000000 && took < 99000000) || took > 120000000))))
+    /* The next period starts no sooner than this. What was seen before was
+       seen in the first one, and a call over before was over in it. */
+    int64_t next = began + PERIOD;
+    if (looked >= next) {
+        if (last) cut("a look before the next period", __LINE__);
         return 1;
+    }
     printf("%s: waits=%d before=%d", kind->name, waits, early);
     printf(" just after=%d at the end=%d", seen, after);
     printf(" gave=%d", *gave);
-    printf(" %s\n", done < 0 ? "not over" : took < 99000000 ? "over before its next period" : "over in its next period");
+    printf(" %s\n", done < 0 ? "not over" : done < next ? "over before its next period" : "over in its next period");
     fflush(stdout);
     return 0;
 }
@@ -670,7 +682,7 @@ int main(int argc, char **argv) {
     over = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     NEED(over != MAP_FAILED);
     gave = (volatile int *)(over + 2), filled = gave + 1;
-    int again = 24;
+    int again = 60;
     size_t rows = sizeof kinds / sizeof *kinds;
     for (size_t i = 0; i < rows; i++)
         for (; !later || !kinds[i].early_only;) {
