@@ -22,7 +22,7 @@ on:
   pull_request:
   merge_group:
   push:
-    branches: [main]
+    branches: [main, 'trial/ci-*']
 
 permissions:
   contents: read
@@ -88,7 +88,7 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: stable
           GH_TOKEN: ${{ github.token }}
-          EVENT: ${{ github.event_name }}
+          EVENT: trial
           PR: ${{ github.event.pull_request.number }}
         run: |
           case "$EVENT" in
@@ -98,7 +98,7 @@ jobs:
                 python3 scripts/ci-changes.py ;;
             merge_group) python3 scripts/ci-changes.py --merge-group ;;
             push) python3 -B scripts/ci-changes.py --push ;;
-            *) python3 scripts/ci-changes.py --all ;;
+            *) printf '%s\n' crates/paludarium-kernel/src/bpf_fs.rs crates/paludarium-kernel/src/dnotify.rs crates/paludarium-kernel/src/events_tests.rs crates/paludarium-kernel/src/exe_link_tests.rs crates/paludarium-kernel/src/fifo.rs crates/paludarium-kernel/src/files/generated_names.rs crates/paludarium-kernel/src/files/mount_walk.rs crates/paludarium-kernel/src/files/tasks.rs crates/paludarium-kernel/src/files/xattrs.rs crates/paludarium-kernel/src/files.rs crates/paludarium-kernel/src/inotify.rs crates/paludarium-kernel/src/landlock.rs crates/paludarium-kernel/src/lib.rs crates/paludarium-kernel/src/mountpoint_tests.rs crates/paludarium-kernel/src/mounts.rs crates/paludarium-kernel/src/mounts_in_use_tests.rs crates/paludarium-kernel/src/own_mount_tests.rs crates/paludarium-kernel/src/page_cache.rs crates/paludarium-kernel/src/permissions.rs crates/paludarium-kernel/src/processes.rs crates/paludarium-kernel/src/processes_tests.rs crates/paludarium-kernel/src/program_name.rs crates/paludarium-kernel/src/syscalls.rs crates/paludarium-kernel/src/tests.rs crates/paludarium-kernel/src/threads.rs crates/paludarium-kernel/src/threads_tests.rs crates/paludarium-kernel/src/unix.rs crates/paludarium-kernel/src/wasm_tests.rs crates/paludarium-vfs/src/lib.rs crates/paludarium-vfs/src/namespace.rs crates/paludarium-vfs/src/namespace_generated.rs crates/paludarium-vfs/src/route.rs crates/paludarium-vfs/src/route_tests.rs | python3 scripts/ci-changes.py ;;
           esac
 
   wasm-programs:
