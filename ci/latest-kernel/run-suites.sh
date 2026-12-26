@@ -22,6 +22,10 @@ dump() {
   done
 }
 cp tests.list /vm/logs/
+# Probe only: one case.
+binary="$(awk '$1 == "diff_processes" { print $2 }' tests.list)"
+(cd crates/paludarium-harness && PALUDARIUM_GUESTS_BUILT=1 timeout -k 10 300 "$root/$binary" --exact linux::kernel_files_calls --nocapture < /dev/null) 2>&1 | tee /vm/logs/diff_processes.log
+exit
 # First the cases of diff_processes that mostly sleep (side-by-side.txt), a few at
 # a time, each in a process of its own with a log of its own. The suite itself
 # then runs all the others, one at a time, but for $lockup_case, which runs at the

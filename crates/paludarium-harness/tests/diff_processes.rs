@@ -1033,6 +1033,8 @@ mod linux {
         ip_ttl => ("ip-ttl", "ip-options", root),
         // Opens files of /proc and /sys to write that only root may.
         kernel_files => ("kernel-files", "kernel-files", root),
+        // Changes the owner and mode of the kernel's own files (CAP_FOWNER).
+        kernel_files_calls => ("kernel-files-calls", "kernel-files-calls", root),
         // Remounts /proc in a mount namespace (so as root), and opens the
         // files as a user too.
         kernel_opens => ("kernel-opens", "kernel-opens", root),
