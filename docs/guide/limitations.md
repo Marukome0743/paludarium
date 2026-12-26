@@ -2745,11 +2745,6 @@ still follow 7.0 and are moving to master
   100,000 instructions: usually within a few milliseconds, but up to about a
   second in a loop of long repeated string instructions that the native JIT
   runs, where a step counts as one instruction.
-- **A signal right after what a call waits for**: a blocked read of a pipe,
-  TCP, UDP, a terminal or inotify that finds both as it runs again gives the
-  data on Linux. Here it may give `EINTR`, and the data stays for the next
-  read. A read of an `AF_UNIX` stream is the other way round: Linux gives
-  `EINTR`, and here it may give the data. Linux's order is being implemented.
 - **Notification pipes**: there are no watch queues, so `pipe2` and
   io_uring's `IORING_OP_PIPE` with `O_NOTIFICATION_PIPE` give `EINVAL`,
   where Linux built with `CONFIG_WATCH_QUEUE` makes a pipe that key and

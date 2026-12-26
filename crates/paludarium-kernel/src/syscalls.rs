@@ -2439,6 +2439,7 @@ fn wait_ready(
     mut keys: impl FnMut(&mut Context<'_>) -> Option<Vec<Watched>>,
 ) -> Result<u64, Errno> {
     let mut asleep: Option<Vec<Watched>> = None;
+    let mut slept = crate::waits::Slept::default();
     loop {
         // Sample the ticket and the generations before inspecting readiness,
         // so no change is lost.
@@ -2464,16 +2465,16 @@ fn wait_ready(
         let past = |c: &Context<'_>| {
             deadline.is_some_and(|end| c.host.clock(ClockId::Monotonic).is_ok_and(|now| now >= end))
         };
-        // Once its time is out it looks at all of them a last time, as
-        // `do_poll` and `do_select` do before they give up.
-        if !quiet || past(c) {
+        // Once its time is out, or a signal came, it looks at all of them a
+        // last time, as `do_poll` and `do_select` do before they give up.
+        if !quiet || slept.ended() || past(c) {
             let ready = check(c)?;
             if ready != 0 || past(c) {
                 return Ok(ready);
             }
             asleep = now;
         }
-        crate::events::wait(c, ticket, deadline)?;
+        slept.wait(c, ticket, deadline)?;
     }
 }
 
