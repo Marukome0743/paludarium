@@ -4047,7 +4047,7 @@ fn change_generated_file(
                     ..Default::default()
                 });
             } else if let Some(number) = slave {
-                crate::pty::set_slave(c, number, Some(mode), None, None)?;
+                crate::pty::set_slave(c, number, Some(mode), None, None, None)?;
             } else if let Some(entry) = node {
                 c.files
                     .dev_nodes
@@ -4071,7 +4071,7 @@ fn change_generated_file(
                     mtime_ns: None,
                 });
             } else if let Some(number) = slave {
-                crate::pty::set_slave(c, number, None, uid, gid)?;
+                crate::pty::set_slave(c, number, None, uid, gid, None)?;
             } else if let Some(entry) = node {
                 c.files.dev_nodes.change(entry, None, uid, gid, None);
             } else if !task && !stays {
@@ -4082,6 +4082,8 @@ fn change_generated_file(
             kernels_times(c, &target, opened, &stat, (touch, set))?;
             if let Some(entry) = node {
                 c.files.dev_nodes.change(entry, None, None, None, mtime);
+            } else if let Some(number) = slave {
+                crate::pty::set_slave(c, number, None, None, None, mtime)?;
             } else if crate::proc_nodes::times_kept(&target, !follow) {
                 keep(crate::proc_nodes::Changed {
                     mtime_ns: mtime,
@@ -15754,10 +15756,14 @@ fn open_path(
                 }
                 let nodes = Arc::clone(&c.files.dev_nodes);
                 let names = c.files.dev_names.clone();
+                let stat = move || match entry {
+                    crate::devices::Entry::Pts => nodes.stat(entry),
+                    _ => dev_stat(&nodes, &names),
+                };
                 Arc::new(
-                    crate::proc::OwnDirectory::opened(flags, dev_stat(&nodes, &names))
-                        .of_devices()
-                        .stat_from(Arc::new(move || dev_stat(&nodes, &names))),
+                    crate::proc::OwnDirectory::opened(flags, stat())
+                        .of_devices(crate::devices::Node::new(entry, &c.files.dev_nodes))
+                        .stat_from(Arc::new(stat)),
                 )
             }
             crate::devices::Entry::Device(_) if flags & O_DIRECTORY != 0 => {
