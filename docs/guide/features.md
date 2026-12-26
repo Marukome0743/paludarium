@@ -9702,7 +9702,11 @@ kernel.
   watch; a file of `/proc/<pid>/net` tells only its directory's, as its name
   leads to a new inode each time; a namespace's file and a pseudo-terminal's
   master tell nothing; and an `O_TRUNC` or `ftruncate` of a file of `/proc`
-  is an `IN_MODIFY`. A pipe has no watches, but a FIFO opened by
+  is an `IN_MODIFY`. A message queue's file and the root of its file system
+  tell what an ordinary file and its directory do, by `mq_open` and
+  `mq_unlink` as by their paths: `mq_send`, `mq_receive`, `mq_notify` and
+  `mq_open`'s `O_TRUNC` tell nothing, and a queue of another IPC namespace
+  than the mounted one has no directory to tell. A pipe has no watches, but a FIFO opened by
   its path is an open file like the others: `IN_OPEN` once the open is done
   (one that fails, such as a writer's `ENXIO`, is none), `IN_CLOSE_WRITE`
   or `IN_CLOSE_NOWRITE` at its description's last close, and its reads and
