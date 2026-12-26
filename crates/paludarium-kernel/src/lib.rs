@@ -24,6 +24,7 @@ mod inotify;
 mod landlock;
 #[cfg(test)]
 mod landlock_tests;
+mod made_events;
 mod permissions;
 #[cfg(test)]
 mod set_id_events_tests;
