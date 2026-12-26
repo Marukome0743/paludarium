@@ -490,6 +490,10 @@ impl FileSystem for MemFs {
         let node = t.node(t.resolve(path, follow).ok()?).ok()?;
         Some(KeptFile { _node: node })
     }
+    fn there_to_make(&self, path: &[u8], flags: u32) -> Result<Option<FileStat>, Errno> {
+        let same = self.rooted(b"/").ok_or(Errno::EIO)?;
+        same.there_to_make(path, flags)
+    }
     /// The same tree through a [`MountedFs`] with no mounts, which keeps
     /// to `root`.
     fn rooted(&self, root: &[u8]) -> Option<Arc<dyn FileSystem>> {

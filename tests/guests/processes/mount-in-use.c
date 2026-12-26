@@ -375,6 +375,41 @@ static void one_mount(void) {
         check("again", remount(at, 0) || umount2("m", 0));
     }
 }
+/* On a read-only mount: names as long as may be and longer, and as many links
+ * as are followed and more, to a file to make, to a folder it is in, and to
+ * another link past that. */
+static void long_walks(void) {
+    static const char *const ways[] = {"n39", "n40", "n40/", "d39/new", "d40/new", "d40/new/", "d38/leaf", "d39/leaf"};
+    char name[300];
+    printf("long names:");
+    for (int length = 255; length < 257; length++) {
+        for (int slash = 0; slash < 2; slash++) {
+            memset(name, 'l', (size_t)length);
+            strcpy(name + length, slash ? "/" : "");
+            int fd = open(name, O_WRONLY | O_CREAT, 0600);
+            printf(" %d%s %d", length, slash ? "/" : "", fd < 0 ? errno : 0);
+        }
+    }
+    printf("\nmany links:");
+    for (size_t k = 0; k < sizeof ways / sizeof *ways; k++) {
+        int fd = open(ways[k], O_WRONLY | O_CREAT, 0600);
+        printf(" %s %d", ways[k], fd < 0 ? errno : 0);
+    }
+    printf("\n");
+}
+/* Makes the links of `long_walks`, or removes them. */
+static int many_links(int make) {
+    char name[8], text[8];
+    int bad = make && (mkdir("d", 0700) || symlink("new", "d/leaf"));
+    for (int i = 0; i < 41; i++) {
+        for (const char *kind = "nd"; *kind; kind++) {
+            snprintf(name, sizeof name, "%c%d", *kind, i);
+            snprintf(text, sizeof text, "%c%d", *kind, i - 1);
+            bad |= make ? symlink(i ? text : *kind == 'n' ? "new" : "d", name) : unlink(name);
+        }
+    }
+    return bad || (!make && (unlink("d/leaf") || rmdir("d")));
+}
 /* What a walk fails with before the last name of a file to make comes before
  * the read-only mount. */
 static void walks_that_fail(void) {
@@ -391,7 +426,7 @@ static void walks_that_fail(void) {
         if (pid == 0) {
             check("names", unshare(CLONE_NEWNS) || chdir(at) || mknod("file", S_IFREG | 0644, 0));
             check("links", symlink("loop", "loop") || symlink("new", "to-new") || symlink("absent/child", "to-absent") ||
-                           symlink("file/", "to-slash"));
+                           symlink("file/", "to-slash") || many_links(1));
             /* Of the root itself, by the path that leads to its mount. */
             check("read-only", remount(i ? "/" : "../m", MS_RDONLY));
             printf("made on %s:", i ? "the root" : "m");
@@ -401,9 +436,11 @@ static void walks_that_fail(void) {
             }
             int fd = open("/mount-in-use-absent/child", O_WRONLY | O_CREAT, 0600);
             printf(", by a path %d\n", fd < 0 ? errno : 0);
+            long_walks();
             fflush(stdout);
             check("writable", remount(i ? "/" : "../m", 0));
-            check("clear", unlink("file") || unlink("loop") || unlink("to-new") || unlink("to-absent") || unlink("to-slash"));
+            check("clear", unlink("file") || unlink("loop") || unlink("to-new") || unlink("to-absent") || unlink("to-slash") ||
+                           many_links(0));
             fflush(stdout);
             _exit(0);
         }
