@@ -841,3 +841,85 @@ fn a_link_with_a_wrong_end_is_refused_for_its_own_way_first() {
         }
     }
 }
+/// An open that makes its file past a link asks for the permissions of the
+/// directory the link leads to, by the file's own name too, under another root as
+/// well: the search of it before a read-only mount refuses the file, and the
+/// writing after.
+#[test]
+fn a_file_is_made_past_a_link_only_where_its_directory_lets() {
+    const CREAT: u64 = 0o100;
+    const UNLINK: u64 = 87;
+    const CHROOT: u64 = 161;
+    let mut e = Env::new();
+    for (dir, mode) in [
+        ("links", 0o755),
+        ("open", 0o777),
+        ("seen", 0o755),
+        ("closed", 0o700),
+    ] {
+        for (dir, mode) in [(dir.to_owned(), mode), (format!("ro-{dir}"), 0o755)] {
+            let dir = format!("/tmp/{dir}");
+            assert_eq!(e.on(MKDIR, &dir, [mode, 0]), 0);
+            assert_eq!(e.on(CHMOD, &dir, [mode, 0]), 0);
+        }
+        let (from, at) = (
+            e.put(1, &format!("/tmp/{dir}")),
+            e.put(2, &format!("/tmp/ro-{dir}")),
+        );
+        assert_eq!(e.call(MOUNT, [from, at, 0, MS_BIND, 0]), 0);
+        remount(&mut e, &format!("/tmp/ro-{dir}"), MS_BIND | MS_RDONLY);
+    }
+    let closed = e.on(OPEN, "/tmp/closed", [DIRECTORY, 0]);
+    let proc = format!("/proc/self/fd/{closed}/new");
+    let rows = [
+        ("../open/new", 0, 0),
+        ("../seen/new", 0, EACCES),
+        ("../closed/new", 0, EACCES),
+        ("../closed/none/new", -2, EACCES),
+        ("../closed/new/", EISDIR, EACCES),
+        ("../open/new/", EISDIR, EISDIR),
+        ("../ro-open/new", EROFS, EROFS),
+        ("../ro-seen/new", EROFS, EROFS),
+        ("../ro-closed/new", EROFS, EACCES),
+        (&proc, 0, EACCES),
+    ];
+    let mut wrong = Vec::new();
+    for (n, (to, ..)) in rows.iter().enumerate() {
+        assert_eq!(e.two(SYMLINK, to, &format!("/tmp/links/{n}")), 0);
+        assert_eq!(
+            e.two(SYMLINK, &n.to_string(), &format!("/tmp/links/c{n}")),
+            0
+        );
+    }
+    for root in ["/tmp", ""] {
+        if root.is_empty() {
+            assert_eq!(e.on(CHROOT, "/tmp", [0, 0]), 0);
+        }
+        for (n, &(to, by_root, by_user)) in rows.iter().enumerate() {
+            let direct = to.strip_prefix("..").map(|name| format!("{root}{name}"));
+            if direct.is_none() && root.is_empty() {
+                continue;
+            }
+            let links = ["", "c"].map(|chain| format!("{root}/links/{chain}{n}"));
+            for name in links.iter().chain(&direct) {
+                for (user, right) in [(false, by_root), (true, by_user)] {
+                    let got = if user {
+                        as_user(&mut e, name, RDWR | CREAT)
+                    } else {
+                        e.open(name, RDWR | CREAT)
+                    };
+                    if got.min(0) != right {
+                        wrong.push(format!("{name} ({to}), user {user}: {got}, not {right}"));
+                    }
+                    for dir in ["open", "seen", "closed"] {
+                        let made = e.on(UNLINK, &format!("{root}/{dir}/new"), [0, 0]);
+                        if made == 0 && right != 0 {
+                            wrong.push(format!("{name} ({to}), user {user}: {dir}/new is made"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+}
