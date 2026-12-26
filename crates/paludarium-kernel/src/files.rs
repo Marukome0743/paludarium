@@ -14184,6 +14184,7 @@ pub(crate) fn open_with(
     let credentials = &c.process.credentials;
     // The file by its own name: that a link leads to, where the open makes it.
     let named_or_made = makes.as_deref().unwrap_or(&p);
+    let mut held = None;
     let opened = match crate::bpf_fs::lookup(c, &p)
         .and_then(|()| {
             let Some(error) = made else {
@@ -14211,7 +14212,7 @@ pub(crate) fn open_with(
             crate::permissions::open(c, credentials, dir, &raw, flags, found, makes)
         })
         .and_then(|created| {
-            may_write_generated(c, &p, flags, came.as_deref())?;
+            held = may_write_generated(c, &p, flags, came.as_deref())?;
             Ok(created)
         }) {
         Ok(created) => landlock_before_open(
@@ -14294,6 +14295,7 @@ pub(crate) fn open_with(
         let keeps = keeps.map(|pin| kept_for(&*file, pin, flags)).transpose()?;
         Ok(((file, path), landlock, shown, keeps))
     });
+    drop(held);
     match opened {
         Ok(((file, path), landlock, shown, keeps)) => {
             let cloexec = flags & 0x80000 != 0;
@@ -16307,7 +16309,7 @@ fn open_path(
             Err(e) => {
                 let target = generated_target(c, p, flags & O_NOFOLLOW == 0, e)?;
                 let on = mount_reached(c, None, &target, None, flags);
-                may_write_generated(c, &target, flags, on.as_deref())?;
+                let _held = may_write_generated(c, &target, flags, on.as_deref())?;
                 if REOPENED.with_borrow(Option::is_none) && on.is_some() {
                     REOPENED.set(Some((None, on)));
                 }
@@ -16744,7 +16746,11 @@ fn reopened_descriptor(
         _ if d.path.is_empty() && is_pidfd => Ok((d.file.reopen(flags)?, Vec::new())),
         // A queue `mq_open` gave: its inode, opened again.
         _ if crate::mqueue::is_queue(&*d.file) => {
-            Ok((crate::mqueue::reopened(c, &d.file, flags)?, d.path.clone()))
+            let mount = d.keeps.as_ref().map(|pin| pin.mount());
+            Ok((
+                crate::mqueue::reopened(c, &d.file, flags, mount.as_ref())?,
+                d.path.clone(),
+            ))
         }
         // The rest of the files no path names, a socket or an anonymous
         // inode: `O_PATH` asks nothing of its open.
@@ -19559,14 +19565,22 @@ pub(crate) fn opens_to_write(flags: u32) -> bool {
 /// `/proc` alone has, and which is no directory (`ENOTDIR`) before either.
 /// The open itself tells of a name that is not there and of a link it may
 /// not follow (`ELOOP`).
+///
+/// For a queue it gives what the open holds of the mount until it is over
+/// ([`crate::mqueue::before_open`]).
 fn may_write_generated(
     c: &Context<'_>,
     p: &[u8],
     flags: u32,
     on: Option<&paludarium_vfs::MountPin>,
-) -> Result<(), Errno> {
+) -> Result<Option<paludarium_vfs::MountPin>, Errno> {
     const O_NOFOLLOW: u32 = 0o400000;
     const O_DIRECTORY: u32 = 0o200000;
+    if flags & O_PATH == 0
+        && let (Some(name), Some(pin)) = (crate::mqueue::mounted_name(p), on)
+    {
+        return crate::mqueue::before_open(c, name, flags, &pin.mount());
+    }
     if flags & O_PATH == 0
         && opens_to_write(flags)
         && in_proc(p)
@@ -19578,7 +19592,7 @@ fn may_write_generated(
         }
         // A link out of `/proc` leads to a file its own open checks.
         if crate::proc::leads_out(p) {
-            return Ok(());
+            return Ok(None);
         }
         let read_only = match on {
             Some(pin) => pin.mount().read_only(),
@@ -19589,7 +19603,7 @@ fn may_write_generated(
             return Err(Errno(30)); // EROFS
         }
     }
-    Ok(())
+    Ok(None)
 }
 /// `may_open` of the kernel's regular file at `p`, of `stat`, for an open
 /// that writes, as far as it comes before the mount's own `EROFS`: that of
