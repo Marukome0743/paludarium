@@ -1,0 +1,24 @@
+# Fork-only trial (not for a PR): the new signal rows natively.
+name: Signal rows natively
+on:
+  push:
+    branches: ['measure-ptrace-kill']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/guest-toolchain
+        with:
+          packages: musl-tools
+      - run: |
+          musl-gcc -static -O2 -Wall -pthread -o each trial/each.c
+          sudo sysctl -q vm.unprivileged_userfaultfd=1
+          uname -r
+          for i in 1 2 3; do echo "run $i"; time sudo timeout -s KILL 60 ./each signal-each-whom || echo "failed $?"; done
+          sudo timeout -s KILL 60 ./each signal-each | tail -3
