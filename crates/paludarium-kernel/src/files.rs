@@ -10398,6 +10398,9 @@ pub(crate) fn descriptor_device_in(fs: &dyn FileSystem, d: &Descriptor) -> u64 {
     if is_namespace(d) {
         return crate::namespaces::DEVICE;
     }
+    if let Some(told) = &d.told {
+        return told.device();
+    }
     if !d.path.is_empty() {
         let device = d.file.mount_device().unwrap_or_else(|| {
             // A file the kernel makes in `/proc` is on that mount, whatever
@@ -14055,9 +14058,8 @@ pub(crate) fn open_with(
                 }
                 Ok((file, landlock_after_open(c, &end.path, flags)?))
             }) {
-                Ok((file, landlock)) => Ok((
-                    fd,
-                    Descriptor {
+                Ok((file, landlock)) => {
+                    let mut opened = Descriptor {
                         shown: None,
                         proc_view: None,
                         keeps: None,
@@ -14070,8 +14072,10 @@ pub(crate) fn open_with(
                         opened: Some(asked & OPEN_SHOWN),
                         listed: Arc::default(),
                         landlock,
-                    },
-                )),
+                    };
+                    opened.told = made_opened(c, &opened, flags);
+                    Ok((fd, opened))
+                }
                 Err(error) => {
                     if let Some(fd) = fd {
                         c.files.unreserve(fd);
@@ -14396,25 +14400,6 @@ pub(crate) fn name_gone(file: &dyn FileHandle, path: &[u8]) -> bool {
                     task.unlinked(&below) || unlinked_with_task(&below) && task.gone()
                 })
             })
-}
-/// The device of the open file `file` the kernel made at `path`, in the proc
-/// file system `view` if not its own.
-pub(crate) fn made_device(
-    fs: &dyn FileSystem,
-    path: &[u8],
-    file: &dyn FileHandle,
-    view: Option<&crate::proc_mounts::View>,
-) -> u64 {
-    if !in_proc(path) {
-        return file
-            .mount_device()
-            .unwrap_or_else(|| fs.device_at(path, true));
-    }
-    let own = fs.device(b"/proc");
-    match (file.mount_device().unwrap_or(own), view) {
-        (device, Some(view)) if device == own => view.device,
-        (device, _) => device,
-    }
 }
 /// Whether `path` is of a file in a process's `net`, whose name leads to a
 /// new inode each time nothing holds the last one: a watch on it hears of
