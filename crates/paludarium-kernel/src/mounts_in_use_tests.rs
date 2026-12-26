@@ -435,6 +435,105 @@ fn a_queue_is_neither_made_nor_emptied_on_a_read_only_mount() {
     assert_eq!(wrong, [""; 0]);
 }
 
+/// What another process does to a queue's name while an open of it is under way
+/// lets the open neither make nor empty one on a read-only mount.
+#[test]
+fn a_queue_whose_name_changes_is_neither_made_nor_emptied_read_only() {
+    const FORK: u64 = 57;
+    const MQ_OPEN: u64 = 240;
+    const MQ_UNLINK: u64 = 241;
+    const TRUNC: u64 = 0o1000;
+    for (flags, there, expected) in [
+        (0o100, true, EROFS),
+        (0o100 | O_NONBLOCK, true, EROFS),
+        (0o300, true, -17),
+        (0, true, -2),
+        (TRUNC, false, -2),
+        (TRUNC | 1, false, -2),
+        (0o100 | TRUNC, false, EROFS),
+    ] {
+        let mut e = Env::new();
+        assert_eq!(e.on(MKDIR, "/tmp/q", [0o755, 0]), 0);
+        assert_eq!(e.bind("/dev/mqueue", "/tmp/q"), 0);
+        assert!(e.call(FORK, [0; 5]) > 0);
+        let (mut k, t) = e.k.take_child().unwrap();
+        let m = k.take_spawn_memory().unwrap();
+        let mut other = Env { k, t, m };
+        if there {
+            let fd = opened(&mut e, "/tmp/q/name", 0o100);
+            close(&mut e, fd);
+        }
+        assert_eq!(read_only(&mut e, "/tmp/q", false), 0);
+        let mut change = move || {
+            let name = other.put(0, "name");
+            let done = if there {
+                other.call(MQ_UNLINK, [name, 0, 0, 0, 0])
+            } else {
+                other.call(MQ_OPEN, [name, 0o102, 0o600, 0, 0])
+            };
+            assert!(done >= 0, "{done}");
+        };
+        crate::page_cache::BEFORE_WRITER.with(|before| {
+            *before.borrow_mut() = Some(Box::new(move || change()));
+        });
+        let got = e.on(OPEN, "/tmp/q/name", [flags, 0o600]);
+        assert_eq!(got, expected, "{flags:o} {there}");
+        let left = crate::page_cache::BEFORE_WRITER.with(|before| before.borrow_mut().take());
+        if left.is_none() {
+            // The change came in between: nothing was made since.
+            assert_eq!(e.stat("/dev/mqueue/name"), -2, "{flags:o} {there}");
+        }
+    }
+}
+
+/// An open that empties a queue keeps the mount writable until its description
+/// does, whichever way it came to the queue.
+#[test]
+fn a_queue_emptied_keeps_its_mount_writable_until_it_is_open() {
+    const TRUNC: u64 = 0o1000;
+    for (way, at) in [
+        ("path", "/tmp/q"),
+        ("descriptor", "/tmp/q"),
+        ("link", "/dev/mqueue"),
+    ] {
+        for late in [false, true] {
+            let label = format!("{way} {late}");
+            let mut e = Env::new();
+            assert_eq!(e.on(MKDIR, "/tmp/q", [0o755, 0]), 0);
+            assert_eq!(e.bind("/dev/mqueue", "/tmp/q"), 0);
+            let fd = opened(&mut e, "/tmp/q/name", 0o100);
+            assert_eq!(e.two(SYMLINK, "/dev/mqueue/name", "/tmp/link"), 0);
+            let path = match way {
+                "path" => "/tmp/q/name".to_owned(),
+                "link" => "/tmp/link".to_owned(),
+                _ => format!("/proc/self/fd/{fd}"),
+            };
+            let ns = e.k.files.namespaced();
+            let id = ns.mount_id(at.as_bytes());
+            let done = Arc::new(Mutex::new(None));
+            let tell = Arc::clone(&done);
+            let remount = move || {
+                let remount = move || ns.reconfigure_mount(id, mount_flags::READONLY);
+                *tell.lock().unwrap() = Some(std::thread::spawn(remount).join().unwrap());
+            };
+            crate::page_cache::BEFORE_WRITER.with(|before| {
+                *before.borrow_mut() = Some(if late && way != "descriptor" {
+                    Box::new(move || {
+                        crate::page_cache::BEFORE_WRITER
+                            .with(|before| *before.borrow_mut() = Some(Box::new(remount)));
+                    })
+                } else {
+                    Box::new(remount)
+                });
+            });
+            let again = opened(&mut e, &path, TRUNC | 1);
+            assert_eq!(*done.lock().unwrap(), Some(Err(Errno(16))), "{label}");
+            let stat = e.k.files.descriptor(again).unwrap().file.stat().unwrap();
+            assert_eq!(stat.size, 0, "{label}");
+        }
+    }
+}
+
 /// Another thread's remount that comes once an open of a file of `/proc` found
 /// the mount writable is through first, and the open is `EROFS`.
 #[test]

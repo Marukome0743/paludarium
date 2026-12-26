@@ -1154,19 +1154,20 @@ fn to_second(nanos: i128) -> i64 {
 /// `/proc/self/fd` with `flags` makes one (`do_dentry_open` of the inode):
 /// `ENOTDIR` with `O_DIRECTORY`, the queue's permissions for the access
 /// mode and for writing with `O_TRUNC` (`EACCES`), which then truncates it
-/// as [`open_mounted`] does.
+/// as [`open_mounted`] does. With it comes the write access to `mount` that it
+/// took, which the caller holds until the description has its own.
 pub(crate) fn reopened(
     c: &Context<'_>,
     file: &Arc<dyn FileHandle>,
     flags: u32,
     mount: Option<&paludarium_vfs::HeldMount>,
-) -> Result<Arc<dyn FileHandle>, Errno> {
+) -> Result<(Arc<dyn FileHandle>, Option<paludarium_vfs::MountPin>), Errno> {
     const O_DIRECTORY: u32 = 0o200_000;
     if flags & O_DIRECTORY != 0 {
         return Err(Errno::ENOTDIR);
     }
     let queue = &as_queue(file).queue;
-    let _access = match mount {
+    let access = match mount {
         Some(mount) => write_access(c, &queue.stat(), flags, mount)?,
         None => None,
     };
@@ -1181,7 +1182,7 @@ pub(crate) fn reopened(
         queue.mtime.store(now(c), Ordering::SeqCst);
         crate::permissions::remove_set_ids(&c.process.credentials, &*reopened);
     }
-    Ok(reopened)
+    Ok((reopened, access))
 }
 const MOUNTED_ROOT_INODE: u64 = 1;
 
@@ -1276,6 +1277,8 @@ pub(crate) fn open_mounted(
     mode: u32,
 ) -> Result<Arc<dyn FileHandle>, Errno> {
     const O_DIRECTORY: u32 = 0o200_000;
+    #[cfg(test)]
+    crate::page_cache::before_writer();
     search_root(c)?;
     look_up(name)?;
     let queues = mounted(c);
@@ -1321,28 +1324,36 @@ pub(crate) fn open_mounted(
 }
 
 /// What an open with `flags` of `/dev/mqueue/<name>`, on the mount its walk
-/// came to, holds of that until it is over: write access where it makes the
-/// queue or writes it, so that on a read-only mount (`EROFS`) it does neither.
-/// What comes before that is the open's own to tell.
+/// came to, holds of that until it is over: write access where it may make,
+/// empty or write a queue, whichever it finds; and the flags to go on with. On
+/// a read-only mount (`EROFS`) those make and empty none, whatever becomes of
+/// the name meanwhile. What comes before that is the open's own to tell.
 pub(crate) fn before_open(
     c: &Context<'_>,
     name: &[u8],
     flags: u32,
     mount: &paludarium_vfs::HeldMount,
-) -> Result<Option<paludarium_vfs::MountPin>, Errno> {
+) -> Result<(u32, Option<paludarium_vfs::MountPin>), Errno> {
     const O_DIRECTORY: u32 = 0o200_000;
-    if search_root(c).and_then(|()| look_up(name)).is_err() {
-        return Ok(None);
+    if flags & (O_CREAT | O_TRUNC) == 0 && !paludarium_host::fs::lets_write(flags) {
+        return Ok((flags, None));
     }
+    let error = match mount.writer() {
+        Ok(writer) => return Ok((flags, Some(writer))),
+        Err(error) => error,
+    };
+    search_root(c)?;
+    look_up(name)?;
     let there = mounted(c).0.names().get(name).map(|queue| queue.stat());
     match there {
-        None if flags & O_CREAT != 0 => mount.writer().map(Some),
-        Some(queue)
-            if flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL && flags & O_DIRECTORY == 0 =>
-        {
-            write_access(c, &queue, flags, mount)
+        None if flags & O_CREAT != 0 => Err(error),
+        None => Err(Errno::ENOENT),
+        Some(_) if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL => Err(Errno::EEXIST),
+        Some(_) if flags & O_DIRECTORY != 0 => Err(Errno::ENOTDIR),
+        Some(queue) => {
+            write_access(c, &queue, flags, mount)?;
+            Ok((flags & !O_CREAT, None))
         }
-        _ => Ok(None),
     }
 }
 
