@@ -5793,6 +5793,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   モード 0644 の通常ファイルで、IPC 名前空間を持つユーザー名前空間の root のもので、
   書くために開けるのもその root だけです（`EACCES`）。`/proc/sys` のファイルは、Linux の
   `proc_sys_make_inode` と同じく、それぞれ自分の inode を持ち、サイズは 0 です。そのため、
+  名前空間（ネットワーク、IPC、ユーザー、PID）ごとのファイルは、名前空間ごとに別の inode です。
   別の sysctl からの `copy_file_range` は何も写さず、ほかのファイルシステムからは `EXDEV`
   です。読むと、先頭から値と改行を返し、
   その先では何も返しません。先頭への書き込みは、Linux の `proc_dointvec_minmax` と同じく

@@ -2440,11 +2440,14 @@ fn wait_ready(
     mut keys: impl FnMut(&mut Context<'_>) -> Option<Vec<Watched>>,
 ) -> Result<u64, Errno> {
     let mut asleep: Option<Vec<Watched>> = None;
+    let mut looked = false;
     loop {
         // Sample the ticket and the generations before inspecting readiness,
         // so no change is lost.
         let ticket = c.files.readiness.token.value();
         crate::signalfd::waiting(c);
+        // The wait is on the files of the first look, which it keeps.
+        let look = std::mem::replace(&mut looked, true).then(crate::made_events::Holding::part);
         let now = keys(c);
         let quiet = match (&asleep, &now) {
             (Some(before), Some(now))
@@ -2474,6 +2477,7 @@ fn wait_ready(
             }
             asleep = now;
         }
+        drop(look);
         crate::events::wait(c, ticket, deadline)?;
     }
 }

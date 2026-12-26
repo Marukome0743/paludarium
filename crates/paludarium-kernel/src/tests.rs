@@ -20222,7 +20222,35 @@ mod inotify {
             let fd = f.ret(2, &[name, 0, 0]);
             assert_eq!(f.ret(3, &[fd]), 0);
             assert_eq!(events(&mut f, ifd).is_empty(), !same, "{shown}");
+            // One opened before, opened again by its link, is the same file.
+            let fd = f.ret(2, &[name, 0, 0]);
+            let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+            assert_eq!(f.ret(ADD, &[ifd, name, 0xfff]), 1);
+            let before = inode(&mut f);
+            assert_eq!(f.ret(272, &[flag]), 0, "{shown}");
+            let link = put(&f, DATA + 0x500, format!("/proc/self/fd/{fd}").as_bytes());
+            let again = f.ret(2, &[link, 0, 0]);
+            assert_eq!(f.ret(5, &[again, BUF]), 0, "{shown}");
+            let found = f.mem.read_u64(GuestAddr(BUF + 8)).unwrap();
+            assert_eq!(found, before, "{shown}");
+            assert_eq!(f.ret(3, &[again]), 0);
+            assert_eq!(events(&mut f, ifd).len(), 2, "{shown}");
+            assert_eq!(f.ret(3, &[fd]), 0);
         }
+    }
+    /// The `net` of a process opened with a slash after its name is that
+    /// directory, and not a file in it.
+    #[test]
+    fn a_net_directory_with_a_slash_tells_its_watch() {
+        let mut f = fixture();
+        let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+        let name = put(&f, DATA + 0x400, b"/proc/self/net");
+        assert_eq!(f.ret(ADD, &[ifd, name, 0xfff]), 1);
+        let fd = f.ret(2, &[put(&f, DATA + 0x500, b"/proc/self/net/"), 0o200000, 0]);
+        assert!((f.ret(217, &[fd, BUF, 1024]) as i64) > 0);
+        assert_eq!(f.ret(3, &[fd]), 0);
+        let masks: Vec<u32> = events(&mut f, ifd).iter().map(|e| e.1).collect();
+        assert_eq!(masks, [0x4000_0020, 0x4000_0001, 0x4000_0010]);
     }
     /// What a part of a call holds goes as the part ends, a number that
     /// `dup2` gave another file holds both, the later one the call's, and a
@@ -20234,12 +20262,12 @@ mod inotify {
         let fd = f.ret(2, &[put(&f, DATA + 0x400, b"/dev/full"), 0, 0]);
         let other = f.ret(2, &[put(&f, DATA + 0x400, b"/proc"), 0, 0]);
         let held = |fd: u64| crate::made_events::held(fd as u32).map(|d| d.path);
-        let call = crate::made_events::Holding::new();
+        let call = crate::made_events::Holding::part();
         f.kernel.files.starting_descriptor(other).unwrap();
         assert_eq!(held(other), None);
         f.kernel.files.descriptor(fd).unwrap();
         {
-            let _part = crate::made_events::Holding::new();
+            let _part = crate::made_events::Holding::part();
             assert_eq!(held(fd), None);
             f.kernel.files.descriptor(other).unwrap();
             assert!(held(other).is_some());
@@ -20266,7 +20294,7 @@ mod inotify {
             assert_eq!(f.ret(ADD, &[ifd, name, 0xfff]), 1);
             let fd = f.ret(2, &[name, 0, 0]);
             let shared = sharing.then(|| f.kernel.files.for_clone(true, false).unwrap());
-            let call = crate::made_events::Holding::new();
+            let call = crate::made_events::Holding::part();
             f.kernel.files.descriptor(fd).unwrap();
             // Another thread's call.
             std::thread::scope(|s| s.spawn(|| assert_eq!(f.ret(3, &[fd]), 0)).join().unwrap());

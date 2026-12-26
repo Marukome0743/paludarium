@@ -2380,7 +2380,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   Linux では、名前がそのときには新しい inode を指すので、別のウォッチができます。
   疑似端末のマスターを閉じるとスレーブの名前が消えますが、その削除はどのウォッチにも届きません。
   Linux では、`/dev/pts` のウォッチに `IN_DELETE` が、スレーブのウォッチにはその最後のクローズで
-  `IN_DELETE_SELF` と `IN_IGNORED` が届きます。
+  `IN_DELETE_SELF` と `IN_IGNORED` が届きます。`TIOCCONS` でコンソールの出力先にしたスレーブの
+  クローズは、最後のディスクリプタとともに知らせます。Linux では、出力先でなくなるのも待ちます。
   カーネルが `/proc` と `/dev` に作るファイルでは、パスでの `truncate` と、モード、所有者、時刻の
   変更がどのウォッチにも届きません。Linux では、ファイルとそのディレクトリのウォッチに
   `IN_MODIFY` か `IN_ATTRIB`（アクセス時刻だけなら `IN_ACCESS`）が届きます。
@@ -2407,7 +2408,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ワーカーはここにはなく、`IORING_SETUP_SQPOLL` で頼むスレッドは、ここではフラグ自体を
   断ります（`EINVAL`）。Linux では、カーネル自身のスレッドも `kernel.threads-max` の数に
   入ります。
-- **名前空間**：binfmt_misc がないので、`/proc/sys/user` に `max_binfmt_misc_interpreters` は
+- **名前空間**：`/proc/sys` のファイルを開いてから別の名前空間に移り、ディスクリプタのリンクで開き直すと、
+  inode は Linux と同じく元のファイルのものですが、値は新しい名前空間のものです。Linux では、
+  最初に開いた名前空間の値です。そこのディレクトリの一覧も、新しい名前空間の名前になります。
+  実装中です。binfmt_misc がないので、`/proc/sys/user` に `max_binfmt_misc_interpreters` は
   ありません。最初のユーザー名前空間の上限は、ホストのメモリーではなく、
   `sysinfo` が示す 4 GiB から決めます。最初のプロセスの `RLIMIT_NPROC` と
   `RLIMIT_SIGPENDING` も同じです。Linux は起動したときに空いているメモリーから決めるので、

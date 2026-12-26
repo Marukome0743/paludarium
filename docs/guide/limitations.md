@@ -2863,7 +2863,9 @@ still follow 7.0 and are moving to master
   again, where Linux, whose name leads to a new inode by then, makes another;
   the close of a pseudo-terminal's master, which takes the slave's name, tells
   no watch of the removal, where Linux tells `/dev/pts`'s `IN_DELETE`, and the
-  slave's `IN_DELETE_SELF` and `IN_IGNORED` at its last close;
+  slave's `IN_DELETE_SELF` and `IN_IGNORED` at its last close; a slave that
+  `TIOCCONS` gave the console's output tells its close with its last
+  descriptor, where Linux's waits for the end of that too;
   and of the files the kernel makes in `/proc` and `/dev`, a `truncate` by a
   path and a change of the mode, the owner or the times tell no watch, where
   Linux tells the file's and its directory's (`IN_MODIFY`, `IN_ATTRIB`, or
@@ -3003,7 +3005,11 @@ still follow 7.0 and are moving to master
   their user too: the workers that run requests, of which there are none here,
   and the one `IORING_SETUP_SQPOLL` asks for, a flag refused here (`EINVAL`).
   The kernel's own threads take some of `kernel.threads-max` there.
-- **Namespaces**: `/proc/sys/user` has no `max_binfmt_misc_interpreters`, as
+- **Namespaces**: a file of `/proc/sys` opened again by its descriptor's
+  link, once the caller is in another namespace, has its own inode as on
+  Linux, but the value of the new namespace, where Linux gives that of the
+  one it was opened in; a directory there lists the names of the new one
+  too. This is being implemented. `/proc/sys/user` has no `max_binfmt_misc_interpreters`, as
   there is no binfmt_misc. The first user namespace's limits start from
   the 4 GiB `sysinfo` reports, not the host's memory, as do the first
   process's `RLIMIT_NPROC` and `RLIMIT_SIGPENDING`; Linux starts them from
