@@ -1270,20 +1270,23 @@ impl Stream {
     /// ([`Self::receive_all`], the peer's end or a failure), or this is called
     /// again. None do, and those that did count no more, with too little room
     /// in the buffer or at the limit to be worth it, or where nothing more can
-    /// come.
+    /// come. With too little room in the buffer alone the storage stays for
+    /// what comes next, until [`Self::quiet`] or a call with 0.
     pub fn expect(&self, bytes: usize) -> usize {
         let mut s = self.lock();
         let room = s.receive_limit.saturating_sub(s.received.len());
+        let some = bytes > 0;
         let bytes = bytes.min(room);
         s.kept = 0;
-        let ample = |s: &State| s.memory.as_ref().is_some_and(|m| m.room() >= AMPLE);
-        if bytes > FIRST && s.life == Life::Open && !s.received_end && !s.closed && ample(&s) {
+        let ample = s.memory.as_ref().is_some_and(|m| m.room() >= AMPLE);
+        let goes = ample && some && s.life == Life::Open && !s.received_end && !s.closed;
+        if goes && bytes > FIRST {
             s.kept = bytes;
             if !s.fits(0, 0) {
                 s.kept = 0;
             }
         }
-        s.flowing = s.kept > 0;
+        s.flowing = s.kept > 0 || goes && bytes <= FIRST && s.flowing;
         s.recount();
         s.kept
     }

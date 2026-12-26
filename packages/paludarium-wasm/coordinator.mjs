@@ -184,13 +184,14 @@ const QUIET_MS = 10;
  * bytes it may bring, and those it brings count at once. A read is short, of no more than may count
  * (`net_wants`), or, while a long transfer goes on and the limit has ample room, a long one that counts from its
  * start until its bytes come (`net_expect`). While nothing may count it still reads one byte, as nothing else
- * tells the peer's end or a reset from more bytes: that byte waits (`deliver`), with the socket paused. What
- * comes for a stream the guest has closed is read too, and dropped.
+ * tells the peer's end or a reset from more bytes: that byte waits (`deliver`), with the socket paused, and long
+ * reads go on after it. What comes for a stream the guest has closed is read too, and dropped. `received` is given
+ * what a read brought, and says whether it waits.
  */
 function countedReads(id, received) {
   const short = new Uint8Array(SHORT_READ);
-  // `burst` is what came with no pause between.
-  let long, asked = 0, full = false, burst = 0, last = 0, timer;
+  // `full`: the last read that could be more than a byte brought all it asked for. `burst` is what came with no pause between.
+  let long, asked = 0, full = false, waits = false, burst = 0, last = 0, timer;
   const quiet = () => {
     timer = undefined;
     if (abandoned || !long) return;
@@ -200,18 +201,20 @@ function countedReads(id, received) {
   return {
     buffer() {
       if (abandoned) return short;
-      asked = full && burst >= LONG_READ ? e.net_expect(id, LONG_READ) : 0;
+      const goes = full && burst >= LONG_READ;
+      // The next read starts only once the byte that waits was taken: to count for it now would end with that.
+      asked = goes && !waits ? e.net_expect(id, LONG_READ) : 0;
       if (asked) { long ??= new Uint8Array(LONG_READ); timer ??= setTimeout(quiet, QUIET_MS); return long.subarray(0, asked); }
-      if (long) { long = undefined; e.net_expect(id, 0); }
+      if (long && !goes) { long = undefined; e.net_expect(id, 0); }
       asked = Math.max(1, e.net_wants(id));
       return short.subarray(0, asked);
     },
     callback(count, bytes) {
       const now = performance.now();
       burst = now - last < QUIET_MS ? burst + count : count; last = now;
-      full = count > 1 && count === asked;
+      if (asked > 1) full = count === asked;
       // A byte that waits is kept: the next read uses the buffer again.
-      received(count > 1 ? bytes.subarray(0, count) : bytes.slice(0, count));
+      waits = received(count > 1 ? bytes.subarray(0, count) : bytes.slice(0, count));
       return true;
     },
   };
@@ -303,6 +306,7 @@ async function netRequest(job, request) {
     if (counted && chunk.length > 1) { give(entry, chunk); return; }
     entry.pending = entry.pending ? concat(entry.pending, chunk) : chunk;
     deliver(entry);
+    return entry.pending !== null;
   };
   socket.on("data", received);
   socket.on("end", () => { if (abandoned || entry.released) return; entry.peerEnded = true; if (!entry.pending) e.net_end(entry.id); });
