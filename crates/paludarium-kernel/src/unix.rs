@@ -979,6 +979,16 @@ impl UnixSocket {
         passed: &mut crate::sockets::Passed,
         from: &crate::sockets::Sender,
     ) -> Result<usize, Errno> {
+        // A held send runs no filter, which may count or change something.
+        if crate::waits::held() {
+            let own = sender.unix();
+            let own = own.as_deref().map_or(std::ptr::null(), std::ptr::from_ref);
+            let free = std::ptr::eq(self, own) || self.lock().to.is_some();
+            if self.end.refuses_more((!free).then_some(MAX_DGRAM_QLEN)) {
+                return Err(Errno::EAGAIN);
+            }
+            return Err(crate::waits::WAKES);
+        }
         // sk_filter, before the checks of this socket: a datagram it drops
         // is sent as far as the sender knows.
         let Some(keep) = self.end.filtered(buf, from) else {

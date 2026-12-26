@@ -458,3 +458,20 @@ fn a_set_wakes_the_waits_of_a_process_with_a_realtime_posix_timer_at_once() {
     set_realtime(&f, 1000);
     assert_eq!(f.kernel.group.timer_generation(), woken);
 }
+
+/// A held read of a canceled timer leaves its `ECANCELED` for the read.
+#[test]
+fn a_held_read_leaves_a_canceled_timer() {
+    let mut f = fixture();
+    let fd = timerfd(&mut f, 0);
+    let at = realtime(&f) + HOUR;
+    assert_eq!(arm(&mut f, fd, ABSTIME | CANCEL_ON_SET, at, 0), 0);
+    let held = |f: &mut Fixture| crate::waits::hold(|| read(f, fd));
+    assert_eq!(held(&mut f), Err(Errno::EAGAIN));
+    set_realtime(&f, 1_000_000_000);
+    for _ in 0..2 {
+        assert_eq!(held(&mut f), Err(crate::waits::WAKES));
+    }
+    assert_eq!(read(&mut f, fd), Err(ECANCELED));
+    assert_eq!(held(&mut f), Err(Errno::EAGAIN));
+}

@@ -1278,8 +1278,13 @@ fn receive(
         error => error,
     })?;
     let mut buffer = [0u8; 80];
+    let mut slept = false;
     loop {
         let ticket = c.files.readiness.token.value();
+        // Another may take the request while a deadline task waits.
+        if slept && notifier.lock().requests > 0 {
+            crate::waits::woken(c.host);
+        }
         {
             let mut s = notifier.lock();
             if filter.users.load(Ordering::SeqCst) == 0 {
@@ -1293,6 +1298,7 @@ fn receive(
         if crate::events::wait(c, ticket, None).is_err() {
             return interrupted(c);
         }
+        slept = true;
     }
     let mut s = notifier.lock();
     let Some(notice) = s.notices.iter_mut().find(|n| n.state == State::Init) else {

@@ -2785,11 +2785,17 @@ still follow 7.0 and are moving to master
   100,000 instructions: usually within a few milliseconds, but up to about a
   second in a loop of long repeated string instructions that the native JIT
   runs, where a step counts as one instruction.
-- **A signal right after what a call waits for**: a blocked read of a pipe,
-  TCP, UDP, a terminal or inotify that finds both as it runs again gives the
-  data on Linux. Here it may give `EINTR`, and the data stays for the next
-  read. A read of an `AF_UNIX` stream is the other way round: Linux gives
-  `EINTR`, and here it may give the data. Linux's order is being implemented.
+- **A signal right after what a call waits for**: most blocked calls that
+  find both as they run again do their work on Linux: a read of a pipe, TCP,
+  UDP, an `AF_UNIX` datagram socket, a terminal, inotify, fanotify, an
+  eventfd, a timerfd or a signalfd, an `accept`, a `splice` from a pipe, and
+  a write to a pipe, an eventfd or an `AF_UNIX` stream. Here they may give
+  `EINTR`, and what they waited for stays for the next call. A read of an
+  `AF_UNIX` stream, a `connect` to an `AF_UNIX` listener without room, and a
+  write to TCP or a terminal are the other way round: Linux gives `EINTR`,
+  and here they may do their work. A read of a netlink socket may give `EINTR`
+  here too, which is not compared with Linux. Linux's order is being
+  implemented.
 - **Notification pipes**: there are no watch queues, so `pipe2` and
   io_uring's `IORING_OP_PIPE` with `O_NOTIFICATION_PIPE` give `EINVAL`,
   where Linux built with `CONFIG_WATCH_QUEUE` makes a pipe that key and
@@ -3428,6 +3434,9 @@ still follow 7.0 and are moving to master
   Linux would hang up. The host's own terminal is not one of
   these: the guest's standard streams on it answer only `TCGETS` and
   `TIOCGWINSZ`.
+- **`FIONREAD` after an urgent byte**: once a read of an `AF_UNIX` stream has
+  passed over a byte sent with `MSG_OOB`, Linux's `FIONREAD` still counts that
+  byte. Here it does not. Linux's count is being implemented.
 - **`FIONREAD` and `SIOCOUTQ` on the host's standard streams**: both return
   `ENOTTY`, where Linux answers for what is behind them: `FIONREAD` for a
   pipe, terminal, socket or regular file, `SIOCOUTQ` for a terminal or
