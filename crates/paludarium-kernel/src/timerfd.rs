@@ -525,9 +525,6 @@ impl FileHandle for TimerFile {
         }
         let mut state = self.current()?;
         // A set cancels the expiries: the reader looks at the clock again.
-        if state.might_cancel && state.marked {
-            crate::waits::moves()?;
-        }
         if self.canceled(&mut state) {
             state.ticks = 0;
             state.expired = None;
@@ -536,7 +533,6 @@ impl FileHandle for TimerFile {
         if state.ticks == 0 {
             return Err(Errno::EAGAIN);
         }
-        crate::waits::moves()?;
         buf[..8].copy_from_slice(&state.ticks.to_le_bytes());
         state.ticks = 0;
         state.expired = None;
