@@ -2482,13 +2482,9 @@ still follow 7.0 and are moving to master
   from start-up (the root, a host folder, `/dev`, or `/dev/mqueue` by a bind mount of it) is not refused for a file that
   is unlinked but still open (Linux's `s_remove_count`); this is being implemented.
   Nor is one refused while a process has a removed directory of the file system
-  as its root since `chroot` (`EBUSY` on Linux), and a call of another thread
-  that changes a name or an attribute (`unlink`, `mkdir`, `rename`, `chmod`) may
-  still do so just after the mount became read-only, where Linux's holds write
-  access to the mount until it is through; so may an open of a message queue.
-  An open of a FIFO, or of a program to run, whose
-  name is replaced just as it is looked up can keep the new file in use.
-  All three are being implemented.
+  as its root since `chroot` (`EBUSY` on Linux). An open of a FIFO, or of a
+  program to run, whose name is replaced just as it is looked up can keep the new
+  file in use. Both are being implemented.
   A path with a name longer than 255 bytes is `ENAMETOOLONG` at once, where
   Linux first comes to what is wrong before that name (`ENOENT`, `ENOTDIR`), as
   a walk through a symbolic link does here; this is being implemented.
