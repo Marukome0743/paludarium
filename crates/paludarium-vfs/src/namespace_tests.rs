@@ -1707,6 +1707,81 @@ fn a_move_is_checked_in_linux_order() {
     );
 }
 
+/// An open empties or makes a file on the mount that it took write access to,
+/// though a link on its way leads elsewhere meanwhile.
+#[test]
+fn an_open_stays_on_the_mount_it_took_write_access_to() {
+    for flags in [0o1000, 0o1001, 0o100, 0o101] {
+        let (fs, _host) = machine_with_data("swapped");
+        let data = fs.target(b"/data").unwrap().id;
+        fs.reconfigure_mount(data, mount_flags::READONLY).unwrap();
+        for (path, to) in [
+            (b"/l", &b"/f"[..]),
+            (b"/m", b"/data/x"),
+            (b"/n", b"/data/new"),
+        ] {
+            fs.lower.symlink(to, path).unwrap();
+        }
+        fs.open(b"/f", 0o101, 0o600)
+            .unwrap()
+            .write(b"root")
+            .unwrap();
+        let lower = Arc::clone(&fs.lower);
+        let other = if flags & 0o100 == 0 { b"/m" } else { b"/n" };
+        super::BETWEEN.with(|between| {
+            *between.borrow_mut() = Some(Box::new(move || lower.rename(other, b"/l").unwrap()));
+        });
+        let (file, on) = fs.open_held(b"/l", flags, 0o600).unwrap();
+        assert!(super::BETWEEN.with(|between| between.borrow().is_none()));
+        let left = if flags & 0o1000 == 0 { 4 } else { 0 };
+        assert_eq!(file.stat().unwrap().size, left, "{flags:o}");
+        assert_eq!(on.unwrap().mount.id(), fs.target(b"/").unwrap().id);
+        assert_eq!(fs.metadata(b"/data/x", true).unwrap().size, 4, "{flags:o}");
+        assert_eq!(fs.metadata(b"/data/new", true).err(), Some(Errno::ENOENT));
+    }
+}
+/// A regular file that takes the place of a socket meanwhile is not opened as
+/// one emptied, on a read-only mount.
+#[test]
+fn a_file_put_in_place_of_a_socket_is_not_opened_to_empty_it() {
+    const EROFS: Errno = Errno(30);
+    for bound in [false, true] {
+        let (_, fs) = machine();
+        fs.mkdir(b"/tmp/a", 0o755).unwrap();
+        if bound {
+            fs.mkdir(b"/tmp/b", 0o755).unwrap();
+            fs.mount(b"/tmp/a", tmpfs(0)).unwrap();
+            fs.bind(b"/tmp/a", b"/tmp/b", false).unwrap();
+        }
+        fs.make_socket(b"/tmp/a/f", 0o600).unwrap();
+        fs.open(b"/tmp/a/g", 0o101, 0o600)
+            .unwrap()
+            .write(b"text")
+            .unwrap();
+        let (seen, at) = if bound {
+            (&b"/tmp/b/f"[..], &b"/tmp/b"[..])
+        } else {
+            (&b"/tmp/a/f"[..], &b"/"[..])
+        };
+        let id = fs.target(at).unwrap().id;
+        fs.reconfigure_mount(id, mount_flags::READONLY).unwrap();
+        let fs = Arc::new(fs);
+        let there = Arc::clone(&fs);
+        super::BETWEEN.with(|between| {
+            *between.borrow_mut() = Some(Box::new(move || {
+                if bound {
+                    there.rename(b"/tmp/a/g", b"/tmp/a/f").unwrap();
+                } else {
+                    there.lower.rename(b"/tmp/a/g", b"/tmp/a/f").unwrap();
+                }
+            }));
+        });
+        let opened = fs.open_held(seen, 0o1000, 0).map(|_| ());
+        assert!(super::BETWEEN.with(|between| between.borrow().is_none()));
+        assert_eq!(opened, Err(EROFS), "{bound}");
+        assert_eq!(fs.metadata(seen, false).unwrap().size, 4, "{bound}");
+    }
+}
 /// A machine with `/tmp`, `/new` and a mount from start-up of a host
 /// directory, named `name`, at `/data` holding `/data/x`; the directory
 /// goes when the guard does.

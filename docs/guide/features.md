@@ -4000,8 +4000,8 @@ kernel.
   superblock as `reconfigure_super` does: an option for a flag a remount
   does not change (`dirsync`) is `EINVAL` (`MS_DIRSYNC` in the flags is
   left out), making it read-only needs no file open for writing on any of
-  its mounts and, for a tmpfs that `mount` made and `/dev/shm`, none in use
-  that has no name left (`EBUSY`), and a tmpfs's own options are checked and changed
+  its mounts and, for a tmpfs or a BPF file system that `mount` made and
+  `/dev/shm`, none in use that has no name left (`EBUSY`), and a tmpfs's own options are checked and changed
   as `shmem_reconfigure` does them (`EINVAL` for a limit on one mounted
   without it or below what its files use, `noswap` on one that swaps, a
   quota on one without, a changed quota limit; `size`, `nr_blocks`,

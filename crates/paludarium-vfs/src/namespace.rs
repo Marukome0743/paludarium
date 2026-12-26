@@ -243,6 +243,19 @@ fn gone_since(flags: u32, let_through: u32, error: Errno) -> Errno {
         error
     }
 }
+/// The `file` that such an open gave: a regular one that took the place since of
+/// one that `O_TRUNC` does nothing to would be emptied (`EROFS`).
+fn replaced_since(
+    flags: u32,
+    let_through: u32,
+    file: Arc<dyn FileHandle>,
+) -> Result<Arc<dyn FileHandle>, Errno> {
+    const O_TRUNC: u32 = 0o1000;
+    if flags & !let_through & O_TRUNC != 0 && file.stat()?.mode & 0o170000 == 0o100000 {
+        return Err(Errno(30));
+    }
+    Ok(file)
+}
 
 /// Holds [`SuperState::changing`] of each of `states` once, always in the same
 /// order, so that two calls never wait for each other.
@@ -453,7 +466,8 @@ impl std::fmt::Debug for MountPin {
 #[cfg(test)]
 thread_local! {
     /// Run once by this thread's next [`HeldMount::writer`], between its look
-    /// at the mount and its count.
+    /// at the mount and its count; or by its next open on a read-only mount,
+    /// after its look at the file ([`HeldMount::to_make`]).
     static BETWEEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -467,9 +481,9 @@ pub struct FoundMount {
     pub pin: Option<MountPin>,
     /// Its device ([`FileSystem::device`]).
     pub device: u64,
-    /// What an open that may make its file holds of the mount since before it
-    /// did (`mnt_want_write`), so that no remount read-only comes between the
-    /// new file and the write access of its description.
+    /// What an open that may make or empty its file holds of the mount since
+    /// before it did (`mnt_want_write`), so that no remount read-only comes
+    /// between that and the write access of its description.
     pub making: Option<MountPin>,
 }
 
@@ -603,6 +617,10 @@ impl HeldMount {
         } else if flags & O_TRUNC != 0 && found.mode & 0o170000 == 0o100000 {
             Err(error)
         } else {
+            #[cfg(test)]
+            if let Some(run) = BETWEEN.with(|between| between.borrow_mut().take()) {
+                run();
+            }
             Ok((flags & !(O_CREAT | O_TRUNC), None))
         }
     }
@@ -2075,6 +2093,7 @@ impl NamespacedFs {
         let file = fs
             .open(&at, let_through, mode)
             .map_err(|error| gone_since(flags, let_through, error))?;
+        let file = replaced_since(flags, let_through, file)?;
         let pin = loc.at.is_some().then(|| mount.pin());
         let device = self.device_of(&entries, &loc);
         let found = FoundMount {
@@ -5225,39 +5244,38 @@ impl FileSystem for NamespacedFs {
         mode: u32,
     ) -> Result<(Arc<dyn FileHandle>, Option<FoundMount>), Errno> {
         const O_CREAT: u32 = 0o100;
-        const O_EXCL: u32 = 0o200;
         const O_TRUNC: u32 = 0o1000;
-        const O_NOFOLLOW: u32 = 0o400000;
         // Those before the open, as the walk takes them.
         let entries = self.table.snapshot();
         let mut making = None;
         let quick = self.quick(&[path], || {
-            let (let_through, held) = if flags & (O_CREAT | O_TRUNC) == 0 {
-                (flags, None)
-            } else {
-                let follow =
-                    flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL;
-                // Where a last link leads, with several to choose from.
-                let several = entries.iter().filter(|e| !e.runtime()).nth(1).is_some();
-                let end = several.then(|| self.view.walk_end(path, follow)).flatten();
-                let end = end.as_ref().map_or(path, |(end, _)| end);
-                let token = &entries[self.table.boot_index(&entries, end)].token;
-                let mount = HeldMount(Arc::clone(token) as Arc<dyn Pinned>);
-                let there = || self.view.there_to_make(path, flags);
-                // The walk tells then of one that a link leads to in `/dev`.
-                mount.to_make(flags, there).map_err(|error| match error {
-                    Errno(30) if !self.fast() => Errno::ENOENT,
-                    _ => error,
-                })?
-            };
-            making = held;
-            let opened = self.view.open_on_device(path, let_through, mode);
-            opened.map_err(|error| match gone_since(flags, let_through, error) {
-                Errno(30) if !self.fast() => error,
-                told => told,
-            })
+            if flags & (O_CREAT | O_TRUNC) == 0 {
+                return self.view.open_on_device(path, flags, mode);
+            }
+            let mut let_through = flags;
+            // On the mount where the walk of the open itself ended.
+            let opened = self
+                .view
+                .open_holding(path, flags, mode, &mut |end, there| {
+                    let token = &entries[self.table.boot_index(&entries, end)].token;
+                    let mount = HeldMount(Arc::clone(token) as Arc<dyn Pinned>);
+                    // The walk tells then of one that a link leads to in `/dev`.
+                    (let_through, making) =
+                        mount.to_make(flags, there).map_err(|error| match error {
+                            Errno(30) if !self.fast() => Errno::ENOENT,
+                            _ => error,
+                        })?;
+                    Ok(let_through)
+                });
+            let (file, on) =
+                opened.map_err(|error| match gone_since(flags, let_through, error) {
+                    Errno(30) if !self.fast() => error,
+                    told => told,
+                })?;
+            Ok((replaced_since(flags, let_through, file)?, on))
         });
         let Some(opened) = quick else {
+            drop(making);
             let (file, on) = self.open_walked(path, flags, mode)?;
             return Ok((file, Some(on)));
         };
@@ -5300,8 +5318,8 @@ impl FileSystem for NamespacedFs {
         let token = &entries[self.table.boot_index(&entries, path)].token;
         Some(HeldMount(Arc::clone(token) as Arc<dyn Pinned>))
     }
-    /// Only of a tmpfs that `mount` made and of `/dev/shm`, whose files with no
-    /// name left [`Self::reconfigure`] asks for.
+    /// Only of a tmpfs or a BPF file system that `mount` made and of `/dev/shm`,
+    /// whose files with no name left [`Self::reconfigure`] asks for.
     fn kept_file(&self, path: &[u8], follow: bool) -> Option<KeptFile> {
         if self.fast_found(path, follow) {
             return None;

@@ -231,6 +231,10 @@ pub fn mount_device(mounts: &[MountPoint], path: &[u8]) -> u64 {
         .max_by_key(|(_, m)| m.path.len())
         .map_or(1, |(i, _)| i as u64 + 1)
 }
+/// What an open does between its walk and the open itself
+/// ([`FileSystem::open_holding`]).
+pub type Hold<'a> =
+    &'a mut dyn FnMut(&[u8], &dyn Fn() -> Result<Option<FileStat>, Errno>) -> Result<u32, Errno>;
 pub trait FileSystem: HostFs {
     /// This filesystem seen by a process whose root is the directory at
     /// `root`, a resolved path from the machine's root ([`HostFs::root`]):
@@ -342,11 +346,18 @@ pub trait FileSystem: HostFs {
     ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
         Ok((self.open(path, flags, mode)?, None))
     }
-    /// What [`HostFs::open`] of `path` with `flags`, `O_CREAT` or `O_TRUNC`
-    /// among them, finds by the same walk just before it makes or empties a
-    /// file: the file there, or none. For the file systems from start-up, which alone are asked.
-    fn there_to_make(&self, _path: &[u8], _flags: u32) -> Result<Option<FileStat>, Errno> {
-        Err(Errno::EIO)
+    /// [`Self::open_on_device`], which asks `hold` between its walk and the open
+    /// of what that came to: with the path it ended on, and what tells the file
+    /// there now, or none. The open goes on with the flags that gives.
+    fn open_holding(
+        &self,
+        path: &[u8],
+        _flags: u32,
+        mode: u32,
+        hold: Hold<'_>,
+    ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
+        let flags = hold(path, &|| Err(Errno::EIO))?;
+        self.open_on_device(path, flags, mode)
     }
     /// `statfs`'s `f_flags` for `path`: `ST_VALID`, and `ST_RELATIME` as
     /// mountinfo shows.

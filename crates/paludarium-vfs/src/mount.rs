@@ -344,14 +344,20 @@ impl FileSystem for MountedFs {
         f: u32,
         m: u32,
     ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
-        let (p, _) = self.opening(p, f)?;
+        self.open_holding(p, f, m, &mut |_, _| Ok(f))
+    }
+    fn open_holding(
+        &self,
+        p: &[u8],
+        f: u32,
+        m: u32,
+        hold: Hold<'_>,
+    ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
+        let (p, there) = self.opening(p, f)?;
+        let f = hold(&p, &|| there.then(|| self.raw_metadata(&p)).transpose())?;
         let device = self.device_of(&p);
         let (_, fs, p) = self.route(&p)?;
         Ok((fs.open(&p, f, m)?, Some(device)))
-    }
-    fn there_to_make(&self, p: &[u8], f: u32) -> Result<Option<FileStat>, Errno> {
-        let (p, there) = self.opening(p, f)?;
-        there.then(|| self.raw_metadata(&p)).transpose()
     }
     /// Of a path that leads nowhere, by the path itself.
     fn device_at(&self, p: &[u8], follow: bool) -> u64 {

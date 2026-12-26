@@ -556,6 +556,10 @@ static void refused_opens(void) {
         check("done", close(held) || unlink("to-it") || umount2("m", 0));
     }
 }
+/* Makes the mount `at` read-only, or writable, by its own flags. */
+static int flagged(const char *at, unsigned long flags) {
+    return mount(NULL, at, NULL, MS_REMOUNT | MS_BIND | flags, NULL) ? errno : 0;
+}
 /* A mount that is read-only already, with a writer from when it became so with
  * its file system still writable, asked again; and what a queue's name with a
  * slash after it gives. */
@@ -590,15 +594,51 @@ static void asked_again(void) {
     check("removed", remount("m", 0) || unlink(path) || umount2("m", 0));
     /* Through /dev/fd, which leads there. */
     check("proc", mount("proc", "/proc", "proc", 0, NULL));
-    static const char *const folders[] = {"/proc/self/fd", "/dev/fd", "/dev/fd/"};
-    for (int i = 0; i < 3; i++) {
+    static const char *const folders[] = {"/proc/self/fd", "/dev/fd", "/dev/fd/", "/dev/fd/.", "/dev/fd/..", "/proc/.."};
+    for (int i = 0; i < 6; i++) {
         int folder = open(folders[i], O_RDONLY | O_DIRECTORY);
         int busy = umount2("/proc", 0) ? errno : 0;
         printf("%s: opened %d, unmounted %d\n", folders[i], folder < 0 ? errno : 0, busy);
         close(folder);
         if (!busy) check("proc", mount("proc", "/proc", "proc", 0, NULL));
     }
-    check("umount", umount2("/proc", 0));
+    static const char *const files[] = {"/dev/fd/../comm", "/proc/../dev/shm/mount-in-use"};
+    for (int i = 0; i < 2; i++) {
+        int file = open(files[i], O_WRONLY | O_CREAT, 0600), failed = file < 0 ? errno : 0;
+        int with = flagged("/proc", MS_RDONLY);
+        close(file);
+        int without = flagged("/proc", MS_RDONLY), again = open(files[i], O_WRONLY);
+        printf("%s: opened %d, /proc read-only %d, closed %d", files[i], failed, with, without);
+        printf(", opened again %d\n", again < 0 ? errno : 0);
+        close(again);
+        check("writable", flagged("/proc", 0));
+    }
+    check("remove", unlink("/dev/shm/mount-in-use"));
+    /* Below a new root it is the /proc there that the link leads to. */
+    check("root", mount("t", "m", "tmpfs", 0, NULL) || mkdir("m/dev", 0755) || mkdir("m/proc", 0755) ||
+                      mount("/dev", "m/dev", NULL, MS_BIND, NULL) || mount("proc", "m/proc", "proc", 0, NULL));
+    int ready[2], gate[2], status = 0;
+    char c = 0;
+    check("pipes", pipe(ready) || pipe(gate));
+    pid_t pid = forked();
+    if (pid == 0) {
+        close(gate[1]);
+        if (chroot("m") || chdir("/")) _exit(1);
+        int folder = open("/dev/fd", O_RDONLY | O_DIRECTORY);
+        if (write(ready[1], &c, 1) != 1 || folder < 0 || read(gate[0], &c, 1) != 1) _exit(1);
+        _exit(0);
+    }
+    close(ready[1]);
+    close(gate[0]);
+    check("ready", read(ready[0], &c, 1) != 1);
+    int outside = umount2("/proc", 0) ? errno : 0, inside = umount2("m/proc", 0) ? errno : 0;
+    printf("/dev/fd below a new root: /proc unmounted %d, the one there %d\n", outside, inside);
+    check("let go", write(gate[1], &c, 1) != 1);
+    check("child", waitpid(pid, &status, 0) != pid || status);
+    close(ready[0]);
+    close(gate[1]);
+    check("umount", (outside && umount2("/proc", 0)) || (inside && umount2("m/proc", 0)) || umount2("m/dev", 0) ||
+                        umount2("m", 0));
 }
 /* Whether the process comes to sleep, as in an open that waits. */
 static int comes_to_wait(pid_t pid) {

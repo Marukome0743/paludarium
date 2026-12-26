@@ -16412,7 +16412,8 @@ fn kept_for(
 /// with neither the kernel's own in the caller's namespace. None for a file the
 /// kernel does not make, whose handle keeps its mount itself. A link of a
 /// process's directory leads away from the mount, unless a bind mount of the
-/// file it leads to is at `shown`; one of `/dev` leads into `/proc`.
+/// file it leads to is at `shown`; one of `/dev` leads into the `/proc` below
+/// the caller's root. The dots that `p` may still have are walked first.
 fn mount_reached(
     c: &Context<'_>,
     folder: Option<Arc<paludarium_vfs::MountPin>>,
@@ -16422,15 +16423,44 @@ fn mount_reached(
 ) -> Option<Arc<paludarium_vfs::MountPin>> {
     use crate::proc_mounts::Through;
     const O_NOFOLLOW: u32 = 0o400000;
-    if flags & O_NOFOLLOW == 0
+    // By a link of `/dev`, as a walk from the caller's root finds it.
+    let led = |target: &[u8]| {
+        let root = c.files.root();
+        let whole = root == b"/";
+        let from = if whole {
+            target.to_vec()
+        } else {
+            [&root[..], target].concat()
+        };
+        let view = crate::proc_mounts::current();
+        match crate::proc_mounts::viewing(view, || generated_place(c, &from, true)) {
+            Some((file, place)) => mount_reached(c, None, &file, Some(&place), flags),
+            // In the kernel's own `/proc`.
+            None if whole => mount_reached(c, None, target, None, flags),
+            None => None,
+        }
+    };
+    let dots = |p: &[u8]| {
+        p.split(|&b| b == b'/')
+            .any(|name| name == b"." || name == b"..")
+    };
+    if dots(p) {
+        let walked = generated_dots(c, p).ok()?;
+        return if dots(&walked) {
+            // The file system's walk goes on with them.
+            None
+        } else if in_proc(&walked) && !in_proc(p) {
+            led(&walked)
+        } else {
+            let shown = shown.filter(|_| in_proc(&walked) == in_proc(p));
+            mount_reached(c, folder, &walked, shown, flags)
+        };
+    }
+    if (flags & O_NOFOLLOW == 0 || p.ends_with(b"/"))
         && let Some(crate::devices::Entry::Link(target)) =
             crate::devices::entry(crate::permissions::trimmed(p))
     {
-        let view = crate::proc_mounts::current();
-        let led = crate::proc_mounts::viewing(view, || generated_place(c, target, true));
-        if let Some((file, place)) = led {
-            return mount_reached(c, None, &file, Some(&place), flags);
-        }
+        return led(target);
     }
     let own = Generated::of(p).kernels();
     let base = generated_mount(p).filter(|_| own).map(|(_, base, _)| base);

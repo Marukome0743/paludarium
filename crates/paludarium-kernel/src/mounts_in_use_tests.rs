@@ -1202,7 +1202,13 @@ fn an_open_out_of_a_proc_folder_is_in_the_file_system_it_comes_to() {
 /// an open of it keeps in use.
 #[test]
 fn an_open_of_dev_fd_keeps_the_mount_it_leads_to_in_use() {
-    for path in ["/proc/self/fd", "/dev/fd", "/dev/fd/"] {
+    for path in [
+        "/proc/self/fd",
+        "/dev/fd",
+        "/dev/fd/",
+        "/dev/fd/.",
+        "/dev/fd/..",
+    ] {
         let mut e = Env::new();
         let (at, kind) = (e.put(0, "/proc"), e.put(1, "proc"));
         assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
@@ -1210,5 +1216,94 @@ fn an_open_of_dev_fd_keeps_the_mount_it_leads_to_in_use() {
         assert_eq!(e.on(UMOUNT2, "/proc", [0, 0]), EBUSY, "{path}");
         close(&mut e, fd);
         assert_eq!(e.on(UMOUNT2, "/proc", [0, 0]), 0, "{path}");
+    }
+}
+
+/// `/dev/fd` below the root of `chroot` leads to the `/proc` there, not to the
+/// one outside.
+#[test]
+fn an_open_of_dev_fd_below_a_new_root_keeps_the_proc_there() {
+    let mut e = Env::new();
+    for dir in ["/tmp/j", "/tmp/j/dev", "/tmp/j/proc"] {
+        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+    }
+    assert_eq!(e.bind("/dev", "/tmp/j/dev"), 0);
+    for place in ["/proc", "/tmp/j/proc"] {
+        let (at, kind) = (e.put(0, place), e.put(1, "proc"));
+        assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0, "{place}");
+    }
+    let outside = opened(&mut e, "/", O_PATH);
+    assert_eq!(e.on(CHROOT, "/tmp/j", [0, 0]), 0);
+    let fd = opened(&mut e, "/dev/fd", 0o200000);
+    const FCHDIR: u64 = 81;
+    assert_eq!(e.call(FCHDIR, [outside, 0, 0, 0, 0]), 0);
+    assert_eq!(e.on(CHROOT, ".", [0, 0]), 0);
+    assert_eq!(e.on(UMOUNT2, "/proc", [0, 0]), 0);
+    assert_eq!(e.on(UMOUNT2, "/tmp/j/proc", [0, 0]), EBUSY);
+    close(&mut e, fd);
+    assert_eq!(e.on(UMOUNT2, "/tmp/j/proc", [0, 0]), 0);
+}
+
+/// `/dev/fd` keeps the `/proc` from start-up in use too, and a name after its
+/// dots is on that mount.
+#[test]
+fn an_open_of_dev_fd_is_on_the_proc_from_start_up() {
+    for path in ["/proc/self/fd", "/dev/fd", "/dev/fd/."] {
+        let mut e = Env::new();
+        assert_eq!(e.on(MKDIR, "/tmp/n", [0o755, 0]), 0);
+        assert_eq!(e.mount("/tmp/n", 0), 0);
+        assert_eq!(e.on(MKDIR, "/tmp/n/old", [0o755, 0]), 0);
+        let fd = opened(&mut e, path, 0o200000);
+        let old = e.put(1, "/tmp/n/old");
+        assert_eq!(e.on(PIVOT_ROOT, "/tmp/n", [old, 0]), 0);
+        assert_eq!(e.on(CHDIR, "/", [0, 0]), 0);
+        assert_eq!(e.on(UMOUNT2, "/old/proc", [0, 0]), EBUSY, "{path}");
+        close(&mut e, fd);
+        assert_eq!(e.on(UMOUNT2, "/old/proc", [0, 0]), 0, "{path}");
+    }
+    for mounted in [false, true] {
+        let mut e = Env::new();
+        if mounted {
+            let (at, kind) = (e.put(0, "/proc"), e.put(1, "proc"));
+            assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+        }
+        let fd = opened(&mut e, "/dev/fd/../comm", 1);
+        assert_eq!(read_only(&mut e, "/proc", false), EBUSY, "{mounted}");
+        close(&mut e, fd);
+        assert_eq!(read_only(&mut e, "/proc", false), 0, "{mounted}");
+        assert_eq!(e.on(OPEN, "/dev/fd/../comm", [1, 0]), EROFS, "{mounted}");
+    }
+}
+
+/// A path that leaves `/proc` by `..` is on the mount it comes to.
+#[test]
+fn an_open_that_leaves_proc_is_not_on_its_mount() {
+    const FSTATFS: u64 = 138;
+    const FLAGS: u64 = 80;
+    for mounted in [false, true] {
+        let mut e = Env::new();
+        if mounted {
+            let (at, kind) = (e.put(0, "/proc"), e.put(1, "proc"));
+            assert_eq!(e.call(MOUNT, [kind, at, kind, 2, 0]), 0);
+        }
+        let mut flags_of = |path: &str| {
+            let fd = opened(&mut e, path, 0o200000);
+            let at = e.put(4, "");
+            assert_eq!(e.call(FSTATFS, [fd, at, 0, 0, 0]), 0);
+            let mut flags = [0; 8];
+            let from = paludarium_types::GuestAddr(at + FLAGS);
+            e.m.read(from, &mut flags).unwrap();
+            close(&mut e, fd);
+            u64::from_le_bytes(flags)
+        };
+        assert_eq!(flags_of("/proc/.."), flags_of("/"), "{mounted}");
+        assert_ne!(flags_of("/proc"), flags_of("/"), "{mounted}");
+        let fd = opened(&mut e, "/proc/../dev/shm/f", 0o101);
+        assert_eq!(read_only(&mut e, "/proc", false), 0, "{mounted}");
+        close(&mut e, fd);
+        for flags in [1, 0o1000, 0o1101] {
+            let fd = opened(&mut e, "/proc/../dev/shm/f", flags);
+            close(&mut e, fd);
+        }
     }
 }
