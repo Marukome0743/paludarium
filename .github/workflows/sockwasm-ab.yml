@@ -1,0 +1,42 @@
+# Throwaway: the WebAssembly package's connections to the host, against the version before.
+name: Socket memory A/B (WebAssembly)
+on:
+  push:
+    branches: ['measure-sockwasm-ab']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  ab:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [speed]
+        way: [direct]
+        again: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 'latest'
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          args: component add rust-src --toolchain $RUST_TOOLCHAIN
+      - name: Build both sides
+        run: |
+          lscpu | grep 'Model name'
+          B=$PWD/.github/sockbench
+          gcc -static -nostdlib -O2 -ffreestanding -fno-stack-protector -fno-pic -no-pie -mno-red-zone -o "$B/sockbench" "$B/sockbench.c"
+          git worktree add ../old 2bb85b01c7b5978cbccc43cbf3c04823f530528e
+          (cd ../old && bash mise-tasks/wasm/build.sh && cp -R packages/paludarium-wasm "$B/main-pkg")
+          bash mise-tasks/wasm/build.sh && cp -R packages/paludarium-wasm "$B/new-pkg"
+          for v in base A; do cp -R "$B/new-pkg" "$B/$v-pkg"; cp "$B/coordinator-$v.mjs" "$B/$v-pkg/coordinator.mjs"; done
+      - name: Time
+        run: python3 .github/sockbench/first6.py ${{ matrix.what }} ${{ matrix.way }} 61 256
