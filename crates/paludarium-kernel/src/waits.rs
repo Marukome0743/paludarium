@@ -117,7 +117,10 @@ pub(crate) enum Found {
     /// There are bytes to take, or room to give some.
     Ready,
     /// The same, of a file for which Linux wakes only the first of the tasks
-    /// that wait: one that finds nothing after all was not woken.
+    /// that wait. One that finds nothing after all is taken not to have been
+    /// woken, which is so where another waited longer. Nothing here tells who
+    /// did: where this task had, and one that never waited took what there
+    /// was, Linux counts the wake-up.
     First,
     /// Nothing yet: the call sleeps on.
     Nothing,
@@ -730,6 +733,8 @@ mod tests {
             (Found::Ready, false, true),
         ] {
             for measured in [false, true] {
+                // The thread keeps what its first host told.
+                MEASURED.with(|known| known.set(None));
                 let host = RecordingHost::new();
                 let group = throttled_group(&host);
                 let base = if measured {
@@ -747,6 +752,8 @@ mod tests {
                 until(&host, ClockId::Monotonic, 1050 * MS, &cancel).unwrap();
                 slept.waited();
                 let before = group.sched(5).dl;
+                let wake = if measured { Wake::Waited } else { Wake::Set };
+                assert_eq!(before.wake, wake);
                 let attempt = || if left { Ok(()) } else { Err(Errno::EAGAIN) };
                 let result = slept.attempt(&host, || found, attempt);
                 let row = format!("{found:?} left={left} measured={measured}");

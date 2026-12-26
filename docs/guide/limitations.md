@@ -2889,17 +2889,24 @@ still follow 7.0 and are moving to master
   Being implemented too: only these blocked calls count their wakeup before
   they do their work, as Linux does: a read or write of a pipe, a `splice`,
   `tee` or `vmsplice` that waits for bytes in a pipe, a `splice` from a file or
-  a socket, a `sendfile` or a `vmsplice` that waits for room in one, a read of an `AF_UNIX` stream, of TCP,
-  of an eventfd, of inotify or of fanotify, and an `accept` on an `AF_UNIX`
-  listener. Any other blocked call may do its work first, and so may these
-  where they end with an error or at the end of the file, or read a stream that
-  has a byte sent with `MSG_OOB` in its queue or `SO_PEEK_OFF` set. A task that
-  has to wait for its next period then waits after it took or gave something, or
-  took a pending error, where Linux makes it wait before. Where another task
-  took first what the task waited for too, Linux counts the wakeup if the file
-  wakes all that wait, as TCP, an eventfd, inotify and fanotify do; here it may
-  not count. Which of the tasks that wait for one pipe or listener gets what
-  comes is not settled here either: on Linux it is the one that waited longest.
+  a socket, a `sendfile` or a `vmsplice` that waits for room in one, a read of
+  an `AF_UNIX` stream, of TCP, of an eventfd, of inotify or of fanotify, and an
+  `accept` on an `AF_UNIX` listener. Of `msgrcv`, `semop`, `mq_receive` and
+  `mq_send`, the task that wakes them does the work, as on Linux. Any other
+  blocked call may do its work first, and so may the calls named first where
+  they end with an error or at the end of the file, or read a stream that has a
+  byte sent with `MSG_OOB` in its queue or `SO_PEEK_OFF` set. A task that has to
+  wait for its next period then waits after it took or gave something, or took a
+  pending error, where Linux makes it wait before.
+  Being implemented too: a blocked call for which something came that another
+  task took first. On Linux only the task that waited longest wakes for a read
+  or a write of a pipe and for an `accept` on an `AF_UNIX` listener, and the
+  others of the calls named first wake with all that wait; a wakeup counts
+  whoever gets what came. Here any of the tasks that wait may get it, and the
+  wakeup of a call that got nothing may not count. For that read, write or
+  `accept` it never does: where the task waited alone and one that never waited
+  took what came, Linux 7.4 makes the task wait for one more period the next
+  time something comes, and here it goes at once.
 - **Priority-inheritance futexes**: the locks and unlocks work (see
   Features), with these differences from Linux:
   - The raised priority shows only in `/proc/<pid>/stat`: the emulator
