@@ -3102,7 +3102,8 @@ still follow 7.0 and are moving to master
   (Docker turns forwarding on, Ubuntu reverse path filtering to 2); it
   takes `accept_local`, `send_redirects`, `shared_media` and
   `route_localnet` to be as built, which have no files. A guest that uses the
-  host's sockets has no `/proc/sys/net` in its first network namespace. Elsewhere
+  host's sockets has no `/proc/sys/net` in its first network namespace, and a
+  `..` after that name in `/proc` is `ENOENT`, as after any that is not there. Elsewhere
   `/proc/sys/net` has only `ip_forward`,
   `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
   `fib_multipath_hash_fields`, `fib_multipath_use_neigh`,

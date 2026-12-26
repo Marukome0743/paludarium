@@ -327,6 +327,47 @@ static void beside(const char *top, const char *proc) {
     fflush(stdout);
 }
 
+/* What a `..` after each name of /proc gives in another mount of it, by where
+   the name is and whether that mount's links are followed: a directory of
+   /proc's is no link, whatever its name. */
+static void named(const char *top) {
+    static const char *const names[] = {
+        "%d/net", "%d/ns", "%d/fd", "%d/task/%d/net", "sys/net", "net", "thread-self", "self/net",
+        "%d/cwd", "%d/root", "%d/task/%d/cwd", "%d/exe", "%d/ns/mnt", "%d/fd/99", "self/fd/99",
+    };
+    static const char *const after[] = {"/..", "/./..", "/../"};
+    char path[128], name[64];
+    struct stat st;
+    int pid = getpid(), here = open(".", O_RDONLY | O_DIRECTORY);
+    /* In a network namespace of its own, where the emulator has /proc/sys/net. */
+    if (unshare(CLONE_NEWNET)) printf("unshare\n");
+    static const char *const own[] = {"/proc/sys/net/..", "/proc/sys/net/../.", "/proc/sys/net/../.."};
+    for (size_t i = 0; i < COUNT(own); i++) {
+        printf("%s: %d", own[i], error(stat(own[i], &st)));
+        printf(" %d", error(mkdir(own[i], 0755)));
+        printf(" %d\n", error(unlink(own[i])));
+    }
+    for (int followed = 1; followed >= 0; followed--) {
+        if (!followed && mount(NULL, "proc", NULL, MS_REMOUNT | MS_BIND | 256 /* MS_NOSYMFOLLOW */, NULL)) printf("remount\n");
+        for (size_t n = 0; n < COUNT(names); n++) {
+            printf("%s, %s:", names[n], followed ? "links followed" : "none followed");
+            for (size_t i = 0; i < COUNT(after); i++) {
+                sprintf(name, names[n], pid, pid);
+                sprintf(path, "%s/proc/%s%s", top, name, after[i]);
+                printf(" %d", error(stat(path, &st)));
+                printf(" %d", error(access(path, F_OK)));
+                printf(" %d", error(chdir(path)));
+                if (fchdir(here)) printf(" back");
+                printf(" %d", error(mkdir(path, 0755)));
+                printf(" %d,", error(unlink(path)));
+            }
+            printf("\n");
+        }
+    }
+    close(here);
+    fflush(stdout);
+}
+
 /* Everything as `user`, whose links root makes first. */
 static int as(int user, const char *top, int at) {
     static char paths[COUNT(ways)][COUNT(below) + 1][COUNT(files)][2][96];
@@ -400,6 +441,7 @@ int main(int argc, char **argv) {
         others(top, at, from, COUNT(from), 0);
         beside(top, "");
         beside(top, top);
+        named(top);
     } else if (shm) {
         if (mount("shared", "/dev/shm", "tmpfs", 0, "mode=755") || chdir("/dev/shm")) return 1;
         at = open(".", O_RDONLY | O_DIRECTORY);

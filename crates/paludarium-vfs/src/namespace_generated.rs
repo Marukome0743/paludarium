@@ -212,20 +212,36 @@ impl GeneratedFs {
             && path != self.0.path.as_slice()
             && place == joined(&self.0.base, path)
     }
-    /// Whether `path`, a name a walk goes through alone, may be one of the
-    /// links to a directory that a proc file system has: one more `..` goes up
-    /// from the directory it leads to.
+    /// Whether `path`, a name a walk goes through alone, is where a proc file
+    /// system has a link that the text does not tell the end of: one more `..`
+    /// goes up from the directory it leads to, if any. So does one after a name
+    /// past such a link, and `mounts` is a file, which none goes up from. Where
+    /// it is tells: `/proc/net` is a link, `/proc/1/net` and `/proc/sys/net` none.
     pub(super) fn may_lead_elsewhere(&self, path: &[u8]) -> bool {
         if self.0.backing.is_some() || self.0.shallow {
             return false;
         }
         let file = joined(&self.0.base, path);
-        let mut names = file.rsplit(|&b| b == b'/');
-        let (last, parent) = (names.next(), names.next());
+        let names: Vec<&[u8]> = file.split(|&b| b == b'/').skip(1).collect();
+        let number = |name: &[u8]| name.iter().all(u8::is_ascii_digit);
+        let own = match names[..] {
+            [b"proc", b"thread-self" | b"net" | b"mounts"] => return true,
+            [b"proc", task, b"task", thread, ref own @ ..]
+                if (number(task) || task == b"self") && number(thread) =>
+            {
+                own
+            }
+            [b"proc", task, ref own @ ..]
+                if number(task) || matches!(task, b"self" | b"thread-self") =>
+            {
+                own
+            }
+            _ => return false,
+        };
         matches!(
-            last,
-            Some(b"cwd" | b"root" | b"exe" | b"thread-self" | b"net" | b"mounts")
-        ) || matches!(parent, Some(b"fd" | b"map_files" | b"ns"))
+            own,
+            [b"exe" | b"mounts"] | [b"cwd" | b"root", ..] | [b"fd" | b"map_files" | b"ns", _, ..]
+        )
     }
     /// The file system that holds the names the kernel does not make
     /// ([`GeneratedSource::backing`]), if any.

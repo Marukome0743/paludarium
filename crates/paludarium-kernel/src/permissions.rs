@@ -91,6 +91,19 @@ fn directory_of(files: &Files, dir: u64, raw: &[u8]) -> Option<Vec<u8>> {
     files.path(dir, parent.to_vec()).ok()
 }
 
+/// Whether the last `.` or `..` of `raw` comes after a directory. One that a
+/// link of `/proc` leads to is known by where the whole path does.
+fn in_directory(files: &Files, dir: u64, raw: &[u8]) -> bool {
+    let is_one = |path: Vec<u8>| {
+        files
+            .fs()
+            .metadata(&path, true)
+            .is_ok_and(|stat| stat.mode & TYPE == DIRECTORY)
+    };
+    directory_of(files, dir, raw).is_some_and(is_one)
+        || files.path(dir, raw.to_vec()).is_ok_and(is_one)
+}
+
 /// What `filename_create` says of a last name to make, once the directory
 /// it is in is found, before the mount or the file system has a say: one
 /// that is no name (`.`, `..` or a root) is there (`EEXIST`), and so is
@@ -113,13 +126,7 @@ pub(crate) fn new_name(files: &Files, dir: u64, raw: &[u8], directory: bool) -> 
             Err(error) => error,
         });
     }
-    let found = trimmed(raw).is_empty()
-        || directory_of(files, dir, raw).is_some_and(|parent| {
-            files
-                .fs()
-                .metadata(&parent, true)
-                .is_ok_and(|stat| stat.mode & TYPE == DIRECTORY)
-        });
+    let found = trimmed(raw).is_empty() || in_directory(files, dir, raw);
     if found { Err(Errno::EEXIST) } else { Ok(()) }
 }
 /// `rmdir` and `unlink` of a last name that is no name, once the
@@ -131,28 +138,21 @@ pub(crate) fn removable_name(
     raw: &[u8],
     directory: bool,
 ) -> Result<(), Errno> {
-    const ENOTEMPTY: Errno = Errno(39);
-    const EBUSY: Errno = Errno(16);
     if last_is_name(raw) {
         return Ok(());
     }
+    const ENOTEMPTY: Errno = Errno(39);
+    const EBUSY: Errno = Errno(16);
     let name = trimmed(raw);
-    let refused = |error: Errno| Err(if directory { error } else { Errno::EISDIR });
-    if name.is_empty() {
-        return refused(EBUSY);
-    }
-    let Some(parent) = directory_of(files, dir, raw) else {
+    if !name.is_empty() && !in_directory(files, dir, raw) {
         return Ok(());
-    };
-    match files.fs().metadata(&parent, true) {
-        Ok(stat) if stat.mode & TYPE == DIRECTORY => {}
-        _ => return Ok(()),
     }
-    if name.ends_with(b"..") {
-        refused(ENOTEMPTY)
-    } else {
-        refused(Errno::EINVAL)
-    }
+    Err(match name {
+        _ if !directory => Errno::EISDIR,
+        [] => EBUSY,
+        name if name.ends_with(b"..") => ENOTEMPTY,
+        _ => Errno::EINVAL,
+    })
 }
 /// `mnt_want_write` of the mount holding the file at `path`, its last
 /// link followed with `follow`: `EROFS` when it or its superblock is

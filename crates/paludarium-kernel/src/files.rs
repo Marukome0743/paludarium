@@ -2221,7 +2221,8 @@ impl Files {
             let led = self.led.borrow();
             let known = led.iter().find_map(|(read, led)| {
                 let rest = p.strip_prefix(&read[..])?;
-                (rest.is_empty() || rest[0] == b'/').then(|| [led, rest].concat())
+                (rest.is_empty() && !led.is_empty() || rest.first() == Some(&b'/'))
+                    .then(|| [led, rest].concat())
             });
             p = match known {
                 Some(known) => known,
@@ -3457,16 +3458,37 @@ fn named_from(c: &Context<'_>, dir: u64, raw: &[u8]) -> Result<Vec<u8>, Errno> {
             Some((at, i))
         });
         let (at, end) = shown.ok_or(Errno::ENOENT)?;
-        // There is a link on the way, of this mount (`pick_link`).
-        if at.flags & paludarium_vfs::mount_flags::NOSYMFOLLOW != 0 {
+        if at.flags & paludarium_vfs::mount_flags::NOSYMFOLLOW != 0
+            && link_before_a_dot(c, &at, &p[end..])
+        {
             return Err(Errno(40)); // ELOOP
         }
         let (path, led) = led_by_magic_links(c, &at.place, &p[end..])?.ok_or(Errno::ENOENT)?;
+        // After a link to `/`, the slash is the one before the next name.
+        let to_root = led == 1 && path.get(1).is_some_and(|&b| b != b'/');
+        let led = if to_root { 0 } else { led };
         let read = p[..p.len() - (path.len() - led)].to_vec();
         let led = path[..led].to_vec();
         c.files.led.borrow_mut().push((read, led));
     }
     Err(Errno(40)) // ELOOP
+}
+/// Whether a walk from the kernel's file that is at `at` on through `rest` comes
+/// to a link, of `at`'s mount then, before the first `.` or `..`.
+fn link_before_a_dot(c: &Context<'_>, at: &paludarium_vfs::GeneratedAt, rest: &[u8]) -> bool {
+    let whole = [&at.file[..], rest].concat();
+    let end = first_dot(&whole).map_or(whole.len(), |(start, _)| start);
+    let view = crate::proc_mounts::View::of(at.instance, at.kept.as_ref());
+    crate::proc_mounts::viewing(view, || {
+        (at.file.len()..=end)
+            .filter(|&i| i == end || whole[i] == b'/')
+            .any(|i| {
+                generated_stat(c, &whole[..i], false)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(stat, ..)| stat.mode & 0o170000 == 0o120000)
+            })
+    })
 }
 /// [`Files::path`] of what [`named_from`] finds.
 fn path_from(c: &Context<'_>, dir: u64, raw: &[u8]) -> Result<Vec<u8>, Errno> {

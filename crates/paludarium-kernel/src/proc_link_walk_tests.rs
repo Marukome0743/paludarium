@@ -184,3 +184,258 @@ fn no_number_of_links_leads_past_a_closed_directory() {
         wrong.join("\n")
     );
 }
+
+/// Where a name of `/proc` is tells a link from a directory, wherever `/proc`
+/// is mounted: `/proc/net` is one, `/proc/1/net` and `/proc/sys/net` are not.
+#[test]
+fn a_dot_after_a_name_of_proc_goes_up_from_what_the_name_is() {
+    const OK: i64 = 0;
+    const ENOENT: i64 = -2;
+    const EEXIST: i64 = -17;
+    const ENOTDIR: i64 = -20;
+    const EISDIR: i64 = -21;
+    const ENOTEMPTY: i64 = -39;
+    const ELOOP: i64 = -40;
+    let mut e = Env::new();
+    for at in ["/tmp/w", "/tmp/proc", "/tmp/other"] {
+        assert_eq!(e.on(MKDIR, at, [0o755, 0]), 0);
+    }
+    for at in ["/tmp/proc", "/tmp/other"] {
+        let (from, to) = (e.put(1, "/proc"), e.put(2, at));
+        assert_eq!(e.call(165, [from, to, 0, MS_BIND, 0]), 0);
+    }
+    let to = e.put(2, "/tmp/other");
+    let flags = MS_BIND | MS_REMOUNT | NOSYMFOLLOW;
+    assert_eq!(e.call(165, [0, to, 0, flags, 0]), 0);
+    e.make("/tmp/w/file");
+    let (dir, file) = (
+        e.on(2, "/tmp/w", [0o200_000, 0]),
+        e.on(2, "/tmp/w/file", [0, 0]),
+    );
+    assert_eq!(e.on(CHDIR, "/tmp/w", [0, 0]), 0);
+    let pid = e.call(39, [0; 5]);
+    let mut wrong = Vec::new();
+    // What `..` gives after each, and where no link is followed.
+    for (name, up, unfollowed) in [
+        (format!("{pid}/net"), OK, OK),
+        (format!("{pid}/ns"), OK, OK),
+        (format!("{pid}/fd"), OK, OK),
+        (format!("{pid}/task/{pid}/net"), OK, OK),
+        ("sys/net".into(), OK, OK),
+        ("net".into(), OK, ELOOP),
+        ("thread-self".into(), OK, ELOOP),
+        ("self/net".into(), OK, ELOOP),
+        (format!("{pid}/cwd"), OK, ELOOP),
+        (format!("{pid}/root"), OK, ELOOP),
+        (format!("{pid}/task/{pid}/cwd"), OK, ELOOP),
+        (format!("{pid}/fd/{dir}"), OK, ELOOP),
+        (format!("{pid}/fd/{file}"), ENOTDIR, ELOOP),
+        (format!("{pid}/exe"), ENOTDIR, ELOOP),
+        (format!("{pid}/ns/mnt"), ENOTDIR, ELOOP),
+        (format!("{pid}/fd/99"), ENOENT, ENOENT),
+        ("self/fd/99".into(), ENOENT, ELOOP),
+    ] {
+        for (place, up) in [("/tmp/proc", up), ("/tmp/other", unfollowed)] {
+            for after in ["/..", "/./..", "/../"] {
+                let path = format!("{place}/{name}{after}");
+                let there = |error| if up == OK { error } else { up };
+                for (call, number, arguments, expected) in [
+                    ("stat", 4, [0x60_4000, 0], up),
+                    ("access", 21, [0, 0], up),
+                    ("chdir", CHDIR, [0, 0], up),
+                    ("mkdir", MKDIR, [0o755, 0], there(EEXIST)),
+                    ("unlink", 87, [0, 0], there(EISDIR)),
+                    ("rmdir", 84, [0, 0], there(ENOTEMPTY)),
+                ] {
+                    // There is no `/proc/sys/net` here to make names in: see
+                    // `a_dot_after_proc_sys_net_is_by_whose_sockets_the_guest_uses`.
+                    if name == "sys/net" && matches!(call, "mkdir" | "unlink" | "rmdir") {
+                        continue;
+                    }
+                    let got = e.on(number, &path, arguments);
+                    assert_eq!(e.on(CHDIR, "/tmp/w", [0, 0]), 0);
+                    if got != expected {
+                        wrong.push(format!("{call} {path}: {got}, not {expected}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A guest that uses the host's sockets has no `/proc/sys/net`, so `..` after it
+/// is answered as after any name that is not there, where Linux, which always
+/// has it, finds a directory. In a network namespace of the guest's own it is
+/// there, with Linux's answers.
+#[test]
+fn a_dot_after_proc_sys_net_is_by_whose_sockets_the_guest_uses() {
+    const NEWNET: u64 = 0x4000_0000;
+    let mut e = Env::new();
+    for (own, there, made, removed) in [(false, -2, -2, -2), (true, 0, -17, -21)] {
+        if own {
+            assert_eq!(e.call(272, [NEWNET, 0, 0, 0, 0]), 0);
+        }
+        for path in [
+            "/proc/sys/net/..",
+            "/proc/sys/net/../.",
+            "/proc/sys/net/../..",
+        ] {
+            let got = [
+                e.on(4, path, [0x60_4000, 0]),
+                e.on(MKDIR, path, [0o755, 0]),
+                e.on(87, path, [0, 0]),
+            ];
+            assert_eq!(got, [there, made, removed], "{path}, own sockets: {own}");
+        }
+    }
+}
+
+/// A link before others and a `..` is not missed: the mount that the second one
+/// is on refuses it still, and a file has nothing above it.
+#[test]
+fn a_dot_after_a_name_past_a_link_of_proc_is_asked_of_each_mount() {
+    let mut e = Env::new();
+    for at in ["/tmp/proc", "/tmp/other", "/tmp/w", "/tmp/w/in"] {
+        assert_eq!(e.on(MKDIR, at, [0o755, 0]), 0);
+    }
+    for at in ["/tmp/proc", "/tmp/other"] {
+        let (from, to) = (e.put(1, "/proc"), e.put(2, at));
+        assert_eq!(e.call(165, [from, to, 0, MS_BIND, 0]), 0);
+    }
+    let to = e.put(2, "/tmp/other");
+    let flags = MS_BIND | MS_REMOUNT | NOSYMFOLLOW;
+    assert_eq!(e.call(165, [0, to, 0, flags, 0]), 0);
+    let past = ["root", "cwd"].map(|link| format!("/tmp/proc/self/{link}"));
+    for link in past {
+        for (rest, expected) in [
+            ("/tmp/w/in/..", 0),
+            ("/tmp/w/in/../in", 0),
+            ("/tmp/w/none/..", -2),
+            ("/tmp/other/self/root/../tmp/w", -40),
+            ("/tmp/other/self/cwd/../tmp/w", -40),
+        ] {
+            let path = format!("{link}{rest}");
+            assert_eq!(e.on(CHDIR, "/", [0, 0]), 0);
+            let got = [e.on(4, &path, [0x60_4000, 0]), e.on(21, &path, [0, 0])];
+            assert_eq!(got, [expected; 2], "{path}");
+        }
+    }
+    for path in ["/tmp/proc/self/mounts/..", "/tmp/proc/self/mounts/../comm"] {
+        assert_eq!(e.on(4, path, [0x60_4000, 0]), -20, "{path}");
+    }
+}
+
+/// Each way of a table: names after a link of `/proc` and dots after those, once
+/// or by a second link too, and each mount refusing links in turn. One with a
+/// `..` leads to the directory that these tell from where the link does.
+#[test]
+fn names_and_dots_after_a_link_of_proc_lead_where_they_say() {
+    const NAMES: [&str; 3] = ["/a", "/b", "/c"];
+    let mut e = Env::new();
+    for at in [
+        "/tmp/a",
+        "/tmp/a/b",
+        "/tmp/a/b/c",
+        "/tmp/proc",
+        "/tmp/other",
+    ] {
+        assert_eq!(e.on(MKDIR, at, [0o755, 0]), 0);
+    }
+    for at in ["/tmp/proc", "/tmp/other"] {
+        let (from, to) = (e.put(1, "/proc"), e.put(2, at));
+        assert_eq!(e.call(165, [from, to, 0, MS_BIND, 0]), 0);
+    }
+    let fd = e.on(2, "/tmp", [0o200_000, 0]);
+    // Each leads to `/tmp`.
+    let links = ["root/tmp".into(), "cwd".into(), format!("fd/{fd}")];
+    // The names, the dots and where they lead from `/tmp`.
+    let on = |most: usize| {
+        (0..=most).flat_map(|names| {
+            (0..=names + 1).map(move |dots| {
+                let to = if dots > names {
+                    "/".to_string()
+                } else {
+                    format!("/tmp{}", NAMES[..names - dots].concat())
+                };
+                let text = format!("{}{}", NAMES[..names].concat(), "/..".repeat(dots));
+                (text, to)
+            })
+        })
+    };
+    let mut wrong = Vec::new();
+    let mut ways = 0;
+    for refused in ["", "/proc", "/tmp/proc", "/tmp/other"] {
+        if !refused.is_empty() {
+            let to = e.put(2, refused);
+            let flags = MS_BIND | MS_REMOUNT | NOSYMFOLLOW;
+            assert_eq!(e.call(165, [0, to, 0, flags, 0]), 0);
+        }
+        for place in ["/proc", "/tmp/proc"] {
+            for link in &links {
+                for (first, at) in on(3) {
+                    let start = format!("{place}/self/{link}{first}");
+                    let mut paths = vec![(start.clone(), Ok(at.clone()))];
+                    for second in &links {
+                        for (more, to) in on(2) {
+                            let to = match (at.as_str(), refused) {
+                                ("/tmp", "/tmp/other") => Err(-40),
+                                ("/tmp", _) => Ok(to),
+                                _ => Err(-2),
+                            };
+                            paths.push((format!("{start}/other/self/{second}{more}"), to));
+                        }
+                    }
+                    for (path, to) in paths {
+                        if !path.contains("/..") {
+                            continue;
+                        }
+                        // Without a `..` after the last link of a `/proc` mounted
+                        // at another place, only these two calls find a name
+                        // past it yet.
+                        let last = path.rsplit("/self/").next().unwrap();
+                        let calls = if last.contains("/..") { 5 } else { 2 };
+                        let to = if refused == place { Err(-40) } else { to };
+                        ways += 1;
+                        assert_eq!(e.on(CHDIR, "/tmp", [0, 0]), 0);
+                        let expected = to.as_ref().map_or_else(|error| *error, |_| 0);
+                        let made = if expected == 0 { -17 } else { expected };
+                        let opened = e.on(2, &path, [0o200_000, 0]);
+                        if opened >= 0 {
+                            e.call(3, [opened as u64, 0, 0, 0, 0]);
+                        }
+                        let got = [
+                            e.on(4, &path, [0x60_4000, 0]),
+                            e.on(21, &path, [0, 0]),
+                            opened.min(0),
+                            e.on(MKDIR, &path, [0o755, 0]),
+                            e.on(CHDIR, &path, [0, 0]),
+                        ];
+                        let all = [expected, expected, expected, made, expected];
+                        let mut right = got[..calls] == all[..calls];
+                        if let (true, 5, Ok(to)) = (right, calls, &to) {
+                            let at = e.call(79, [0x60_4000, 256, 0, 0, 0]);
+                            let mut cwd = vec![0; usize::try_from(at).unwrap()];
+                            e.m.read(paludarium_types::GuestAddr(0x60_4000), &mut cwd)
+                                .unwrap();
+                            right = cwd == [to.as_bytes(), &[0]].concat();
+                        }
+                        if !right {
+                            wrong.push(format!("refused={refused} {path}: {got:?}, not {to:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        let to = e.put(2, refused);
+        if !refused.is_empty() {
+            assert_eq!(e.call(165, [0, to, 0, MS_BIND | MS_REMOUNT, 0]), 0);
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {ways}\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}

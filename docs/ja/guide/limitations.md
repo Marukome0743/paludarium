@@ -2481,6 +2481,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   フィルターを 2 にします）。ファイルのない `accept_local`、`send_redirects`、
   `shared_media`、`route_localnet` は組み込みの値とします。ホストの
   ソケットを使うゲストの最初のネットワーク名前空間には、`/proc/sys/net` がありません。
+  `/proc` でその名前のうしろに `..` を付けても、ほかのない名前と同じ `ENOENT` です。
   ほかでは、`/proc/sys/net` にあるのは、`ip_forward`、
   `fib_multipath_hash_seed`、`fib_multipath_hash_policy`、`fib_multipath_hash_fields`、
   `fib_multipath_use_neigh`、`tcp_shrink_window`、`tcp_notsent_lowat`、`auto_flowlabels`、
