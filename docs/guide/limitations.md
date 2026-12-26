@@ -2924,7 +2924,10 @@ still follow 7.0 and are moving to master
   listed once the lock it waited for has gone.
 - **File leases, in part**: delegations (`F_GETDELEG` and `F_SETDELEG`) are
   `EINVAL`.
-- **fanotify, in part**: `FAN_PRE_ACCESS` is `EOPNOTSUPP` (no file system here
+- **fanotify, in part**: being implemented: of the files the kernel makes in
+  `/proc` and `/dev`, a group hears only of reads and writes, not of opens and
+  closes, and a group that reports descriptors gets `ENOENT` as it reads the
+  event, where Linux gives it the file. `FAN_PRE_ACCESS` is `EOPNOTSUPP` (no file system here
   allows it), and `FAN_FS_ERROR` never comes, as no file system here
   reports errors. Linux's ext4 reports them, and since 7.0 its XFS, Btrfs,
   F2FS, iomap's I/O and fsverity do too, through `fserror_report`; its
