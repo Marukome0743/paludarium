@@ -1,0 +1,72 @@
+# Fork-only trial (not for a PR): opens and files made and removed, against the
+# commit below, native and Wasm, with an A/A side.
+name: Mounts in use A/B
+on:
+  push:
+    branches: ['pin-bench-*']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  ab:
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [native, wasm]
+        place: [one]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.x'
+          check-latest: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 'latest'
+      - uses: ./.github/actions/guest-toolchain
+        with:
+          packages: musl-tools
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          args: toolchain install $RUST_TOOLCHAIN --profile minimal --component rust-src
+      - run: bash scripts/rustup-retry.sh target add x86_64-unknown-linux-musl wasm32-unknown-unknown --toolchain "$RUST_TOOLCHAIN"
+      - name: Build and try the guest
+        run: |
+          # The kernel's headers after musl's own.
+          musl-gcc -static -O2 -Wall -idirafter /usr/include -idirafter /usr/include/x86_64-linux-gnu -o guest .github/pin-bench/pin-bench.c
+          for n in open read make trunc proc proc-write; do echo "$n $(sudo ./guest $n ${{ matrix.place }} 1000)"; done
+      - name: Build the old and the new commit, native and Wasm
+        run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)'
+          node --version
+          NEW=$(git rev-parse HEAD^)
+          BASE=$(git rev-parse HEAD^^)
+          echo "old $BASE new $NEW"
+          git worktree add ../old "$BASE"
+          git worktree add ../new "$NEW"
+          for v in old new; do
+            if [ "${{ matrix.kind }}" = wasm ]; then
+              (cd ../$v && bash mise-tasks/wasm/build.sh)
+              mkdir -p pkg; cp -R ../$v/packages/paludarium-wasm pkg/$v
+            else
+              (cd ../$v && cargo build --release --locked)
+              cp ../$v/target/release/paludarium n-$v
+            fi
+          done
+          if [ "${{ matrix.kind }}" = wasm ]; then cp -R pkg/old pkg/same; else cp n-old n-same; fi
+      - name: Time
+        run: python3 .github/pin-bench/time.py ${{ matrix.kind }} 40 ${{ matrix.place }} > times.txt
+      - name: Compare
+        run: |
+          {
+            echo "${{ matrix.kind }} ${{ matrix.place }}"
+            grep -m1 'Model name' < <(lscpu) || true
+            python3 .github/jit-bench/ab.py times.txt
+          } | tee summary.txt
