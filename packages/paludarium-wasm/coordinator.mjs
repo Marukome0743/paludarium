@@ -1,6 +1,6 @@
 import { channel, imports, isWebKit, spawnWorker, listen, stopWorker, putBuffer, takeBuffer } from "./worker-support.mjs";
 import { costSnapshot } from "./jit-support.mjs";
-import { VERSION, WINDOW, LIMITED_WINDOW, ENETUNREACH, ECONNRESET, canonicalIp, errnoOf, joinAddress, splitAddress } from "./relay-protocol.mjs";
+import { VERSION, WINDOW, ENETUNREACH, ECONNRESET, canonicalIp, errnoOf, joinAddress, splitAddress } from "./relay-protocol.mjs";
 const port = await channel();
 const encoder = new TextEncoder(), decoder = new TextDecoder();
 let module, memory, e;
@@ -100,8 +100,8 @@ function relayLookup(job, name) {
 /** A connection through the relay, with the part of net.Socket's interface the coordinator uses. */
 function relaySocket(job, target) {
   const listeners = new Map(), tickets = [...(job.tickets.get(target.ip) ?? [])].map(([name, ticket]) => ({ name, ticket }));
-  const ws = relayWebSocket(job.relay, { op: "open", address: joinAddress(target.ip, target.port), tickets, ...(job.limited && { window: LIMITED_WINDOW }) });
-  let state = "connecting", failed = false, ended = false, sentEnd = false, paused = false, held = 0, unreported = 0, unacked = 0, noDelay = false, draining = false, granted = 0, windowed = false;
+  const ws = relayWebSocket(job.relay, { op: "open", address: joinAddress(target.ip, target.port), tickets });
+  let state = "connecting", failed = false, ended = false, sentEnd = false, paused = false, held = 0, unreported = 0, unacked = 0, noDelay = false, draining = false;
   const emit = (event, value) => { for (const listener of [...(listeners.get(event) ?? [])]) { if (listener.once) listeners.get(event).delete(listener); listener.callback(value); } };
   const add = (event, callback, once) => { if (!listeners.has(event)) listeners.set(event, new Set()); listeners.get(event).add({ callback, once }); return socket; };
   const send = value => { if (ws.readyState === WebSocket.OPEN) ws.send(value); };
@@ -110,14 +110,11 @@ function relaySocket(job, target) {
   const fail = errno => { if (!failed) { failed = true; emit("error", { paludariumErrno: errno }); } };
   // The client closes the WebSocket, once both sides ended or the relay reported an error: the relay leaves it to the client.
   const finish = () => { if (state === "closed") return; state = "closed"; if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) ws.close(1000); emit("close"); };
-  // Under limits.memory what was sent counts until the relay has written it, also after both ends.
-  const over = () => { if (sentEnd && ended && !(job.limited && unacked > 0)) finish(); };
   ws.addEventListener("message", event => {
     if (typeof event.data !== "string") {
       if (state !== "open") return;
       const bytes = new Uint8Array(event.data);
-      if (job.limited) granted -= bytes.length;
-      else if (paused) held += bytes.length; else { unreported += bytes.length; credit(false); }
+      if (paused) held += bytes.length; else { unreported += bytes.length; credit(false); }
       emit("data", bytes);
       return;
     }
@@ -125,18 +122,13 @@ function relaySocket(job, target) {
     try { message = JSON.parse(event.data); } catch { message = undefined; }
     if (message?.op === "connected" && state === "connecting") {
       const local = splitAddress(message.local);
-      // A relay from before windows says none, and sends WINDOW ahead whatever it was asked for.
-      windowed = Number.isSafeInteger(message.window) && message.window > 0; granted = windowed ? message.window : WINDOW;
       state = "open"; socket.localAddress = local?.ip ?? "0.0.0.0"; socket.localPort = local?.port ?? 0;
       if (noDelay) send(JSON.stringify({ op: "nodelay", on: true }));
       emit("connect");
     } else if (message?.op === "credit" && Number.isSafeInteger(message.bytes) && message.bytes >= 0) {
       unacked = Math.max(0, unacked - message.bytes);
-      emit("sent", message.bytes);
       if (draining && unacked < WINDOW) { draining = false; emit("drain"); }
-      over();
-    } else if (message?.op === "withdrawn" && Number.isSafeInteger(message.bytes) && message.bytes >= 0) { granted -= message.bytes; emit("withdrawn"); }
-    else if (message?.op === "end") { ended = true; emit("end"); over(); }
+    } else if (message?.op === "end") { ended = true; emit("end"); if (sentEnd) finish(); }
     else if (message?.op === "failed") { fail(message.errno); finish(); }
   });
   // A WebSocket that closed before the client closed it is lost: unreachable before connecting, a reset after.
@@ -157,17 +149,8 @@ function relaySocket(job, target) {
       draining = true;
       return false;
     },
-    end() { if (sentEnd) return; sentEnd = true; send(JSON.stringify({ op: "end" })); over(); },
+    end() { if (sentEnd) return; sentEnd = true; send(JSON.stringify({ op: "end" })); if (ended) finish(); },
     destroy() { finish(); },
-    // Under limits.memory the relay sends only what may count: `granted` bytes may be on the way, and `grant` credits
-    // it what makes them `bytes`. `withdraw` takes back what is more than that, as far as it has not been sent.
-    get granted() { return granted; },
-    get windowed() { return windowed; },
-    grant(bytes) {
-      const more = bytes - granted;
-      if (more > 0 && (granted <= 0 || more >= bytes / 4)) { granted += more; send(JSON.stringify({ op: "credit", bytes: more })); }
-    },
-    withdraw(bytes) { if (granted > bytes) send(JSON.stringify({ op: "withdraw", bytes: granted - bytes })); },
     pause() { paused = true; },
     resume() { if (!paused) return; paused = false; unreported += held; held = 0; credit(true); },
     setNoDelay(on) { noDelay = on; if (state === "open") send(JSON.stringify({ op: "nodelay", on })); },
@@ -180,9 +163,10 @@ function relaySocket(job, target) {
  * time though the stream had no room then; the peer's end follows the last of them.
  */
 function deliver(entry) {
-  if (entry.limited) return deliverLimited(entry);
   if (!entry.pending) return;
-  const accepted = withBytes(entry.pending, id => e.net_receive_at(entry.id, id, entry.first, performance.now() - entry.last));
+  // A counted socket's byte waits until it may count; a stream that takes it takes all.
+  const accepted = !entry.counted ? withBytes(entry.pending, id => e.net_receive_at(entry.id, id, entry.first, performance.now() - entry.last))
+    : e.net_wants(entry.id) > 0 ? (give(entry, entry.pending), entry.pending.length) : 0;
   if (accepted < 0) { entry.socket.destroy(); return; }
   entry.pending = accepted < entry.pending.length ? entry.pending.subarray(accepted) : null;
   if (entry.pending) { entry.socket.pause(); return; }
@@ -190,36 +174,48 @@ function deliver(entry) {
   if (entry.peerEnded) e.net_end(entry.id);
   settle(entry);
 }
-/**
- * The same under limits.memory: the stream takes all that comes, which counts at once, and only as much is let
- * come as may count (`net_wants`): a relay is sent credit for no more, and a socket of this process reads into a
- * buffer no longer than that. While bytes go on coming and the limit has ample room, more of them count before they
- * come (`net_expect`). While nothing may come such a socket still reads one byte, as nothing else tells the
- * peer's end or a reset from more bytes: that byte waits here, with the socket paused.
- */
-function deliverLimited(entry) {
-  if (entry.pending) {
-    if (e.net_wants(entry.id) === 0) { entry.socket.pause(); return; }
-    give(entry, entry.pending); entry.pending = null;
-    if (entry.peerEnded) e.net_end(entry.id);
-  }
-  if (entry.closed) { settle(entry); return; }
-  if (!entry.job.relay) { entry.socket.resume(); return; }
-  const wants = e.net_wants(entry.id), ahead = Math.min(WINDOW, entry.came) - LIMITED_WINDOW;
-  if (wants > 0) entry.socket.grant(wants < LIMITED_WINDOW || ahead <= 0 || !entry.socket.windowed ? wants : LIMITED_WINDOW + e.net_expect(entry.id, ahead));
-  if (entry.socket.granted > LIMITED_WINDOW && !entry.quiet) entry.quiet = setTimeout(quiet, QUIET_MS, entry);
-}
-/** How long a relay may send more than LIMITED_WINDOW ahead with nothing coming. */
-const QUIET_MS = 100;
-/** Takes back what a relay may send beyond LIMITED_WINDOW, which counts, once nothing came for a while. */
-function quiet(entry) {
-  entry.quiet = undefined;
-  if (abandoned || entry.released || !entry.socket.windowed) return;
-  const left = entry.last + QUIET_MS - performance.now();
-  if (left > 0) { entry.quiet = setTimeout(quiet, left, entry); return; }
-  entry.came = 0; entry.socket.withdraw(LIMITED_WINDOW);
-}
 function give(entry, bytes) { withBytes(bytes, id => e.net_receive_all(entry.id, id, entry.first, performance.now() - entry.last)); }
+/** The most a counted socket reads at once: a short read, which may pass the limit by that much, and a long one, which counts before it starts. */
+const SHORT_READ = 16 * 1024, LONG_READ = 64 * 1024;
+/** How long nothing comes before the storage of what came is given back, as the native driver waits. */
+const QUIET_MS = 10;
+/**
+ * How a socket of this process reads under limits.memory: each read is told as the one before it ends how many
+ * bytes it may bring, and those it brings count at once. A read is short, of no more than may count
+ * (`net_wants`), or, while a long transfer goes on and the limit has ample room, a long one that counts from its
+ * start until its bytes come (`net_expect`). While nothing may count it still reads one byte, as nothing else
+ * tells the peer's end or a reset from more bytes: that byte waits (`deliver`), with the socket paused. What
+ * comes for a stream the guest has closed is read too, and dropped.
+ */
+function countedReads(id, received) {
+  const short = new Uint8Array(SHORT_READ);
+  // `burst` is what came with no pause between.
+  let long, asked = 0, full = false, burst = 0, last = 0, timer;
+  const quiet = () => {
+    timer = undefined;
+    if (abandoned || !long) return;
+    const left = last + QUIET_MS - performance.now();
+    if (left > 0) timer = setTimeout(quiet, left); else e.net_quiet(id);
+  };
+  return {
+    buffer() {
+      if (abandoned) return short;
+      asked = full && burst >= LONG_READ ? e.net_expect(id, LONG_READ) : 0;
+      if (asked) { long ??= new Uint8Array(LONG_READ); timer ??= setTimeout(quiet, QUIET_MS); return long.subarray(0, asked); }
+      if (long) { long = undefined; e.net_expect(id, 0); }
+      asked = Math.max(1, e.net_wants(id));
+      return short.subarray(0, asked);
+    },
+    callback(count, bytes) {
+      const now = performance.now();
+      burst = now - last < QUIET_MS ? burst + count : count; last = now;
+      full = count > 1 && count === asked;
+      // A byte that waits is kept: the next read uses the buffer again.
+      received(count > 1 ? bytes.subarray(0, count) : bytes.slice(0, count));
+      return true;
+    },
+  };
+}
 /** Moves what the guest queued to the socket, and passes on its shutdown and close. */
 function pump(entry) {
   if (abandoned || entry.released) return;
@@ -227,12 +223,10 @@ function pump(entry) {
   while (entry.open && !entry.blocked) {
     const id = e.net_take(entry.id, 65536);
     if (!id) break;
-    // They count against limits.memory until the host has them. A relay tells that by its credit, and a socket of this
-    // process at once: its callbacks would wait for the end of this loop, which goes on while the guest writes.
-    const bytes = takeBuffer(e, id, memory), direct = entry.limited && !entry.job.relay;
+    const bytes = takeBuffer(e, id, memory);
     entry.unsent += bytes.length;
-    const more = entry.socket.write(bytes, direct ? () => went(entry) : undefined);
-    if (direct) went(entry);
+    const more = entry.socket.write(bytes, entry.counted ? () => went(entry) : undefined);
+    went(entry);
     if (!more) { entry.blocked = true; entry.socket.once("drain", () => { entry.blocked = false; pump(entry); }); }
   }
   const state = e.net_state(entry.id);
@@ -242,21 +236,31 @@ function pump(entry) {
     settle(entry);
   } else if (state & 1 && entry.open && !entry.ended) { entry.ended = true; entry.socket.end(); }
 }
-/** How long the byte a memory limit keeps here outlasts a send that failed. */
-const PATIENCE_MS = 100;
-/** The most a socket of this process reads at once under limits.memory. */
-const READ = 64 * 1024;
-/** Tells what a socket of this process has written since the last call. */
+/**
+ * Tells what the guest sent and no longer counts against limits.memory. A socket of this process holds it until the
+ * host has it, and its `writableLength` says so at once: its callbacks would wait for the end of `pump`, which goes on
+ * while the guest writes. What goes to a relay counts no more once its WebSocket has it.
+ */
 function went(entry) {
-  const left = entry.socket.writableLength;
-  if (entry.unsent > left) { sent(entry, entry.unsent - left); entry.unsent = left; }
+  const left = entry.counted ? entry.socket.writableLength : 0;
+  if (abandoned || entry.released || entry.unsent <= left) return;
+  e.net_sent(entry.id, entry.unsent - left); entry.unsent = left;
 }
-function sent(entry, count) { if (!abandoned && !entry.released) e.net_sent(entry.id, count); }
+/** How long received bytes that memory keeps here outlast a failure while the guest takes none of them. */
+const PATIENCE_MS = 100;
+/**
+ * Under limits.memory the guest hears of a failure behind what waits here, as from a native driver. One that sends and
+ * does not read on is to hear of it too, so nothing waits longer than PATIENCE_MS without the guest taking some.
+ */
+function expire(entry, waited) {
+  if (abandoned || entry.released || !entry.pending) return;
+  if (entry.pending.length === waited) { entry.pending = null; settle(entry); } else setTimeout(expire, PATIENCE_MS, entry, entry.pending.length);
+}
 /** Releases the handle once the socket is closed and nothing received waits for a guest still using it. */
 function settle(entry) { if (entry.closed && (!entry.pending || entry.guestClosed)) release(entry); }
 function release(entry) {
   if (entry.released) return;
-  entry.released = true; clearTimeout(entry.quiet); sockets.delete(entry.id);
+  entry.released = true; sockets.delete(entry.id);
   if (!abandoned) e.net_release(entry.id);
 }
 async function netRequest(job, request) {
@@ -282,24 +286,11 @@ async function netRequest(job, request) {
   if (!job?.network) { e.net_failed(request.id, 101); e.net_release(request.id); return; }
   const target = splitAddress(request.address);
   if (!target) { e.net_failed(request.id, 22); e.net_release(request.id); return; }
-  // Under limits.memory a read is told as the one before it ends how many bytes it may take (deliverLimited), and waits
-  // with that. After one that got all it asked for, more are there: the next is longer, and counts before it comes.
-  let buffer = new Uint8Array(LIMITED_WINDOW), asked = 0, full = false, expects = false;
-  const limited = job.limited, read = limited && !job.relay && { onread: {
-    buffer: () => {
-      if (abandoned) return buffer;
-      asked = full ? e.net_expect(request.id, READ) : 0;
-      if (asked <= LIMITED_WINDOW) { if (asked || expects) e.net_expect(request.id, 0); expects = false; asked = Math.max(1, e.net_wants(request.id)); }
-      else { expects = true; if (buffer.length < READ) buffer = new Uint8Array(READ); }
-      return buffer.subarray(0, asked);
-    },
-    // A byte that waits (deliverLimited) is kept: the next read uses the buffer again.
-    callback: (count, bytes) => { full = count > 1 && count === asked; received(count > 1 ? bytes.subarray(0, count) : bytes.slice(0, count)); return true; },
-  } };
+  const counted = job.limited && !job.relay;
   // Half-open, as TCP: the peer's end leaves this side able to send.
-  const socket = job.relay ? relaySocket(job, target) : (await import("node:net")).connect({ host: target.ip, port: target.port, allowHalfOpen: true, ...read });
+  const socket = job.relay ? relaySocket(job, target) : (await import("node:net")).connect({ host: target.ip, port: target.port, allowHalfOpen: true, ...(counted && { onread: countedReads(request.id, chunk => received(chunk)) }) });
   if (abandoned) { socket.destroy(); return; }
-  const entry = { id: request.id, job, socket, limited, pending: null, first: 0, last: 0, open: false, closed: false, blocked: false, ended: false, peerEnded: false, guestClosed: false, released: false, unsent: 0, came: 0, quiet: undefined };
+  const entry = { id: request.id, job, socket, pending: null, first: 0, last: 0, open: false, closed: false, blocked: false, ended: false, peerEnded: false, guestClosed: false, released: false, counted, unsent: 0 };
   sockets.set(entry.id, entry); job.sockets.add(entry);
   socket.on("connect", () => {
     if (abandoned || entry.released) return;
@@ -312,27 +303,17 @@ async function netRequest(job, request) {
     const now = performance.now();
     if (!entry.pending) entry.first = now;
     entry.last = now;
-    if (limited) {
-      entry.came += chunk.length;
-      if (job.relay || chunk.length > 1 || e.net_wants(entry.id) > 0) give(entry, chunk); else entry.pending = chunk;
-      deliver(entry);
-      return;
-    }
+    // More than one byte was allowed as its read started.
+    if (counted && chunk.length > 1) { give(entry, chunk); return; }
     entry.pending = entry.pending ? concat(entry.pending, chunk) : chunk;
     deliver(entry);
   };
   socket.on("data", received);
-  if (limited && job.relay) {
-    socket.on("sent", count => sent(entry, count));
-    socket.on("withdrawn", () => { if (abandoned || entry.released) return; e.net_expect(entry.id, Math.max(0, socket.granted - LIMITED_WINDOW)); deliver(entry); });
-  }
   socket.on("end", () => { if (abandoned || entry.released) return; entry.peerEnded = true; if (!entry.pending) e.net_end(entry.id); });
   socket.on("error", cause => {
     if (abandoned || entry.released || entry.guestClosed) return;
     e.net_failed(entry.id, errnoOf(cause));
-    // Under a limit the guest hears of it behind the byte that waits here. With one the socket is paused, so only a
-    // send that failed found this: a guest that sends and does not read on is to hear of it, as from a native driver.
-    if (entry.pending && entry.limited) setTimeout(() => { if (entry.released) return; entry.pending = null; settle(entry); }, PATIENCE_MS);
+    if (job.limited) expire(entry);
   });
   socket.on("close", () => { entry.open = false; entry.closed = true; job.sockets.delete(entry); settle(entry); });
 }
@@ -522,7 +503,7 @@ port.listen(async message => {
       // Dropping a session closes its sockets from here: their kicks come back through the same path.
       e = (await WebAssembly.instantiate(module, imports(memory, { origin, net: request => queueMicrotask(() => void netRequest(null, request)) }))).exports;
       // A cached paludarium.wasm can be older than this file: refuse it now rather than fail a guest halfway.
-      if (typeof e.session_take_output !== "function") throw Object.assign(new Error("paludarium.wasm is of another version than the JavaScript that loads it"), { kind: "host" });
+      if (["session_take_output", "net_wants"].some(name => typeof e[name] !== "function")) throw Object.assign(new Error("paludarium.wasm is of another version than the JavaScript that loads it"), { kind: "host" });
       if (typeof e.cost_reset === "function") e.cost_reset();
       // In WebKit, growing a shared memory while other threads run in it fails them ("Out of bounds
       // memory access") or crashes the page, so grow it to close to its maximum now, before any guest

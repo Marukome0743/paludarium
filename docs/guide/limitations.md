@@ -3507,12 +3507,16 @@ still follow 7.0 and are moving to master
   it does in a small cgroup on Linux 7.4, but not at the same limit. A program
   that let 1000 connections wait with 100 bytes each ran to its end under
   3.9 MiB here and needed 7.1 MiB there, where Linux counts the connections
-  themselves too; with 64 KiB each it needed 70 MiB here and 50 MiB there. In the
-  WebAssembly package one byte of each connection may wait uncounted in the
-  worker, and the bytes a [relay](./relay) may send beyond 16 KiB count before
-  they come. A relay from before 0.23.0 sends up to 256 KiB of a connection
-  however full the limit is. Not
-  counted yet are the messages of a netlink dump still to come, those
+  themselves too; with 64 KiB each it needed 70 MiB here and 50 MiB there. The
+  WebAssembly package, which has no such threads, does not count the 16 KiB it
+  reads into for each connection, nor one byte that may wait there. In a long
+  transfer it also has 64 KiB count for the next read, before any of them come;
+  where the transfer stops just as a read was full, they go on counting until
+  the next bytes, the end or the close. Through a [relay](./relay) it does not
+  count yet what waits outside the guest's sockets, up to about 256 KiB of each
+  connection either way: bytes that came and find no room at the limit, and
+  bytes the relay has not passed on to the peer. Not counted yet, either,
+  are the messages of a netlink dump still to come, those
   `mq_notify` queues on a netlink socket, and what a UDP socket gathers with
   `UDP_CORK` or `MSG_MORE`; this is being implemented.
 - **Netlink dumps beside other data**: as in Linux master, the next part of

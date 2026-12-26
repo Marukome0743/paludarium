@@ -150,19 +150,13 @@ a connection to it.
 `tickets` may be left out for an address the relay's allow list names
 itself. The relay allows the connection when an address rule names it, or a
 name rule with its port names a ticket's name, the ticket is valid and the
-address is one the name may reach.
-
-`"window": n`, which may be left out, has the relay send no more than `n`
-bytes before any credit where that is less than 256 KiB. A guest with a memory
-limit (`limits.memory`) asks for 16 KiB, since what comes counts even where it
-does not fit. The relay answers
+address is one the name may reach. It answers
 
 ```json
-{ "op": "connected", "local": "10.0.0.5:51234", "window": 262144 }
+{ "op": "connected", "local": "10.0.0.5:51234" }
 ```
 
-with the address of its own end (the guest's `getsockname`) and the window it
-keeps to (a relay that leaves it out keeps to 256 KiB), or
+with the address of its own end (the guest's `getsockname`), or
 `{ "op": "failed", "errno": 101 }`, after which the client closes it.
 
 Once connected:
@@ -174,30 +168,18 @@ Once connected:
 | `{ "op": "end" }` | relay | The peer did: the end of input |
 | `{ "op": "nodelay", "on": true }` | client | `TCP_NODELAY` |
 | `{ "op": "credit", "bytes": n }` | client | The guest took `n` more bytes |
-| `{ "op": "withdraw", "bytes": n }` | client | Up to `n` bytes of credit are taken back |
-| `{ "op": "withdrawn", "bytes": n }` | relay | So many were: all the credit it had not used, at most |
 | `{ "op": "credit", "bytes": n }` | relay | The relay wrote `n` more bytes to the peer |
 | `{ "op": "failed", "errno": n }` | relay | The connection failed or was reset |
 
 - **Flow control**, the same in both directions: neither side sends more
-  than 256 KiB of a connection ahead of the other's credit, and the relay
-  starts with the `window` it was asked for.
+  than 256 KiB of a connection ahead of the other's credit.
   - The relay stops reading from the peer until more credit comes. The
     client credits what the guest took, in quarters of that, and at once
-    when it had stopped taking. With a memory limit it credits only as much as
-    may still come: 16 KiB on the way, less near the limit, and nothing while
-    the connection waits for memory. While bytes go on coming and the limit
-    has 1 MiB to spare or more, up to 256 KiB may be on the way, which then
-    count before they come; once nothing came for 100 ms the client takes back
-    all but 16 KiB.
+    when it had stopped taking.
   - The relay credits what it wrote to the peer, in quarters of that, and
     at once when nothing is left to write. It never stops reading the
     WebSocket, so that credit always reaches it, and closes one whose
     client sent more than its window (1008).
-  - The peer's `end` and `failed` follow the last of its bytes, also those
-    that wait for credit. Those of a connection found broken by what the client
-    sent wait 100 ms, and then `failed` comes without them: a guest that
-    sends and does not read on hears of it too.
 - **Closing.** The client closes the WebSocket (1000): after an answer,
   once both sides sent `end`, after `failed`, or when the guest's run
   ends. The relay then ends its TCP stream after what the client sent.

@@ -685,7 +685,7 @@ pub extern "C" fn net_receive_all(id: u32, buffer: u32, first_ms: f64, ago_ms: f
     let (Some(stream), Some(data)) = (paludarium_host::wasm_net::stream(id), bytes(buffer)) else {
         return;
     };
-    stream.receive_expected(&data, time_ns(ago_ms), Some(time_ns(first_ms)));
+    stream.receive_all(&data, time_ns(ago_ms), Some(time_ns(first_ms)));
 }
 /// How many bytes the coordinator may read from the connection now under a
 /// memory limit (`Stream::wants`); 0 while it is to read none, until it is
@@ -696,13 +696,20 @@ pub extern "C" fn net_wants(id: u32) -> u32 {
         u32::try_from(stream.wants()).unwrap_or(u32::MAX)
     })
 }
-/// Has `count` bytes count that may come beyond what [`net_wants`] says
-/// (`Stream::expect`), and says how many may.
+/// The next read starts, of up to `count` bytes, which count from now on
+/// (`Stream::expect`); how many do, 0 where it is to be of [`net_wants`].
 #[unsafe(no_mangle)]
 pub extern "C" fn net_expect(id: u32, count: u32) -> u32 {
     paludarium_host::wasm_net::stream(id).map_or(0, |stream| {
         u32::try_from(stream.expect(count as usize)).unwrap_or(u32::MAX)
     })
+}
+/// Nothing came for a while (`Stream::quiet`).
+#[unsafe(no_mangle)]
+pub extern "C" fn net_quiet(id: u32) {
+    if let Some(stream) = paludarium_host::wasm_net::stream(id) {
+        stream.quiet();
+    }
 }
 /// The host has `count` more of the bytes taken to send, which count
 /// against the memory limit until then.

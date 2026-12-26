@@ -70,8 +70,9 @@ export interface Limits {
    * in the guest's sockets count too, and a send that does not fit ends its
    * process the same way (for `AF_MCTP` and `AF_NETLINK` it fails with
    * `ENOMEM`). What the host has for a TCP connection waits there while it
-   * does not fit, but for 16 KiB of each connection; what came counts. File
-   * contents and pipe buffers are not counted.
+   * does not fit, but for 16 KiB of each connection; what came counts. Through a
+   * relay up to about 256 KiB of a connection wait uncounted either way. File contents
+   * and pipe buffers are not counted.
    */
   memory?: number;
 }

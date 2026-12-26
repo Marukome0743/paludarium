@@ -96,8 +96,9 @@ waiting in the guest's sockets count too, and a send that does not fit ends
 its process the same way (for `AF_MCTP` and `AF_NETLINK` it fails with
 `ENOMEM`). What the host has for a TCP connection waits there while it does
 not fit, but for 16 KiB of each connection; what came counts, so a small limit
-can end a program with many connections ([Limitations](./limitations)). File
-contents and pipe buffers are not counted.
+can end a program with many connections. Through a relay, what waits outside
+the guest is not counted yet ([Limitations](./limitations)). File contents and
+pipe buffers are not counted.
 
 `network.allow` lists the destinations the guest may reach over TCP and the
 names it may resolve: `"github.com:443"`, `"*.github.com"` (every subdomain),
