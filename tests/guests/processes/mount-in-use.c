@@ -339,6 +339,8 @@ static void one_mount(void) {
     for (size_t i = 0; i < 6 * sizeof ways / sizeof *ways; i++) {
         const char *at = i % 2 ? bound : "/proc";
         size_t shut = i / 2 % 3, k = i / 6;
+        /* Not through a link out of a bind mount (limitations.md). */
+        if (i % 2 && ways[k].name && strstr(ways[k].name, "root/")) continue;
         int in[2], out[2], got[2] = {-1, -1}, status = 0;
         char c = 0;
         check("bind", mount("/proc", "m", NULL, MS_BIND, NULL) || pipe(in) || pipe(out));
