@@ -8,8 +8,9 @@
 //! of the interpreter's own: a region (the stack, the context, a map, or a
 //! value a lookup gave) in the upper bits and the offset in it in the lower
 //! 32, with the top byte set, as a kernel address has it. The verifier
-//! lets a program move a pointer by less than 2^30 bytes either way, which
-//! takes it out of its region but never to a byte of another one; a load or
+//! lets a program move a pointer by less than 2^30 bytes either way, and a
+//! load or store adds an offset of 16 bits to that, which takes it out of
+//! its region but never to a byte of another one; a load or
 //! store is checked against its region all the same, and
 //! one outside it stops the program ([`Fault`]), which the verifier should
 //! make impossible. [`crate::bpf_prog::Program::run`] panics on one in a
