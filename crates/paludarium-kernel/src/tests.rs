@@ -19998,6 +19998,37 @@ mod inotify {
         assert_eq!(f.ret(3, &[slave]), 0);
         assert_eq!(masks(&mut f, ifd), [0x20, 8]);
     }
+    /// An open file stays on its device when another file system covers its
+    /// place: its events, `fstat` and a watch by its link are of that one.
+    #[test]
+    fn a_file_the_kernel_makes_keeps_its_device_once_it_is_covered() {
+        let mut f = fixture();
+        for (path, place) in [
+            (&b"/dev/zero"[..], &b"/dev"[..]),
+            (b"/proc/uptime", b"/proc"),
+            (b"/proc/self/stat", b"/proc"),
+        ] {
+            let shown = String::from_utf8_lossy(path);
+            let name = put(&f, DATA + 0x400, path);
+            let fd = f.ret(2, &[name, 0, 0]);
+            let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+            assert_eq!(f.ret(ADD, &[ifd, name, 0xfff]), 1, "{shown}");
+            let device = |f: &mut Fixture| {
+                assert_eq!(f.ret(5, &[fd, BUF]), 0);
+                f.mem.read_u64(GuestAddr(BUF)).unwrap()
+            };
+            let before = device(&mut f);
+            let on = put(&f, DATA + 0x500, place);
+            let kind = put(&f, DATA + 0x600, b"tmpfs");
+            assert_eq!(f.ret(165, &[kind, on, kind, 0, 0]), 0, "{shown}");
+            assert_eq!(device(&mut f), before, "{shown}");
+            assert_eq!(f.ret(0, &[fd, BUF, 4]), 4, "{shown}");
+            assert_eq!(f.ret(3, &[fd]), 0);
+            let got: Vec<u32> = events(&mut f, ifd).iter().map(|e| e.1).collect();
+            assert_eq!(got, [1, 0x10], "{shown}");
+            assert_eq!(f.ret(166, &[on, 0]), 0, "{shown}");
+        }
+    }
     /// A system call holds the file another thread closes meanwhile: its read
     /// is told, and then the close as the call ends.
     #[test]

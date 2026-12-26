@@ -9,7 +9,7 @@ use crate::page_cache::PageCaches;
 use crate::proc_mounts::View;
 use crate::processes::TaskRef;
 use crate::syscalls::Context;
-use paludarium_vfs::{FileHandle, FileSystem};
+use paludarium_vfs::FileHandle;
 use std::cell::RefCell;
 use std::sync::{Arc, Weak};
 
@@ -23,6 +23,9 @@ pub(crate) trait Tell: Send + Sync {
     /// Tells the watches of `mask`, a change of the file itself
     /// (`fsnotify_change`).
     fn tell_change(&self, mask: u32);
+    /// The device of the mount the file was opened on, whatever is mounted
+    /// over its place since.
+    fn device(&self) -> u64;
 }
 impl Tell for Opened {
     fn tell(&self, mask: u32) {
@@ -31,12 +34,15 @@ impl Tell for Opened {
     fn tell_change(&self, mask: u32) {
         self.told(mask, false);
     }
+    fn device(&self) -> u64 {
+        self.device
+    }
 }
 /// An open file description of such a file, which its descriptors share:
 /// the last of them to go drops it, and tells of the close.
 pub(crate) struct Opened {
     caches: Arc<PageCaches>,
-    fs: Arc<dyn FileSystem>,
+    device: u64,
     file: Weak<dyn FileHandle>,
     /// Its path, by the numbers its proc file system gives, and that file
     /// system, none for the kernel's own.
@@ -67,6 +73,9 @@ impl Opened {
             Of::NetworkSysctl(crate::sysctl::entry(c, directory).map(crate::sysctl::inode))
         } else if d.path.starts_with(b"/proc/sys/") {
             Of::Sysctl
+        } else if let Some((pid, tid)) = crate::proc::task_of(&*d.file, &d.path) {
+            // A task that is gone has no number to find it by.
+            Of::Task(pid, tid)
         } else if let Some((pid, tid)) = numbers(&d.path) {
             let task = |number| {
                 let id = match &view {
@@ -81,7 +90,7 @@ impl Opened {
         };
         Self {
             caches: Arc::clone(&c.files.caches),
-            fs: c.files.fs(),
+            device: crate::files::descriptor_device(c, d),
             file: Arc::downgrade(&d.file),
             path: d.path.clone(),
             view,
@@ -100,7 +109,7 @@ impl Opened {
         let Ok(stat) = file.stat() else {
             return;
         };
-        let device = crate::files::made_device(&*self.fs, &self.path, &*file, self.view.as_deref());
+        let device = self.device;
         let path = crate::permissions::trimmed(&self.path);
         let name = &path[(above(path).len() + 1).min(path.len())..];
         notify.made_event(
