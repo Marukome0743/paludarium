@@ -386,6 +386,13 @@ fn names_and_dots_after_a_link_of_proc_lead_where_they_say() {
                             paths.push((format!("{start}/other/self/{second}{more}"), to));
                         }
                     }
+                    // From `/`, the kernel's own `/proc`, by a mounted one before it.
+                    for second in links.iter().filter(|_| at == "/" && place != "/proc") {
+                        for (more, to) in on(2) {
+                            let to = if refused == "/proc" { Err(-40) } else { Ok(to) };
+                            paths.push((format!("{start}/proc/self/{second}{more}"), to));
+                        }
+                    }
                     for (path, to) in paths {
                         if !path.contains("/..") {
                             continue;
@@ -394,7 +401,8 @@ fn names_and_dots_after_a_link_of_proc_lead_where_they_say() {
                         // at another place, only these two calls find a name
                         // past it yet.
                         let last = path.rsplit("/self/").next().unwrap();
-                        let calls = if last.contains("/..") { 5 } else { 2 };
+                        let own = path.contains("/../proc/self/");
+                        let calls = if own || last.contains("/..") { 5 } else { 2 };
                         let to = if refused == place { Err(-40) } else { to };
                         ways += 1;
                         assert_eq!(e.on(CHDIR, "/tmp", [0, 0]), 0);
@@ -438,4 +446,69 @@ fn names_and_dots_after_a_link_of_proc_lead_where_they_say() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// A way up from a link of a `/proc` mounted at another place, for a user: the
+/// first thing on it that refuses the walk is told, a directory the user may not
+/// search or a link its mount refuses, and before either that no descriptor is
+/// free. A name is made where a second link leads.
+#[test]
+fn what_comes_first_on_a_way_up_from_a_link_of_proc_is_told() {
+    let mut e = Env::new();
+    for (at, mode) in [
+        ("/tmp/proc", 0o755),
+        ("/tmp/deep", 0o777),
+        ("/tmp/shut", 0o700),
+    ] {
+        assert_eq!(e.on(MKDIR, at, [0o755, 0]), 0);
+        assert_eq!(e.on(90, at, [mode, 0]), 0);
+    }
+    let (from, to) = (e.put(1, "/proc"), e.put(2, "/tmp/proc"));
+    assert_eq!(e.call(165, [from, to, 0, MS_BIND, 0]), 0);
+    assert_eq!(e.on(CHDIR, "/tmp", [0, 0]), 0);
+    let made = "/tmp/proc/self/cwd/deep/../../proc/self/cwd/deep/new";
+    assert_eq!(e.on(MKDIR, made, [0o755, 0]), 0);
+    assert_eq!(e.on(4, "/tmp/deep/new", [0x60_4000, 0]), 0);
+    let removed = "proc/self/cwd/deep/../../proc/self/cwd/deep/new";
+    assert_eq!(e.on(84, removed, [0, 0]), 0);
+    assert_eq!(e.on(4, "/tmp/deep/new", [0x60_4000, 0]), -2);
+    // The limits, of no descriptor and as they were.
+    let limits = [0, 1024, 1024, 1024].map(u64::to_le_bytes).concat();
+    e.m.write(paludarium_types::GuestAddr(0x60_5000), &limits)
+        .unwrap();
+    for refused in [false, true] {
+        if refused {
+            let to = e.put(2, "/tmp/proc");
+            let flags = MS_BIND | MS_REMOUNT | NOSYMFOLLOW;
+            assert_eq!(e.call(165, [0, to, 0, flags, 0]), 0);
+            assert_eq!(e.call(117, [1000, 1000, 1000, 0, 0]), 0);
+        } else {
+            assert_eq!(e.call(117, [1000, 1000, 0, 0, 0]), 0);
+        }
+        let past = if refused { -40 } else { -13 };
+        for (path, error) in [
+            ("proc/self/cwd/deep/../shut/x", past),
+            ("shut/../proc/self/cwd/deep/../shut/x", -13),
+            ("proc/self/exe/../x", if refused { -40 } else { -20 }),
+            ("proc/self/none/../x", if refused { -40 } else { -2 }),
+        ] {
+            for path in [path.to_string(), format!("/tmp/{path}")] {
+                let got = [
+                    e.on(4, &path, [0x60_4000, 0]),
+                    e.on(21, &path, [0, 0]),
+                    e.on(CHDIR, &path, [0, 0]),
+                    e.on(MKDIR, &path, [0o755, 0]),
+                    e.on(87, &path, [0, 0]),
+                    e.on(2, &path, [0, 0]),
+                ];
+                assert_eq!(got, [error; 6], "refused {refused}: {path}");
+                assert_eq!(e.call(160, [7, 0x60_5000, 0, 0, 0]), 0);
+                assert_eq!(e.on(2, &path, [0, 0]), -24, "refused {refused}: {path}");
+                assert_eq!(e.call(160, [7, 0x60_5010, 0, 0, 0]), 0);
+            }
+        }
+        if !refused {
+            assert_eq!(e.call(117, [0, 0, 0, 0, 0]), 0);
+        }
+    }
 }

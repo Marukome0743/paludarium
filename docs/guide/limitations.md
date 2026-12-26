@@ -647,12 +647,9 @@ still follow 7.0 and are moving to master
 - **`RESOLVE_CACHED` through a process's `exe` link**: `openat2` opens the
   program, or gives the error it gives without the flag, where Linux 7.4 gives
   `EAGAIN` as it follows the link (in progress).
-- **Errors an `open` tells before `EMFILE`**: with no descriptor free, a descriptor that is not open, an empty path, a path through a link in
-  `/proc/self/fd` (or `/dev/fd`) that leads to no directory and `openat2`
-  with a flag that limits its walk tell their own error, where Linux tells
-  `EMFILE` before it looks any path up. By such a link `O_CREAT |
-  O_DIRECTORY` also tells the link's error, where Linux gives `EINVAL` (both
-  in progress).
+- **`O_CREAT | O_DIRECTORY` by a link of `/proc` that leads to no directory**
+  (`/proc/self/fd/3/name`): `open` tells the link's error, where Linux gives
+  `EINVAL` (in progress).
 - **Names past `/proc` that some calls do not find**: these are `ENOENT` for a
   name that is there, where Linux finds it (in progress):
   - `execve` and `execveat` by a path that goes up out of `/proc`
@@ -666,6 +663,10 @@ still follow 7.0 and are moving to master
   - calls by a symbolic link whose text has a `..` after such a link there
     (`/tmp/proc/self/cwd/../name`), and those of mounts and of BPF's pinned
     objects by such a path itself.
+- **Opens by a symbolic link into a `/proc` mounted at another place**: a slash
+  after the link's text asks for no directory (a link to `/tmp/proc/version/` opens
+  the file), and with `O_CREAT` the open may tell what is wrong past the link
+  where Linux gives `EEXIST` or `EISDIR` (in progress).
 - **How many links a path through `/proc` may have**: Linux follows 40 in all,
   symbolic links and those of `/proc` (`self`, `cwd`, `fd/3`, `exe`) alike, and
   gives `ELOOP` at the next. Here some of those of `/proc` are not counted, and by
@@ -677,7 +678,12 @@ still follow 7.0 and are moving to master
   is `nosymfollow` and Linux gives `ELOOP` (in progress).
 - **`.` and `..` after a file of a `/proc` mounted at another place**: `stat`,
   `access`, `open` and `chdir` may take one (`/tmp/proc/self/comm/..`), where
-  Linux gives `ENOTDIR` (in progress).
+  Linux gives `ENOTDIR`. After a name that is not there
+  (`/tmp/proc/self/none/..`), an `open` with `O_CREAT` is `EISDIR`, or `EEXIST`
+  with `O_EXCL`, and `rename` of a name past it `EXDEV`, where Linux gives
+  `ENOENT` (in progress).
+- **`rename` of a path that ends in `.` or `..`**: it may be `EINVAL`, or `ENOENT`
+  past a link of `/proc`, where Linux gives `EBUSY` (in progress).
 - **`link` and `rename` past a descriptor of another mount namespace**: by
   `/proc/self/fd/3/name`, where the descriptor was opened before `unshare` with
   `CLONE_NEWNS`, they work, where Linux gives `EXDEV` (in progress).

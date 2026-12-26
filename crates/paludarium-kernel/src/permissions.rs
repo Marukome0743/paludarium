@@ -657,13 +657,9 @@ fn walk(
         // root added to `/dev`, and what is below it, is walked as on any
         // file system, from `/dev`'s own mode.
         if crate::files::generated(&here) && !walked_below_dev(&here, &part) {
-            // An open that may make a file itself tells of a name in the text of a
-            // link that ends in a slash.
-            if make && link_slash && pending.is_empty() {
-                return Ok(Found::default());
-            }
             let next = [trimmed(&here), &b"/"[..], &part].concat();
-            let Some((led, rest)) = out_of_generated(at, &next, &pending, slash)? else {
+            let Some((led, rest)) = out_of_generated(at, &next, &pending, slash, make && slash)?
+            else {
                 return Ok(Found::default());
             };
             (parts, pending) = (components(&led), components(&rest));
@@ -677,13 +673,11 @@ fn walk(
             match files.fs().metadata(&here, false) {
                 Ok(directory) => as_it_is(files, &here, directory),
                 Err(_) => {
-                    // As above.
-                    if make && link_slash && pending.is_empty() {
-                        return Ok(Found::default());
-                    }
                     // A directory of the kernel's that a mount shows elsewhere.
                     let next = [trimmed(&here), &b"/"[..], &part].concat();
-                    let Some((led, rest)) = out_of_generated(at, &next, &pending, slash)? else {
+                    let Some((led, rest)) =
+                        out_of_generated(at, &next, &pending, slash, make && slash)?
+                    else {
                         return Ok(Found::default());
                     };
                     (parts, pending) = (components(&led), components(&rest));
@@ -724,7 +718,9 @@ fn walk(
         // to any name there, the kernel's own as well, and so is `/dev/pts`.
         searched_in_dev(files, creds, &candidate, pending.iter().rev())?;
         if crate::files::generated(&candidate) && !into_added {
-            let Some((led, rest)) = out_of_generated(at, &candidate, &pending, slash)? else {
+            let Some((led, rest)) =
+                out_of_generated(at, &candidate, &pending, slash, make && slash)?
+            else {
                 return Ok(Found::default());
             };
             (parts, pending) = (components(&led), components(&rest));
@@ -740,7 +736,7 @@ fn walk(
                     // directory, one that has no inode number.
                     if stat.inode == 0
                         && let Some((led, rest)) =
-                            out_of_generated(at, &candidate, &pending, slash)?
+                            out_of_generated(at, &candidate, &pending, slash, make && slash)?
                     {
                         (parts, pending) = (components(&led), components(&rest));
                         pending.reverse();
@@ -758,7 +754,9 @@ fn walk(
                 Err(_) => {
                     // The file system has no names of the kernel's files that a
                     // mount shows at another place.
-                    if let Some((led, rest)) = out_of_generated(at, &candidate, &pending, slash)? {
+                    if let Some((led, rest)) =
+                        out_of_generated(at, &candidate, &pending, slash, make && slash)?
+                    {
                         (parts, pending) = (components(&led), components(&rest));
                         pending.reverse();
                         continue;
@@ -822,15 +820,22 @@ type Ahead = (Vec<u8>, Vec<u8>);
 /// `pending` after it (the next one last) and a `slash` at its end, goes on when
 /// a magic link leads out of them ([`Walked::led`]): the directory that link
 /// led to and the names after it. None when the walk stays with the kernel's
-/// own files.
+/// own files. An open that may make the file itself `tells` of the last name, so
+/// the walk goes no further than the directory of that.
 fn out_of_generated(
     walked: &(impl Walked + ?Sized),
     at: &[u8],
     pending: &[Vec<u8>],
     slash: bool,
+    tells: bool,
 ) -> Result<Option<Ahead>, Errno> {
+    let (told, before) = match pending.split_first() {
+        None if tells => return Ok(None),
+        Some((last, before)) if tells && !matches!(&last[..], b"." | b"..") => (Some(last), before),
+        _ => (None, pending),
+    };
     let mut rest = Vec::new();
-    for name in pending.iter().rev() {
+    for name in before.iter().rev() {
         rest.push(b'/');
         rest.extend_from_slice(name);
     }
@@ -838,7 +843,11 @@ fn out_of_generated(
         rest.push(b'/');
     }
     Ok(walked.led(at, &rest)?.map(|(mut path, led)| {
-        let rest = path.split_off(led);
+        let mut rest = path.split_off(led);
+        if let Some(last) = told {
+            rest.push(b'/');
+            rest.extend_from_slice(last);
+        }
         (path, rest)
     }))
 }
@@ -968,17 +977,6 @@ pub(crate) fn search(
     }
     Ok(found)
 }
-/// [`search`] for an open that may make the file, which itself tells of a
-/// slash after the last name or its link's.
-pub(crate) fn search_to_make(
-    at: &(impl Walked + ?Sized),
-    creds: &Credentials,
-    dir: u64,
-    raw: &[u8],
-    follow: bool,
-) -> Result<(), Errno> {
-    searched(at, creds, dir, raw, follow, true).map(drop)
-}
 /// [`search`], leaving to an open, which may `make` the file, what a slash
 /// after the last name asks.
 fn searched(
@@ -996,31 +994,23 @@ fn searched(
     walk(at, creds, dir, raw, files.jumped(raw), follow, make)
 }
 
-/// `open`'s checks (`may_open`, `may_o_create`): reading or writing the
-/// file it opens, as its access mode and `O_TRUNC` ask, or writing and
-/// searching the directory a new file goes into. Returns that directory's
-/// status when the call creates the file, which then takes the thread's
-/// owner ([`own`]). `looked_up` is a path the call has looked up already, as
-/// this open follows it, with the file there, if any. `makes` is where the
-/// walk ended if it found no file there, past any links: the name of the file
-/// the call makes.
-pub(crate) fn open(
+/// The walk of an open with `flags`, and what the walk itself refuses: the one
+/// place that tells which links an open follows and what a slash after its last
+/// name, or after a last link's text, asks. An open that may make the file is
+/// `EISDIR` for such a slash once the directory of the name is found, whatever is
+/// there; any other needs a directory there (`ENOTDIR`).
+pub(crate) fn search_to_open(
     at: &(impl Walked + ?Sized),
     creds: &Credentials,
     dir: u64,
     raw: &[u8],
     flags: u32,
-    looked_up: Option<(&[u8], Option<FileStat>)>,
-    makes: Option<&[u8]>,
-) -> Result<Option<FileStat>, Errno> {
+) -> Result<Found, Errno> {
     let files = at.files();
     const O_CREAT: u32 = 0o100;
-    const O_EXCL: u32 = 0o200;
-    const O_TRUNC: u32 = 0o1000;
     const O_DIRECTORY: u32 = 0o200000;
-    const O_NOFOLLOW: u32 = 0o400000;
     const O_PATH: u32 = 0o10000000;
-    let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL;
+    let follow = follows(flags);
     // A name with a trailing slash is no file to make, whatever is there,
     // once the directory it is in is found: a link there is not followed
     // first (`open_last_lookups`).
@@ -1061,6 +1051,40 @@ pub(crate) fn open(
     {
         return Err(Errno::ENOTDIR);
     }
+    Ok(found)
+}
+/// Whether an open with `flags` follows its last link.
+fn follows(flags: u32) -> bool {
+    const O_CREAT: u32 = 0o100;
+    const O_EXCL: u32 = 0o200;
+    const O_NOFOLLOW: u32 = 0o400000;
+    flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL
+}
+
+/// `open`'s checks (`may_open`, `may_o_create`): reading or writing the
+/// file it opens, as its access mode and `O_TRUNC` ask, or writing and
+/// searching the directory a new file goes into. Returns that directory's
+/// status when the call creates the file, which then takes the thread's
+/// owner ([`own`]). `looked_up` is a path the call has looked up already, as
+/// this open follows it, with the file there, if any. `makes` is where the
+/// walk ended if it found no file there, past any links: the name of the file
+/// the call makes.
+pub(crate) fn open(
+    at: &(impl Walked + ?Sized),
+    creds: &Credentials,
+    dir: u64,
+    raw: &[u8],
+    flags: u32,
+    looked_up: Option<(&[u8], Option<FileStat>)>,
+    makes: Option<&[u8]>,
+) -> Result<Option<FileStat>, Errno> {
+    let files = at.files();
+    const O_CREAT: u32 = 0o100;
+    const O_EXCL: u32 = 0o200;
+    const O_TRUNC: u32 = 0o1000;
+    const O_PATH: u32 = 0o10000000;
+    let follow = follows(flags);
+    let found = search_to_open(at, creds, dir, raw, flags)?;
     open_writable(files, dir, raw, flags, follow, makes)?;
     // A device on a mount without devices (`may_open_dev`), whoever opens
     // it, before its permission. One of the kernel's own is refused where

@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -368,6 +369,210 @@ static void named(const char *top) {
     fflush(stdout);
 }
 
+/* The error of making `path` a directory, of moving it to `to` and of
+   removing it there, and of a file made at `path`, if that is to be `opened`
+   (the emulator does not make one past a link of the mounted /proc). */
+static void made(const char *path, const char *to, int opened) {
+    struct stat st;
+    printf(" %d", error(stat(path, &st)));
+    printf(" %d", error(mkdir(path, 0755)));
+    printf(" %d", error(stat(path, &st)));
+    printf(" %d", error(rename(path, to)));
+    printf(" %d", error(rmdir(to)));
+    if (opened) {
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        printf(" %d", error(fd));
+        if (fd >= 0) close(fd);
+    }
+    printf(" %d", error(symlink("x", to)));
+    printf(" %d", error(unlink(to)));
+    printf(" %d,", error(unlink(path)));
+}
+
+/* Ways that go up from a link of the mounted /proc and on by a second link, of
+   the kernel's own /proc or of the mounted one. */
+static void second(const char *top, int at) {
+    char links[3][64], path[256], to[256];
+    strcpy(links[0], "cwd");
+    sprintf(links[1], "root%s", top);
+    sprintf(links[2], "fd/%d", at);
+    for (int relative = 0; relative < 2; relative++)
+        for (int own = 0; own < 2; own++)
+            for (int i = 0; i < 3; i++) {
+                printf("second, %s, %s %d:", relative ? "relative" : "absolute", own ? "/proc" : "proc", i);
+                for (int up = 1; up < 3; up++) {
+                    sprintf(path, "%s%sproc/self/cwd%s%s%s/self/%s/%s", relative ? "" : top, relative ? "" : "/",
+                            up == 1 ? "/deep/.." : "/deep/../deep/..", own ? "/../.." : "", "/proc", links[i], "new");
+                    sprintf(to, "%s-moved", path);
+                    made(path, to, own);
+                }
+                printf("\n");
+            }
+}
+
+/* Which comes first by a way up from a link of the mounted /proc: a link that
+   the mount refuses, a directory the user may not search before it or after
+   it, or that no descriptor is free. */
+static void first(const char *top) {
+    static const char *const from[] = {
+        "proc/self/cwd/deep/..", "shut/../proc/self/cwd/deep/..", "proc/self/cwd/shut/..", "proc/self/exe/..",
+        "proc/self/none/..", "proc/self/cwd/../none/..", "proc/self/cwd/deep/../proc/self/cwd/deep/..",
+    };
+    static const char *const on[] = {"", "/none", "/open", "/shut/in", "/none/x"};
+    static const int opens[] = {O_RDONLY, O_PATH, O_WRONLY | O_CREAT, O_WRONLY | O_CREAT | O_EXCL};
+    char path[256];
+    struct stat st;
+    struct rlimit all, none;
+    getrlimit(RLIMIT_NOFILE, &all);
+    none = all;
+    none.rlim_cur = 0;
+    for (int relative = 0; relative < 2; relative++)
+        for (size_t f = 0; f < COUNT(from); f++) {
+            /* After a name that is not there, the emulator does not give ENOENT to these. */
+            int all_calls = !strstr(from[f], "self/none");
+            printf("first, %s%s:", relative ? "" : "/", from[f]);
+            for (size_t n = 0; n < COUNT(on); n++) {
+                sprintf(path, "%s%s%s%s", relative ? "" : top, relative ? "" : "/", from[f], on[n]);
+                printf(" %d", error(stat(path, &st)));
+                printf(" %d", error(access(path, F_OK)));
+                printf(" %d", error(chdir(path)));
+                if (chdir(top)) printf(" back");
+                printf(" %d", error(mkdir(path, 0755)));
+                printf(" %d", error(unlink(path)));
+                /* Not of a last `..`: the emulator does not give EBUSY. */
+                if (*on[n] && all_calls) printf(" %d", error(rename(path, "deep/x")));
+                printf(" opens");
+                for (size_t i = 0; i < (all_calls ? COUNT(opens) : 2); i++) {
+                    int fd = open(path, opens[i], 0644);
+                    printf(" %d", error(fd));
+                    if (fd >= 0) close(fd);
+                    setrlimit(RLIMIT_NOFILE, &none);
+                    fd = open(path, opens[i], 0644);
+                    printf("/%d", error(fd));
+                    setrlimit(RLIMIT_NOFILE, &all);
+                }
+                printf(",");
+            }
+            printf("\n");
+        }
+    /* Where the path starts from, or none, with no descriptor free. */
+    setrlimit(RLIMIT_NOFILE, &none);
+    for (size_t i = 0; i < COUNT(opens); i++) {
+        printf("none free: %d", error(openat(99, "x", opens[i], 0644)));
+        printf(" %d", error(openat(99, ".", opens[i], 0644)));
+        printf(" %d", error(openat(AT_FDCWD, "", opens[i], 0644)));
+        printf(" %d", error(open("/proc/self/exe/x", opens[i], 0644)));
+        printf(" %d\n", error(open("/proc/self/fd/99/x", opens[i], 0644)));
+    }
+    static const char *const past[] = {"/proc/self/exe/x", "/proc/self/fd/99/x", "none/x", "../x"};
+    for (size_t i = 0; i < COUNT(past); i++) {
+        printf("none free, %s:", past[i]);
+        /* RESOLVE_NO_XDEV, NO_MAGICLINKS, NO_SYMLINKS, BENEATH, IN_ROOT */
+        for (unsigned long resolve = 0; resolve < 17; resolve = resolve ? resolve * 2 : 1) {
+            unsigned long long how[3] = {O_RDONLY, 0, resolve};
+            printf(" %d", error(syscall(437 /* openat2 */, AT_FDCWD, past[i], how, sizeof how)));
+        }
+        printf("\n");
+    }
+    setrlimit(RLIMIT_NOFILE, &all);
+    fflush(stdout);
+}
+
+/* [`first`] of a user, with the links of the mount followed and refused. */
+static int first_of(const char *top) {
+    if (chdir(top) || mkdir("deep", 0755) || mkdir("shut", 0755) || mkdir("shut/in", 0755) || chmod("shut", 0700)) return 1;
+    close(open("open", O_WRONLY | O_CREAT, 0644));
+    int at = open(".", O_RDONLY | O_DIRECTORY);
+    second(top, at);
+    fflush(stdout);
+    for (int refused = 0; refused < 2; refused++) {
+        if (refused && mount(NULL, "proc", NULL, MS_REMOUNT | MS_BIND | 256 /* MS_NOSYMFOLLOW */, NULL)) return 2;
+        printf("links %s\n", refused ? "refused" : "followed");
+        fflush(stdout);
+        int status = 1;
+        pid_t child = fork();
+        if (!child) {
+            if (setgid(1000) || setuid(1000) || prctl(PR_SET_DUMPABLE, 1)) _exit(3);
+            first(top);
+            _exit(0);
+        }
+        waitpid(child, &status, 0);
+        printf("status %d\n", status);
+    }
+    close(at);
+    return mount(NULL, "proc", NULL, MS_REMOUNT | MS_BIND, NULL);
+}
+
+/* Opens that may make the file or not, by a path with a slash at its end or
+   without, itself, in a link or in a chain of them, to a file, a directory or
+   nothing, there or past a link of /proc, as root and as a user. */
+static int slashes(const char *top) {
+    static const char *const after[] = {"", "/", "//"};
+    static const char *const names[] = {NULL, "t/link", "t/chain", "t/link/", "t/chain//"};
+    static const int opens[] = {O_RDONLY, O_CREAT, O_CREAT | O_EXCL, O_CREAT | O_NOFOLLOW};
+    if (mkdir("t", 0777) || mkdir("t/dir", 0755) || mkdir("t/closed", 0755)) return 1;
+    close(open("t/file", O_WRONLY | O_CREAT, 0666));
+    close(open("t/dir/file", O_WRONLY | O_CREAT, 0666));
+    close(open("t/closed/file", O_WRONLY | O_CREAT, 0666));
+    int file = open("t/file", O_RDONLY), dir = open("t/dir", O_RDONLY | O_DIRECTORY);
+    int closed = open("t/closed", O_RDONLY | O_DIRECTORY);
+    chmod("t/closed", 0700);
+    const struct {
+        const char *name;
+        int at;
+        const char *rest;
+        int made; /* An open that may make it does, without a slash. */
+    } ends[] = {
+        {"t/file", -1, "", 0},           {"t/dir", -1, "", 0},
+        {"t/none", -1, "", 1},           {"t/none/x", -1, "", 0},
+        {"t/file/x", -1, "", 0},         {"t/closed/file", -1, "", 0},
+        {"t/closed/none", -1, "", 1},    {"/proc/version", -1, "", 0},
+        {"/proc/version/x", -1, "", 0},  {"/proc/self/fdinfo", -1, "", 0},
+        {"file", file, "", 0},           {"dir", dir, "", 0},
+        {"none", 99, "", 0},             {"file", file, "/x", 0},
+        {"dir", dir, "/file", 0},        {"dir", dir, "/none", 1},
+        {"closed", closed, "/file", 0},  {"closed", closed, "/none", 1},
+    };
+    fflush(stdout);
+    for (int user = 0; user < 2; user++) {
+        int status = 1;
+        pid_t child = fork();
+        if (!child) {
+            if (user && (setgid(1000) || setuid(1000) || prctl(PR_SET_DUMPABLE, 1))) _exit(3);
+            for (size_t e = 0; e < COUNT(ends); e++)
+                for (size_t a = 0; a < COUNT(after); a++) {
+                    char to[128];
+                    if (ends[e].at >= 0) sprintf(to, "/proc/self/fd/%d%s%s", ends[e].at, ends[e].rest, after[a]);
+                    else sprintf(to, "%s%s%s%s", *ends[e].name == '/' ? "" : top, *ends[e].name == '/' ? "" : "/", ends[e].name, after[a]);
+                    if (symlink(to, "t/link") || symlink("link", "t/chain")) _exit(4);
+                    printf("%s %s%s%s%s:", user ? "user" : "root", ends[e].at >= 0 ? "the descriptor of " : "",
+                           ends[e].name, ends[e].rest, after[a]);
+                    for (size_t n = 0; n < COUNT(names); n++) {
+                        for (size_t i = 0; i < COUNT(opens); i++) {
+                            if (i && !*after[a] && ends[e].made) continue;
+                            int fd = open(names[n] ? names[n] : to, opens[i], 0644);
+                            printf(" %d", error(fd));
+                            if (fd >= 0) close(fd);
+                        }
+                        printf(",");
+                    }
+                    printf("\n");
+                    unlink("t/link");
+                    unlink("t/chain");
+                }
+            fflush(stdout);
+            _exit(0);
+        }
+        waitpid(child, &status, 0);
+        printf("status %d\n", status);
+        fflush(stdout);
+    }
+    close(file);
+    close(dir);
+    close(closed);
+    return 0;
+}
+
 /* Everything as `user`, whose links root makes first. */
 static int as(int user, const char *top, int at) {
     static char paths[COUNT(ways)][COUNT(below) + 1][COUNT(files)][2][96];
@@ -441,6 +646,8 @@ int main(int argc, char **argv) {
         others(top, at, from, COUNT(from), 0);
         beside(top, "");
         beside(top, top);
+        if (slashes(top)) return 1;
+        if (first_of(top)) return 1;
         named(top);
     } else if (shm) {
         if (mount("shared", "/dev/shm", "tmpfs", 0, "mode=755") || chdir("/dev/shm")) return 1;
