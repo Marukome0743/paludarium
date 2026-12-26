@@ -4,9 +4,12 @@
 // limits.memory the same is asked of a connection through a relay.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { createPaludarium } from "../index.mjs";
 import { startRelay } from "../relay.mjs";
+import { PROTOCOL, WINDOW } from "../relay-protocol.mjs";
 import { DNS, SENDER, TCP, data, elf, hex, query, steps } from "./wasm-network-guests.mjs";
 
 async function run(runtime, program, network, limits) {
@@ -78,7 +81,7 @@ function pairs(t, peer) {
   return serve(t, socket => {
     socket.resume();
     if (!first) { first = new Promise(resolve => peer(socket, resolve)); return; }
-    void first.then(() => { for (const after of [500, 1000]) setTimeout(() => socket.write("x"), after); });
+    void first.then(() => { for (const after of [700, 1400]) setTimeout(() => socket.write("x"), after); });
     first = undefined;
   });
 }
@@ -87,8 +90,8 @@ test("what waits for a guest that reads nothing counts, past the limit by 16 KiB
   const port = await pairs(t, (socket, settled) => { socket.write(new Uint8Array(4 * MIB)); settled(); });
   const runtime = await launcher(t), wait = [["o", 0], ["o", 1], ["r", 1, 1]];
   for (const [way, network] of await ways(t, port)) {
-    // With room the whole buffer fills; a little of it is the guest's own.
-    for (const [memory, waits] of [[64 * KIB, 80 * KIB], [160 * KIB, 176 * KIB], [16 * MIB, 256 * KIB]]) {
+    // The guest itself needs 76 KiB. With room the whole buffer fills.
+    for (const [memory, waits] of [[128 * KIB, 68 * KIB], [192 * KIB, 132 * KIB], [16 * MIB, 256 * KIB]]) {
       const { status } = await run(runtime, steps(port, [...wait, ["f", 0, waits], ["x"]]), network, { memory });
       assert.deepEqual(status, { kind: "exited", code: 0 }, `${way} ${memory}`);
     }
@@ -134,6 +137,74 @@ test("whatever becomes of a connection, its peer goes on and nothing of it count
     const port = await pairs(t, peer), [way, network] = (await ways(t, port))[index];
     assert.deepEqual(await attempt(network, port, acts, own + 8 * KIB + (index ? 0 : kept)), { kind: "exited", code: 0 }, `${way}: ${name}`);
   })));
+});
+
+test("the peer of a guest that sends and closes with its receive buffer full gets all and goes on", { timeout: 60_000 }, async (t) => {
+  // The close comes while what the guest sent before it is still taken: at another moment in each of the runs.
+  const gets = [], all = 8 * MIB, sends = 300;
+  let first = true;
+  const port = await serve(t, socket => {
+    if (!first) { void gets.at(-1).then(() => socket.write("x")); setTimeout(() => socket.write("x"), 500); first = true; return; }
+    first = false;
+    let got = 0;
+    socket.on("data", chunk => { got += chunk.length; });
+    gets.push(Promise.all([new Promise(resolve => socket.end(new Uint8Array(all), resolve)), new Promise(resolve => socket.on("end", () => resolve(got)))]));
+  });
+  const runtime = await launcher(t);
+  for (const [way, network] of await ways(t, port)) for (let run_ = 0; run_ < 5; run_++) {
+    const guest = steps(port, [["o", 0], ["o", 1], ["r", 1, 1], ["b", 0, sends], ["c", 0], ["r", 1, 1], ["x"]]);
+    assert.deepEqual((await run(runtime, guest, network, { memory: 16 * MIB })).status, { kind: "exited", code: 0 }, way);
+    assert.equal((await gets.at(-1))[1], sends, way);
+  }
+});
+
+/** A relay whose first connection of each two, once the guest sends, brings `size` bytes and then a failure, and the other one byte later. */
+async function failingRelay(t, size) {
+  const listener = createHttpServer();
+  let first = true;
+  listener.on("upgrade", (request, socket) => {
+    const fails = first, accept = createHash("sha1").update(`${request.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    first = !first;
+    const chosen = request.headers["sec-websocket-protocol"] ? `Sec-WebSocket-Protocol: ${PROTOCOL}\r\n` : "";
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${chosen}\r\n`);
+    const send = (opcode, payload) => socket.write(Buffer.concat([Buffer.from(payload.length < 126 ? [0x80 | opcode, payload.length] : [0x80 | opcode, 126, payload.length >> 8, payload.length & 255]), payload]));
+    const tell = message => send(1, Buffer.from(JSON.stringify(message)));
+    let room = WINDOW, left = size, bytes = Buffer.alloc(0);
+    const fill = () => {
+      while (left && room) { const n = Math.min(room, left, 1000); room -= n; left -= n; send(2, Buffer.alloc(n)); }
+      if (left === 0) { left = undefined; tell({ op: "failed", errno: 104 }); }
+    };
+    socket.on("error", () => {});
+    socket.on("data", chunk => {
+      for (bytes = Buffer.concat([bytes, chunk]); bytes.length >= 6 && bytes.length >= 6 + (bytes[1] & 127);) {
+        const length = bytes[1] & 127, payload = Buffer.from(bytes.subarray(6, 6 + length)).map((byte, i) => byte ^ bytes[2 + i % 4]);
+        const opcode = bytes[0] & 15;
+        bytes = bytes.subarray(6 + length);
+        if (opcode === 8) { socket.end(); return; }
+        if (opcode === 2) { fill(); continue; }
+        const message = JSON.parse(payload.toString());
+        if (message.op === "open") { tell({ op: "connected", local: "127.0.0.1:1" }); if (!fails) setTimeout(send, 400, 2, Buffer.alloc(1)); }
+        if (message.op === "credit") { room += message.bytes; if (fails) fill(); }
+      }
+    });
+  });
+  await new Promise(resolve => listener.listen(0, "127.0.0.1", resolve));
+  t.after(() => { listener.closeAllConnections(); listener.close(); });
+  return `ws://127.0.0.1:${listener.address().port}/`;
+}
+
+test("a guest reads all that came before a reset, however late or slowly", { timeout: 60_000 }, async (t) => {
+  // More than the receive buffer holds: some of it still waits outside when the failure is known.
+  const size = 300_000, runtime = await launcher(t);
+  const results = [undefined, 1 << 30, 160 * KIB].flatMap(memory => [["r", "at once", []], ["r", "late", [["r", 1, 1]]], ["l", "slowly", [["r", 1, 1]]], ["l", "slowly from the start", []]].map(async ([read, name, wait]) => {
+    const network = { allow: ["127.0.0.1:1"], relay: { url: await failingRelay(t, size) } };
+    // The error of the read behind them comes only then.
+    for (const [then, code] of [[["x", 0, 7], 7], [["e", 0], 104]]) {
+      const { status } = await run(runtime, steps(1, [["o", 0], ["o", 1], ["s", 0, 1], ...wait, [read, 0, size], then]), network, memory && { memory });
+      assert.deepEqual(status, { kind: "exited", code }, `${name}, ${memory}`);
+    }
+  }));
+  await Promise.all(results);
 });
 
 test("a long reply comes whole under any limits.memory the guest runs in", { timeout: 120_000 }, async (t) => {

@@ -630,22 +630,21 @@ pub extern "C" fn net_connected(id: u32, local: u32) -> i32 {
     stream.connected(local);
     0
 }
-/// The connection failed with Linux errno `errno`.
+/// The connection failed with Linux errno `errno`; with `rest` not 0 the
+/// coordinator still has bytes that came before, which it hands over until
+/// it releases the handle.
 #[unsafe(no_mangle)]
-pub extern "C" fn net_failed(id: u32, errno: u32) -> i32 {
+pub extern "C" fn net_failed(id: u32, errno: u32, rest: u32) -> i32 {
     let Some(stream) = paludarium_host::wasm_net::stream(id) else {
         return -1;
     };
     // What it took to send will not go.
     stream.driver_holds(0);
     let error = paludarium_types::Errno(i32::try_from(errno).unwrap_or(5));
-    // Under a memory limit some of what came may still wait at the
-    // coordinator: the guest hears of the failure behind it, once the handle
-    // is released.
-    if stream.limited() {
-        stream.broke(error);
-    } else {
+    if rest == 0 {
         stream.fail(error);
+    } else {
+        stream.fail_behind(error);
     }
     0
 }

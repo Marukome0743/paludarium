@@ -118,7 +118,7 @@ pub struct Readiness {
 enum Life {
     Connecting,
     Open,
-    /// Its sender found it broken by this error. The receiver still hands
+    /// The sender of a native driver found it broken by this error. The receiver still hands
     /// over what came, and the guest hears of nothing yet: no write finds
     /// room, and a read finds the bytes there are or waits.
     Breaking(Errno),
@@ -131,6 +131,9 @@ struct State {
     local: Option<SocketAddr>,
     received: VecDeque<u8>,
     received_end: bool,
+    /// Some of what came before a failure is still with the driver: a read
+    /// waits for it ([`Stream::fail_behind`]).
+    rest: bool,
     sending: VecDeque<u8>,
     /// How many bytes were ever queued to send.
     queued_in_all: u64,
@@ -424,13 +427,17 @@ impl State {
     fn hand_to_sender(&mut self, max: usize) -> Vec<u8> {
         let n = max.min(self.sending.len());
         let bytes = self.sending.drain(..n).collect();
+        self.handed(n);
+        self.departures += 1;
+        bytes
+    }
+    /// `n` bytes went from those to send to the driver, where they count.
+    fn handed(&mut self, n: usize) {
         self.with_driver += n;
         if self.whole && self.memory.as_ref().is_some_and(|m| m.room() < AMPLE) {
             self.sending.shrink_to(pages(self.sending.len()));
         }
         self.recount();
-        self.departures += 1;
-        bytes
     }
     /// Gives back the storage that counts with nothing in it, where that is
     /// so much that moving the bytes that stay is worth it; whether it did.
@@ -533,6 +540,7 @@ impl Stream {
                 local: None,
                 received: VecDeque::new(),
                 received_end: false,
+                rest: false,
                 sending: VecDeque::new(),
                 queued_in_all: 0,
                 receive_limit: BUFFER,
@@ -673,7 +681,8 @@ impl Stream {
         self.lock().local
     }
     /// Reads received bytes, keeping them with `peek`. `EAGAIN` while none
-    /// have come; 0 at the end of input; the error of a failed connection.
+    /// have come, or some that came before a failure are still to be handed
+    /// over; 0 at the end of input; the error of a failed connection.
     pub fn read(&self, buf: &mut [u8], peek: bool) -> Result<usize, Errno> {
         self.read_stamped(buf, peek).map(|(n, _)| n)
     }
@@ -708,6 +717,7 @@ impl Stream {
             return Ok((n, stamp));
         }
         match s.life {
+            Life::Failed(_) if s.rest => Err(Errno::EAGAIN),
             Life::Failed(e) => Err(e),
             _ if s.received_end => Ok((0, None)),
             _ => Err(Errno::EAGAIN),
@@ -858,6 +868,17 @@ impl Stream {
             self.wake(Event::Failed);
         }
     }
+    /// [`Self::fail`] for a driver that still has bytes which came before:
+    /// it hands them over as there is room, and a read hears of the failure
+    /// behind them, once the driver is done ([`Self::receiver_ends`]). All
+    /// else hears of it now: nothing is sent any more.
+    pub fn fail_behind(&self, error: Errno) {
+        {
+            let mut s = self.lock();
+            s.rest = !s.closed && !matches!(s.life, Life::Failed(_));
+        }
+        self.fail(error);
+    }
     /// How many more received bytes the stream takes now.
     #[must_use]
     pub fn room(&self) -> usize {
@@ -985,10 +1006,10 @@ impl Stream {
             while n < bytes.len() {
                 let kept = s.keep(bytes.len() - n);
                 if kept > 0 {
+                    s.kept = 0;
                     s.grow(kept);
                     s.received.extend(&bytes[n..n + kept]);
                     n += kept;
-                    s.kept = 0;
                     s.recount();
                 } else if told || !self.starves(&s) {
                     break;
@@ -1086,10 +1107,8 @@ impl Stream {
             } else {
                 s.sending.drain(..n).collect()
             };
-            if held && s.memory.is_some() {
-                s.with_driver += n;
-            }
-            s.recount();
+            let counts = held && s.memory.is_some();
+            s.handed(if counts { n } else { 0 });
             if n > 0 {
                 s.departures += 1;
             }
@@ -1189,7 +1208,11 @@ impl Stream {
     pub fn receiver_ends(&self, end: Result<bool, Errno>) {
         let mut s = self.lock();
         let event = match (s.life, end) {
-            (Life::Failed(_), _) => None,
+            // All that came is there now: a read that waits looks again.
+            (Life::Failed(_), _) => std::mem::take(&mut s.rest).then(|| {
+                s.arrivals += 1;
+                Event::Received
+            }),
             (Life::Breaking(_), Err(error)) => s.fails(error).then_some(Event::Failed),
             (Life::Breaking(error), Ok(_)) => s.fails(error).then_some(Event::Failed),
             (_, Err(error)) if !s.closed => s.fails(error).then_some(Event::Failed),
@@ -1344,8 +1367,8 @@ impl Stream {
         s.kept = 0;
         s.recount();
     }
-    /// For a native driver's receiver, which holds on to nothing: adds all
-    /// it read, though the buffer be made smaller meanwhile, as
+    /// For a driver that read no more than it was told to: adds all it read,
+    /// though the buffer be made smaller meanwhile, as
     /// [`Self::receive_arrived`] with the time `first` where it has that.
     pub fn receive_all(&self, bytes: &[u8], ago: u64, first: Option<u64>) {
         if self.put_in(Cow::Borrowed(bytes), ago, Take::All) > 0 {
@@ -1915,7 +1938,7 @@ mod tests {
                 s.close();
             }),
         ];
-        let events: [(&str, Step); 7] = [
+        let events: [(&str, Step); 9] = [
             ("nothing", |_| {}),
             ("a byte", |s| s.receive_all(&[7], 0, None)),
             ("a full short read", |s| s.receive_all(&[7; FIRST], 0, None)),
@@ -1928,6 +1951,18 @@ mod tests {
                 s.end();
                 s.broke(Errno(104));
             }),
+            ("a failure before the rest", |s| {
+                s.fail_behind(Errno(104));
+                s.receive_all(&[7; 100], 0, None);
+            }),
+            ("part of the bytes to send taken", |s| {
+                if s.write(&[7; 3 * PIECE]) == Ok(3 * PIECE) {
+                    s.take_held(PIECE);
+                    s.sent(100);
+                    s.driver_holds(0);
+                    s.fail(Errno(104));
+                }
+            }),
         ];
         for before in [0, 100, FIRST] {
             for long in [false, true] {
@@ -1935,7 +1970,7 @@ mod tests {
                     for (event, comes) in events {
                         for closes_first in [false, true] {
                             let name = format!("{before} {long} {guest} {event} {closes_first}");
-                            let limit = Limit::new(AMPLE + 4 * PIECE);
+                            let limit = Limit::new(AMPLE + 8 * PIECE);
                             let stream = host_under(&limit);
                             stream.receive_all(&vec![7; before], 0, None);
                             // The read starts before the guest acts, or after.
@@ -1963,7 +1998,7 @@ mod tests {
                             assert_eq!(stream.queued().0, 0, "{name}");
                             assert_eq!(limit.used(), stream.lock().kept, "{name}");
                             // After the end or a failure none starts.
-                            if event.contains("end") || event.contains("failure") {
+                            if event.contains("the end") || event.contains("failure") {
                                 assert_eq!((stream.expect(PIECE), limit.used()), (0, 0), "{name}");
                             }
                             // The next, a short one, gives back what a long one kept.
@@ -1976,6 +2011,78 @@ mod tests {
                             assert_eq!(limit.used(), 0, "{name}");
                         }
                     }
+                }
+            }
+        }
+    }
+    /// However much of a send its driver takes, in pieces of any size, no more
+    /// counts than before.
+    #[test]
+    fn what_a_driver_takes_of_a_send_counts_no_more_than_before() {
+        for sent in [100, PIECE, 3 * PIECE + 100, 4 * PIECE] {
+            for piece in [100, PAGE, PIECE / 2, PIECE] {
+                for spare in [0, PAGE, PIECE] {
+                    let limit = Limit::new(pages(sent) + spare);
+                    let stream = host_under(&limit);
+                    stream.set_limits(4 * PIECE, 4 * PIECE);
+                    assert_eq!(stream.write(&vec![7; sent]), Ok(sent));
+                    let before = limit.used();
+                    let mut left = sent;
+                    while left > 0 {
+                        let taken = stream.take_held(piece).len();
+                        assert!(taken > 0);
+                        left -= taken;
+                        // A page may be half with the driver.
+                        let used = limit.used();
+                        assert!(used <= before + PAGE, "{sent} {piece} {spare}: {used}");
+                    }
+                    stream.sent(sent);
+                    assert_eq!(limit.used(), 0, "{sent} {piece} {spare}");
+                }
+            }
+        }
+    }
+    /// A failure before all that came is handed over: a send and a poll hear
+    /// of it at once, a read only behind the rest, and each step wakes it.
+    #[test]
+    fn a_read_hears_of_a_failure_behind_the_rest() {
+        const RESET: Errno = Errno(104);
+        for limited in [false, true] {
+            for before in [0, 100] {
+                for rest in [0, 100] {
+                    let limit = Limit::new(AMPLE);
+                    let stream = if limited {
+                        host_under(&limit)
+                    } else {
+                        let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+                        stream.connected(None);
+                        stream
+                    };
+                    stream.receive_all(&vec![7; before], 0, None);
+                    let mut all = [0; 1000];
+                    stream.fail_behind(RESET);
+                    assert_eq!(stream.write(b"x"), Err(RESET));
+                    let (ready, phase) = stream.look();
+                    assert!(ready.failed && ready.writable, "{ready:?}");
+                    assert_eq!(phase, Phase::Failed(RESET));
+                    if before > 0 {
+                        assert_eq!(stream.read(&mut all, false), Ok(before));
+                    }
+                    assert_eq!(stream.read(&mut all, false), Err(Errno::EAGAIN));
+                    if rest > 0 {
+                        assert_eq!(stream.receive(&vec![7; rest]), rest);
+                        assert_eq!(stream.read(&mut all, false), Ok(rest));
+                        assert_eq!(stream.read(&mut all, false), Err(Errno::EAGAIN));
+                    }
+                    let woken = counted(&stream);
+                    let arrivals = stream.readiness().arrivals;
+                    stream.receiver_ends(Ok(false));
+                    assert_eq!(woken.load(Ordering::SeqCst), 1);
+                    assert_eq!(stream.readiness().arrivals, arrivals + 1);
+                    assert_eq!(stream.read(&mut all, false), Err(RESET));
+                    stream.receiver_ends(Ok(false));
+                    assert_eq!(woken.load(Ordering::SeqCst), 1);
+                    assert_eq!(limit.used(), 0);
                 }
             }
         }

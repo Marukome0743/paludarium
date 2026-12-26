@@ -171,7 +171,7 @@ function deliver(entry) {
   entry.pending = accepted < entry.pending.length ? entry.pending.subarray(accepted) : null;
   if (entry.pending) { entry.socket.pause(); return; }
   entry.socket.resume();
-  if (entry.peerEnded) e.net_end(entry.id);
+  if (entry.peerEnded && !entry.failed) e.net_end(entry.id);
   settle(entry);
 }
 function give(entry, bytes) { withBytes(bytes, id => e.net_receive_all(entry.id, id, entry.first, performance.now() - entry.last)); }
@@ -216,10 +216,18 @@ function countedReads(id, received) {
     },
   };
 }
-/** Moves what the guest queued to the socket, and passes on its shutdown and close. */
+/**
+ * Moves what the guest queued to the socket, and passes on its shutdown and close. The guest runs meanwhile: only what
+ * it sent before a close seen here at the start is sure to be in the queue, and one that comes later kicks again.
+ */
 function pump(entry) {
   if (abandoned || entry.released) return;
-  deliver(entry);
+  const before = e.net_state(entry.id);
+  if (before < 0 || before & 2) {
+    // Nobody reads any more: what comes is read and dropped, up to the peer's end.
+    entry.guestClosed = true; entry.pending = null; entry.socket.resume();
+  } else deliver(entry);
+  if (entry.released) return;
   while (entry.open && !entry.blocked) {
     const id = e.net_take(entry.id, 65536);
     if (!id) break;
@@ -229,12 +237,10 @@ function pump(entry) {
     went(entry);
     if (!more) { entry.blocked = true; entry.socket.once("drain", () => { entry.blocked = false; pump(entry); }); }
   }
-  const state = e.net_state(entry.id);
-  if (state < 0 || state & 2) {
-    entry.guestClosed = true; entry.pending = null;
-    if (entry.open) entry.socket.end(); else entry.socket.destroy();
+  if (entry.guestClosed) {
+    if (!entry.open) entry.socket.destroy(); else if (!entry.blocked && !entry.ended) { entry.ended = true; entry.socket.end(); }
     settle(entry);
-  } else if (state & 1 && entry.open && !entry.ended) { entry.ended = true; entry.socket.end(); }
+  } else if (e.net_state(entry.id) & 1 && entry.open && !entry.ended) { entry.ended = true; entry.socket.end(); }
 }
 /**
  * Tells what the guest sent and no longer counts against limits.memory. A socket of this process holds it until the
@@ -245,16 +251,6 @@ function went(entry) {
   const left = entry.counted ? entry.socket.writableLength : 0;
   if (abandoned || entry.released || entry.unsent <= left) return;
   e.net_sent(entry.id, entry.unsent - left); entry.unsent = left;
-}
-/** How long received bytes that memory keeps here outlast a failure while the guest takes none of them. */
-const PATIENCE_MS = 100;
-/**
- * Under limits.memory the guest hears of a failure behind what waits here, as from a native driver. One that sends and
- * does not read on is to hear of it too, so nothing waits longer than PATIENCE_MS without the guest taking some.
- */
-function expire(entry, waited) {
-  if (abandoned || entry.released || !entry.pending) return;
-  if (entry.pending.length === waited) { entry.pending = null; settle(entry); } else setTimeout(expire, PATIENCE_MS, entry, entry.pending.length);
 }
 /** Releases the handle once the socket is closed and nothing received waits for a guest still using it. */
 function settle(entry) { if (entry.closed && (!entry.pending || entry.guestClosed)) release(entry); }
@@ -283,14 +279,14 @@ async function netRequest(job, request) {
     return;
   }
   if (request.op !== "open") return;
-  if (!job?.network) { e.net_failed(request.id, 101); e.net_release(request.id); return; }
+  if (!job?.network) { e.net_failed(request.id, 101, 0); e.net_release(request.id); return; }
   const target = splitAddress(request.address);
-  if (!target) { e.net_failed(request.id, 22); e.net_release(request.id); return; }
+  if (!target) { e.net_failed(request.id, 22, 0); e.net_release(request.id); return; }
   const counted = job.limited && !job.relay;
   // Half-open, as TCP: the peer's end leaves this side able to send.
   const socket = job.relay ? relaySocket(job, target) : (await import("node:net")).connect({ host: target.ip, port: target.port, allowHalfOpen: true, ...(counted && { onread: countedReads(request.id, chunk => received(chunk)) }) });
   if (abandoned) { socket.destroy(); return; }
-  const entry = { id: request.id, job, socket, pending: null, first: 0, last: 0, open: false, closed: false, blocked: false, ended: false, peerEnded: false, guestClosed: false, released: false, counted, unsent: 0 };
+  const entry = { id: request.id, job, socket, pending: null, first: 0, last: 0, open: false, closed: false, blocked: false, ended: false, peerEnded: false, failed: false, guestClosed: false, released: false, counted, unsent: 0 };
   sockets.set(entry.id, entry); job.sockets.add(entry);
   socket.on("connect", () => {
     if (abandoned || entry.released) return;
@@ -312,8 +308,8 @@ async function netRequest(job, request) {
   socket.on("end", () => { if (abandoned || entry.released) return; entry.peerEnded = true; if (!entry.pending) e.net_end(entry.id); });
   socket.on("error", cause => {
     if (abandoned || entry.released || entry.guestClosed) return;
-    e.net_failed(entry.id, errnoOf(cause));
-    if (job.limited) expire(entry);
+    // A read hears of it behind what still waits here.
+    entry.failed = true; e.net_failed(entry.id, errnoOf(cause), entry.pending ? 1 : 0);
   });
   socket.on("close", () => { entry.open = false; entry.closed = true; job.sockets.delete(entry); settle(entry); });
 }
