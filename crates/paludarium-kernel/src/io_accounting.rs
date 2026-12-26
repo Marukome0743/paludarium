@@ -29,6 +29,9 @@ thread_local! {
     /// The read or write running on this thread reached its file's own
     /// operation ([`reached`]).
     static REACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The bytes that the copy of a range running on this thread moved, once
+    /// it came to copying ([`copied`]).
+    static COPIED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Notes that every check `vfs_read` and `vfs_write` make has passed, so that
@@ -38,25 +41,56 @@ pub(crate) fn reached() {
     REACHED.set(true);
 }
 
-/// Forgets what an earlier call noted ([`reached`]), before the next one runs.
+/// Notes that a copy of a range had something to copy past the checks of
+/// `vfs_copy_file_range`, and moved `bytes`: it counts, with them, whatever
+/// its call returns in the end.
+pub(crate) fn copied(bytes: u64) {
+    COPIED.set(Some(bytes));
+}
+
+/// Forgets what an earlier call noted ([`reached`], [`copied`]), before the
+/// next one runs.
 pub(crate) fn not_reached() {
     REACHED.set(false);
+    COPIED.set(None);
+}
+
+/// What the copy of a range that just ran adds to the counts.
+fn copy_counted() -> Option<Io> {
+    COPIED.take().map(|bytes| Io {
+        rchar: bytes,
+        wchar: bytes,
+        syscr: 1,
+        syscw: 1,
+    })
+}
+
+/// Counts for the process, and none of its threads, a copy of a range that an
+/// io_uring request made: on Linux a worker's own.
+pub(crate) fn account_request(c: &Context<'_>) {
+    if let Some(io) = copy_counted() {
+        c.group.others_io(io);
+    }
 }
 
 /// Counts system call `n` with `a`, which returned `ret`, for the calling
-/// thread ([`counted`]).
+/// thread ([`counted`]; `copy_file_range` as it noted itself).
 pub(crate) fn account(c: &Context<'_>, n: u64, a: [u64; 6], ret: u64) {
     let in_file = REACHED.replace(false);
-    if let Some(io) = counted(n, a, ret, in_file) {
+    let io = match n {
+        326 => copy_counted(),
+        _ => counted(n, a, ret, in_file),
+    };
+    if let Some(io) = io {
         c.group.account_io(c.tid, io);
     }
 }
 
 /// What system call `n` with `a`, which returned `ret`, adds to the counts,
 /// as Linux's `vfs_read`, `vfs_write`, `do_readv`, `do_preadv`,
-/// `do_sendfile` and `vfs_copy_file_range` add them: the bytes it moved,
+/// `do_sendfile` add them: the bytes it moved,
 /// and the call itself once it reached the file's read or write, failing
-/// there or not; `einval_in_file` says that an `EINVAL` came from the
+/// there or not; `in_file` says that an `EINVAL` came from the
 /// file's operation. A call refused before that is not counted: in `read` and
 /// `write`, a descriptor that is not open for it (`EBADF`), a file with no
 /// such operation or a bad position (`EINVAL`, and `EOVERFLOW` for a count
@@ -67,17 +101,15 @@ pub(crate) fn account(c: &Context<'_>, n: u64, a: [u64; 6], ret: u64) {
 /// `preadv2` and `pwritev2`) always count, even a bad descriptor, and since
 /// Linux's 697f252a941c a negative position too, which 7.0 does not count.
 /// `splice`, `tee`, `vmsplice`, sockets' `recv` and `send` families and
-/// `io_uring` count nothing, as on Linux.
-pub(crate) fn counted(n: u64, a: [u64; 6], ret: u64, einval_in_file: bool) -> Option<Io> {
+/// `io_uring` count nothing, as on Linux, but for its copy of a range
+/// ([`account_request`]).
+pub(crate) fn counted(n: u64, a: [u64; 6], ret: u64, in_file: bool) -> Option<Io> {
     let value = ret as i64;
     let error = (-4095..0).contains(&value).then(|| Errno(-value as i32));
     let moved = if value > 0 { value as u64 } else { 0 };
     let refused = |early: &[Errno]| {
-        error.is_some_and(|e| early.contains(&e) && !(einval_in_file && e == Errno::EINVAL))
+        error.is_some_and(|e| early.contains(&e) && !(in_file && e == Errno::EINVAL))
     };
-    const EXDEV: Errno = Errno(18);
-    const ETXTBSY: Errno = Errno(26);
-    const EFBIG: Errno = Errno(27);
     // `vfs_read` and `vfs_write` give EFAULT first only for a buffer outside
     // user memory; a page the copy cannot reach faults in the file's
     // operation, which counts.
@@ -121,20 +153,6 @@ pub(crate) fn counted(n: u64, a: [u64; 6], ret: u64, einval_in_file: bool) -> Op
             Errno::EFAULT,
             Errno::ESPIPE,
             Errno::EOVERFLOW,
-        ])),
-        // `vfs_copy_file_range` returns before it counts for nothing to
-        // copy and for what `generic_copy_file_checks` refuses.
-        326 if value == 0 && a[4] == 0 => None,
-        326 => both(!refused(&[
-            Errno::EBADF,
-            Errno::EINVAL,
-            Errno::EFAULT,
-            Errno::EISDIR,
-            Errno::EOVERFLOW,
-            Errno::EPERM,
-            EXDEV,
-            ETXTBSY,
-            EFBIG,
         ])),
         _ => None,
     }
@@ -247,9 +265,22 @@ mod tests {
         assert_eq!(counted(17, negative, failed(Errno::EOVERFLOW), false), None);
         let current = [0, 0, 0, u64::MAX, 0, 0];
         assert!(counted(327, current, 3, false).is_some());
-        // copy_file_range of nothing returns before it counts.
-        assert_eq!(counted(326, [0; 6], 0, false), None);
-        assert!(counted(326, [0, 0, 0, 0, 5, 0], 0, false).is_some());
+    }
+
+    #[test]
+    fn a_copy_of_a_range_counts_what_it_moved_once_it_copies() {
+        not_reached();
+        assert_eq!(copy_counted(), None);
+        for moved in [5, 0] {
+            copied(moved);
+            let io = copy_counted().unwrap();
+            let counts = (io.rchar, io.wchar, io.syscr, io.syscw);
+            assert_eq!(counts, (moved, moved, 1, 1));
+            assert_eq!(copy_counted(), None);
+        }
+        copied(5);
+        not_reached();
+        assert_eq!(copy_counted(), None);
     }
 
     #[test]

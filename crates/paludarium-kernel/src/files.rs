@@ -6475,15 +6475,19 @@ fn unappended(file: &Arc<dyn FileHandle>, flags: u32) -> bool {
 /// generic_write_check_limits: from the limit on none, raising SIGXFSZ and
 /// failing with EFBIG.
 fn size_room(c: &mut Context<'_>, start: u64) -> Result<u64, Errno> {
-    let limit = c.group.fsize();
-    if limit == u64::MAX {
-        return Ok(u64::MAX);
-    }
-    if start >= limit {
+    let room = limit_room(c, start);
+    if room.is_err() {
         crate::signals::file_too_large(c.process, c.inbox);
-        return Err(Errno(27));
     }
-    Ok(limit - start)
+    room
+}
+/// [`size_room`] without the signal.
+fn limit_room(c: &Context<'_>, start: u64) -> Result<u64, Errno> {
+    match c.group.fsize() {
+        u64::MAX => Ok(u64::MAX),
+        limit if start >= limit => Err(Errno(27)),
+        limit => Ok(limit - start),
+    }
 }
 const REGULAR: u32 = 0o100000;
 /// A new inode number for a file on no mount (a pipe, a socket or a memfd),
@@ -6808,6 +6812,39 @@ fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         Some(offset) => offset,
         None => output.file.seek(0, 1).unwrap_or(0),
     };
+    let copied = copy_range(c, (&input, from), (&output, to), a[4], true)?;
+    if copied == 0 {
+        return Ok(0);
+    }
+    // One that cannot be written does not keep the other from moving.
+    let mut result = Ok(copied);
+    for (pointer, file, start) in [(a[1], &input.file, from), (a[3], &output.file, to)] {
+        let end = start + copied;
+        let moved = if pointer != 0 {
+            c.mem
+                .write_u64(GuestAddr(pointer), end)
+                .map_err(|_| Errno::EFAULT)
+        } else {
+            file.seek(end as i64, 0).map(|_| ())
+        };
+        if let Err(error) = moved {
+            result = Err(error);
+        }
+    }
+    result
+}
+/// `vfs_copy_file_range` of up to `count` bytes from one open file and
+/// offset to another, with the checks of Linux's generic_copy_file_checks
+/// and rw_verify_area in order: the bytes copied. No position moves.
+/// `RLIMIT_FSIZE` raises its signal only if `signals`: a worker of io_uring's
+/// gets it, not the thread.
+pub(crate) fn copy_range(
+    c: &mut Context<'_>,
+    (input, from): (&Descriptor, u64),
+    (output, to): (&Descriptor, u64),
+    asked: u64,
+    signals: bool,
+) -> Result<u64, Errno> {
     let (source, target) = (input.file.stat()?, output.file.stat()?);
     if source.mode & 0o170000 == DIRECTORY || target.mode & 0o170000 == DIRECTORY {
         return Err(Errno::EISDIR);
@@ -6822,7 +6859,7 @@ fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         return Err(Errno::EBADF);
     }
     // Both files must be on one filesystem.
-    let same_mount = descriptor_device(c, &input) == descriptor_device(c, &output);
+    let same_mount = descriptor_device(c, input) == descriptor_device(c, output);
     if !same_mount {
         return Err(Errno(18));
     }
@@ -6832,7 +6869,7 @@ fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     }
     // Offsets that wrap with the requested length, compared as unsigned (a
     // negative one wraps with a long enough request).
-    if from.checked_add(a[4]).is_none() || to.checked_add(a[4]).is_none() {
+    if from.checked_add(asked).is_none() || to.checked_add(asked).is_none() {
         return Err(Errno::EOVERFLOW);
     }
     // `rw_verify_area` of the input, after `generic_copy_file_checks`.
@@ -6842,10 +6879,25 @@ fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let mut count = if (from as i64) >= 0 && from >= source.size {
         0
     } else {
-        a[4].min(source.size.wrapping_sub(from))
+        asked.min(source.size.wrapping_sub(from))
     };
     if count > 0 && (to as i64) >= 0 {
-        count = count.min(size_room(c, to)?);
+        count = count.min(if signals {
+            size_room(c, to)?
+        } else {
+            limit_room(c, to)?
+        });
+        // Then the greatest size of a file (`generic_write_check_limits`),
+        // before a negative offset of the input is refused.
+        let greatest = if made_by_kernel(&output.file) {
+            most_bytes(&output.file)
+        } else {
+            i64::MAX as u64
+        };
+        count = count.min(match greatest.saturating_sub(to) {
+            0 => return Err(Errno(27)), // EFBIG
+            room => room,
+        });
     }
     if same_mount
         && source.inode == target.inode
@@ -6868,28 +6920,23 @@ fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         return Ok(0);
     }
     // It goes as a splice, which one of `/proc` takes none of.
-    if !has_write_iter(&*output.file) {
-        return Err(Errno::EINVAL);
-    }
-    let copied = copy_bytes(
-        &input.file,
-        from,
-        &output.file,
-        to,
-        count,
-        &c.process.credentials,
-    )?;
+    let copied = if has_write_iter(&*output.file) {
+        copy_bytes(
+            &input.file,
+            from,
+            &output.file,
+            to,
+            count,
+            &c.process.credentials,
+        )
+    } else {
+        Err(Errno::EINVAL)
+    };
+    // It counts from here on, whatever becomes of it.
+    crate::io_accounting::copied(*copied.as_ref().unwrap_or(&0));
+    let copied = copied?;
     if copied > 0 {
         crate::permissions::remove_set_ids(&c.process.credentials, &*output.file);
-    }
-    for (pointer, file, start) in [(a[1], &input.file, from), (a[3], &output.file, to)] {
-        if pointer != 0 {
-            c.mem
-                .write_u64(GuestAddr(pointer), start + copied)
-                .map_err(|_| Errno::EFAULT)?;
-        } else {
-            file.seek((start + copied) as i64, 0)?;
-        }
     }
     Ok(copied)
 }

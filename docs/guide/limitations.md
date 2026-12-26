@@ -1637,14 +1637,18 @@ still follow 7.0 and are moving to master
   `_CLOSE`, `_STATX`, `_FALLOCATE`, `_FADVISE`, `_MADVISE`, `_RENAMEAT`,
   `_UNLINKAT`, `_MKDIRAT`, `_SYMLINKAT`, `_LINKAT`, `_FTRUNCATE`, `_PIPE`,
   `_SYNC_FILE_RANGE`, `_FSETXATTR`, `_SETXATTR`, `_FGETXATTR`, `_GETXATTR`
-  and `_FIXED_FD_INSTALL`, `IORING_OP_MSG_RING`, `IORING_OP_SPLICE` and
-  `_TEE`, and the socket
+  and `_FIXED_FD_INSTALL`, `IORING_OP_MSG_RING`, `IORING_OP_SPLICE`,
+  `_TEE` and `_COPY_FILE_RANGE`, and the socket
   requests `IORING_OP_SHUTDOWN`, `_SOCKET`, `_BIND`, `_LISTEN`, `_ACCEPT`,
   `_CONNECT`, `_SEND`, `_RECV`, `_SENDMSG`, `_RECVMSG`, `_SEND_ZC` and
   `_SENDMSG_ZC`, the futex requests `IORING_OP_FUTEX_WAIT`,
   `_FUTEX_WAKE` and `_FUTEX_WAITV`, `IORING_OP_WAITID`, and the commands
   `IORING_OP_URING_CMD` and `_URING_CMD128` run; Linux 7.0's other
-  operations complete with `EOPNOTSUPP`. Only a socket takes a command, as
+  operations complete with `EOPNOTSUPP`. `_COPY_FILE_RANGE` is master's after
+  7.4, as a build of 2026-12-25 (258de9dd01ca) has it, so the comparison with
+  7.4 has neither it nor what counts the operations, `IORING_REGISTER_PROBE`'s
+  last one (65, and 64 on 7.4) and `IO_URING_QUERY_OPCODES`'s number of them;
+  unit tests do. Only a socket takes a command, as
   none of the devices that do on Linux (NVMe, ublk, FUSE) is here. A
   socket's `SOCKET_URING_OP_TX_TIMESTAMP` that cannot post a stamp because
   the completion queue is full ends with `ENOBUFS`, as in Linux master
@@ -1863,7 +1867,12 @@ still follow 7.0 and are moving to master
   An eventfd registered with
   `IORING_REGISTER_EVENTFD_ASYNC` counts no completion, as no request runs
   on an io-wq worker here; Linux counts those that do, such as those of
-  most `IORING_OP_FSYNC` requests. With `IORING_SETUP_DEFER_TASKRUN`, the count for
+  most `IORING_OP_FSYNC` and all `IORING_OP_COPY_FILE_RANGE` requests.
+  For the same reason, a request that Linux hands to a worker (an
+  `IORING_OP_SPLICE`, an `IORING_OP_COPY_FILE_RANGE`, a read with
+  `IOSQE_ASYNC`) waits for the answer to its `FAN_ACCESS_PERM` in the thread
+  that submits it: a thread that would answer it itself waits for good.
+  This is being added. With `IORING_SETUP_DEFER_TASKRUN`, the count for
   task work that a wake-up (a file becoming ready) puts on the ring's list
   comes at once; the test runners' kernel, as Linux master, gives it after
   an RCU grace period (`IOU_F_TWQ_IN_WAKE`). A task's restrictions

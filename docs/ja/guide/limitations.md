@@ -1285,8 +1285,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IORING_OP_TIMEOUT`、`_TIMEOUT_REMOVE`、`_LINK_TIMEOUT`、`IORING_OP_POLL_ADD`、`_POLL_REMOVE`、ファイルの要求 `IORING_OP_OPENAT`、`_OPENAT2`、`_CLOSE`、
   `_STATX`、`_FALLOCATE`、`_FADVISE`、`_MADVISE`、`_RENAMEAT`、`_UNLINKAT`、`_MKDIRAT`、`_SYMLINKAT`、
   `_LINKAT`、`_FTRUNCATE`、`_PIPE`、`_SYNC_FILE_RANGE`、`_FSETXATTR`、`_SETXATTR`、`_FGETXATTR`、`_GETXATTR`、
-  `_FIXED_FD_INSTALL`、`IORING_OP_MSG_RING`、`IORING_OP_SPLICE`、`_TEE`、それにソケットの要求 `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、
+  `_FIXED_FD_INSTALL`、`IORING_OP_MSG_RING`、`IORING_OP_SPLICE`、`_TEE`、`_COPY_FILE_RANGE`、それにソケットの要求 `IORING_OP_SHUTDOWN`、`_SOCKET`、`_BIND`、`_LISTEN`、`_ACCEPT`、`_CONNECT`、`_SEND`、`_RECV`、`_SENDMSG`、`_RECVMSG`、
   `_SEND_ZC`、`_SENDMSG_ZC`、futex の要求 `IORING_OP_FUTEX_WAIT`、`_FUTEX_WAKE`、`_FUTEX_WAITV`、`IORING_OP_WAITID`、コマンド `IORING_OP_URING_CMD` と `_URING_CMD128` だけです。Linux 7.0 のほかの操作は `EOPNOTSUPP` で完了します。
+  `_COPY_FILE_RANGE` は 7.4 より後の master のもので、2026-12-25 のビルド（258de9dd01ca）の動きに合わせています。
+  そのため 7.4 との比較には、この操作も、操作の数を示す値（`IORING_REGISTER_PROBE` の最後の番号 65、7.4 では 64 と、
+  `IO_URING_QUERY_OPCODES` の個数）も入れず、単体テストで確かめます。
   コマンドを受け取るのはソケットだけです。Linux でコマンドを受け取るデバイス（NVMe、ublk、FUSE）は
   どれもここにないからです。ソケットの `SOCKET_URING_OP_TX_TIMESTAMP` が、完了のキューが
   いっぱいでタイムスタンプを書けないときは、Linux master の 3a3d93070c5e 以降と同じく
@@ -1456,7 +1459,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   見えるのは、そうした要求のリンクの残りが待ち、その間にスレッドの資格情報が変わるときだけです。
   `IORING_REGISTER_EVENTFD_ASYNC` で
   登録した eventfd は完了を数えません。ここでは io-wq のワーカーで動く要求がないからです。Linux は
-  多くの `IORING_OP_FSYNC` の完了のように、ワーカーで動いた要求の完了を数えます。
+  多くの `IORING_OP_FSYNC` や、すべての `IORING_OP_COPY_FILE_RANGE` の完了のように、ワーカーで
+  動いた要求の完了を数えます。同じ理由で、Linux ならワーカーに渡す要求（`IORING_OP_SPLICE`、
+  `IORING_OP_COPY_FILE_RANGE`、`IOSQE_ASYNC` の付いた読み込み）は、`FAN_ACCESS_PERM` の答えを、
+  投入したスレッドの中で待ちます。そのスレッドが自分で答えるプログラムは、待ったままになります。
+  実装中です。
   `IORING_SETUP_DEFER_TASKRUN` で、起床（ファイルの準備ができること）がリングのリストに入れた
   タスクワークの分は、すぐに数えます。テストの runner のカーネルは、Linux master と同じく、RCU の
   猶予期間の後に数えます（`IOU_F_TWQ_IN_WAKE`）。タスクの制限は、Linux master と同じく、
