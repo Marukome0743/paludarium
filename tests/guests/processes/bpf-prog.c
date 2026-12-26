@@ -774,6 +774,8 @@ static int case_maps(void) {
               CALL(LOOKUP), MOV(0, 0), EXIT());
     LOAD_MAPS("key in a value", KEY4(array), CALL(LOOKUP), JEQ(0, 0, 4), MOV_REG(2, 0), LD_MAP(1, array),
               CALL(LOOKUP), MOV(0, 0), EXIT());
+    LOAD_MAPS("a value's pointer moved as far up as it likes", KEY4(array), CALL(LOOKUP), JEQ(0, 0, 4),
+              MOV_REG(6, 0), CALL(7), I(0x77, 0, 0, 0, 1), I(0x0f, 6, 0, 0, 0), MOV(0, 0), EXIT());
     LOAD_MAPS("pointer into a value", KEY4(array), CALL(LOOKUP), JEQ(0, 0, 1), STX_DW(0, 10, 0),
               EXIT());
     LOAD_MAPS("direct value", LD_VALUE(1, array, 4), LDX_W(0, 1, 0), EXIT());
@@ -875,6 +877,9 @@ static int case_maps(void) {
               LDX_DW(0, 6, 0), EXIT());
 
     /* Programs it refuses. */
+    LOAD_MAPS("a value's pointer moved as far up as it likes, and read", KEY4(array), CALL(LOOKUP),
+              JEQ(0, 0, 5), MOV_REG(6, 0), CALL(7), I(0x77, 0, 0, 0, 1), I(0x0f, 6, 0, 0, 0),
+              LDX_B(0, 6, 0), EXIT());
     LOAD_MAPS("no null check", KEY8(hash), CALL(LOOKUP), LDX_DW(0, 0, 0), EXIT());
     /* Nor where it is not equal, for its copy, after a 32-bit
        comparison, or equal to another lookup's result. */
@@ -5255,9 +5260,6 @@ static int case_far(void) {
               ADD(6, FAR), PLUS(6, 1), ADD(6, FAR), LDX_B(0, 6, 0), EXIT());
     LOAD_MAPS("past the greatest number", VALUE_AND_NUMBER(8), HALF(1), PLUS(6, 1), MOV(0, 0), EXIT());
     LOAD_MAPS("far below the start", VALUE_AND_NUMBER(0), HALF(1), I(0x1f, 6, 1, 0, 0), MOV(0, 0),
-              EXIT());
-    LOAD_MAPS("as far up as it likes", VALUE_AND_NUMBER(0), HALF(1), PLUS(6, 1), MOV(0, 0), EXIT());
-    LOAD_MAPS("as far up as it likes, and read", VALUE_AND_NUMBER(0), HALF(1), PLUS(6, 1), LDX_B(0, 6, 0),
               EXIT());
     return 0;
 }

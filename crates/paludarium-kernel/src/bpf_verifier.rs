@@ -2359,8 +2359,10 @@ enum Learn {
 }
 
 impl Learn {
-    /// Tells `target` and `fall`, the states on the two ways of a jump, of
-    /// the registers it compares; [`State::sync`] then tells their copies.
+    /// Tells `target` and `fall`, the states on the two ways of a jump, what
+    /// it says there: of the scalars it compares, whose copies
+    /// [`State::sync`] then tells, of a lookup's result in all its copies,
+    /// or of the one register that is not null.
     fn tell(self, target: &mut State, fall: &mut State) {
         match self {
             Learn::Nothing => {}
