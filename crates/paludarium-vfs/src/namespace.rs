@@ -5159,10 +5159,20 @@ impl FileSystem for NamespacedFs {
             return ReadOnly::default();
         }
         // A missing last name is on its directory's mount.
-        match self.walk(&entries, path, follow, true, true) {
+        let walked = match self.walk(&entries, path, follow, true, true) {
             Ok(loc) => self.entry(&entries, &loc).read_only(),
             Err(_) => ReadOnly::default(),
+        };
+        // A change that goes straight through is made on the mount that the
+        // lower file system finds, which the walk need not end on.
+        if self.spellings().any() && self.fast_for(path) {
+            let straight = entries[self.boot_reached(&entries, path, follow)].read_only();
+            return ReadOnly {
+                mount: walked.mount || straight.mount,
+                superblock: walked.superblock || straight.superblock,
+            };
         }
+        walked
     }
     fn memory_path(&self, anchor: &[u8], inode: u64) -> Option<Vec<u8>> {
         if self.fast_found(anchor, true) {

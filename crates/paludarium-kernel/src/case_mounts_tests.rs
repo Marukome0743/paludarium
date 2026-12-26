@@ -432,3 +432,59 @@ fn every_change_of_the_mounts_is_the_same_by_every_spelling() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A change is refused where the mount it would be made on is read-only, and
+/// only there.
+#[test]
+fn a_change_is_refused_by_the_mount_it_would_go_to() {
+    const REMOUNT_READ_ONLY: u64 = 1 | 32 | MS_BIND;
+    const EROFS: i64 = -30;
+    let mut wrong = Vec::new();
+    for other in ["none", "a bind", "a tmpfs"] {
+        let mut e = on_host_with(false, false, Some("/data/Dir/m"));
+        assert_eq!(e.on(MKDIR, "/data/Dir/M/sub", [0o755, 0]), 0);
+        e.make("/data/Dir/M/file");
+        let mut child = elsewhere(&mut e);
+        if other != "none" {
+            assert_eq!(child.bind("/data/Dir", "/tmp/b"), 0);
+        }
+        match other {
+            "a bind" => assert_eq!(child.bind("/data/Dir/m", "/tmp/b/m"), 0),
+            "a tmpfs" => assert_eq!(child.mount("/tmp/b/m", 0), 0),
+            _ => {}
+        }
+        let at = |name: &str| format!("/data/Dir/M/{name}");
+        assert_eq!(e.on(MKDIR, &at("before"), [0o755, 0]), 0, "{other}");
+        assert_eq!(e.mount("/data", REMOUNT_READ_ONLY), 0);
+        let (file, sub, new) = (at("file"), at("sub"), at("new"));
+        let done = [
+            ("mkdir", e.on(MKDIR, &new, [0o755, 0])),
+            ("mknod", e.on(133, &at("node"), [0o100_644, 0])),
+            ("create", e.on(OPEN, &at("made"), [0o102, 0o644])),
+            ("open to write", e.on(OPEN, &file, [1, 0])),
+            ("open to empty", e.on(OPEN, &file, [0o1000, 0])),
+            (
+                "open with no name",
+                e.on(OPEN, &at(""), [0o20_200_002, 0o644]),
+            ),
+            ("truncate", e.on(76, &file, [0, 0])),
+            ("chmod", e.on(90, &file, [0o600, 0])),
+            ("chown", e.on(92, &file, [1, 1])),
+            ("utime", e.on(132, &file, [0, 0])),
+            ("symlink", e.two(88, "to", &at("link"))),
+            ("link", e.two(86, &file, &at("hard"))),
+            ("rename", e.two(RENAME, &file, &at("moved"))),
+            ("unlink", e.on(87, &file, [0, 0])),
+            ("rmdir", e.on(RMDIR, &sub, [0, 0])),
+            ("access", e.on(21, &file, [2, 0])),
+        ];
+        for (call, got) in done {
+            if got != EROFS {
+                wrong.push(format!("{other}: {call} gave {got}"));
+            }
+        }
+        assert_eq!(e.mount("/data", 32 | MS_BIND), 0);
+        assert_eq!(e.on(MKDIR, &at("after"), [0o755, 0]), 0, "{other}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
