@@ -2292,7 +2292,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   それだけを待つものも並びません。待つものは、Linux では起こされますが、ここでは 10 ms ごとに
   見直すので、待っていたロックがなくなるとそれまでは並びません。
 - **ファイルのリースの一部**：委任（`F_GETDELEG` と `F_SETDELEG`）は `EINVAL` です。
-- **fanotify の一部**：`FAN_PRE_ACCESS` は
+- **fanotify の一部**：次は実装中です。カーネルが `/proc` と `/dev` に作るファイルについては、
+  ファイル自身に付けたマークに、読み書きだけが届きます。ディスクリプタを受け取るグループは、
+  そのイベントを読むと `ENOENT` になります。Linux はそのファイルを渡します。`FAN_PRE_ACCESS` は
   `EOPNOTSUPP` です（ここのファイルシステムはどれも認めません）。`FAN_FS_ERROR` は
   来ません。ここにはエラーを知らせるファイルシステムがないためです。Linux では ext4 が
   知らせ、7.0 からは `fserror_report` を通して XFS、Btrfs、F2FS、iomap の I/O、fsverity
