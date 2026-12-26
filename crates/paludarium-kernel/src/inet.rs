@@ -5248,6 +5248,9 @@ impl InetSocket {
             s.eof_read |= ends && stream.readiness().read_closed;
             return Ok(Received::bytes(0));
         }
+        if queued > 0 {
+            crate::waits::moves()?;
+        }
         // At least a byte, so that nothing queued yet still waits.
         let buf = buf.sized(queued.max(1))?;
         let read = match Self::joined(&s) {
@@ -5427,6 +5430,14 @@ impl InetSocket {
         // which Linux's `sk_stream_wait_connect` refuses without
         // `SOCKWQ_ASYNC_NOSPACE`.
         let was_open = stream.phase() == Phase::Open;
+        // Whether some of them go now, before anything of the send is done.
+        if crate::waits::held()
+            && was_open
+            && self.lowat_takes(&s, bytes.len()) > 0
+            && stream.check_write().is_ok()
+        {
+            return Err(crate::waits::WAKES);
+        }
         if let Some((link, side)) = Self::joined(&s) {
             if ask.keyed {
                 self.stamped_by(&mut s, &options, (&link, side));
@@ -7320,6 +7331,7 @@ impl InetSocket {
                 Err(Errno::EAGAIN)
             };
         };
+        crate::waits::moves()?;
         let buf = buf.sized(bytes.len())?;
         let n = buf.len().min(bytes.len());
         if !peek {
@@ -7644,23 +7656,25 @@ impl InetSocket {
             return Err(EOPNOTSUPP);
         }
         let wait = crate::sockets::wait_for(c, self.timeout(true))?;
-        let mut slept = false;
+        let mut slept = crate::waits::Slept::default();
         loop {
-            crate::waits::woken_for(c.host, self, crate::waits::READABLE, &mut slept);
             let ticket = c.files.readiness.token.value();
-            self.settle();
-            let child = {
+            let child = slept.attempt(c.host, || {
+                self.settle();
                 let mut s = self.lock();
                 let Some(listen) = s.listen.as_mut() else {
                     return Err(Errno::EINVAL);
                 };
                 listen.settle();
+                if !listen.ready.is_empty() {
+                    crate::waits::moves()?;
+                }
                 let child = listen.ready.pop_front();
                 if child.is_some() {
                     listen.room.waiting.fetch_sub(1, Ordering::SeqCst);
                 }
-                child.map(|child| (child, !listen.ready.is_empty()))
-            };
+                Ok(child.map(|child| (child, !listen.ready.is_empty())))
+            })?;
             if let Some(accepted) = child {
                 return Ok(accepted);
             }
@@ -7671,7 +7685,7 @@ impl InetSocket {
                 return Err(Errno::EAGAIN);
             };
             crate::events::wait(c, ticket, deadline)?;
-            slept = true;
+            slept.waited();
         }
     }
     /// Sends again the dropped handshakes whose time has come, in the

@@ -3,8 +3,10 @@
    period of 100 ms. A first event starts its period; a second one, 60 ms on, is
    past its deadline, so the task runs only as its next period starts, 40 ms
    later. Each row tells, by another process and without taking it, whether
-   what the task waits for is still there just after the second event, and in
-   which period the call was over. Runs as root, to make deadline tasks. */
+   what the task waits for is still there just after the second event, in which
+   period the call was over, and what it gave. As deadline-moves-later, the
+   second event comes 130 ms on, after that period has come: the task runs at
+   once. Runs as root, to make deadline tasks. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -31,6 +33,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -44,6 +47,12 @@ static int in, out, other, id;
 static pid_t task;
 /* When each call was over; -1 before, as the tests' clock starts at 0. */
 static volatile int64_t *over;
+/* The error of the call last over, and how much was filled, both shared. */
+static volatile int *gave, *filled;
+/* Which event of its row it is. */
+static int nth;
+/* The row under way. */
+static const char *doing = "none";
 
 /* Rows left out would be alike on both sides: the guest says so and fails. */
 static void cut(const char *what, int line) {
@@ -52,8 +61,8 @@ static void cut(const char *what, int line) {
 }
 #define NEED(ok) do { if (!(ok)) cut(#ok, __LINE__); } while (0)
 static void late(int signal) {
-    static const char said[] = "cut short: out of time\n";
-    if (write(2, said, sizeof said - 1)) _exit(signal);
+    static const char said[] = "cut short: out of time in ";
+    if (write(2, said, sizeof said - 1) + write(2, doing, strlen(doing)) + write(2, "\n", 1)) _exit(signal);
     _exit(signal);
 }
 static int64_t at(clockid_t clock) {
@@ -88,6 +97,9 @@ static void full_pipe(void) {
     pipes();
     NEED(fcntl(out, F_SETPIPE_SZ, FULL) == FULL && write(out, buffer, FULL) == FULL);
 }
+/* A call that a signal may end. */
+static void gives(long result) { *gave = result < 0 ? errno : 0; }
+static void call_read_one(void) { gives(read(in, buffer, 1)); }
 static void call_read(void) { NEED(read(in, buffer, FULL) > 0); }
 static void call_write(void) { NEED(write(out, buffer, FULL) == FULL); }
 static void give_byte(void) { NEED(write(out, "x", 1) == 1); }
@@ -157,6 +169,64 @@ static void udp(void) {
     NEED((out = socket(AF_INET, SOCK_DGRAM, 0)) >= 0 && !connect(out, (void *)&local, sizeof local));
 }
 
+/* Fills the other end before the task starts: what it writes then blocks until
+   all of it is taken. Its first call only starts its period, by a pipe. Some
+   files take more a little later, as what they have moves on, TCP once an
+   acknowledgement put off by 40 ms comes. */
+static int first[2];
+static void fill_up(void) {
+    int flags = fcntl(out, F_GETFL), all = 0;
+    ssize_t n;
+    NEED(!pipe(first) && !fcntl(out, F_SETFL, flags | O_NONBLOCK));
+    for (int idle = 0; idle < 40; idle++, usleep(2000))
+        while ((n = write(out, buffer, FULL)) > 0 || (n = write(out, buffer, 1)) > 0) all += n, idle = 0;
+    NEED(errno == EAGAIN && all && !fcntl(out, F_SETFL, flags));
+    *filled = all;
+}
+static void call_full(void) {
+    static int calls;
+    if (!calls++) NEED(read(first[0], buffer, 1) == 1);
+    else NEED(write(out, buffer, 1) == 1);
+}
+static void empty(void) {
+    if (nth == 1) {
+        NEED(write(first[1], "x", 1) == 1);
+        return;
+    }
+    for (int left = *filled; left > 0;) {
+        ssize_t n = read(in, buffer, left < FULL ? left : FULL);
+        NEED(n > 0);
+        left -= n;
+    }
+}
+static void full_tcp(void) {
+    int small = 4096;
+    tcp();
+    NEED(!setsockopt(out, SOL_SOCKET, SO_SNDBUF, &small, sizeof small));
+    fill_up();
+}
+static void full_stream(void) {
+    stream();
+    fill_up();
+}
+
+/* A listener with room for one, which waits there. */
+static struct sockaddr_un place = {.sun_family = AF_UNIX};
+static void call_connect(void) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    NEED(fd >= 0 && !connect(fd, (void *)&place, sizeof place));
+}
+static void full_listener(void) {
+    snprintf(place.sun_path + 1, sizeof place.sun_path - 1, "deadline-moves-%d", (int)getpid());
+    NEED((in = socket(AF_UNIX, SOCK_STREAM, 0)) >= 0 && !bind(in, (void *)&place, sizeof place));
+    NEED(!listen(in, 0));
+    call_connect();
+}
+static void unix_listener(void) {
+    full_listener();
+    call_accept();
+}
+
 static void counter(void) { NEED((in = out = eventfd(0, 0)) >= 0); }
 static void call_count(void) {
     uint64_t n;
@@ -174,6 +244,16 @@ static void full_counter(void) {
 static void call_fill(void) {
     uint64_t n = MOST;
     NEED(write(out, &n, sizeof n) == sizeof n);
+}
+/* A counter at 1 can be written, but not with the most. */
+static void counter_at_one(void) {
+    counter();
+    count();
+}
+static void call_most(void) {
+    call_fill();
+    call_count();
+    count();
 }
 static void timers(void) { NEED((in = timerfd_create(CLOCK_MONOTONIC, 0)) >= 0); }
 static void expire(void) {
@@ -221,6 +301,29 @@ static void terminal(void) {
     NEED(!tcsetattr(in, TCSANOW, &raw));
 }
 
+static void terminal_of_four(void) {
+    struct termios raw;
+    terminal();
+    NEED(!tcgetattr(in, &raw));
+    raw.c_cc[VMIN] = 4;
+    NEED(!tcsetattr(in, TCSANOW, &raw));
+}
+static void full_terminal(void) {
+    terminal();
+    int slave = in;
+    in = out, out = slave;
+    fill_up();
+}
+static void full_master(void) {
+    terminal();
+    fill_up();
+}
+
+static void caught(int signal) { (void)signal; }
+static void interrupt(void) {
+    if (nth > 1) NEED(!kill(task, SIGUSR2));
+}
+
 struct message { long type; char text[1]; };
 static void messages(void) { NEED((id = msgget(IPC_PRIVATE, 0600)) >= 0); }
 static void call_msgrcv(void) {
@@ -251,6 +354,26 @@ static void call_msgsnd(void) {
 static void take_message(void) {
     struct message m;
     NEED(msgrcv(id, &m, 1, 0, IPC_NOWAIT) == 1);
+}
+static void call_msgsnd_ended(void) {
+    struct message m = {1, {'x'}};
+    gives(msgsnd(id, &m, 1, 0));
+}
+static void message_and_signal(void) {
+    take_message();
+    interrupt();
+}
+static void message_and_removal(void) {
+    take_message();
+    if (nth > 1) NEED(!msgctl(id, IPC_RMID, NULL));
+}
+static void message_and_both(void) {
+    message_and_signal();
+    if (nth > 1) NEED(!msgctl(id, IPC_RMID, NULL));
+}
+static int see_if_any(void) {
+    struct msqid_ds now_there;
+    return msgctl(id, IPC_STAT, &now_there) ? -1 : (int)now_there.msg_qnum;
 }
 static void no_messages(void) { msgctl(id, IPC_RMID, NULL); }
 
@@ -312,6 +435,17 @@ static const struct kind {
     {"fanotify read", watch_mark, call_read, give_byte, see_in, NULL},
     {"signalfd read", signals, call_read, send_signal, see_signal, NULL},
     {"terminal read", terminal, call_read, give_byte, see_in, NULL},
+    {"unix accept", unix_listener, call_accept, call_connect, see_in, NULL},
+    {"unix connect", full_listener, call_connect, call_accept, see_in, NULL},
+    {"unix stream write", full_stream, call_full, empty, see_in, NULL},
+    {"TCP write", full_tcp, call_full, empty, see_in, NULL},
+    {"eventfd write of the most, at 1", counter_at_one, call_most, call_count, see_in, NULL},
+    {"terminal read of 1, VMIN 4", terminal_of_four, call_read_one, give_byte, see_bytes, NULL},
+    {"terminal write", full_terminal, call_full, empty, see_in, NULL},
+    {"master write", full_master, call_full, empty, see_in, NULL},
+    {"msgsnd, then a signal", full_messages, call_msgsnd_ended, message_and_signal, see_if_any, no_messages},
+    {"msgsnd, then no queue", full_messages, call_msgsnd_ended, message_and_removal, see_if_any, no_messages},
+    {"msgsnd, then a signal and no queue", full_messages, call_msgsnd_ended, message_and_both, see_if_any, no_messages},
     {"msgrcv", messages, call_msgrcv, send_message, see_messages, no_messages},
     {"msgsnd", full_messages, call_msgsnd, take_message, see_messages, no_messages},
     {"semop", semaphore, call_semop, raise_semaphore, see_semaphore, no_semaphore},
@@ -346,8 +480,11 @@ static void sleeps(pid_t pid) {
 
 /* One row, in a process of its own: whether this machine ran it too late to
    tell, and it is to be measured again. */
-static int row(const struct kind *kind, int last) {
+static int row(const struct kind *kind, int beyond, int last) {
+    struct sigaction action = {.sa_handler = caught};
+    NEED(!sigaction(SIGUSR2, &action, NULL));
     kind->make();
+    *gave = nth = 0;
     over[0] = over[1] = -1;
     pid_t pid = fork();
     NEED(pid >= 0);
@@ -362,6 +499,7 @@ static int row(const struct kind *kind, int last) {
     task = pid;
     sleeps(pid);
     NEED(set_deadline(pid));
+    nth++;
     kind->event();
     while (over[0] < 0) {
         NEED(!waitpid(pid, NULL, WNOHANG));
@@ -370,8 +508,25 @@ static int row(const struct kind *kind, int last) {
     sleeps(pid);
     int64_t start = over[0];
     int early = kind->see();
+    nth++;
+    if (beyond) {
+        sleep_until(start + 130000000);
+        int64_t event = now();
+        kind->event();
+        for (int i = 0; i < 60 && over[1] < 0; i++) usleep(2000);
+        int64_t took = over[1] - event;
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        if (kind->end) kind->end();
+        if (!last && (event - start > 140000000 || (took > 20000000 && took < 45000000))) return 1;
+        printf("%s, a period later: %s\n", kind->name, over[1] < 0 ? "not over" : took < 45000000 ? "over at once" : "over later");
+        fflush(stdout);
+        return 0;
+    }
     sleep_until(start + 60000000);
     int64_t event = now();
+    /* Or the row would tell nothing of a call that waited. */
+    int waits = over[1] < 0;
     kind->event();
     /* Time to move it, without a sleep: one on the tests' virtual clock would
        race with the task's own to its next period. */
@@ -390,15 +545,18 @@ static int row(const struct kind *kind, int last) {
     if (!last && (event - start > 85000000 || looked - start > 95000000 ||
                   (done >= 0 && ((took > 85000000 && took < 99000000) || took > 120000000))))
         return 1;
-    printf("%s: before=%d", kind->name, early);
+    printf("%s: waits=%d before=%d", kind->name, waits, early);
     printf(" just after=%d at the end=%d", seen, after);
+    printf(" gave=%d", *gave);
     printf(" %s\n", done < 0 ? "not over" : took < 99000000 ? "over before its next period" : "over in its next period");
     fflush(stdout);
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    int later = argc > 1 && !strcmp(argv[1], "deadline-moves-later");
     signal(SIGALRM, late);
+    /* Sooner than the harness ends a run, which tells no row. */
     alarm(25);
     /* The connections are on the loopback of a network namespace of its own. */
     struct ifreq lo = {.ifr_name = "lo", .ifr_flags = IFF_UP};
@@ -407,16 +565,19 @@ int main(void) {
     NEED(!ioctl(up, SIOCSIFFLAGS, &lo) && !close(up));
     over = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     NEED(over != MAP_FAILED);
-    int again = 12;
-    for (size_t i = 0; i < sizeof kinds / sizeof *kinds; i++)
+    gave = (volatile int *)(over + 2), filled = gave + 1;
+    int again = 24;
+    size_t rows = sizeof kinds / sizeof *kinds;
+    for (size_t i = 0; i < rows; i++)
         for (;;) {
             fflush(stdout);
             int status, last = again-- <= 0;
+            doing = kinds[i].name;
             pid_t pid = fork();
             NEED(pid >= 0);
             if (!pid) {
                 prctl(PR_SET_PDEATHSIG, SIGKILL);
-                _exit(row(&kinds[i], last) ? 2 : 0);
+                _exit(row(&kinds[i], later, last) ? 2 : 0);
             }
             NEED(waitpid(pid, &status, 0) == pid);
             NEED(WIFEXITED(status) && WEXITSTATUS(status) != 1);
