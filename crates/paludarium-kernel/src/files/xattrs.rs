@@ -6,7 +6,7 @@ use crate::credentials::Credentials;
 use crate::syscalls::Context;
 use paludarium_host::{FileStat, Xattrs};
 use paludarium_types::{Errno, GuestAddr};
-use paludarium_vfs::Route;
+use paludarium_vfs::{MountPin, Route};
 
 const E2BIG: Errno = Errno(7);
 const ERANGE: Errno = Errno(34);
@@ -153,11 +153,13 @@ impl Target {
         let stat = d.file.stat()?;
         Ok(Self::File { d, stat })
     }
-    /// `mnt_want_write` of its mount: `EROFS` on a read-only one.
-    pub(super) fn want_write(&self, c: &Context<'_>) -> Result<(), Errno> {
+    /// `mnt_want_write` of its mount: `EROFS` on a read-only one. An open
+    /// file's stays writable while the caller holds what this gives; a path's
+    /// is held by the change itself, which looks for it again.
+    pub(super) fn want_write(&self, c: &Context<'_>) -> Result<Option<MountPin>, Errno> {
         match self {
             Self::Path { path, follow, .. } | Self::Generated { path, follow, .. } => {
-                crate::permissions::want_write(c.files, path, *follow)
+                crate::permissions::want_write(c.files, path, *follow).map(|()| None)
             }
             Self::File { d, .. } => crate::permissions::want_write_opened(c.files, d),
         }
@@ -179,6 +181,17 @@ impl Target {
             Self::Path { path, follow, .. } => c.files.fs().with_attributes(path, *follow, f),
             Self::File { d, .. } => d.file.with_attributes(f),
             Self::Generated { .. } => Err(Errno::EOPNOTSUPP),
+        }
+    }
+    /// [`Self::with_attributes`] for an `f` that may change them.
+    pub(super) fn change_attributes(
+        &self,
+        c: &Context<'_>,
+        f: &mut dyn FnMut(&mut u32),
+    ) -> Result<(), Errno> {
+        match self {
+            Self::Path { path, follow, .. } => c.files.fs().change_attributes(path, *follow, f),
+            _ => self.with_attributes(c, f),
         }
     }
     /// Whether it is in a BPF file system, whose attributes are only
@@ -229,6 +242,13 @@ impl Target {
             Self::Path { path, follow, .. } => c.files.fs().with_xattrs(path, *follow, f),
             Self::File { d, .. } => d.file.with_xattrs(f),
             Self::Generated { .. } => Err(Errno::EOPNOTSUPP),
+        }
+    }
+    /// [`Self::with`] for an `f` that may change them.
+    fn change(&self, c: &Context<'_>, f: &mut dyn FnMut(&mut Xattrs)) -> Result<(), Errno> {
+        match self {
+            Self::Path { path, follow, .. } => c.files.fs().change_xattrs(path, *follow, f),
+            _ => self.with(c, f),
         }
     }
     /// The attributes, of which a file that holds none has no value.
@@ -546,7 +566,7 @@ fn set(
         }
     };
     let target = target(c)?;
-    target.want_write(c)?;
+    let _writes = target.want_write(c)?;
     let creds = &c.process.credentials;
     // `vfs_setxattr` converts file capabilities before it checks anything
     // else of the change, an empty value too (since Linux's 0f4a9e682f7f; 7.0
@@ -565,7 +585,7 @@ fn set(
         None
     };
     let mut result = Ok(0);
-    target.with(c, &mut |map| {
+    target.change(c, &mut |map| {
         let there = map.contains_key(&name);
         if limited.is_some_and(|limited| !within_limits(map, limited, value.len())) {
             result = Err(Errno::ENOSPC);
@@ -599,12 +619,12 @@ fn remove(
 ) -> Result<u64, Errno> {
     let name = name(c, ptr)?;
     let target = target(c)?;
-    target.want_write(c)?;
+    let _writes = target.want_write(c)?;
     permitted(&c.process.credentials, target.stat(), &name, true)?;
     security_permitted(&c.process.credentials, target.stat(), &name, true)?;
     namespace(c, &target, &name)?;
     let mut result = Err(ENODATA);
-    target.with(c, &mut |map| {
+    target.change(c, &mut |map| {
         if map.remove(&name).is_some() {
             result = Ok(0);
             crate::inotify::xattrs_changed();

@@ -12,7 +12,7 @@ mod xattrs;
 use paludarium_host::{ClockId, FileHandle, FileStat};
 use paludarium_mmu::AddressSpace;
 use paludarium_types::{Errno, GuestAddr};
-use paludarium_vfs::{FileSystem, HostFs, MemFs, OfFiles, Route, Walks};
+use paludarium_vfs::{FileSystem, HostFs, MemFs, MountPin, OfFiles, Route, Walks};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -3975,12 +3975,13 @@ fn change_generated_file(
     let creds = &c.process.credentials;
     let want_write = || match opened {
         Some(d) => crate::permissions::want_write_opened(c.files, d),
-        None => crate::permissions::want_write(c.files, p, follow),
+        None => crate::permissions::want_write(c.files, p, follow).map(|()| None),
     };
     // `truncate` asks for its mount once it knows the file's type.
-    if !matches!(change, Change::Size) {
-        want_write()?;
-    }
+    let _writes = match change {
+        Change::Size => None,
+        _ => want_write()?,
+    };
     let target = dev_followed(p, follow);
     let slave = match crate::devices::entry(&target) {
         Some(crate::devices::Entry::Slave(number)) => number,
@@ -4454,6 +4455,22 @@ impl HostFs for DevNames {
         f: &mut dyn FnMut(&mut u32),
     ) -> Result<(), Errno> {
         self.fs().with_attributes(path, follow, f)
+    }
+    fn change_xattrs(
+        &self,
+        path: &[u8],
+        follow: bool,
+        f: &mut dyn FnMut(&mut paludarium_host::Xattrs),
+    ) -> Result<(), Errno> {
+        self.fs().change_xattrs(path, follow, f)
+    }
+    fn change_attributes(
+        &self,
+        path: &[u8],
+        follow: bool,
+        f: &mut dyn FnMut(&mut u32),
+    ) -> Result<(), Errno> {
+        self.fs().change_attributes(path, follow, f)
     }
     fn set_mode(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
         self.fs().set_mode(path, mode)
@@ -5575,10 +5592,10 @@ fn set_times_at(
         if let Some(changed) = change_open(c, &d, Change::Times { touch, set, mtime }) {
             return changed;
         }
-        crate::permissions::want_write_opened(c.files, &d)?;
+        let writes = crate::permissions::want_write_opened(c.files, &d)?;
         let stat = d.file.stat()?;
         crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
-        return set_descriptor_times(c, &d, &stat, atime, mtime).map(|()| 0);
+        return set_descriptor_times(c, &d, &stat, [atime, mtime], writes.as_ref()).map(|()| 0);
     }
     let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
     let (p, found) = looked_up_linked(c, a[0], a[1], follow)?;
@@ -5596,10 +5613,10 @@ fn set_times_at(
             return Ok(0);
         }
         Some(Followed::File(d)) => {
-            crate::permissions::want_write_opened(c.files, &d)?;
+            let writes = crate::permissions::want_write_opened(c.files, &d)?;
             let stat = d.file.stat()?;
             crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
-            return set_descriptor_times(c, &d, &stat, atime, mtime).map(|()| 0);
+            return set_descriptor_times(c, &d, &stat, [atime, mtime], writes.as_ref()).map(|()| 0);
         }
         None => {}
     }
@@ -5640,14 +5657,16 @@ fn fifo_named(c: &Context<'_>, file: &dyn FileHandle, path: &Route, stat: &FileS
 /// `fchown`). The ends have changed already, as one inode does on Linux, so
 /// a node that cannot follow (its name removed meanwhile) leaves the call's
 /// success as it is, as [`crate::fifo::set_attributes`] does the other way.
-fn fifo_node_takes_attributes(c: &Context<'_>, file: &Arc<dyn FileHandle>, path: &Route) {
+/// `writes`, of the mount the FIFO was opened on, allows the change.
+fn fifo_node_takes_attributes(c: &Context<'_>, d: &Descriptor, writes: Option<&MountPin>) {
+    let (file, path) = (&d.file, &Route::from_root(&d.path[..]));
     let Ok(stat) = file.stat() else {
         return;
     };
     if !fifo_named(c, &**file, path, &stat) {
         return;
     }
-    let fs = c.files.fs();
+    let fs = c.files.fs().allowed_by(writes);
     let _ = fs.set_owner(path, false, Some(stat.uid), Some(stat.gid));
     let _ = fs.set_mode(path, stat.mode & 0o7777);
 }
@@ -5663,21 +5682,25 @@ fn fifo_ends_take_attributes(c: &Context<'_>, path: &Route, follow: bool) {
 /// Sets the times of `file`, which descriptor `d` holds and `stat`
 /// describes. A FIFO opened by a name that still names it is its file's
 /// inode on Linux, so its file's times change too, which a `stat` of the
-/// name shows; its open ends keep their own copy.
+/// name shows; its open ends keep their own copy. `writes`, of the mount it was
+/// opened on, allows the change.
 fn set_descriptor_times(
     c: &Context<'_>,
     d: &Descriptor,
     stat: &FileStat,
-    atime: Option<i128>,
-    mtime: Option<i128>,
+    [atime, mtime]: [Option<i128>; 2],
+    writes: Option<&MountPin>,
 ) -> Result<(), Errno> {
     if let Some(inode) = d.file.as_any().and_then(crate::proc::task_inode) {
         return inode.change_mtime(mtime);
     }
     if fifo_named(c, &*d.file, &Route::from_root(&d.path[..]), stat) {
-        c.files
-            .fs()
-            .set_times(&Route::from_root(&d.path[..]), false, atime, mtime)?;
+        c.files.fs().allowed_by(writes).set_times(
+            &Route::from_root(&d.path[..]),
+            false,
+            atime,
+            mtime,
+        )?;
     }
     d.file.set_times(atime, mtime)
 }
@@ -5767,7 +5790,7 @@ fn chown_file(c: &Context<'_>, d: &Descriptor, uid: u64, gid: u64) -> Result<u64
         let (uid, gid) = owner_ids(c, uid, gid)?;
         return change_generated_file(c, path, false, Some(d), Change::Owner(uid, gid));
     }
-    crate::permissions::want_write_opened(c.files, d)?;
+    let writes = crate::permissions::want_write_opened(c.files, d)?;
     let stat = file.stat()?;
     let (uid, gid) = owner_ids(c, uid, gid)?;
     let keeps_sgid = crate::permissions::chown(&c.process.credentials, &stat, uid, gid)?;
@@ -5785,7 +5808,7 @@ fn chown_file(c: &Context<'_>, d: &Descriptor, uid: u64, gid: u64) -> Result<u64
             map.remove(crate::permissions::CAPS);
         });
     }
-    fifo_node_takes_attributes(c, file, path);
+    fifo_node_takes_attributes(c, d, writes.as_ref());
     Ok(0)
 }
 /// `chown` of `path`; with `follow` false (`lchown`) a final symbolic link
@@ -5817,7 +5840,7 @@ fn chown_path(
     }
     fifo_ends_take_attributes(c, path, follow);
     if stat.mode & 0o170000 != 0o040000 {
-        let _ = c.files.fs().with_xattrs(path, follow, &mut |map| {
+        let _ = c.files.fs().change_xattrs(path, follow, &mut |map| {
             map.remove(crate::permissions::CAPS);
         });
     }
@@ -5837,11 +5860,11 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             if let Some(changed) = change_open(c, &d, Change::Mode(a[2] as u32)) {
                 return changed;
             }
-            crate::permissions::want_write_opened(c.files, &d)?;
+            let writes = crate::permissions::want_write_opened(c.files, &d)?;
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &d.file.stat()?, a[2] as u32)?;
             d.file.set_mode(mode)?;
-            fifo_node_takes_attributes(c, &d.file, &Route::from_root(&d.path[..]));
+            fifo_node_takes_attributes(c, &d, writes.as_ref());
             return Ok(0);
         }
         let cwd = c.files.cwd_reached()?;
@@ -6368,10 +6391,10 @@ fn chmod_followed(c: &Context<'_>, target: Followed, mode: u32) -> Result<u64, E
             if let Some(changed) = change_open(c, &d, Change::Mode(mode)) {
                 return changed;
             }
-            crate::permissions::want_write_opened(c.files, &d)?;
+            let writes = crate::permissions::want_write_opened(c.files, &d)?;
             let mode = crate::permissions::chmod(creds, &d.file.stat()?, mode)?;
             d.file.set_mode(mode)?;
-            fifo_node_takes_attributes(c, &d.file, &Route::from_root(&d.path[..]));
+            fifo_node_takes_attributes(c, &d, writes.as_ref());
             Ok(0)
         }
     }
@@ -11347,7 +11370,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         crate::permissions::truncate(
                             &c.process.credentials,
                             &d.file.stat()?,
-                            || crate::permissions::want_write_opened(c.files, &d),
+                            || crate::permissions::want_write_opened(c.files, &d).map(drop),
                         )?;
                         crate::leases::breaking(c, 1, |_| {
                             crate::inotify::unnoticed(|| d.file.reopen(1))
@@ -11947,11 +11970,11 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if let Some(changed) = change_open(c, &d, Change::Mode(a[1] as u32)) {
                 return changed;
             }
-            crate::permissions::want_write_opened(c.files, &d)?;
+            let writes = crate::permissions::want_write_opened(c.files, &d)?;
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &d.file.stat()?, a[1] as u32)?;
             d.file.set_mode(mode)?;
-            fifo_node_takes_attributes(c, &d.file, &Route::from_root(&d.path[..]));
+            fifo_node_takes_attributes(c, &d, writes.as_ref());
             Ok(0)
         }
         452 => fchmodat2(c, a),
@@ -12502,6 +12525,9 @@ impl FileHandle for LinkPath {
     fn mount_flags(&self) -> Option<u32> {
         self.itself.as_ref()?.mount_flags()
     }
+    fn mount_writer(&self) -> Option<Result<Box<dyn std::any::Any + Send + Sync>, Errno>> {
+        self.itself.as_ref()?.mount_writer()
+    }
     fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
         self.itself.as_ref()?.mount_statfs()
     }
@@ -12685,6 +12711,12 @@ impl FileHandle for PathOnly {
             Shown::Stat(_) => None,
         }
     }
+    fn mount_writer(&self) -> Option<Result<Box<dyn std::any::Any + Send + Sync>, Errno>> {
+        match &self.file {
+            Shown::File(file) => file.mount_writer(),
+            Shown::Stat(_) => None,
+        }
+    }
     fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
         match &self.file {
             Shown::File(file) => file.mount_statfs(),
@@ -12833,6 +12865,9 @@ impl FileHandle for DetachedRoot {
     }
     fn mount_flags(&self) -> Option<u32> {
         self.mount().map(paludarium_vfs::HeldMount::flags)
+    }
+    fn mount_writer(&self) -> Option<Result<Box<dyn std::any::Any + Send + Sync>, Errno>> {
+        self.mount().map(crate::page_cache::writer)
     }
     fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
         self.mount().map(paludarium_vfs::HeldMount::statfs)

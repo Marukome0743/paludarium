@@ -2844,3 +2844,154 @@ fn a_walks_end_is_its_path_without_links_there_or_not() {
         assert_eq!(end(b"/tmp/f/n", true), None);
     }
 }
+
+/// Each call that changes a file or a name below `/tmp/w` by its path alone,
+/// with whether what it names is new.
+type Change = fn(&NamespacedFs) -> Result<(), Errno>;
+fn changes() -> Vec<(&'static str, bool, Change)> {
+    const WRITE: u32 = 1;
+    const CREATE: u32 = 0o100;
+    const TRUNCATE: u32 = 0o1000;
+    const TMPFILE: u32 = 0o20200000;
+    let new = |name, call: Change| (name, true, call);
+    let old = |name, call: Change| (name, false, call);
+    vec![
+        new("mkdir", |fs| fs.mkdir(b"/tmp/w/n", 0o755)),
+        new("socket", |fs| fs.make_socket(b"/tmp/w/n", 0o755).map(drop)),
+        new("fifo", |fs| fs.make_fifo(b"/tmp/w/n", 0o755).map(drop)),
+        new("symlink", |fs| fs.symlink(b"to", b"/tmp/w/n")),
+        new("link", |fs| fs.link(b"/tmp/w/f", b"/tmp/w/n")),
+        new("create", |fs| {
+            fs.open(b"/tmp/w/n", WRITE | CREATE, 0o600).map(drop)
+        }),
+        new("rename", |fs| fs.rename(b"/tmp/w/f", b"/tmp/w/n")),
+        old("tmpfile", |fs| {
+            fs.tmpfile(b"/tmp/w", WRITE | TMPFILE, 0o600).map(drop)
+        }),
+        old("truncate", |fs| {
+            fs.open(b"/tmp/w/f", WRITE | TRUNCATE, 0).map(drop)
+        }),
+        old("truncate for reading", |fs| {
+            fs.open(b"/tmp/w/f", TRUNCATE, 0).map(drop)
+        }),
+        old("truncate or create", |fs| {
+            fs.open(b"/tmp/w/f", WRITE | CREATE | TRUNCATE, 0o600)
+                .map(drop)
+        }),
+        old("unlink", |fs| fs.unlink(b"/tmp/w/f", false)),
+        old("rmdir", |fs| fs.unlink(b"/tmp/w/d", true)),
+        old("mode", |fs| fs.set_mode(b"/tmp/w/f", 0o711)),
+        old("mode by a link", |fs| fs.set_mode(b"/tmp/w/l", 0o711)),
+        old("owner", |fs| fs.set_owner(b"/tmp/w/f", true, Some(7), None)),
+        old("times", |fs| fs.set_times(b"/tmp/w/f", true, None, Some(5))),
+        old("a link's times", |fs| {
+            fs.set_times(b"/tmp/w/l", false, None, Some(5))
+        }),
+        old("xattrs", |fs| {
+            fs.change_xattrs(b"/tmp/w/f", true, &mut |map| {
+                map.insert(b"user.a".to_vec(), Vec::new());
+            })
+        }),
+        old("attributes", |fs| {
+            fs.change_attributes(b"/tmp/w/f", true, &mut |flags| *flags |= 0x40)
+        }),
+    ]
+}
+/// A machine with `/tmp/w`, which holds a file, a directory and a link, on a
+/// mount from start-up, with those of the kernel or not, or on one made later;
+/// and the point of that mount.
+fn writable(kind: &str) -> (NamespacedFs, &'static [u8]) {
+    let fs = match kind {
+        "start-up" | "later" => machine().1,
+        _ => started_machine(),
+    };
+    fs.mkdir(b"/tmp/w", 0o755).unwrap();
+    let later = kind == "later";
+    if later {
+        fs.mount(b"/tmp/w", tmpfs(0)).unwrap();
+    }
+    fs.open(b"/tmp/w/f", 0o102, 0o644)
+        .unwrap()
+        .write(b"in")
+        .unwrap();
+    fs.mkdir(b"/tmp/w/d", 0o755).unwrap();
+    fs.symlink(b"f", b"/tmp/w/l").unwrap();
+    (fs, if later { b"/tmp/w" } else { b"/" })
+}
+
+/// A change by a path is refused by the mount that its own walk finds,
+/// whatever the caller asked before.
+#[test]
+fn no_change_is_made_on_a_read_only_mount() {
+    let shown = |fs: &NamespacedFs| {
+        let mut names = fs.read_dir(b"/tmp/w").unwrap();
+        names.sort_by(|a, b| a.name.cmp(&b.name));
+        let names = names.into_iter().map(|e| e.name);
+        let stats = [&b"/tmp/w/f"[..], b"/tmp/w/l"].map(|path| {
+            let s = fs.metadata(path, false).unwrap();
+            (s.mode, s.uid, s.size, s.mtime_ns, s.links)
+        });
+        let mut kept = (Vec::new(), 0);
+        fs.with_xattrs(b"/tmp/w/f", true, &mut |map| {
+            kept.0 = map.keys().cloned().collect();
+        })
+        .unwrap();
+        fs.with_attributes(b"/tmp/w/f", true, &mut |flags| kept.1 = *flags)
+            .unwrap();
+        (names.collect::<Vec<_>>(), stats, kept)
+    };
+    let mut wrong = Vec::new();
+    for kind in ["start-up", "beside the kernel's", "later"] {
+        for (name, new, change) in changes() {
+            let (fs, _) = writable(kind);
+            assert_eq!(change(&fs), Ok(()), "{name}, {kind}");
+            let (fs, point) = writable(kind);
+            let id = fs.target(point).unwrap().id;
+            fs.reconfigure_mount(id, mount_flags::READONLY).unwrap();
+            let before = shown(&fs);
+            let refused = change(&fs);
+            if refused != Err(Errno(30)) || shown(&fs) != before {
+                wrong.push((name, kind, refused));
+            }
+            // What is wrong with the name is told first.
+            let (fs, point) = writable(kind);
+            if new {
+                fs.mkdir(b"/tmp/w/n", 0o755).unwrap();
+            } else if name != "tmpfile" {
+                fs.unlink(b"/tmp/w/f", false).unwrap();
+                fs.unlink(b"/tmp/w/d", true).unwrap();
+                fs.unlink(b"/tmp/w/l", false).unwrap();
+            }
+            let id = fs.target(point).unwrap().id;
+            fs.reconfigure_mount(id, mount_flags::READONLY).unwrap();
+            let wanted = match name {
+                "rename" | "tmpfile" | "truncate or create" => Errno(30),
+                "create" => Errno::EISDIR,
+                _ if new => Errno::EEXIST,
+                _ => Errno::ENOENT,
+            };
+            let told = change(&fs);
+            if told != Err(wanted) {
+                wrong.push((name, kind, told));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The mount stays writable from the look at it until the change is made.
+#[test]
+fn a_change_keeps_its_mount_writable() {
+    for kind in ["start-up", "beside the kernel's", "later"] {
+        let (fs, point) = writable(kind);
+        let id = fs.target(point).unwrap().id;
+        let mut during = Vec::new();
+        let mut remount = || during.push(fs.reconfigure_mount(id, mount_flags::READONLY));
+        fs.change_xattrs(b"/tmp/w/f", true, &mut |_| remount())
+            .unwrap();
+        fs.change_attributes(b"/tmp/w/f", true, &mut |_| remount())
+            .unwrap();
+        assert_eq!(during, [Err(EBUSY); 2], "{kind}");
+        assert_eq!(fs.reconfigure_mount(id, mount_flags::READONLY), Ok(()));
+    }
+}

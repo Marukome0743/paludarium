@@ -1094,6 +1094,7 @@ impl NamespacedFs {
             lower_devices: self.lower_devices,
             types: Vec::new(),
             below: self.below.clone(),
+            allowed: None,
         }
     }
     /// The same file system, told which of the resolved paths `types`
@@ -1110,6 +1111,7 @@ impl NamespacedFs {
             lower_devices: self.lower_devices,
             types,
             below: self.below.clone(),
+            allowed: None,
         }
     }
     /// Whether the resolved `path` is a directory, its last link and the

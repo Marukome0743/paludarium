@@ -145,7 +145,11 @@ fn stamp(c: &Context<'_>, path: &Route, node: &FileStat) -> Stamp {
             return None;
         }
         if fs.metadata(&path, false).is_ok_and(|n| n.inode == inode) {
-            let _ = crate::inotify::unnoticed(|| fs.set_times(&path, false, None, Some(now)));
+            let set = || fs.set_times(&path, false, None, Some(now));
+            // Not on a read-only mount (`file_update_time`).
+            if crate::inotify::unnoticed(set) == Err(Errno(30)) {
+                return None;
+            }
         }
         Some(now)
     })

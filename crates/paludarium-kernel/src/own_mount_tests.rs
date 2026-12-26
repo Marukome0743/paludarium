@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 use crate::nosymfollow_tests::Env;
 use paludarium_types::GuestAddr;
+use paludarium_vfs::Route;
 
 const CLOSE: u64 = 3;
 const SYMLINK: u64 = 88;
@@ -120,6 +121,13 @@ fn a_descriptors_file_changes_as_its_own_mount_allows() {
             ] {
                 let expected = if read_only { EROFS } else { 0 };
                 assert_eq!(e.call(n, a), expected, "{way} {kind:o} {removed} {n}");
+            }
+            // The name shows what changed, a FIFO's node too.
+            if !removed {
+                let shown = Route::from_root("/tmp/a/f");
+                let stat = e.k.files.fs().metadata(&shown, false).unwrap();
+                let changed = [stat.mode & 0o777, stat.uid, stat.gid] == [0o600, 1, 2];
+                assert_eq!(changed, !read_only, "{way} {kind:o} {stat:?}");
             }
         }
     }
