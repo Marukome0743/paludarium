@@ -836,7 +836,7 @@ impl NetlinkSocket {
     }
     /// Takes the pending error (`sock_error`), as `SO_ERROR` does.
     pub(crate) fn take_error(&self) -> Option<Errno> {
-        crate::waits::take_error(&mut self.lock().error)
+        self.lock().error.take()
     }
     /// Makes `error` the pending error without reporting it, as
     /// `do_recvmmsg` writes `sk_err`.
@@ -1030,10 +1030,7 @@ impl NetlinkSocket {
             self.hub.hold(size).ok_or(Lacks::Memory)
         };
         match held {
-            Ok(held) => {
-                crate::waits::moves()?;
-                Self::push(s, route, bytes.into(), nsid, credentials, held);
-            }
+            Ok(held) => Self::push(s, route, bytes.into(), nsid, credentials, held),
             Err(lacks) => match given.refused(lacks, s.no_enobufs) {
                 Told::Sender(e) => return Err(e),
                 Told::Receiver if !s.congested => {
@@ -2007,13 +2004,12 @@ impl NetlinkSocket {
         target: &mut ReadTarget<'_>,
         peek: bool,
     ) -> Result<Got, Errno> {
-        if let Some(error) = crate::waits::take_error(&mut s.error) {
+        if let Some(error) = s.error.take() {
             return Err(error);
         }
         let Some(first) = s.queue.front() else {
             return Err(Errno::EAGAIN);
         };
-        crate::waits::moves()?;
         // The caller's length, which `max_recvmsg_len` keeps.
         let asked = target.len();
         let buf = target.sized(first.bytes.len())?;
@@ -7711,18 +7707,11 @@ fn send(
     let _resolved =
         (socket.protocol == NETLINK_ROUTE).then(|| nsid::resolve(c, bytes, to.is_some()));
     let _maps = (socket.protocol == NETLINK_SOCK_DIAG).then(|| inet_diag::resolve_maps(c, bytes));
-    let mut slept = crate::waits::Slept::default();
     loop {
         let ticket = c.files.readiness.token.value();
-        match slept.attempt(c.host, || socket.send(bytes, to, sender)) {
-            Err(Errno::EAGAIN) if !dontwait => {
-                crate::events::wait(c, ticket, None)?;
-                slept.waited();
-            }
-            sent => {
-                slept.over(c.host);
-                return sent.map(|n| n as u64);
-            }
+        match socket.send(bytes, to, sender) {
+            Err(Errno::EAGAIN) if !dontwait => crate::events::wait(c, ticket, None)?,
+            sent => return sent.map(|n| n as u64),
         }
     }
 }

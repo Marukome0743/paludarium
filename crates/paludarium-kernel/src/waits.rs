@@ -25,8 +25,6 @@ thread_local! {
     /// Whether the host measures the calling host thread's CPU time, which
     /// it does or not for as long as the thread lives.
     static MEASURED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    /// [`held`].
-    static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether the host measures the calling thread's CPU time, rather than
@@ -112,62 +110,26 @@ pub(crate) fn woken(host: &dyn Host) {
     }
 }
 
-/// What an attempt that is about to move something gives in place of doing
-/// it, where the wake-up is to be counted first ([`moves`]). No program sees
-/// it.
-pub(crate) const WAKES: Errno = Errno(513);
-
-/// Whether the attempt under way of the calling thread is one that
-/// [`Slept::attempt`] holds.
-pub(crate) fn held() -> bool {
-    HELD.with(std::cell::Cell::get)
-}
-
-/// A file calls this once it knows that a read, write, accept or the like
-/// takes or gives something now, before anything of it is done:
-/// [`WAKES`] ends the attempt where a deadline task's wake-up comes first.
-pub(crate) fn moves() -> Result<(), Errno> {
-    if held() { Err(WAKES) } else { Ok(()) }
-}
-
-/// Takes the pending `error` of a socket or the like, as a file does for
-/// the call it ends: a held attempt leaves it there and gives [`WAKES`] in
-/// its place, as another may take it before the task runs.
-pub(crate) fn take_error(error: &mut Option<Errno>) -> Option<Errno> {
-    if error.is_some() && held() {
-        return Some(WAKES);
-    }
-    error.take()
-}
-
-/// Whether the calling thread runs a system call of a deadline task, which
-/// may wait for its period in the middle of it: its timers go on then.
-pub(crate) fn may_sit_out() -> bool {
-    WAKER.with(|waker| waker.borrow().is_some())
-}
-
-/// Makes one attempt as [`Slept::attempt`] holds it, which holds no later
-/// one of the thread, also if this one panics.
-pub(crate) fn hold<T>(attempt: impl FnOnce() -> T) -> T {
-    struct Over;
-    impl Drop for Over {
-        fn drop(&mut self) {
-            HELD.with(|held| held.set(false));
-        }
-    }
-    let _over = Over;
-    HELD.with(|held| held.set(true));
-    attempt()
+/// What a look at a file tells of a read or write of it that slept
+/// ([`Slept::attempt`]). A look changes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Found {
+    /// There are bytes to take, or room to give some.
+    Ready,
+    /// Nothing yet: the call sleeps on.
+    Nothing,
+    /// Another end, such as an error or the end of the file, or a file whose
+    /// looks tell nothing: only the call itself tells.
+    Other,
 }
 
 /// Whether a system call has slept since its last wake-up that counted.
 ///
-/// A blocked call's sleep is over once it can move something, and a deadline
-/// task that has to wait for its next period does so before it moves it. The
-/// waits end sooner, for any change and every 10 ms, which are no wake-ups;
-/// so what tells is the attempt itself. It goes up to where it would move
-/// something ([`moves`]) and stops there, the wake-up counts, and the attempt
-/// is made again, as what was there may have gone since.
+/// A deadline task that wakes past its deadline runs only as its next period
+/// starts, so a call of its moves nothing before. The waits of a call end
+/// for any change and every 10 ms, which are no wake-ups: a look at what it
+/// waits for tells, without doing any of the call. Where no look can, the
+/// wake-up counts once the call has done its work.
 #[derive(Default)]
 pub(crate) struct Slept(bool);
 
@@ -176,27 +138,28 @@ impl Slept {
     pub(crate) fn waited(&mut self) {
         self.0 = true;
     }
-    /// Makes `attempt`, the wake-up counted before it moves anything.
-    pub(crate) fn attempt<T>(
-        &mut self,
-        host: &dyn Host,
-        mut attempt: impl FnMut() -> Result<T, Errno>,
-    ) -> Result<T, Errno> {
-        if !self.counts() {
-            return attempt();
-        }
-        match hold(&mut attempt) {
-            Err(WAKES) => {
-                self.over(host);
-                attempt()
-            }
-            result => result,
-        }
-    }
     /// Whether a wake-up of the call is to be counted before it moves
     /// anything: it slept, in a deadline task.
     pub(crate) fn counts(&self) -> bool {
-        self.0 && may_sit_out()
+        self.0 && WAKER.with(|waker| waker.borrow().is_some())
+    }
+    /// Makes `attempt`, the wake-up counted before it if `look` finds the
+    /// file ready. What it found may be gone by then: the attempt tells.
+    pub(crate) fn attempt<T>(
+        &mut self,
+        host: &dyn Host,
+        look: impl FnOnce() -> Found,
+        attempt: impl FnOnce() -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        if self.counts() {
+            match look() {
+                Found::Ready => self.over(host),
+                // Not the attempt: something may have come since the look.
+                Found::Nothing => return Err(Errno::EAGAIN),
+                Found::Other => {}
+            }
+        }
+        attempt()
     }
     /// The call, if it slept, has woken ([`woken`]).
     pub(crate) fn over(&mut self, host: &dyn Host) {
@@ -654,83 +617,83 @@ mod tests {
             used.deadline
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             let _entered = Deadline::enter(&group, 5, &used, Some(1060 * MS));
-            let first = group.sched(5).dl.deadline;
-            let at = k.as_first(|c| {
+            let tries = k.as_first(|c| {
                 let hub = Arc::clone(&c.files.readiness);
                 let [reader, writer] = crate::sockets::PipeEnd::pair(0, hub)
                     .unwrap()
                     .map(|end| end as Arc<dyn paludarium_host::FileHandle>);
-                let mut at = None;
-                // The first look finds nothing to do, nor does the second,
-                // past the deadline, which is no wake-up; what the task
-                // waits for is there at the third.
-                let mut looks = 0;
-                let mut look = |c: &dyn Fn() -> u64| {
-                    looks += 1;
-                    if looks > 2 {
-                        moves()?;
-                        at = Some(c());
-                        return Ok(1);
+                while writes && writer.write(&[0; 4096]).is_ok() {}
+                let mut tries = Vec::new();
+                // What the task waits for comes once it has found nothing,
+                // past its deadline.
+                let mut attempt = |file: &dyn Fn() -> Result<usize, Errno>| {
+                    tries.push(host.clock(ClockId::Monotonic).unwrap());
+                    let result = file();
+                    if result == Err(Errno::EAGAIN) {
+                        host.set_clock(ClockId::Monotonic, 1055 * MS);
+                        let other = if writes {
+                            reader.read(&mut [0; 4096])
+                        } else {
+                            writer.write(b"x")
+                        };
+                        assert!(other.is_ok());
                     }
-                    assert_eq!(group.sched(5).dl.deadline, first);
-                    host.set_clock(ClockId::Monotonic, (1050 + 5 * looks) * MS);
-                    // Not in the second look: what another task writes is
-                    // none of the attempt's.
-                    if !writes && looks == 1 {
-                        assert_eq!(writer.write(b"x"), Ok(1));
-                    }
-                    Err(Errno::EAGAIN)
+                    result
                 };
-                let now = || host.clock(ClockId::Monotonic).unwrap();
                 if writes {
-                    let done =
-                        crate::files::write_total(c, &writer, 1, false, false, |_, _| look(&now));
+                    let done = crate::files::write_total(c, &writer, 1, false, false, |_, _| {
+                        attempt(&|| writer.write(b"x"))
+                    });
                     assert_eq!(done, Ok(1));
                 } else {
-                    let done = crate::files::wait_for_read(c, &reader, false, || look(&now));
+                    let done = crate::files::wait_for_read(c, &reader, false, || {
+                        attempt(&|| reader.read(&mut [0; 8]))
+                    });
                     assert_eq!(done, Ok(1));
                 }
-                at
+                tries
             });
-            assert_eq!(at, Some(1100 * MS), "writes: {writes}");
+            assert_eq!(tries, [1000 * MS, 1100 * MS], "writes: {writes}");
         }
     }
 
-    /// An eventfd at 1 can be written, but not with the most: a look at it
-    /// past the task's deadline is no wake-up, and leaves its period as it
-    /// is. Once it is empty, the write goes in with the next period.
+    /// A look that finds nothing, past the task's deadline, is no wake-up,
+    /// and leaves the call asleep; one that cannot tell leaves it to the
+    /// call, which counts its wake-up afterwards.
     #[test]
-    fn an_attempt_that_moves_nothing_counts_no_wake_up() {
-        let host = RecordingHost::new();
-        let group = throttled_group(&host);
-        let used = crate::Usage::default();
-        used.deadline
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let _entered = Deadline::enter(&group, 5, &used, Some(1000 * MS));
-        let file = crate::events::EventCounter::new(1, 0, Arc::default()).unwrap();
-        let file: &dyn paludarium_host::FileHandle = &file;
-        let most = (u64::MAX - 1).to_le_bytes();
-        let mut slept = Slept::default();
-        slept.waited();
-        host.set_clock(ClockId::Monotonic, 1050 * MS);
-        let before = group.sched(5).dl;
-        assert_eq!(
-            slept.attempt(&host, || file.write(&most)),
-            Err(Errno::EAGAIN)
-        );
-        assert_eq!(group.sched(5).dl, before);
-        assert_eq!(host.clock(ClockId::Monotonic), Ok(1050 * MS));
-        let mut value = [0; 8];
-        assert_eq!(file.read(&mut value), Ok(8));
-        let mut tries = Vec::new();
-        let written = slept.attempt(&host, || {
-            tries.push(host.clock(ClockId::Monotonic)?);
-            file.write(&most)
-        });
-        assert_eq!(written, Ok(8));
-        assert_eq!(tries, [1050 * MS, 1100 * MS]);
-        assert!(!slept.counts());
-        assert_eq!(moves(), Ok(()));
+    fn only_a_look_that_finds_something_counts_a_wake_up_first() {
+        for (found, attempts, clock) in [
+            (Found::Nothing, 0, 1050),
+            (Found::Other, 1, 1050),
+            (Found::Ready, 1, 1100),
+        ] {
+            let host = RecordingHost::new();
+            let group = throttled_group(&host);
+            let used = crate::Usage::default();
+            used.deadline
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let _entered = Deadline::enter(&group, 5, &used, Some(1000 * MS));
+            host.set_clock(ClockId::Monotonic, 1050 * MS);
+            let before = group.sched(5).dl;
+            let mut slept = Slept::default();
+            // Before the call has slept, nothing looks.
+            assert_eq!(slept.attempt(&host, || unreachable!(), || Ok(())), Ok(()));
+            slept.waited();
+            let mut made = 0;
+            let result = slept.attempt(
+                &host,
+                || found,
+                || {
+                    made += 1;
+                    Ok(())
+                },
+            );
+            assert_eq!(made, attempts, "{found:?}");
+            assert_eq!(result.is_ok(), attempts == 1, "{found:?}");
+            assert_eq!(host.clock(ClockId::Monotonic), Ok(clock * MS), "{found:?}");
+            assert_eq!(group.sched(5).dl == before, found != Found::Ready);
+            assert_eq!(slept.counts(), found != Found::Ready, "{found:?}");
+        }
     }
 
     /// A task that used up its runtime before a wait does not wake from it

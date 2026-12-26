@@ -3802,7 +3802,7 @@ impl State {
     /// after a call noted it, and before the stream refused the call.
     fn take_error(&mut self) -> Option<Errno> {
         self.note();
-        crate::waits::take_error(&mut self.error)
+        self.error.take()
     }
 }
 
@@ -5214,6 +5214,21 @@ impl InetSocket {
         !self.datagram
     }
 
+    /// [`crate::sockets::look`] for a read. Past an urgent byte, whether
+    /// there is something to take depends on the call.
+    pub(crate) fn look(&self) -> crate::waits::Found {
+        let s = self.lock();
+        let Some(stream) = s.stream.as_ref().filter(|_| !self.datagram && !s.read_shut) else {
+            return crate::waits::Found::Other;
+        };
+        if Self::joined(&s).is_some_and(|(link, side)| link.urgent_state(side).2.is_some()) {
+            return crate::waits::Found::Other;
+        }
+        let (ready, phase) = stream.look();
+        let open = s.error.is_none() && phase == Phase::Open && !ready.read_closed;
+        // The bytes last: none come after the end.
+        crate::sockets::found(stream.queued().0 != 0, open)
+    }
     /// Receives into `buf`: `EAGAIN` while nothing has come. A failed
     /// connection gives its error once and then the end, as Linux's
     /// `tcp_recvmsg`; a socket never connected is `ENOTCONN`. Whether the
@@ -5236,7 +5251,7 @@ impl InetSocket {
         s.note();
         let Some(stream) = s.stream.clone() else {
             // An error kept over a disconnect goes first ([`Self::renew`]).
-            return match crate::waits::take_error(&mut s.error) {
+            return match s.error.take() {
                 Some(error) => Err(error),
                 None if s.read_shut => Ok(Received::bytes(0)),
                 None => Err(ENOTCONN),
@@ -5248,18 +5263,6 @@ impl InetSocket {
             s.eof_read |= ends && stream.readiness().read_closed;
             return Ok(Received::bytes(0));
         }
-        // A peek takes nothing: what it finds is known only once it is made.
-        if crate::waits::held() && !peek {
-            // More may come at any time, but for a stream that has ended:
-            // what this finds there, or not, is the attempt's answer.
-            let ended = stream.readiness().read_closed;
-            if stream.queued().0 > 0 {
-                return Err(crate::waits::WAKES);
-            }
-            if !ended {
-                return Err(Errno::EAGAIN);
-            }
-        }
         // At least a byte, so that nothing queued yet still waits.
         let buf = buf.sized(queued.max(1))?;
         let read = match Self::joined(&s) {
@@ -5270,9 +5273,6 @@ impl InetSocket {
         };
         match read {
             Ok((n, at_mark, came)) => {
-                if n > 0 {
-                    crate::waits::moves()?;
-                }
                 s.eof_read |= n == 0 && ends && stream.readiness().read_closed;
                 if n > 0 && !peek {
                     s.counts.read += n as u64;
@@ -5442,20 +5442,6 @@ impl InetSocket {
         // which Linux's `sk_stream_wait_connect` refuses without
         // `SOCKWQ_ASYNC_NOSPACE`.
         let was_open = stream.phase() == Phase::Open;
-        // Whether some of them go now, before anything of the send is done.
-        // Room may come at any time: what this finds is the attempt's answer,
-        // but for an error, which stays.
-        if crate::waits::held() && !bytes.is_empty() {
-            match stream.check_write() {
-                Ok(()) if self.lowat_takes(&s, bytes.len()) > 0 => {
-                    return Err(crate::waits::WAKES);
-                }
-                Ok(()) | Err(Errno::EAGAIN) => {
-                    return Err(self.refused_send(&mut s, &stream, Errno::EAGAIN, was_open));
-                }
-                Err(_) => {}
-            }
-        }
         if let Some((link, side)) = Self::joined(&s) {
             if ask.keyed {
                 self.stamped_by(&mut s, &options, (&link, side));
@@ -5534,7 +5520,7 @@ impl InetSocket {
             Some(stream) if !s.write_shut || stream.phase() != Phase::Open => {
                 Ok(Arc::clone(stream))
             }
-            _ => Err(crate::waits::take_error(&mut s.error).unwrap_or(Errno::EPIPE)),
+            _ => Err(s.error.take().unwrap_or(Errno::EPIPE)),
         }
     }
     /// What a TCP send looks at before the first of its bytes, as
@@ -6475,7 +6461,7 @@ impl InetSocket {
         };
         // What waited was checked as its first part went: its buffer was
         // made then (`sock_alloc_send_skb`).
-        let sendable = |s: &mut State| match crate::waits::take_error(&mut s.error) {
+        let sendable = |s: &mut State| match s.error.take() {
             _ if matches!(step, Step::Push(..)) => Ok(()),
             Some(error) => Err(error),
             None if s.write_shut => Err(Errno::EPIPE),
@@ -7325,7 +7311,7 @@ impl InetSocket {
             (options.timestamps.wanted(), options.receive_buffer)
         };
         let mut s = self.lock();
-        if let Some(error) = crate::waits::take_error(&mut s.error) {
+        if let Some(error) = s.error.take() {
             return Err(error);
         }
         refill(&mut s);
@@ -7349,7 +7335,6 @@ impl InetSocket {
                 Err(Errno::EAGAIN)
             };
         };
-        crate::waits::moves()?;
         let buf = buf.sized(bytes.len())?;
         let n = buf.len().min(bytes.len());
         if !peek {
@@ -7674,25 +7659,21 @@ impl InetSocket {
             return Err(EOPNOTSUPP);
         }
         let wait = crate::sockets::wait_for(c, self.timeout(true))?;
-        let mut slept = crate::waits::Slept::default();
         loop {
             let ticket = c.files.readiness.token.value();
-            let child = slept.attempt(c.host, || {
-                self.settle();
+            self.settle();
+            let child = {
                 let mut s = self.lock();
                 let Some(listen) = s.listen.as_mut() else {
                     return Err(Errno::EINVAL);
                 };
                 listen.settle();
-                if !listen.ready.is_empty() {
-                    crate::waits::moves()?;
-                }
                 let child = listen.ready.pop_front();
                 if child.is_some() {
                     listen.room.waiting.fetch_sub(1, Ordering::SeqCst);
                 }
-                Ok(child.map(|child| (child, !listen.ready.is_empty())))
-            })?;
+                child.map(|child| (child, !listen.ready.is_empty()))
+            };
             if let Some(accepted) = child {
                 return Ok(accepted);
             }
@@ -7703,7 +7684,6 @@ impl InetSocket {
                 return Err(Errno::EAGAIN);
             };
             crate::events::wait(c, ticket, deadline)?;
-            slept.waited();
         }
     }
     /// Sends again the dropped handshakes whose time has come, in the

@@ -590,13 +590,9 @@ fn link(
         wait(c, ticket)?;
         slept = true;
     }
-    let mut slept = false;
     loop {
         let ticket = c.files.readiness.token.value();
         if to.room() > 0 {
-            if slept {
-                crate::waits::woken(c.host);
-            }
             break;
         }
         if !to.has_readers() {
@@ -606,7 +602,6 @@ fn link(
             return Err(Errno::EAGAIN);
         }
         wait(c, ticket)?;
-        slept = true;
     }
     if !to.has_readers() {
         return Err(broken_pipe(c));

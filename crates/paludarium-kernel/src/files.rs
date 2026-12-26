@@ -9511,7 +9511,7 @@ pub(crate) fn wait_for_read_until<T>(
     let mut slept = crate::waits::Slept::default();
     loop {
         let ticket = c.files.readiness.token.value();
-        match slept.attempt(c.host, &mut read) {
+        match slept.attempt(c.host, || crate::sockets::look(file, true), &mut read) {
             Err(e)
                 if e == Errno::EAGAIN
                     && !dontwait
@@ -12217,8 +12217,8 @@ pub(crate) fn write_total(
     loop {
         let ticket = c.files.readiness.token.value();
         let nonblocking = dontwait || file.flags() & crate::events::NONBLOCK != 0;
-        let host = c.host;
-        let result = slept.attempt(host, || write(c, done));
+        let look = || crate::sockets::look(file, false);
+        let result = slept.attempt(c.host, look, || write(c, done));
         // A pipe write that finds the pipe full signals its reader before it
         // waits, as Linux's `pipe_write`, or as it ends; after a part, which
         // signalled itself, a wait it ends is that part's.
@@ -13329,9 +13329,6 @@ impl FileHandle for StandardFile {
             if !b.is_empty() && !self.positioned() && !self.stdin_ready() {
                 self.refused.store(true, Ordering::SeqCst);
                 return Err(Errno::EAGAIN);
-            }
-            if !b.is_empty() {
-                crate::waits::moves()?;
             }
             self.host.read_stdin(b)
         } else {

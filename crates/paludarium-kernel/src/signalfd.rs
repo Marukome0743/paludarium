@@ -288,11 +288,17 @@ fn read_signals(
         return Err(Errno::EINVAL);
     }
     let mut taken = 0;
-    let mut slept = crate::waits::Slept::default();
     while taken < records {
+        // Again each time, as the actions may change while it waits.
+        let immutable = signals::immutable_set(
+            &c.group
+                .shared_actions()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let mask = file.mask.load(Ordering::SeqCst) & !immutable;
         let ticket = c.files.readiness.token.value();
-        let host = c.host;
-        if let Some(signal) = slept.attempt(host, || next(c, file))? {
+        if let Some(signal) = take(c, mask) {
             let record = siginfo(&signals::siginfo(c.process, &signal));
             out[taken * RECORD..][..RECORD].copy_from_slice(&record);
             taken += 1;
@@ -308,42 +314,9 @@ fn read_signals(
             return Err(Errno(4));
         }
         crate::events::wait(c, ticket, None)?;
-        slept.waited();
     }
     observe(c.process, c.inbox, c.group);
     Ok(taken * RECORD)
-}
-
-/// [`take`] of a signal `file` selects, unless a wake-up is to be counted
-/// before one is taken.
-fn next(c: &mut Context<'_>, file: &SignalFile) -> Result<Option<signals::PendingSignal>, Errno> {
-    // Again each time, as the actions and the file's mask may change while
-    // it waits.
-    let immutable = signals::immutable_set(
-        &c.group
-            .shared_actions()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-    let mask = file.mask.load(Ordering::SeqCst) & !immutable;
-    if !crate::waits::held() {
-        // One of its timers may be due since the wait for its period.
-        if crate::waits::may_sit_out() {
-            let now = c.host.clock(paludarium_host::ClockId::Monotonic)?;
-            c.group.expire_timer(c.process, now);
-        }
-        return Ok(take(c, mask));
-    }
-    c.group.drain_process(c.process);
-    c.inbox.drain(c.process);
-    // Also one that taking drops, as the signal of a timer set again since:
-    // it woke the reader as it came.
-    if signals::lowest_in(&c.process.pending, mask).is_some()
-        || c.group.process_pending_set().0 & mask != 0
-    {
-        crate::waits::moves()?;
-    }
-    Ok(None)
 }
 
 /// Takes the lowest pending signal of `mask`: the thread's own first, then

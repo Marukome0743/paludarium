@@ -1645,13 +1645,12 @@ fn read_events(
     let mut slept = crate::waits::Slept::default();
     loop {
         let ticket = c.files.readiness.token.value();
-        let mut queue = slept.attempt(c.host, || {
-            let queue = instance.queue();
-            if !queue.events.is_empty() {
-                crate::waits::moves()?;
-            }
-            Ok(queue)
-        })?;
+        let mut queue = instance.queue();
+        if slept.counts() && !queue.events.is_empty() {
+            drop(queue);
+            slept.over(c.host);
+            queue = instance.queue();
+        }
         let mut short = false;
         let mut faulted = false;
         while let Some(size) = queue.events.front().map(Event::len) {

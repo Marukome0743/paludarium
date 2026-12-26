@@ -656,20 +656,6 @@ impl State {
         self.put(&[c]);
         true
     }
-    /// Whether [`Self::write_output`] takes some of what starts with `c`.
-    fn has_room(&mut self, c: u8) -> bool {
-        if self.flow.stopped {
-            return false;
-        }
-        self.flush_echoes();
-        let needs = match c {
-            _ if !self.output_flag(OPOST) => 1,
-            b'\n' if self.output_flag(ONLCR) => 2,
-            b'\t' if self.termios.oflag & TABDLY == XTABS => 8 - (self.column & 7),
-            _ => 1,
-        };
-        OUTPUT_LIMIT.saturating_sub(self.output.len()) >= needs
-    }
     /// What the slave writes, as far as it fits: the bytes taken.
     fn write_output(&mut self, bytes: &[u8]) -> usize {
         if self.flow.stopped {
@@ -1915,13 +1901,11 @@ fn read_master(c: &mut Context<'_>, master: &Master, out: &mut [u8]) -> Result<u
         return Ok(0);
     }
     let terminal = &master.terminal;
-    let mut slept = crate::waits::Slept::default();
     loop {
         let ticket = terminal.hub.token.value();
-        match slept.attempt(c.host, || master.read_once(out)) {
+        match master.read_once(out) {
             Err(e) if e == Errno::EAGAIN && master.flags.load(Ordering::SeqCst) & NONBLOCK == 0 => {
                 wait(c, ticket, None)?;
-                slept.waited();
             }
             result => return result,
         }
@@ -1938,12 +1922,10 @@ impl Master {
         // In packet mode the events come first, a byte alone; data comes
         // after a 0 byte (`TIOCPKT_DATA`), as Linux's `n_tty_read`.
         if state.packet && state.pktstatus != 0 {
-            crate::waits::moves()?;
             out[0] = std::mem::take(&mut state.pktstatus);
             return Ok(1);
         }
         if !state.output.is_empty() {
-            crate::waits::moves()?;
             let (head, rest) = if state.packet {
                 let (head, rest) = out.split_at_mut(1);
                 head[0] = 0;
@@ -1985,9 +1967,6 @@ impl Master {
             } else {
                 bytes.len().min(FLIP.saturating_sub(state.pending.len()))
             };
-            if count > 0 {
-                crate::waits::moves()?;
-            }
             state.pending.extend(&bytes[..count]);
             state.receive(&mut signals);
             count
@@ -2019,25 +1998,13 @@ fn read_slave(c: &mut Context<'_>, slave: &Slave, out: &mut [u8]) -> Result<usiz
     let started = now(c)?;
     let mut got = 0;
     let mut deadline = None;
-    let mut slept = crate::waits::Slept::default();
     loop {
         let ticket = terminal.hub.token.value();
         let mut signals = Vec::new();
         // Whether this pass took input, which wakes the master's writers.
         let mut took = false;
         let (done, min, time) = {
-            let mut state = slept.attempt(c.host, || {
-                let state = terminal.lock();
-                let takes = if state.canonical() {
-                    state.input_available(false)
-                } else {
-                    !state.read.is_empty()
-                };
-                if takes {
-                    crate::waits::moves()?;
-                }
-                Ok(state)
-            })?;
+            let mut state = terminal.lock();
             let (min, time) = (state.cc(VMIN), state.cc(VTIME));
             let done = if slave.hung_up(&state) {
                 Some(got)
@@ -2089,7 +2056,6 @@ fn read_slave(c: &mut Context<'_>, slave: &Slave, out: &mut [u8]) -> Result<usiz
         if let Err(e) = wait(c, ticket, deadline) {
             return if got > 0 { Ok(got) } else { Err(e) };
         }
-        slept.waited();
     }
 }
 impl Slave {
@@ -2130,9 +2096,6 @@ impl Slave {
             let mut state = self.terminal.lock();
             if self.hung_up(&state) {
                 return Err(EIO);
-            }
-            if crate::waits::held() && bytes.first().is_some_and(|&c| state.has_room(c)) {
-                return Err(crate::waits::WAKES);
             }
             let count = state.write_output(bytes);
             // A write that ends wakes the side's own writers
@@ -2177,13 +2140,12 @@ pub(crate) fn write(
         }
     }
     let mut done = 0;
-    let mut slept = crate::waits::Slept::default();
     let result = loop {
         let ticket = terminal.hub.token.value();
-        let result = slept.attempt(c.host, || match side {
+        let result = match side {
             Side::Master(master) => master.write_once(&bytes[done..]),
             Side::Slave(slave) => slave.write_once(&bytes[done..]),
-        });
+        };
         match result {
             Ok(count) => {
                 done += count;
@@ -2204,7 +2166,6 @@ pub(crate) fn write(
         if let Err(e) = wait(c, ticket, None) {
             break if done > 0 { Ok(done as u64) } else { Err(e) };
         }
-        slept.waited();
     };
     // `n_tty_write`: a write left short, with `O_ASYNC` descriptions,
     // signals `POLL_OUT` when room comes (`TTY_DO_WRITE_WAKEUP`).
