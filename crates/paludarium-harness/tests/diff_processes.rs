@@ -1317,6 +1317,8 @@ mod linux {
         // Mounts proc file systems in PID namespaces of its own, which
         // takes CAP_SYS_ADMIN.
         proc_view_pids => ("proc-view-pids", "proc-view-pids", root),
+        proc_link_count => ("proc-link-count", "proc-link-count", root),
+        proc_link_count_again => ("proc-link-count-again", "proc-link-count", root),
         processes_access => ("access", "process"),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_address_lifetimes => ("address-lifetimes", "process", root),
