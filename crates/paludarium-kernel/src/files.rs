@@ -4220,8 +4220,11 @@ pub(crate) fn mount_says(files: &Files, path: &Route, flag: u64) -> bool {
 /// `path_noexec` of the file `file` holds, which is at `path`: of the mount
 /// it was opened on, wherever that is now, or for one that does not know its
 /// mount, or one of the kernel's own files, of the one at `path`
-/// ([`mount_says`]).
+/// ([`mount_says`]). A queue's file system runs nothing, wherever it is.
 pub(crate) fn runs_nothing(files: &Files, file: &dyn FileHandle, path: &Route) -> bool {
+    if crate::mqueue::is_queue(file) {
+        return true;
+    }
     match file.mount_flags().filter(|_| !generated(path)) {
         Some(flags) => flags & paludarium_vfs::mount_flags::NOEXEC != 0,
         None => mount_says(files, path, ST_NOEXEC),
@@ -17401,7 +17404,8 @@ fn reopened_descriptor(
             let mount = d.keeps.as_ref().map(|pin| pin.mount());
             let (file, access) = crate::mqueue::reopened(c, &d.file, flags, mount.as_ref())?;
             if let Some(access) = access {
-                REOPENED.set(Some((d.shown.clone(), Some(Arc::new(access)))));
+                let again = d.told.as_ref().map(|told| told.again());
+                REOPENED.set(Some((d.shown.clone(), Some(Arc::new(access)), again)));
             }
             Ok((file, d.path.clone()))
         }
