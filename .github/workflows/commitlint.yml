@@ -20,10 +20,11 @@ permissions:
   pull-requests: write
 
 # A push cancels the run of the pull request's older head, whose check no longer
-# counts. The other runs are for a head that is there already: each has a group
-# of its own, so none leaves a cancelled required check on the current head.
+# counts. The other runs are for a head that is there already, and running a run
+# again may be for an older one: each has a group of its own, so none cancels
+# the current head's required check.
 concurrency:
-  group: commitlint-${{ contains(fromJSON('["opened", "synchronize"]'), github.event.action) && github.event.pull_request.number || github.run_id }}
+  group: commitlint-${{ github.run_attempt == 1 && contains(fromJSON('["opened", "synchronize"]'), github.event.action) && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
