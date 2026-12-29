@@ -2,8 +2,11 @@
 //! on the mount that allows it, or refused.
 #![allow(clippy::unwrap_used)]
 use crate::nosymfollow_tests::Env;
-use paludarium_vfs::Route;
+use crate::page_cache::{BEFORE_WRITER, BETWEEN_STEPS};
+use paludarium_types::{Errno, GuestAddr};
+use paludarium_vfs::{FileSystem, Route, mount_flags};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const OPEN: u64 = 2;
@@ -111,7 +114,8 @@ const CALLS: [(&str, Call); 28] = [
     }),
     ("a new name in d", |e| {
         match e.on(MKDIR, "/tmp/m/d/n", [0o755, 0]) {
-            0 => e.on(RMDIR, "/tmp/m/d/n", [0, 0]),
+            // One the mount went away from before it was removed is there yet.
+            0 | -17 => e.on(RMDIR, "/tmp/m/d/n", [0, 0]),
             error => error,
         }
     }),
@@ -137,6 +141,15 @@ fn shown(e: &Env) -> Vec<String> {
     }
     all.sort();
     all
+}
+
+/// Ends the other thread also where a check here panics, as the scope waits
+/// for it.
+struct Ends<'a>(&'a AtomicBool);
+impl Drop for Ends<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 #[test]
@@ -168,10 +181,11 @@ fn changes_are_made_on_the_mount_that_allows_them() {
     let (mut k, t) = e.k.take_child().unwrap();
     let m = k.take_spawn_memory().unwrap();
     let mut child = Env { k, t, m };
-    let done = AtomicBool::new(false);
+    let done = &AtomicBool::new(false);
     let end = Instant::now() + Duration::from_secs(2);
     let mut counts = [[0u32; 2]; CALLS.len()];
     std::thread::scope(|scope| {
+        let _ends = Ends(done);
         scope.spawn(|| {
             while !done.load(Ordering::Relaxed) {
                 child.on(UMOUNT2, "/tmp/m", [MNT_DETACH, 0]);
@@ -183,7 +197,6 @@ fn changes_are_made_on_the_mount_that_allows_them() {
                 count[usize::from(call(&mut e) < 0)] += 1;
             }
         }
-        done.store(true, Ordering::Relaxed);
     });
     let [made, refused] = [0, 1].map(|i| counts.iter().map(|c| c[i]).sum::<u32>());
     assert!(made > 0 && refused > 0, "{made} made, {refused} refused");
@@ -191,4 +204,181 @@ fn changes_are_made_on_the_mount_that_allows_them() {
         assert_eq!(e.on(UMOUNT2, "/tmp/m", [MNT_DETACH, 0]), 0);
     }
     assert_eq!(shown(&e), before);
+}
+
+type Told = Arc<Mutex<Option<Result<(), Errno>>>>;
+/// Another thread's change of the flags of the mount at `at`, and what it got.
+fn remount(e: &Env, at: &str, flags: u32) -> (Box<dyn FnOnce()>, Told) {
+    let ns = e.k.files.namespaced();
+    let id = ns.mount_id(at.as_bytes());
+    let told = Told::default();
+    let tell = Arc::clone(&told);
+    let run = move || {
+        let other = std::thread::spawn(move || ns.reconfigure_mount(id, flags));
+        *tell.lock().unwrap() = Some(other.join().unwrap());
+    };
+    (Box::new(run), told)
+}
+/// One that makes it read-only between two steps of this thread's next change.
+fn read_only_between(e: &Env, at: &str) -> Told {
+    let (run, told) = remount(e, at, mount_flags::READONLY);
+    BETWEEN_STEPS.with(|between| *between.borrow_mut() = Some(run));
+    told
+}
+const EBUSY: Option<Result<(), Errno>> = Some(Err(Errno(16)));
+
+/// A new file is its maker's own whenever a remount read-only comes.
+#[test]
+fn a_new_file_is_its_makers_on_a_mount_that_stays_writable() {
+    const SETFSUID: u64 = 122;
+    let calls: [(&str, Call); 6] = [
+        ("mkdir", |e| e.on(MKDIR, "/tmp/m/new", [0o755, 0])),
+        ("symlink", |e| e.two(SYMLINK, "to", "/tmp/m/new")),
+        ("mknod", |e| e.on(MKNOD, "/tmp/m/new", [0o100_600, 0])),
+        ("mkfifo", |e| e.on(MKNOD, "/tmp/m/new", [0o010_600, 0])),
+        ("open", |e| e.on(OPEN, "/tmp/m/new", [0o100, 0o600]).min(0)),
+        ("bind", |e| {
+            let fd = e.call(SOCKET, [1, 1, 0, 0, 0]) as u64;
+            let at = e.put(0, "\u{1}\0/tmp/m/new");
+            e.call(BIND, [fd, at, 13, 0, 0])
+        }),
+    ];
+    for (name, call) in calls {
+        let mut e = Env::new();
+        assert_eq!(e.on(CHMOD, "/tmp/m", [0o777, 0]), 0);
+        assert_eq!(e.call(SETFSUID, [1000, 0, 0, 0, 0]), 0);
+        let told = read_only_between(&e, "/tmp/m");
+        assert_eq!(call(&mut e), 0, "{name}");
+        assert_eq!(*told.lock().unwrap(), EBUSY, "{name}");
+        let made =
+            e.k.files
+                .fs()
+                .metadata(&Route::from_root("/tmp/m/new"), false);
+        assert_eq!(made.unwrap().uid, 1000, "{name}");
+        // It is held no longer.
+        let (run, told) = remount(&e, "/tmp/m", mount_flags::READONLY);
+        run();
+        assert_eq!(*told.lock().unwrap(), Some(Ok(())), "{name}");
+    }
+}
+
+/// A `bind` of a socket that has a name takes the file it made away again.
+#[test]
+fn a_second_bind_leaves_no_file() {
+    let mut e = Env::new();
+    let fd = e.call(SOCKET, [1, 1, 0, 0, 0]) as u64;
+    let at = e.put(0, "\u{1}\0/tmp/m/one");
+    assert_eq!(e.call(BIND, [fd, at, 13, 0, 0]), 0);
+    let told = read_only_between(&e, "/tmp/m");
+    let at = e.put(0, "\u{1}\0/tmp/m/two");
+    assert_eq!(e.call(BIND, [fd, at, 13, 0, 0]), -22);
+    assert_eq!(*told.lock().unwrap(), EBUSY);
+    assert_eq!(e.stat("/tmp/m/two"), -2);
+}
+
+/// `chown` takes the set-user-ID bit and the capabilities with the old owner.
+#[test]
+fn a_new_owner_and_the_lost_rights_are_one_change() {
+    let mut e = Env::new();
+    assert_eq!(e.on(CHMOD, "/tmp/m/f", [0o4755, 0]), 0);
+    let (at, name) = (e.put(0, "/tmp/m/f"), e.put(1, "security.capability"));
+    let value = e.put(2, "\u{1}\0\0\u{2}\u{1}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+    assert_eq!(e.call(SETXATTR, [at, name, value, 20, 0]), 0);
+    let told = read_only_between(&e, "/tmp/m");
+    assert_eq!(e.on(CHOWN, "/tmp/m/f", [7, 7]), 0);
+    assert_eq!(*told.lock().unwrap(), EBUSY);
+    let (fs, file) = (e.k.files.fs(), Route::from_root("/tmp/m/f"));
+    let stat = fs.metadata(&file, false).unwrap();
+    assert_eq!((stat.uid, stat.mode & 0o7777), (7, 0o755));
+    let mut left = 0;
+    fs.with_xattrs(&file, false, &mut |map| left = map.len())
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// A change by a descriptor's link asks the mount the file was opened on, also
+/// while another that shows the path becomes read-only.
+#[test]
+fn a_change_by_a_descriptors_link_asks_its_own_mount_alone() {
+    type ByLink = fn(&mut Env, &str) -> i64;
+    let calls: [(&str, ByLink); 3] = [
+        ("chmod", |e, link| e.on(CHMOD, link, [0o640, 0])),
+        ("chown", |e, link| e.on(CHOWN, link, [7, 7])),
+        ("utimensat", |e, link| {
+            let link = e.put(0, link);
+            e.call(UTIMENSAT, [HERE, link, 0, 0, 0])
+        }),
+    ];
+    for (name, call) in calls {
+        let mut e = Env::new();
+        let fd = e.on(OPEN, "/tmp/m/f", [0, 0]);
+        assert!(fd >= 0);
+        assert_eq!(e.bind("/tmp/m", "/tmp/m"), 0);
+        let told = read_only_between(&e, "/tmp/m");
+        let link = format!("/proc/self/fd/{fd}");
+        assert_eq!(call(&mut e, &link), 0, "{name}");
+        assert_eq!(*told.lock().unwrap(), Some(Ok(())), "{name}");
+        assert_eq!(e.on(CHMOD, "/tmp/m/f", [0o600, 0]), -30, "{name}");
+    }
+}
+
+/// An open that finds the mount of a queue writable only at its second look
+/// keeps it so until the queue is empty.
+#[test]
+fn a_queue_emptied_at_the_second_look_holds_its_mount() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/q", [0o755, 0]), 0);
+    assert_eq!(e.bind("/dev/mqueue", "/tmp/q"), 0);
+    let fd = e.on(OPEN, "/tmp/q/name", [0o100, 0o600]);
+    assert!(fd >= 0);
+    assert_eq!(e.mount("/tmp/q", MS_REMOUNT | MS_BIND | MS_RDONLY), 0);
+    let (writable, first) = remount(&e, "/tmp/q", 0);
+    let (read_only, second) = remount(&e, "/tmp/q", mount_flags::READONLY);
+    BETWEEN_STEPS.with(|between| {
+        *between.borrow_mut() = Some(Box::new(move || {
+            writable();
+            BEFORE_WRITER.with(|before| *before.borrow_mut() = Some(read_only));
+        }));
+    });
+    assert!(e.on(OPEN, "/tmp/q/name", [0o1000, 0]) >= 0);
+    assert_eq!(*first.lock().unwrap(), Some(Ok(())));
+    assert_eq!(*second.lock().unwrap(), EBUSY);
+}
+
+/// A write on a FIFO gives it its time where the mount that end was opened on
+/// is writable, whichever the FIFO was first opened on.
+#[test]
+fn a_fifo_takes_the_time_of_a_write_by_the_writers_mount() {
+    const WRITE: u64 = 1;
+    const NANOSLEEP: u64 = 35;
+    const NONBLOCK: u64 = 0o4000;
+    for (reader, writer, taken) in [
+        ("/tmp/b/p", "/tmp/m/p", true),
+        ("/tmp/m/p", "/tmp/b/p", false),
+    ] {
+        let mut e = Env::new();
+        assert_eq!(e.on(MKNOD, "/tmp/m/p", [0o010_600, 0]), 0);
+        assert_eq!(e.on(MKDIR, "/tmp/b", [0o755, 0]), 0);
+        assert_eq!(e.bind("/tmp/m", "/tmp/b"), 0);
+        assert_eq!(e.mount("/tmp/b", MS_REMOUNT | MS_BIND | MS_RDONLY), 0);
+        assert!(e.on(OPEN, reader, [NONBLOCK, 0]) >= 0);
+        let fd = u64::try_from(e.on(OPEN, writer, [1, 0])).unwrap();
+        let times = |e: &Env| {
+            let node =
+                e.k.files
+                    .fs()
+                    .metadata(&Route::from_root("/tmp/m/p"), false);
+            let open = e.k.files.descriptor(fd).unwrap().file.stat();
+            [node.unwrap().mtime_ns, open.unwrap().mtime_ns]
+        };
+        let before = times(&e);
+        let second = e.put(2, "");
+        e.m.write(GuestAddr(second), &[1_u64.to_le_bytes(), [0; 8]].concat())
+            .unwrap();
+        assert_eq!(e.call(NANOSLEEP, [second, 0, 0, 0, 0]), 0);
+        assert_eq!(e.call(WRITE, [fd, second, 1, 0, 0]), 1);
+        let after = times(&e);
+        let later = [0, 1].map(|i| after[i] > before[i]);
+        assert_eq!(later, [taken; 2], "{writer}");
+    }
 }

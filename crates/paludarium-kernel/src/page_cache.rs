@@ -1805,13 +1805,27 @@ struct Cut {
 thread_local! {
     /// Run once by this thread's next open before it takes write access to its
     /// mount, all it asks before that being done; or, of a FIFO, before it
-    /// waits for the other end.
+    /// waits for the other end, and of a queue, before it is made or emptied,
+    /// with that access taken.
     pub(crate) static BEFORE_WRITER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 #[cfg(test)]
 pub(crate) fn before_writer() {
     if let Some(run) = BEFORE_WRITER.with(|before| before.borrow_mut().take()) {
+        run();
+    }
+}
+#[cfg(test)]
+thread_local! {
+    /// Run once by this thread's next call that changes a file in several
+    /// steps, between two of them.
+    pub(crate) static BETWEEN_STEPS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn between_steps() {
+    if let Some(run) = BETWEEN_STEPS.with(|between| between.borrow_mut().take()) {
         run();
     }
 }

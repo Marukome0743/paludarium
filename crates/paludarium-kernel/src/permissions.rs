@@ -180,6 +180,26 @@ pub(crate) fn want_write(files: &Files, path: &Route, follow: bool) -> Result<()
     }
     Err(EROFS)
 }
+/// [`want_write`] for a change of the file at `path`, which is there, that is
+/// made in several steps: what keeps the mount writable, for the caller to
+/// hold until the last of them.
+pub(crate) fn want_write_whole(
+    files: &Files,
+    path: &Route,
+    follow: bool,
+) -> Result<Option<MountPin>, Errno> {
+    if !path.starts_with(b"/") || crate::files::Generated::of(path).kernels() {
+        return want_write(files, path, follow).map(|()| None);
+    }
+    let mount = files.fs().held_mount(path, follow);
+    mount.map(|mount| mount.writer()).transpose()
+}
+/// What keeps the mount of the directory of the new name `path` writable, for
+/// a call to hold from before it makes the file until that is its own
+/// ([`own`]). None on a read-only one, which the making itself refuses.
+pub(crate) fn while_made(files: &Files, path: &Route) -> Option<MountPin> {
+    want_write_whole(files, &path.parent(), true).ok().flatten()
+}
 /// [`want_write`] for the file `d` holds: of the mount it was opened on,
 /// wherever that is now, not of the one its path leads to. A namespace's file
 /// is on nsfs's own mount, never read-only, unless a bind mount showed it.
@@ -1315,7 +1335,8 @@ pub(crate) fn create(
 /// Makes a file the thread just made at `path` its own: its filesystem
 /// user ID, and its filesystem group ID unless the directory `parent` is
 /// set-group-ID, whose group the file already took. In a mounted host
-/// directory these are kept for the run, not on the host file.
+/// directory these are kept for the run, not on the host file. The caller
+/// holds [`while_made`] since before it made the file.
 pub(crate) fn own(
     files: &Files,
     creds: &Credentials,
@@ -1323,6 +1344,8 @@ pub(crate) fn own(
     follow: bool,
     parent: &FileStat,
 ) {
+    #[cfg(test)]
+    crate::page_cache::between_steps();
     let group = (parent.mode & 0o2000 == 0).then_some(creds.fsgid);
     // Linux gives the inode its owner as it makes it: no `IN_ATTRIB`.
     let _ =

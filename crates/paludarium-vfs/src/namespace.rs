@@ -574,9 +574,9 @@ impl HeldMount {
     pub fn internal(&self, id: u64) -> Self {
         let token = self.0.token();
         let (holds, state) = (token.holds.clone(), Arc::clone(&token.state));
-        let unique = UNIQUE_OFFSET | id;
+        // Its unique ID is below all that mounts of a namespace are given.
         let numbers = &token.numbers;
-        Self(Token::numbered(id, unique, numbers, holds, state))
+        Self(Token::numbered(id, id, numbers, holds, state))
     }
     /// What an open file on it holds while it lasts.
     #[must_use]
@@ -2238,7 +2238,7 @@ impl NamespacedFs {
         self.quick_change_of([path], 0, follow, |fs, [path]| call(fs, path))
     }
     /// [`Self::quick_change`] of `paths`, whose mount is that of the one at
-    /// `held`.
+    /// `held`. Of several, the last may be a new name, and the others are there.
     fn quick_change_of<T, const N: usize>(
         &self,
         paths: [&[u8]; N],
@@ -2253,12 +2253,13 @@ impl NamespacedFs {
         // With several mounts to choose from, one walk tells the mount, and
         // the change is made where it ended.
         let several = entries.iter().filter(|e| !e.runtime()).nth(1).is_some();
-        let end = |path| Some(self.view.walk_end(path, follow)?.0);
-        let ends = if several {
-            paths.map(end)
-        } else {
-            [const { None }; N]
-        };
+        let mut left = N;
+        let ends = paths.map(|path| {
+            left -= 1;
+            let end = several.then(|| self.view.walk_end(path, follow))?;
+            end.filter(|(_, there)| *there || left == 0)
+                .map(|(end, _)| end)
+        });
         let on = ends[held].as_deref().unwrap_or(paths[held]);
         let _writes = self
             .writer_on(&entries[self.table.boot_index(&entries, on)])

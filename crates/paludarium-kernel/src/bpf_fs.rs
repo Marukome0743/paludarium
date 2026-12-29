@@ -141,6 +141,7 @@ pub(crate) fn pin(
         crate::permissions::may_create(creds, parent)?;
     }
     let mode = 0o600 & !c.files.umask();
+    let _writes = crate::permissions::while_made(c.files, &p);
     at.fs.make_object(&at.path, mode, object)?;
     if let Some(parent) = &found.parent {
         crate::permissions::own(c.files, creds, &p, false, parent);

@@ -625,6 +625,8 @@ impl UnixSocket {
         }
         // Landlock's MAKE_SOCK on its directory, for a name not there yet.
         crate::files::landlock_name(c, &full, crate::landlock::MAKE_SOCK)?;
+        // Until the file is the thread's own, or gone again.
+        let _writes = crate::permissions::while_made(c.files, &full);
         let stat = c
             .files
             .fs()
@@ -637,6 +639,8 @@ impl UnixSocket {
         let mut s = self.lock();
         if self.name.get().is_some() {
             drop(s);
+            #[cfg(test)]
+            crate::page_cache::between_steps();
             let _ = c.files.fs().unlink(&full, false);
             return Err(Errno::EINVAL);
         }

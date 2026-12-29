@@ -132,24 +132,25 @@ pub(crate) fn reopen(
 /// What stamps the time of a write on the FIFO at `path`, whose node is `key`: the coarse time now ([`coarse_now`]), unless the FIFO
 /// shows it already (Linux's `inode_needs_update_time`), which its node
 /// takes too while `path` still names it, as the node is the pipe's inode
-/// on Linux. No `IN_ATTRIB` reports it, as the write's own event does.
+/// on Linux. No `IN_ATTRIB` reports it, as the write's own event does. A write
+/// by an open on a read-only mount changes no time, wherever `path` is.
 /// The pipe may outlive the open, so it keeps the path's text alone.
 fn stamp(c: &Context<'_>, path: &Route, key: (u64, u64)) -> Stamp {
     let host = Arc::clone(c.shared_host);
     let fs = c.files.fs();
     let path = Route::from_root(path.shown());
-    Box::new(move |shown| {
+    Box::new(move |shown, mount| {
         let now = coarse_now(&*host)?;
         if now == shown {
             return None;
         }
+        // `file_update_time`'s, of the mount of the file that is written.
+        let writes = mount.map(paludarium_vfs::HeldMount::writer);
+        let writes = writes.transpose().ok()?;
         let node = fs.metadata_on(&path, false);
         if node.is_ok_and(|(node, device)| (device, node.inode) == key) {
-            let set = || fs.set_times(&path, false, None, Some(now));
-            // Not on a read-only mount (`file_update_time`).
-            if crate::inotify::unnoticed(set) == Err(Errno(30)) {
-                return None;
-            }
+            let fs = fs.allowed_by(writes.as_ref());
+            let _ = crate::inotify::unnoticed(|| fs.set_times(&path, false, None, Some(now)));
         }
         Some(now)
     })

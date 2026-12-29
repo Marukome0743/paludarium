@@ -1387,6 +1387,8 @@ pub(crate) fn before_open(
         Ok(writer) => return Ok((flags, Some(writer))),
         Err(error) => error,
     };
+    #[cfg(test)]
+    crate::page_cache::between_steps();
     search_root(c)?;
     look_up(name)?;
     let there = mounted(c).0.names().get(name).map(|queue| queue.stat());
@@ -1396,8 +1398,9 @@ pub(crate) fn before_open(
         Some(_) if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL => Err(Errno::EEXIST),
         Some(_) if flags & O_DIRECTORY != 0 => Err(Errno::ENOTDIR),
         Some(queue) => {
-            write_access(c, &queue, flags, mount)?;
-            Ok((flags & !O_CREAT, None))
+            // Another thread may have made the mount writable since.
+            let writes = write_access(c, &queue, flags, mount)?;
+            Ok((flags & !O_CREAT, writes))
         }
     }
 }

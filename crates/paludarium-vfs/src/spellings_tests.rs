@@ -1264,3 +1264,14 @@ fn a_change_asks_the_host_for_one_walk() {
         }
     }
 }
+
+/// A name that is not there is told before the mounts of the two are compared.
+#[test]
+fn a_missing_file_is_no_other_mounts() {
+    let (fs, _) = machine();
+    assert_eq!(fs.link(b"/data/none", b"/tmp/new"), Err(Errno::ENOENT));
+    assert_eq!(fs.rename(b"/data/none", b"/tmp/new"), Err(Errno::ENOENT));
+    put(&fs, "/data/there", b"");
+    assert_eq!(fs.link(b"/data/there", b"/tmp/new"), Err(Errno(18)));
+    assert_eq!(fs.rename(b"/data/there", b"/tmp/new"), Err(Errno(18)));
+}
