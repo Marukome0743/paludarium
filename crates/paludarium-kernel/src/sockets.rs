@@ -1125,8 +1125,8 @@ impl FileHandle for PipeEnd {
     fn mount_superblock(&self) -> Option<usize> {
         Some(self.closing()?.mount()?.superblock())
     }
-    fn mount_gone(&self) -> Option<paludarium_host::fs::MountGone> {
-        self.closing()?.mount()?.gone()
+    fn mount_origin(&self) -> Option<u64> {
+        Some(self.closing()?.mount()?.origin())
     }
     fn mount_flags(&self) -> Option<u32> {
         Some(self.closing()?.mount()?.flags())

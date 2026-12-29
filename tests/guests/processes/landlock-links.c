@@ -1,6 +1,6 @@
 // What a Landlock domain says of an open by a link of a process's directory
 // (/proc/self/fd/3, cwd, root, exe): it asks for the file the link leads to,
-// where that is by now. Each row is a rule on one place, and the errors of the
+// where that is by now, on an ordinary mount. Each row is a rule on one place, and the errors of the
 // opens under it, with the links themselves let through. Mounts file systems,
 // as root.
 #define _GNU_SOURCE
@@ -110,7 +110,7 @@ static void end(void) {
     _exit(0);
 }
 
-// The opens by the link of `fd`, and a truncate by it.
+// The opens by the link of `fd`.
 static void by_links(int fd, int regular) {
     static const char *const links[] = {"/proc/self/fd/%d", "/dev/fd/%d", "/proc/thread-self/fd/%d"};
     char path[64];
@@ -120,7 +120,6 @@ static void by_links(int fd, int regular) {
         printf("/%d", opens(path, O_RDWR));
         printf("/%d", opens(path, O_PATH));
         if (regular) {
-            printf("/%d", failed(truncate(path, 4)));
             printf("/%d", opens(path, O_WRONLY | O_TRUNC));
         }
     }
@@ -140,9 +139,8 @@ static void fresh(void) {
     need(mkdir("new", 0755), "new");
 }
 
-enum state { THERE, REMOVED, RENAMED, DIRECTORY_RENAMED, COVERED, COVERED_REMOVED, NEW_NAMESPACE };
-static const char *const states[] = {"there", "removed", "renamed", "directory renamed",
-                                     "covered", "covered and removed", "in a new namespace"};
+enum state { THERE, RENAMED, DIRECTORY_RENAMED, NEW_NAMESPACE };
+static const char *const states[] = {"there", "renamed", "directory renamed", "in a new namespace"};
 
 static void of_a_file(enum state state, int fifo, const char *place) {
     fresh();
@@ -161,21 +159,12 @@ static void of_a_file(enum state state, int fifo, const char *place) {
     switch (state) {
     case THERE:
         break;
-    case REMOVED:
-        need(unlink("a/f"), "unlink");
-        break;
     case RENAMED:
         need(rename("a/f", "b/f"), "rename");
         break;
     case DIRECTORY_RENAMED:
         need(rename("a", "b/a"), "rename");
         need(rename("new", "a"), "rename");
-        break;
-    case COVERED_REMOVED:
-        need(unlink("a/f"), "unlink");
-        /* fall through */
-    case COVERED:
-        need(mount("new", "a", NULL, MS_BIND, NULL), "bind");
         break;
     case NEW_NAMESPACE:
         need(unshare(CLONE_NEWNS), "unshare");
@@ -236,7 +225,6 @@ static void kept_rights(const char *place) {
     int again = open(path, O_WRONLY);
     printf(" open %d", failed(again));
     printf(" ftruncate %d", failed(ftruncate(again, 1)));
-    printf(" truncate %d", failed(truncate(path, 1)));
     printf(" O_TRUNC %d", opens(path, O_WRONLY | O_TRUNC));
     end();
 }
@@ -260,25 +248,7 @@ static void in_no_hierarchy(void) {
     printf(" null %d", opens("/dev/null", O_RDONLY));
     end();
 }
-
-// A queue, which is on a mount of its namespace's own.
-static void of_a_queue(const char *place) {
-    char path[64];
-    snprintf(path, sizeof path, "/landlock-links-%d", getpid());
-    int queue = mq_open(path, O_CREAT | O_RDWR, 0600, NULL), rules = ruleset();
-    need(queue, "mq_open");
-    need(mq_unlink(path), "mq_unlink");
-    beneath(rules, place);
-    beneath(rules, "/proc");
-    enforce(rules);
-    snprintf(path, sizeof path, "/proc/self/fd/%d", queue);
-    printf(" %d", opens(path, O_RDONLY));
-    printf("/%d", opens(path, O_RDWR));
-    printf("/%d", opens(path, O_PATH));
-    end();
-}
-
-// What an open or a truncate by a link refuses of the file, under a domain that
+// What an open by a link refuses of the file, under a domain that
 // allows the links alone.
 static void refused_first(void) {
     need(mkdir("ro", 0755), "ro");
@@ -317,7 +287,6 @@ static void refused_first(void) {
         printf("/%d", opens(paths[i], O_WRONLY));
         printf("/%d", opens(paths[i], O_RDONLY | O_TRUNC));
         printf("/%d", opens(paths[i], O_WRONLY | O_TRUNC));
-        printf("/%d", failed(truncate(paths[i], 4)));
     }
     char ended_task[32];
     snprintf(ended_task, sizeof ended_task, "/proc/self/fd/%d", gone);
@@ -349,24 +318,6 @@ static void of_the_program(uint64_t allowed) {
     printf("/%d", opens(link, O_WRONLY | O_TRUNC));
     end();
 }
-
-// A namespace's file that a mount shows, by its descriptor.
-static void of_a_mounted_namespace(const char *place) {
-    fresh();
-    make("a/net");
-    need(mount("/proc/self/ns/net", "a/net", NULL, MS_BIND, NULL), "bind");
-    int fd = open("a/net", O_RDONLY), rules = ruleset();
-    need(fd, "a/net");
-    if (place)
-        beneath(rules, place);
-    beneath(rules, "/proc");
-    enforce(rules);
-    char path[64];
-    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
-    printf(" %d", opens(path, O_RDONLY));
-    end();
-}
-
 // The kernel's files by a descriptor.
 static void of_the_kernels(const char *place) {
     int status = open("/proc/self/status", O_RDONLY), null = open("/dev/null", O_PATH);
@@ -384,43 +335,6 @@ static void of_the_kernels(const char *place) {
     printf("/%d", opens(path, O_RDWR));
     end();
 }
-
-// A file of /proc, opened before and after another proc is mounted there, and in
-// a bind mount of it.
-static void of_proc_again(void) {
-    fresh();
-    need(unshare(CLONE_NEWNS), "unshare");
-    need(mount("/proc", "a", NULL, MS_BIND, NULL), "bind");
-    int bound = open("a/version", O_RDONLY), before = open("/proc/version", O_RDONLY);
-    need(bound, "a/version");
-    need(before, "version");
-    char path[64];
-    for (int again = 0; again < 2; again++) {
-        printf(again ? " again" : " once");
-        fflush(stdout);
-        pid_t child = fork();
-        need(child, "fork");
-        if (!child) {
-            alarm(20);
-            if (again)
-                need(mount("proc", "/proc", "proc", 0, NULL), "proc");
-            int after = open("/proc/version", O_RDONLY), rules = ruleset();
-            need(after, "version");
-            beneath(rules, "/proc");
-            enforce(rules);
-            int all[] = {bound, before, after};
-            for (int i = 0; i < 3; i++) {
-                snprintf(path, sizeof path, "/proc/self/fd/%d", all[i]);
-                printf(" %d", opens(path, O_RDONLY));
-            }
-            fflush(stdout);
-            _exit(0);
-        }
-        done(child);
-    }
-    end();
-}
-
 // Rules on `place` and on the links alone.
 static void only(const char *place) {
     int rules = ruleset();
@@ -519,39 +433,6 @@ static void of_another_proc(int bound) {
     }
     end();
 }
-
-// A file on a mount that another covers in its place, or that is detached.
-static void of_a_mount_gone(void) {
-    static const char *const from[] = {"a", "/dev"}, *const name[] = {"m/f", "m/null"}, *const rules[] = {"/", "b"};
-    fresh();
-    make("a/f");
-    need(mkdir("m", 0755), "m");
-    for (int i = 0; i < 8; i++) {
-        fflush(stdout);
-        pid_t child = fork();
-        need(child, "fork");
-        if (!child) {
-            alarm(20);
-            need(unshare(CLONE_NEWNS), "unshare");
-            need(mount(from[i / 4], "m", NULL, MS_BIND, NULL), "bind");
-            int fd = open(name[i / 4], O_PATH);
-            need(fd, name[i / 4]);
-            if (i / 2 % 2)
-                need(umount2("m", MNT_DETACH), "detach");
-            else
-                need(mount("b", "m", NULL, MS_BIND, NULL), "cover");
-            only(rules[i % 2]);
-            char link[64];
-            snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
-            printf(" %d", opens(link, O_RDONLY));
-            fflush(stdout);
-            _exit(0);
-        }
-        done(child);
-    }
-    end();
-}
-
 // A file of the parent, which left the mount namespace that it opened it in.
 static void of_one_that_left(void) {
     fresh();
@@ -577,7 +458,6 @@ static void of_one_that_left(void) {
                 need(read(ready[0], &byte, 1), "ready");
                 snprintf(link, sizeof link, "/proc/%d/fd/%d", (int)parent, fd);
                 printf(" %d", opens(link, O_RDONLY));
-                printf("/%d", failed(truncate(link, 0)));
                 fflush(stdout);
                 _exit(0);
             }
@@ -592,20 +472,15 @@ static void of_one_that_left(void) {
     end();
 }
 
-// Files that moved, or were opened again, since: under a rule on each of `rules`.
+// Files that were opened again since, or by another call: under a rule on each of
+// `rules`.
 static const struct {
     const char *what, *rules[5];
 } since[] = {
-    {"a mount that moved", {"/", "b", "m", "a"}},
-    {"a device whose mount moved", {"/", "b", "m", "/dev"}},
-    {"opened again in a new namespace", {"/", "a", "b"}},
-    {"a device opened again in a new namespace", {"/", "/dev", "b"}},
-    {"covered in a new namespace", {"/", "b"}},
-    {"proc covered in a new namespace", {"/", "b"}},
+    {"opened again in a new namespace", {"a", "b"}},
+    {"a device opened again in a new namespace", {"/dev", "b"}},
     {"a terminal of its master", {"/", "/dev", "/dev/pts", "b"}},
     {"a directory with a slash", {"/", "/dev", "b"}},
-    {"a system directory", {"/", "a", "/sys", "b"}},
-    {"a truncate in a mount of proc", {".", "a", "b"}},
 };
 
 static void of_since(int what, const char *rule) {
@@ -613,59 +488,30 @@ static void of_since(int what, const char *rule) {
     int fd = -1, flags = O_RDONLY | O_NOCTTY, zero = 0;
     fresh();
     make("a/f");
-    need(mkdir("m", 0755), "m");
-    need(mkdir("b/n", 0755), "b/n");
     need(unshare(CLONE_NEWNS), "unshare");
     switch (what) {
     case 0:
     case 1:
-        need(mount("m", "m", NULL, MS_BIND, NULL), "bind");
-        need(mkdir("m/n", 0755), "m/n");
-        need(mount(what ? "/dev" : "a", "m/n", NULL, MS_BIND, NULL), "bind");
-        need(fd = open(what ? "m/n/null" : "m/n/f", O_RDONLY), "open");
-        need(mount("m/n", "b/n", NULL, MS_MOVE, NULL), "move");
-        break;
-    case 2:
-    case 3:
-        need(fd = open(what == 2 ? "a/f" : "/dev/null", O_RDONLY), "open");
+        need(fd = open(what == 0 ? "a/f" : "/dev/null", O_RDONLY), "open");
         for (int i = 0; i < 2; i++) {
             need(unshare(CLONE_NEWNS), "unshare");
             snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
             need(fd = open(link, O_RDONLY), "again");
         }
         break;
-    case 4:
-    case 5:
-        need(mount("m", "m", "tmpfs", 0, NULL), "tmpfs");
-        make("m/f");
-        need(fd = open(what == 4 ? "m/f" : "/proc/version", O_RDONLY), "open");
-        need(unshare(CLONE_NEWNS), "unshare");
-        need(what == 4 ? mount("m", "m", "tmpfs", 0, NULL) : mount("proc", "/proc", "proc", 0, NULL), "cover");
-        break;
-    case 6: {
+    case 2: {
         int master = open("/dev/ptmx", O_RDWR | O_NOCTTY);
         need(master, "ptmx");
         need(ioctl(master, TIOCSPTLCK, &zero), "unlock");
         need(fd = ioctl(master, TIOCGPTPEER, O_RDWR | O_NOCTTY), "peer");
         break;
     }
-    case 7:
-        need(fd = open("/dev/", O_RDONLY | O_DIRECTORY), "/dev/");
-        break;
-    case 8:
-        need(mount("/sys", "a", NULL, MS_BIND, NULL), "bind");
-        need(mount("new", "/sys", "tmpfs", 0, NULL), "cover");
-        need(fd = open("a/kernel", O_PATH), "kernel");
-        break;
     default:
-        need(mount("/proc", "a", NULL, MS_BIND, NULL), "bind");
-        need(fd = open("a/version", O_RDONLY), "version");
+        need(fd = open("/dev/", O_RDONLY | O_DIRECTORY), "/dev/");
     }
     only(rule);
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
     printf(" %d", opens(link, flags));
-    if (what == 9)
-        printf("/%d", failed(truncate(link, 0)));
     end();
 }
 
@@ -709,41 +555,6 @@ static void of_another_root(int pivot, const char *rule) {
     end();
 }
 
-static int leased;
-static void give_up(int signal) {
-    (void)signal;
-    close(leased);
-}
-
-// A truncate by the link of a descriptor with a lease goes on once that is closed.
-static void of_a_lease(void) {
-    fresh();
-    make("a/f");
-    need(leased = open("a/f", O_RDONLY), "a/f");
-    need(fcntl(leased, F_SETLEASE, F_RDLCK), "lease");
-    struct sigaction action = {.sa_handler = give_up, .sa_flags = SA_RESTART};
-    need(sigaction(SIGIO, &action, NULL), "sigaction");
-    pid_t parent = getpid();
-    int rules = ruleset();
-    beneath(rules, "/");
-    enforce(rules);
-    pid_t child = begin();
-    if (!child) {
-        // The lease goes with the parent's descriptor alone.
-        close(leased);
-        char link[64];
-        snprintf(link, sizeof link, "/proc/%d/fd/%d", (int)parent, leased);
-        printf(" %d", failed(truncate(link, 0)));
-        fflush(stdout);
-        _exit(0);
-    }
-    done(child);
-    struct stat s;
-    need(stat("a/f", &s), "stat");
-    printf(" size %d, closed %d", (int)s.st_size, failed(fcntl(leased, F_GETFD)));
-    end();
-}
-
 int main(void) {
     char top[] = "/tmp/landlock-links-XXXXXX";
     if (!mkdtemp(top))
@@ -759,10 +570,6 @@ int main(void) {
             for (int i = 0; i <= 6; i++) {
                 const char *place = places[i];
                 char own[32];
-                // paludarium counts no directory but the root of a file
-                // without a name (limitations.md).
-                if (state == REMOVED && place && !strcmp(place, "a"))
-                    continue;
                 snprintf(own, sizeof own, "%d", row++);
                 need(mkdir(own, 0755), own);
                 printf("a %s, %s, rule on %s:", fifo ? "FIFO" : "file", states[state], place ? place : "nothing");
@@ -803,13 +610,6 @@ int main(void) {
                 of_the_kernels(places[i]);
             done(child);
         }
-    static const char *const above[] = {"/", "/dev", "/proc", "/dev/mqueue"};
-    for (int i = 0; i < 4; i++) {
-        printf("a queue, rule on %s:", above[i]);
-        if (!(child = begin()))
-            of_a_queue(above[i]);
-        done(child);
-    }
     printf("refused for the file first:");
     if (!(child = begin())) {
         need(mkdir("order", 0755), "order");
@@ -823,25 +623,6 @@ int main(void) {
             of_the_program(i ? READ_FILE | WRITE_FILE : READ_FILE);
         done(child);
     }
-    for (int i = 0; i < 4; i++) {
-        static const char *const rules[] = {"a", "b", "a/net", NULL};
-        char own[32];
-        snprintf(own, sizeof own, "%d", row++);
-        need(mkdir(own, 0755), own);
-        printf("a mounted namespace, rule on %s:", rules[i] ? rules[i] : "nothing");
-        if (!(child = begin())) {
-            need(chdir(own), own);
-            of_a_mounted_namespace(rules[i]);
-        }
-        done(child);
-    }
-    need(mkdir("proc", 0755), "proc");
-    printf("a file of /proc:");
-    if (!(child = begin())) {
-        need(chdir("proc"), "proc");
-        of_proc_again();
-    }
-    done(child);
     char queue[32];
     snprintf(queue, sizeof queue, "landlock-links-%d", (int)getpid());
     const struct {
@@ -853,7 +634,7 @@ int main(void) {
         {"/dev/mqueue", queue, O_RDWR | O_CREAT},
         {"/proc", "version", O_RDONLY},
     };
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 7; i++) {
         char own[32];
         snprintf(own, sizeof own, "%d", row++);
         need(mkdir(own, 0755), own);
@@ -864,8 +645,6 @@ int main(void) {
                 where_its_mount_is(kernels[i].from, kernels[i].name, kernels[i].flags);
             if (i == 4)
                 of_its_directories();
-            if (i == 7)
-                of_a_mount_gone();
             of_another_proc(i - 5);
         }
         done(child);
@@ -904,13 +683,6 @@ int main(void) {
         }
         done(child);
     }
-    need(mkdir("lease", 0755), "lease");
-    printf("of a lease:");
-    if (!(child = begin())) {
-        need(chdir("lease"), "lease");
-        of_a_lease();
-    }
-    done(child);
     printf("in no hierarchy:");
     if (!(child = begin()))
         in_no_hierarchy();

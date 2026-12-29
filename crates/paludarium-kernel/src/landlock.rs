@@ -153,10 +153,10 @@ impl Domain {
         places: impl Iterator<Item = Route>,
         wanted: u64,
     ) -> Vec<u64> {
-        self.rights_among(&mut places.filter_map(|place| identity(&place)), wanted)
+        self.rights_among(places.filter_map(|place| identity(&place)), wanted)
     }
     /// [`Self::rights`] by the objects at those places.
-    fn rights_among(&self, objects: &mut dyn Iterator<Item = Object>, wanted: u64) -> Vec<u64> {
+    fn rights_among(&self, mut objects: impl Iterator<Item = Object>, wanted: u64) -> Vec<u64> {
         let mut rights: Vec<u64> = self.0.iter().map(|l| wanted & !l.files).collect();
         while rights.iter().any(|r| *r != wanted) {
             let Some(object) = objects.next() else {
@@ -170,7 +170,7 @@ impl Domain {
     }
     /// What all the layers allow of `wanted` on the file that `objects` are,
     /// with what is above it.
-    fn allowed(&self, objects: &mut dyn Iterator<Item = Object>, wanted: u64) -> u64 {
+    fn allowed(&self, objects: impl Iterator<Item = Object>, wanted: u64) -> u64 {
         let rights = self.rights_among(objects, wanted);
         rights.iter().fold(wanted, |all, r| all & r)
     }
@@ -300,7 +300,7 @@ fn all_above(path: &Route) -> impl Iterator<Item = Route> {
 }
 
 /// How a check names the object at a resolved path.
-pub(crate) type Identity<'a> = &'a dyn Fn(&Route) -> Option<Object>;
+type Identity<'a> = &'a dyn Fn(&Route) -> Option<Object>;
 
 /// `request` on the file or directory at the resolved path `path`, `EACCES`
 /// when a layer does not allow it.
@@ -320,16 +320,7 @@ pub(crate) fn check_with(
     path: &Route,
     request: u64,
 ) -> Result<(), Errno> {
-    let mut objects = all_above(path).filter_map(|place| identity(&place));
-    check_among(landlock, &mut objects, request)
-}
-
-/// [`check_with`] by the objects of the file and what is above it.
-pub(crate) fn check_among(
-    landlock: &Landlock,
-    objects: &mut dyn Iterator<Item = Object>,
-    request: u64,
-) -> Result<(), Errno> {
+    let objects = all_above(path).filter_map(|place| identity(&place));
     match &landlock.0 {
         Some(domain) if domain.allowed(objects, request) != request => Err(Errno::EACCES),
         _ => Ok(()),
@@ -368,15 +359,15 @@ pub(crate) fn open(
     exec: bool,
 ) -> Result<u64, Errno> {
     let identity = |p| crate::files::identity(c, &p);
-    let mut objects = all_above(path).filter_map(identity);
-    open_among(c, &mut objects, stat, (read, write, exec))
+    let objects = all_above(path).filter_map(identity);
+    open_among(c, objects, stat, (read, write, exec))
 }
 
 /// [`open`] by the objects of the file and what is above it, to read, write and
 /// execute as `access` tells.
 pub(crate) fn open_among(
     c: &Context<'_>,
-    objects: &mut dyn Iterator<Item = Object>,
+    objects: impl Iterator<Item = Object>,
     stat: &FileStat,
     (read, write, exec): (bool, bool, bool),
 ) -> Result<u64, Errno> {

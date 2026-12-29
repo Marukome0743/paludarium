@@ -2704,18 +2704,14 @@ still follow 7.0 and are moving to master
   keyrings in `/proc/keys` count their new credentials at once. An open
   checks the file its path reaches before it opens it (and the file it made
   after), so another thread renaming the name in between can make the two
-  differ. An open or a `truncate` by a link in `/proc/<pid>/fd`, `map_files` or
-  `ns`, or by `cwd`, `root` or `exe`, needs the rights on the link in `/proc` as
-  well as on the file it leads to, where Linux asks for the file alone, if that
-  is in a hierarchy at all; for a file of a proc file system mounted elsewhere
-  than on `/proc`, the link is looked for in that one. A device opened so never keeps the right to an
-  `ioctl` under a rule set that handles any right on files. Of an open file that
-  was removed, or whose mount is covered by now, only the rules on the file itself
-  count, and, unless its mount was detached, those on the root, where Linux
-  counts those on the directory it was in too, as this does for a queue
-  removed from `/dev/mqueue`; of a file the kernel makes that
-  is covered, those on the file count only where the kernel's own mount still
-  shows it. These are being implemented.
+  differ. An open by a link in `/proc/<pid>/fd`, `map_files` or
+  `ns`, or by `cwd`, `root` or `exe`, needs the rights on the link in `/proc`, where
+  Linux asks for the file it leads to alone. It needs those on the file too where
+  the file is on an ordinary mount and has the name it was opened by or was renamed
+  to; for any other file, and for `truncate`, the link alone is asked for. For a
+  file of a proc file system mounted elsewhere than on `/proc`, the link is looked
+  for in that one. A device opened so never keeps the right to an `ioctl` under a
+  rule set that handles any right on files. These are being implemented.
 - **seccomp**: a call that `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` keeps
   waiting for its listener looks for a fatal signal every 10 ms rather than
   waking for it. Nothing is logged (`SECCOMP_FILTER_FLAG_LOG`,

@@ -11312,13 +11312,11 @@ one only with an `--allow-net`.
   device and inode, so a rule follows a renamed directory. Opening a file
   checks `LANDLOCK_ACCESS_FS_READ_FILE`, `WRITE_FILE`, `READ_DIR` and, for
   `execve` and its interpreters, `EXECUTE`, on the program a path reaches
-  (through a link in `/proc`, such as `/proc/self/exe`, too). An open or a
-  `truncate` by a link in `/proc/<pid>/fd`, or by `cwd`, `root` or `exe`, needs
-  the rights on the file the link leads to, where that file is now. A pipe, a
-  socket, a memfd and a namespace no mount shows are in no hierarchy, so there
-  is no file to ask for; a queue `mq_open` gave is only in its own file system,
-  whose root `/dev/mqueue` shows. Making a name
-  checks its
+  (through a link in `/proc`, such as `/proc/self/exe`, too). An open by a link in
+  `/proc/<pid>/fd`, or by `cwd`, `root` or `exe`, needs the rights on the file the
+  link leads to as well, where that file is on an ordinary mount
+  ([limitations](limitations.md)). A pipe, a socket and a memfd are in no
+  hierarchy, so there is no file to ask for. Making a name checks its
   directory for the `MAKE_*` right of its type, removing one `REMOVE_FILE` or
   `REMOVE_DIR`, and truncating `TRUNCATE`, which an open file description
   keeps from its open. An `ioctl` on a character or block device needs

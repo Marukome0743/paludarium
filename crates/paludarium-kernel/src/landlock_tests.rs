@@ -1547,10 +1547,10 @@ const PLACES: [(&str, i64); 6] = [
 ];
 
 /// An open by a descriptor's link asks for the file the descriptor holds, where
-/// that is, besides the link; one that no name is left of is below the root alone.
+/// that is, besides the link; one that no name is left of is asked for by the link
+/// alone.
 #[test]
 fn an_open_by_a_descriptors_link_asks_for_its_file() {
-    const TRUNCATE_CALL: u64 = 76;
     const MKNOD: u64 = 133;
     for (rule, allowed) in PLACES {
         for (fifo, removed) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -1577,23 +1577,13 @@ fn an_open_by_a_descriptors_link_asks_for_its_file() {
                     assert_eq!(e.on(UNLINK, "/a/f", [0, 0]), 0);
                 }
                 e.enforce(ruleset);
-                // Nothing tells for certain where a removed file was, but for
-                // the root.
-                let allowed = if removed && rule == "/a" {
-                    EACCES
-                } else {
-                    allowed
-                };
+                let allowed = if removed { 0 } else { allowed };
                 let what = format!("{link}, rule on {rule}, fifo {fifo}, removed {removed}");
                 for flags in [0, 1, 2, 0o1001] {
                     let got = e.open(&link, flags);
                     assert_eq!(got.min(0), allowed, "{what}: {flags:o}");
                 }
                 assert!(e.open(&link, O_PATH) >= 0, "{what}");
-                if !fifo {
-                    let got = e.on(TRUNCATE_CALL, &link, [0, 0]);
-                    assert_eq!(got, allowed, "{what}: truncate");
-                }
             }
         }
     }
@@ -1646,14 +1636,10 @@ fn a_file_opened_by_a_link_keeps_its_own_rights() {
 /// that has its place now.
 #[test]
 fn a_file_opened_by_a_link_is_where_it_is_now() {
-    // The state, and what a rule on /a, on /b and on the file itself gives; one
-    // on the root reaches it wherever it is.
-    for (state, [a, b, itself]) in [
-        ("renamed", [EACCES, 0, 0]),
-        ("covered", [EACCES, EACCES, 0]),
-        ("covered and removed", [EACCES, EACCES, 0]),
-        ("its directory renamed", [EACCES, 0, 0]),
-    ] {
+    // What a rule on /a, on /b and on the file itself gives; one on the root
+    // reaches it wherever it is.
+    let [a, b, itself] = [EACCES, 0, 0];
+    for state in ["renamed", "its directory renamed"] {
         for (rule, allowed) in [("a", a), ("b", b), ("itself", itself), ("", 0)] {
             let mut e = Env::new();
             for dir in ["/a", "/b", "/new"] {
@@ -1669,11 +1655,6 @@ fn a_file_opened_by_a_link_is_where_it_is_now() {
             }
             match state {
                 "renamed" => assert_eq!(e.two(RENAME, "/a/f", "/b/f"), 0),
-                "covered" => assert_eq!(e.bind("/new", "/a"), 0),
-                "covered and removed" => {
-                    assert_eq!(e.on(UNLINK, "/a/f", [0, 0]), 0);
-                    assert_eq!(e.bind("/new", "/a"), 0);
-                }
                 _ => {
                     assert_eq!(e.two(RENAME, "/a", "/b/a"), 0);
                     assert_eq!(e.two(RENAME, "/new", "/a"), 0);
@@ -1689,7 +1670,7 @@ fn a_file_opened_by_a_link_is_where_it_is_now() {
     }
 }
 
-/// Files on mounts of the kernel's own are in no hierarchy.
+/// Files on mounts of the kernel's own are in no hierarchy that is asked for.
 #[test]
 fn a_link_to_a_file_in_no_hierarchy_opens() {
     const PIPE: u64 = 22;
@@ -1702,35 +1683,15 @@ fn a_link_to_a_file_in_no_hierarchy_opens() {
     let pipe = i64::from(u32::from_le_bytes(end));
     let memfd = e.on(MEMFD, "m", [0, 0]);
     let namespace = e.on(OPEN, "/proc/self/ns/uts", [0, 0]);
-    assert!(memfd >= 0 && namespace >= 0);
+    const MQ_OPEN: u64 = 240;
+    let queue = e.on(MQ_OPEN, "q", [0o102, 0o600]);
+    assert!(memfd >= 0 && namespace >= 0 && queue >= 0);
     e.restrict_by_link(READ | WRITE | TRUNCATE, &[]);
-    for fd in [pipe, memfd, namespace] {
+    for fd in [pipe, memfd, namespace, queue] {
         let got = e.open(&format!("/proc/self/fd/{fd}"), 0);
         assert!(got >= 0, "{fd}: {got}");
     }
     assert!(e.open("/proc/self/ns/uts", 0) >= 0);
-}
-
-/// A queue is in the root of its namespace's `mqueue` file system, and in no
-/// directory above the mounts of that.
-#[test]
-fn a_link_to_a_queue_asks_for_the_queue() {
-    const MQ_OPEN: u64 = 240;
-    for (rule, allowed) in [
-        ("/", EACCES),
-        ("/dev", EACCES),
-        ("/proc", EACCES),
-        ("/dev/mqueue", 0),
-    ] {
-        let mut e = Env::new();
-        let queue = e.on(MQ_OPEN, "q", [0o102, 0o600]);
-        assert!(queue >= 0, "{queue}");
-        e.restrict_by_link(READ | WRITE, &[(rule, READ | WRITE)]);
-        for flags in 0..3 {
-            let got = e.open(&format!("/proc/self/fd/{queue}"), flags);
-            assert_eq!(got.min(0), allowed, "rule on {rule}: {flags}");
-        }
-    }
 }
 
 const CHDIR: u64 = 80;
@@ -1780,79 +1741,6 @@ fn in_flight(e: &mut Env, fd: i64, f: impl FnOnce(&mut Env)) -> i64 {
     i64::from(u32::from_le_bytes(got))
 }
 
-/// The place of a file without a name is not told from the path it was opened
-/// at: that went through `..` or a symbolic link, or another file has it now.
-#[test]
-fn a_file_without_a_name_counts_no_directory_by_its_path() {
-    for (how, rule) in [
-        ("..", "/a"),
-        ("link", "/a"),
-        ("renamed", "/a"),
-        ("renamed", "/b"),
-        ("another", "/b"),
-    ] {
-        let mut e = Env::new();
-        for dir in ["/a", "/b"] {
-            assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
-        }
-        let fd = match how {
-            ".." => {
-                e.make("/b/f");
-                assert_eq!(e.on(CHDIR, "/a", [0, 0]), 0);
-                let fd = e.on(OPEN, "../b/f", [2, 0]);
-                assert_eq!(e.on(UNLINK, "/b/f", [0, 0]), 0);
-                fd
-            }
-            "link" => {
-                e.make("/b/f");
-                assert_eq!(e.two(SYMLINK, "/b", "/a/link"), 0);
-                let fd = e.on(OPEN, "/a/link/f", [2, 0]);
-                assert_eq!(e.on(UNLINK, "/b/f", [0, 0]), 0);
-                fd
-            }
-            "another" => {
-                e.make("/a/f");
-                let fd = e.on(OPEN, "/a/f", [2, 0]);
-                assert_eq!(e.on(UNLINK, "/a/f", [0, 0]), 0);
-                e.make("/a/f");
-                assert_eq!(e.two(RENAME, "/a/f", "/b/f"), 0);
-                fd
-            }
-            _ => {
-                e.make("/a/f");
-                let fd = e.on(OPEN, "/a/f", [2, 0]);
-                in_flight(&mut e, fd, |e| {
-                    assert_eq!(e.two(RENAME, "/a/f", "/b/f"), 0);
-                    assert_eq!(e.on(UNLINK, "/b/f", [0, 0]), 0);
-                })
-            }
-        };
-        assert!(fd >= 0, "{how}: {fd}");
-        e.restrict_by_link(WHOLE, &[(rule, WHOLE)]);
-        let link = format!("/proc/self/fd/{fd}");
-        assert_eq!(e.open(&link, 0), EACCES, "{how}, rule on {rule}");
-        let got = e.on(TRUNCATE_CALL, &link, [0, 0]);
-        assert_eq!(got, EACCES, "{how}, rule on {rule}: truncate");
-    }
-}
-
-/// A FIFO renamed while no process has it open is not in the directory it was.
-#[test]
-fn a_renamed_fifo_is_not_in_the_directory_it_was() {
-    const MKNOD: u64 = 133;
-    let mut e = Env::new();
-    for dir in ["/a", "/b"] {
-        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
-    }
-    assert_eq!(e.on(MKNOD, "/a/f", [0o010_600, 0]), 0);
-    let fd = e.on(OPEN, "/a/f", [2, 0]);
-    let fd = in_flight(&mut e, fd, |e| {
-        assert_eq!(e.two(RENAME, "/a/f", "/b/f"), 0);
-    });
-    e.restrict_by_link(WHOLE, &[("/a", WHOLE)]);
-    assert_eq!(e.open(&format!("/proc/self/fd/{fd}"), 0), EACCES);
-}
-
 /// What a link leads to that has the name of the removed current directory now
 /// needs a rule of its own.
 #[test]
@@ -1879,24 +1767,9 @@ fn a_link_with_the_name_of_the_removed_current_directory_needs_a_rule_there() {
     }
 }
 
-/// A covering mount that shows the same file is not where the open file is.
-#[test]
-fn a_covering_mount_of_the_same_file_does_not_count() {
-    let mut e = Env::new();
-    for dir in ["/a", "/new"] {
-        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
-    }
-    e.make("/a/f");
-    assert_eq!(e.two(LINK, "/a/f", "/new/f"), 0);
-    let fd = e.on(OPEN, "/a/f", [2, 0]);
-    assert_eq!(e.bind("/new", "/a"), 0);
-    e.restrict_by_link(WHOLE, &[("/new", WHOLE)]);
-    assert!(e.open("/new/f", 0) >= 0);
-    assert_eq!(e.open(&format!("/proc/self/fd/{fd}"), 0), EACCES);
-}
-
 /// In a new mount namespace the root still counts for the files from the old
-/// one, and the directories of those that have a name.
+/// one, and the directories of those that have a name: leaving the namespace is no
+/// way around a rule.
 #[test]
 fn a_file_from_another_mount_namespace_is_below_the_root() {
     const UNSHARE: u64 = 272;
@@ -1913,67 +1786,15 @@ fn a_file_from_another_mount_namespace_is_below_the_root() {
             }
             assert_eq!(e.call(UNSHARE, [0x20000, 0, 0, 0, 0]), 0);
             e.restrict_by_link(WHOLE, &[(rule, WHOLE)]);
-            let allowed = if rule == "/" || rule == "/a" && !removed {
-                0
-            } else {
-                EACCES
-            };
+            let allowed = if rule != "/b" || removed { 0 } else { EACCES };
             let link = format!("/proc/self/fd/{fd}");
             let what = format!("rule on {rule}, removed {removed}");
             assert_eq!(e.open(&link, 0o1001).min(0), allowed, "{what}");
-            assert_eq!(e.on(TRUNCATE_CALL, &link, [0, 0]), allowed, "{what}");
         }
     }
 }
 
-/// A namespace's file that a mount shows is in the hierarchy.
-#[test]
-fn a_mounted_namespace_needs_a_rule() {
-    for rule in ["/a", "/b", "/a/net"] {
-        let mut e = Env::new();
-        for dir in ["/a", "/b"] {
-            assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
-        }
-        e.make("/a/net");
-        assert_eq!(e.bind("/proc/self/ns/net", "/a/net"), 0);
-        let fd = e.on(OPEN, "/a/net", [0, 0]);
-        assert!(fd >= 0);
-        e.restrict_by_link(READ, &[(rule, READ)]);
-        if rule == "/b" {
-            assert_eq!(e.open(&format!("/proc/self/fd/{fd}"), 0), EACCES);
-        } else {
-            let got = e.open(&format!("/proc/self/fd/{fd}"), 0).min(0);
-            assert_eq!(got, 0, "{rule}");
-        }
-    }
-}
-
-/// A removed queue is not the one that has its name now.
-#[test]
-fn a_removed_queue_is_not_the_new_one_of_its_name() {
-    for new in [true, false] {
-        let mut e = Env::new();
-        let fd = e.on(OPEN, "/dev/mqueue/q", [0o102, 0o600]);
-        assert!(fd >= 0, "{fd}");
-        let ruleset = e.ruleset(&[READ | WRITE]);
-        assert_eq!(e.beneath(ruleset, "/proc", READ | WRITE), 0);
-        if !new {
-            assert_eq!(e.beneath(ruleset, "/dev/mqueue/q", READ | WRITE), 0);
-        }
-        assert_eq!(e.on(UNLINK, "/dev/mqueue/q", [0, 0]), 0);
-        let again = e.on(OPEN, "/dev/mqueue/q", [0o102, 0o600]);
-        assert!(again >= 0, "{again}");
-        if new {
-            assert_eq!(e.beneath(ruleset, "/dev/mqueue/q", READ | WRITE), 0);
-        }
-        e.enforce(ruleset);
-        let allowed = if new { EACCES } else { 0 };
-        let got = e.open(&format!("/proc/self/fd/{fd}"), 2).min(0);
-        assert_eq!(got, allowed, "a rule on the new one: {new}");
-    }
-}
-
-/// What an open or a `truncate` refuses of the file itself comes before
+/// What an open refuses of the file itself comes before
 /// Landlock: a read-only mount, a directory to empty, another kind of file.
 #[test]
 fn an_open_by_a_link_is_refused_for_its_file_first() {
@@ -1996,16 +1817,6 @@ fn an_open_by_a_link_is_refused_for_its_file_first() {
             assert_eq!(e.open(path, flags), EISDIR, "{path}, {flags:o}");
         }
     }
-}
-
-/// A `truncate` of another kind of file is refused for that first.
-#[test]
-fn a_truncate_of_a_device_is_refused_for_its_kind_first() {
-    let mut e = Env::new();
-    let null = e.on(OPEN, "/dev/null", [0, 0]);
-    e.restrict_by_link(WHOLE, &[]);
-    let link = format!("/proc/self/fd/{null}");
-    assert_eq!(e.on(TRUNCATE_CALL, &link, [0, 0]), EINVAL);
 }
 
 /// An open to write a running program is `ETXTBSY` before Landlock is asked, and
@@ -2047,33 +1858,6 @@ fn an_ended_tasks_directory_is_refused_for_that_first() {
     assert_eq!(e.open(&link, 1), -21); // EISDIR
 }
 
-/// A FIFO that another file system covers by now is not the file there, whose
-/// number may be the same.
-#[test]
-fn a_covered_fifo_is_not_the_file_that_covers_it() {
-    const MKNOD: u64 = 133;
-    for covering in [1, 2, 3, 4] {
-        let mut e = Env::new();
-        for dir in ["/a", "/ok"] {
-            assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
-        }
-        // Its number is one that a small file system gives too.
-        assert_eq!(e.mount("/a", 0), 0);
-        assert_eq!(e.on(MKNOD, "/a/f", [0o010_600, 0]), 0);
-        let fd = e.on(OPEN, "/a/f", [2, 0]);
-        assert!(fd >= 0, "{fd}");
-        assert_eq!(e.mount("/a", 0), 0);
-        for n in 1..covering {
-            e.make(&format!("/a/{n}"));
-        }
-        e.make("/a/f");
-        e.restrict_by_link(WHOLE, &[("/a", WHOLE), ("/a/f", WHOLE)]);
-        assert!(e.open("/a/f", 0) >= 0);
-        let got = e.open(&format!("/proc/self/fd/{fd}"), 0);
-        assert_eq!(got, EACCES, "{covering}");
-    }
-}
-
 /// `O_PATH` asks nothing, whatever has the name of the removed directory.
 #[test]
 fn an_o_path_open_of_the_current_directory_asks_nothing() {
@@ -2107,8 +1891,6 @@ fn a_file_of_another_mount_namespace_is_not_in_the_callers_directory() {
         assert!(fd >= 0, "{fd}");
         let link = format!("/proc/{pid}/fd/{fd}");
         assert_eq!(e.open(&link, 0), allowed, "rule on {rule}");
-        let got = e.on(TRUNCATE_CALL, &link, [0, 0]);
-        assert_eq!(got, allowed, "rule on {rule}: truncate");
     }
 }
 
@@ -2161,36 +1943,6 @@ fn an_open_by_a_link_that_is_refused_tells_no_watch() {
             assert_eq!(got > 0, by_name, "{link}: {got}");
             assert!(got > 0 || got == EAGAIN, "{link}: {got}");
         }
-    }
-}
-
-/// A file of `/proc` is in it where a bind mount shows it, and in the `/proc`
-/// that is mounted again, but for one opened in the one below.
-#[test]
-fn a_file_of_proc_is_in_the_one_it_was_opened_in() {
-    for (opened, before, again) in [
-        ("/proc/version", true, false),
-        ("/p/version", true, false),
-        ("/proc/version", false, true),
-        ("/proc/version", true, true),
-    ] {
-        let mut e = Env::new();
-        assert_eq!(e.on(MKDIR, "/p", [0o755, 0]), 0);
-        assert_eq!(e.bind("/proc", "/p"), 0);
-        let mut fd = e.on(OPEN, opened, [0, 0]);
-        if again {
-            let words = ["none", "/proc", "proc"];
-            let [none, at, kind] = [0, 1, 2].map(|i| e.put(i, words[i as usize]));
-            assert_eq!(e.call(165, [none, at, kind, 0, 0]), 0); // mount
-        }
-        if !before {
-            fd = e.on(OPEN, opened, [0, 0]);
-        }
-        assert!(fd >= 0, "{fd}");
-        e.restrict_by_link(READ, &[]);
-        let got = e.open(&format!("/proc/self/fd/{fd}"), 0).min(0);
-        let refused = if before && again { EACCES } else { 0 };
-        assert_eq!(got, refused, "{opened}, before {before}, again {again}");
     }
 }
 
@@ -2333,8 +2085,6 @@ fn a_file_of_a_process_that_left_is_in_its_copy() {
         assert_eq!(e.call(UNSHARE, [0x20000, 0, 0, 0, 0]), 0);
         let link = format!("/proc/{pid}/fd/{fd}");
         assert_eq!(child.open(&link, 0).min(0), allowed, "rule on {rule}");
-        let got = child.on(TRUNCATE_CALL, &link, [0, 0]);
-        assert_eq!(got, allowed, "truncate, rule on {rule}");
     }
 }
 
@@ -2473,41 +2223,10 @@ fn the_check_of_a_links_file_lets_nothing_more_through() {
                     let what = format!("{state}, rules on {rules:?}: {link}, {flags:o}");
                     both(&mut e, &what, ruled, &mut |e| e.open(link, flags | 0o4000));
                 }
-                let what = format!("{state}, rules on {rules:?}: truncate {link}");
-                both(&mut e, &what, ruled, &mut |e| {
-                    e.on(TRUNCATE_CALL, link, [0, 0])
-                });
             }
         }
     }
     assert!(kept > 1000 && fewer > 500, "{kept} {fewer}");
-}
-
-/// A mount that another covers where it is mounted is still below the root, and
-/// one that was detached is not.
-#[test]
-fn a_covered_mount_is_below_the_root() {
-    const UMOUNT2: u64 = 166;
-    for (from, name) in [("/a", "f"), ("/dev", "null")] {
-        for (detached, allowed) in [(false, 0), (true, EACCES)] {
-            let mut e = Env::new();
-            for dir in ["/a", "/m", "/new"] {
-                assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
-            }
-            e.make("/a/f");
-            assert_eq!(e.bind(from, "/m"), 0);
-            let fd = e.on(OPEN, &format!("/m/{name}"), [O_PATH, 0]);
-            assert!(fd >= 0, "{fd}");
-            if detached {
-                assert_eq!(e.on(UMOUNT2, "/m", [2, 0]), 0);
-            } else {
-                assert_eq!(e.bind("/new", "/m"), 0);
-            }
-            e.restrict(&[(WHOLE, &[("/", WHOLE)])]);
-            let got = e.open(&format!("/proc/self/fd/{fd}"), 0).min(0);
-            assert_eq!(got, allowed, "{from}, detached {detached}");
-        }
-    }
 }
 
 const NEW_MOUNTS: [u64; 5] = [0x20000, 0, 0, 0, 0];
@@ -2562,39 +2281,6 @@ fn an_ordinary_dev_counts_in_the_view_of_another_process() {
     }
 }
 
-/// Nothing is above a mount once its namespace has ended: the root does not
-/// count for a file on it, and the directories of the mount do.
-#[test]
-fn a_mount_of_an_ended_namespace_has_nothing_above_it() {
-    for (path, dir) in [("/m/d/f", "/m/d"), ("/dev/null", "/dev"), ("/a/f", "/a")] {
-        for again in [false, true] {
-            for rule in ["/", "/m", dir, "/b"] {
-                let mut e = Env::new();
-                e.dirs(&["/m", "/a", "/b"]);
-                assert_eq!(e.mount("/m", 0), 0);
-                e.dirs(&["/m/d"]);
-                e.make("/m/d/f");
-                e.make("/a/f");
-                assert_eq!(e.call(272, NEW_MOUNTS), 0);
-                let mut fd = e.on(OPEN, path, [0, 0]);
-                assert!(fd >= 0, "{path}: {fd}");
-                assert_eq!(e.call(272, NEW_MOUNTS), 0);
-                if again {
-                    fd = e.relink(fd, 0);
-                    assert!(fd >= 0, "{path}: {fd}");
-                }
-                e.restrict_link(READ, rule);
-                // One of the root's own mount is below that.
-                let above = rule == "/" && path == "/a/f";
-                let counts = rule == dir || above || rule == "/m" && path.starts_with("/m/");
-                let allowed = if counts { 0 } else { EACCES };
-                let got = e.relink(fd, 0).min(0);
-                assert_eq!(got, allowed, "{path}, {again}, rule on {rule}");
-            }
-        }
-    }
-}
-
 /// Where the file of a process with a root of its own is does not depend on
 /// that root.
 #[test]
@@ -2622,53 +2308,9 @@ fn a_file_of_a_chrooted_process_is_where_it_was() {
     }
 }
 
-/// `truncate` by a link asks at the place a mount shows the file at, as an open
-/// does.
-#[test]
-fn a_truncate_by_a_link_asks_where_a_mount_shows_the_file() {
-    for (rule, allowed) in [("/jail", 0), ("/jail/d", 0), ("/b", EACCES)] {
-        let mut e = Env::new();
-        e.dirs(&["/jail", "/jail/d", "/b"]);
-        assert_eq!(e.bind("/proc", "/jail/d"), 0);
-        let fd = e.on(OPEN, "/jail/d/version", [0, 0]);
-        assert!(fd >= 0, "{fd}");
-        e.restrict_link(TRUNCATE, rule);
-        let got = e.on(TRUNCATE_CALL, &format!("/proc/self/fd/{fd}"), [0, 0]);
-        assert_eq!(got, allowed, "rule on {rule}");
-    }
-}
-
-/// A mounted namespace is where its mount is, whatever `/proc` shows of it.
-#[test]
-fn a_mounted_namespace_does_not_depend_on_proc() {
-    for (rule, allowed) in [("/a", 0), ("/", 0), ("/b", EACCES)] {
-        let mut e = Env::new();
-        e.dirs(&["/a", "/b"]);
-        e.make("/a/net");
-        assert_eq!(e.bind("/proc/self/ns/net", "/a/net"), 0);
-        e.new_mount("proc", "/proc", "subset=pid");
-        let fd = e.on(OPEN, "/a/net", [0, 0]);
-        assert!(fd >= 0, "{fd}");
-        e.restrict_link(READ, rule);
-        assert_eq!(e.relink(fd, 0).min(0), allowed, "rule on {rule}");
-    }
-}
-
-/// The directories of the kernel's files are those of the mount that shows them,
-/// not what has their name now.
+/// The directories of a file on a mount of the kernel's are those that lead there.
 #[test]
 fn a_kernels_directory_is_the_one_of_its_mount() {
-    const READ_DIR: u64 = 1 << 3;
-    for (rule, allowed) in [("/m", 0), ("/", 0), ("/sys", EACCES), ("/b", EACCES)] {
-        let mut e = Env::new();
-        e.dirs(&["/m", "/b"]);
-        assert_eq!(e.bind("/sys", "/m"), 0);
-        assert_eq!(e.mount("/sys", 0), 0);
-        let fd = e.on(OPEN, "/m/kernel", [O_PATH, 0]);
-        assert!(fd >= 0, "{fd}");
-        e.restrict_link(READ_DIR, rule);
-        assert_eq!(e.relink(fd, 0o200000).min(0), allowed, "rule on {rule}");
-    }
     for (rule, allowed) in [("/jail/dev/shm", 0), ("/jail", 0), ("/b", EACCES)] {
         let mut e = Env::new();
         e.dirs(&["/jail", "/jail/dev", "/b"]);
@@ -2676,36 +2318,6 @@ fn a_kernels_directory_is_the_one_of_its_mount() {
         e.make("/jail/dev/shm/f");
         let fd = e.on(OPEN, "/jail/dev/shm/f", [0, 0]);
         assert!(fd >= 0, "{fd}");
-        e.restrict_link(READ, rule);
-        assert_eq!(e.relink(fd, 0).min(0), allowed, "rule on {rule}");
-    }
-}
-
-/// A file is where its mount is now.
-#[test]
-fn a_file_moves_with_its_mount() {
-    for (from, name) in [("/a", "f"), ("/dev", "null"), ("/proc", "version")] {
-        for (rule, allowed) in [("/y", 0), ("/y/n", 0), ("/", 0), ("/x", EACCES)] {
-            let mut e = Env::new();
-            e.dirs(&["/a", "/x", "/x/m", "/y", "/y/n"]);
-            e.make("/a/f");
-            assert_eq!(e.bind(from, "/x/m"), 0);
-            let fd = e.on(OPEN, &format!("/x/m/{name}"), [0, 0]);
-            assert!(fd >= 0, "{fd}");
-            e.mount_from("/x/m", "/y/n", 0x2000);
-            e.restrict_link(READ, rule);
-            assert_eq!(e.relink(fd, 0).min(0), allowed, "{from}, rule on {rule}");
-        }
-    }
-    for (rule, allowed) in [("/dev", 0), ("/old", 0), ("/", 0), ("/b", EACCES)] {
-        let mut e = Env::new();
-        let fd = e.on(OPEN, "/dev/null", [0, 0]);
-        e.dirs(&["/n"]);
-        assert_eq!(e.mount("/n", 0), 0);
-        e.dirs(&["/n/dev", "/n/old", "/n/proc", "/n/b"]);
-        e.mount_from("/dev", "/n/dev", 0x5000);
-        e.mount_from("/proc", "/n/proc", 0x5000);
-        assert_eq!(e.two(155, "/n", "/n/old"), 0); // pivot_root
         e.restrict_link(READ, rule);
         assert_eq!(e.relink(fd, 0).min(0), allowed, "rule on {rule}");
     }
@@ -2743,27 +2355,6 @@ fn a_file_opened_again_in_a_new_namespace_is_where_it_was() {
     }
 }
 
-/// A mount that is covered is below the root in a copy of its namespace too.
-#[test]
-fn a_mount_covered_in_a_new_namespace_is_below_the_root() {
-    for path in ["/m/f", "/proc/version"] {
-        for (rule, allowed) in [("/", 0), ("/b", EACCES)] {
-            let mut e = Env::new();
-            e.dirs(&["/m", "/b"]);
-            assert_eq!(e.mount("/m", 0), 0);
-            e.make("/m/f");
-            let fd = e.on(OPEN, path, [0, 0]);
-            assert!(fd >= 0, "{path}: {fd}");
-            assert_eq!(e.call(272, NEW_MOUNTS), 0);
-            e.new_mount("proc", "/proc", "");
-            assert_eq!(e.mount("/m", 0), 0);
-            e.restrict_link(READ, rule);
-            let got = e.relink(fd, 0).min(0);
-            assert_eq!(got, allowed, "{path}, rule on {rule}");
-        }
-    }
-}
-
 /// A terminal that its master opened is in `/dev/pts`.
 #[test]
 fn a_terminal_of_its_master_is_in_its_directory() {
@@ -2794,25 +2385,17 @@ fn a_terminal_of_its_master_is_in_its_directory() {
 #[test]
 fn the_directory_of_a_link_on_the_way_does_not_count() {
     for (to, name) in [("/b", "f"), ("/dev", "null"), ("/p", "version")] {
-        for since in ["", "namespace", "again", "moved"] {
+        for since in ["", "namespace", "again"] {
             for (rule, allowed) in [("/a", EACCES), ("/", 0)] {
                 let mut e = Env::new();
-                e.dirs(&["/a", "/b", "/p", "/x", "/x/m", "/n"]);
+                e.dirs(&["/a", "/b", "/p"]);
                 e.make("/b/f");
                 assert_eq!(e.bind("/proc", "/p"), 0);
-                let to = if since == "moved" {
-                    e.mount_from(to, "/x/m", 0x1000);
-                    "/x/m"
-                } else {
-                    to
-                };
                 assert_eq!(e.two(SYMLINK, to, "/a/link"), 0);
                 let mut fd = e.on(OPEN, &format!("/a/link/{name}"), [0, 0]);
                 assert!(fd >= 0, "{fd}");
-                match since {
-                    "" => {}
-                    "moved" => e.mount_from("/x/m", "/n", 0x2000),
-                    _ => assert_eq!(e.call(272, NEW_MOUNTS), 0),
+                if !since.is_empty() {
+                    assert_eq!(e.call(272, NEW_MOUNTS), 0);
                 }
                 if since == "again" {
                     fd = e.relink(fd, 0);
@@ -2822,5 +2405,263 @@ fn the_directory_of_a_link_on_the_way_does_not_count() {
                 assert_eq!(got, allowed, "{to}/{name}, {since}, rule on {rule}");
             }
         }
+    }
+}
+
+/// Where nothing tells for certain where the file of a link is, the link's own path
+/// is all that is asked for.
+#[test]
+fn a_link_to_a_file_with_no_certain_place_asks_for_the_link_alone() {
+    const MKNOD: u64 = 133;
+    const OPENAT: u64 = 257;
+    const OPEN_TREE: u64 = 428;
+    const MOVE_MOUNT: u64 = 429;
+    const CLONE: u64 = 1;
+    const RECURSIVE: u64 = 0x8000;
+    const MOVE: u64 = 0x2000;
+    const HERE: u64 = -100_i64 as u64;
+    let mut wrong = Vec::new();
+    for state in [
+        "removed",
+        "another has its name",
+        "renamed unseen",
+        "a fifo renamed unseen",
+        "covered",
+        "covered by the same file",
+        "a covered fifo",
+        "a tree attached",
+        "a file by a tree attached",
+        "a tree",
+        "a mount in a tree",
+        "a tree of the namespace before",
+        "moved",
+        "moved to where a link has the name",
+        "moved in a new namespace",
+        "another mount has the place",
+        "unmounted",
+        "unmounted but in use",
+        "a process with a root and a link",
+        "a link and two names",
+        "a device after pivot_root",
+        "a device in a mount moved",
+        "a covered file of proc",
+        "a queue removed",
+        "a queue made again",
+        "a mounted namespace",
+    ] {
+        let mut e = Env::new();
+        e.dirs(&[
+            "/a", "/a/d", "/a/sub", "/b", "/m", "/x", "/x/m", "/y", "/y/n",
+        ]);
+        e.make("/a/f");
+        e.make("/a/d/f");
+        let tree = |e: &mut Env, flags: u64| {
+            let from = e.put(0, "/a");
+            let tree = e.call(OPEN_TREE, [HERE, from, CLONE | flags, 0, 0]);
+            assert!(tree >= 0, "{state}: {tree}");
+            tree as u64
+        };
+        let below = |e: &mut Env, dir: u64, name: &str| {
+            let name = e.put(0, name);
+            e.call(OPENAT, [dir, name, 0, 0, 0])
+        };
+        let attach = |e: &mut Env, tree: u64| {
+            let (none, to) = (e.put(0, ""), e.put(1, "/m"));
+            assert_eq!(e.call(MOVE_MOUNT, [tree, none, HERE, to, 4]), 0);
+        };
+        let detach = |e: &mut Env, at: &str| assert_eq!(e.on(166, at, [2, 0]), 0);
+        let mut chrooted = false;
+        let fd = match state {
+            "removed" => {
+                let fd = e.on(OPEN, "/a/f", [0, 0]);
+                assert_eq!(e.on(UNLINK, "/a/f", [0, 0]), 0);
+                fd
+            }
+            "another has its name" => {
+                let fd = e.on(OPEN, "/a/f", [0, 0]);
+                assert_eq!(e.on(UNLINK, "/a/f", [0, 0]), 0);
+                e.make("/a/f");
+                fd
+            }
+            "renamed unseen" => {
+                let fd = e.on(OPEN, "/a/f", [0, 0]);
+                in_flight(&mut e, fd, |e| {
+                    assert_eq!(e.two(RENAME, "/a/f", "/b/f"), 0);
+                    assert_eq!(e.on(UNLINK, "/b/f", [0, 0]), 0);
+                })
+            }
+            "a fifo renamed unseen" => {
+                assert_eq!(e.on(MKNOD, "/a/p", [0o010_600, 0]), 0);
+                let fd = e.on(OPEN, "/a/p", [2, 0]);
+                in_flight(&mut e, fd, |e| {
+                    assert_eq!(e.two(RENAME, "/a/p", "/b/p"), 0);
+                })
+            }
+            "covered" => {
+                let fd = e.on(OPEN, "/a/f", [0, 0]);
+                assert_eq!(e.bind("/b", "/a"), 0);
+                fd
+            }
+            "covered by the same file" => {
+                assert_eq!(e.two(LINK, "/a/f", "/b/f"), 0);
+                let fd = e.on(OPEN, "/a/f", [0, 0]);
+                assert_eq!(e.bind("/b", "/a"), 0);
+                fd
+            }
+            "a covered fifo" => {
+                assert_eq!(e.mount("/m", 0), 0);
+                assert_eq!(e.on(MKNOD, "/m/f", [0o010_600, 0]), 0);
+                let fd = e.on(OPEN, "/m/f", [2, 0]);
+                assert_eq!(e.mount("/m", 0), 0);
+                e.make("/m/f");
+                fd
+            }
+            "a tree attached" => {
+                let tree = tree(&mut e, 0);
+                attach(&mut e, tree);
+                tree as i64
+            }
+            "a file by a tree attached" => {
+                let tree = tree(&mut e, 0);
+                let fd = below(&mut e, tree, "f");
+                attach(&mut e, tree);
+                fd
+            }
+            "a tree" => {
+                let tree = tree(&mut e, 0);
+                below(&mut e, tree, "d/f")
+            }
+            "a mount in a tree" => {
+                assert_eq!(e.mount("/a/sub", 0), 0);
+                e.make("/a/sub/f");
+                let tree = tree(&mut e, RECURSIVE);
+                below(&mut e, tree, "sub/f")
+            }
+            "a tree of the namespace before" => {
+                let tree = tree(&mut e, 0);
+                let fd = below(&mut e, tree, "d/f");
+                assert_eq!(e.call(272, NEW_MOUNTS), 0);
+                fd
+            }
+            "moved" => {
+                assert_eq!(e.bind("/a", "/x/m"), 0);
+                let fd = e.on(OPEN, "/x/m/f", [0, 0]);
+                e.mount_from("/x/m", "/y/n", MOVE);
+                fd
+            }
+            "moved to where a link has the name" => {
+                assert_eq!(e.mount("/x/m", 0), 0);
+                e.dirs(&["/x/m/d", "/x/m/m", "/x/m/m/d"]);
+                e.make("/x/m/d/f");
+                assert_eq!(e.two(LINK, "/x/m/d/f", "/x/m/m/d/f"), 0);
+                let fd = e.on(OPEN, "/x/m/d/f", [0, 0]);
+                e.mount_from("/x/m", "/y/n", MOVE);
+                fd
+            }
+            "moved in a new namespace" => {
+                assert_eq!(e.mount("/m", 0), 0);
+                e.make("/m/f");
+                let fd = e.on(OPEN, "/m/f", [0, 0]);
+                assert_eq!(e.call(272, NEW_MOUNTS), 0);
+                e.mount_from("/m", "/y/n", MOVE);
+                fd
+            }
+            "another mount has the place" => {
+                assert_eq!(e.bind("/a", "/m"), 0);
+                let fd = e.on(OPEN, "/m/f", [0, 0]);
+                e.mount_from("/m", "/y/n", MOVE);
+                assert_eq!(e.bind("/a", "/m"), 0);
+                fd
+            }
+            "unmounted" | "unmounted but in use" => {
+                assert_eq!(e.bind("/a", "/m"), 0);
+                let fd = e.on(OPEN, "/m/d/f", [0, 0]);
+                if state == "unmounted but in use" {
+                    assert_eq!(e.on(CHDIR, "/m/d", [0, 0]), 0);
+                }
+                detach(&mut e, "/m");
+                fd
+            }
+            "a process with a root and a link" => {
+                e.dirs(&["/a/b"]);
+                e.make("/a/b/f");
+                assert_eq!(e.two(SYMLINK, "/b", "/a/link"), 0);
+                chrooted = true;
+                0
+            }
+            "a link and two names" => {
+                assert_eq!(e.two(LINK, "/a/f", "/b/f"), 0);
+                assert_eq!(e.two(SYMLINK, "/a", "/link"), 0);
+                e.on(OPEN, "/link/f", [0, 0])
+            }
+            "a device after pivot_root" => {
+                let fd = e.on(OPEN, "/dev/null", [0, 0]);
+                assert_eq!(e.mount("/m", 0), 0);
+                e.dirs(&["/m/dev", "/m/old", "/m/proc"]);
+                assert_eq!(e.bind("/proc", "/m/proc"), 0);
+                assert_eq!(e.two(155, "/m", "/m/old"), 0); // pivot_root
+                fd
+            }
+            "a device in a mount moved" => {
+                assert_eq!(e.bind("/dev", "/x/m"), 0);
+                let fd = e.on(OPEN, "/x/m/null", [0, 0]);
+                e.mount_from("/x/m", "/y/n", MOVE);
+                fd
+            }
+            "a covered file of proc" => {
+                let fd = e.on(OPEN, "/proc/version", [0, 0]);
+                e.new_mount("proc", "/proc", "");
+                fd
+            }
+            "a queue removed" | "a queue made again" => {
+                let fd = e.on(OPEN, "/dev/mqueue/q", [0o102, 0o600]);
+                assert_eq!(e.on(UNLINK, "/dev/mqueue/q", [0, 0]), 0);
+                if state == "a queue made again" {
+                    assert!(e.on(OPEN, "/dev/mqueue/q", [0o102, 0o600]) >= 0);
+                }
+                fd
+            }
+            _ => {
+                assert_eq!(e.bind("/proc/self/ns/net", "/a/f"), 0);
+                e.on(OPEN, "/a/f", [0, 0])
+            }
+        };
+        assert!(fd >= 0, "{state}: {fd}");
+        let got = if chrooted {
+            e.restrict_by_link(WHOLE, &[]);
+            let pid = e.call(39, [0; 5]); // getpid
+            let (mut child, _) = e.fork();
+            assert_eq!(e.on(161, "/a", [0, 0]), 0); // chroot
+            // One to a path alone needs no rule.
+            let fd = e.on(OPEN, "/link/f", [O_PATH, 0]);
+            assert!(fd >= 0, "{state}: {fd}");
+            child.open(&format!("/proc/{pid}/fd/{fd}"), 0)
+        } else {
+            e.restrict_by_link(WHOLE | 1 << 3, &[]);
+            e.relink(fd, 0)
+        };
+        if got < 0 {
+            wrong.push(format!("{state}: {got}"));
+        }
+    }
+    assert_eq!(wrong, [""; 0]);
+}
+
+/// Nor does `truncate` ask for more than the link.
+#[test]
+fn a_truncate_by_a_link_asks_for_the_link_alone() {
+    for moved in [false, true] {
+        let mut e = Env::new();
+        e.dirs(&["/a", "/m", "/n"]);
+        e.make("/a/f");
+        assert_eq!(e.bind("/a", "/m"), 0);
+        let fd = e.on(OPEN, "/m/f", [2, 0]);
+        if moved {
+            e.mount_from("/m", "/n", 0x2000);
+            assert_eq!(e.bind("/a", "/m"), 0);
+        }
+        e.restrict_by_link(WHOLE, &[]);
+        let got = e.on(TRUNCATE_CALL, &format!("/proc/self/fd/{fd}"), [0, 0]);
+        assert_eq!(got, 0, "moved {moved}");
     }
 }

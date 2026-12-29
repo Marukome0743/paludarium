@@ -12,7 +12,6 @@
 //! (`follow_dotdot`).
 use crate::spellings::{Names, Spellings, last_name, renamed_last};
 use crate::*;
-use paludarium_host::fs::MountGone;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
@@ -276,6 +275,9 @@ struct Token {
     id: u64,
     /// Its ID unique until the machine ends (`mnt_id_unique`).
     unique: u64,
+    /// The unique ID of the mount that it is the copy of, as mount namespaces were
+    /// copied, or its own.
+    origin: u64,
     numbers: Arc<Numbers>,
     /// What its file system holds, which its open files keep.
     holds: Holds,
@@ -294,8 +296,6 @@ struct Token {
     /// Unmounted while held, and alone since: in no tree that it could be
     /// attached with or that takes a mount (Linux's `is_mounted`).
     unmounted: AtomicBool,
-    /// How it left its namespace, held or not, once it has.
-    gone: std::sync::OnceLock<MountGone>,
     /// What the root of a detached tree keeps until it is attached or its
     /// last pin goes ([`MountPin::keep_while_detached`]).
     kept: Mutex<Option<WhileDetached>>,
@@ -328,12 +328,13 @@ impl Token {
         }
     }
     fn new(id: u64, numbers: &Arc<Numbers>, holds: Holds, state: Arc<SuperState>) -> Arc<Self> {
-        Self::numbered(id, numbers.unique(), numbers, holds, state)
+        Self::numbered((id, numbers.unique()), None, numbers, holds, state)
     }
-    /// [`Self::new`] with the unique ID `unique`.
+    /// [`Self::new`] with the unique ID `unique`, as the copy that a new mount
+    /// namespace has of the mount `origin`.
     fn numbered(
-        id: u64,
-        unique: u64,
+        (id, unique): (u64, u64),
+        origin: Option<&Self>,
         numbers: &Arc<Numbers>,
         holds: Holds,
         state: Arc<SuperState>,
@@ -341,6 +342,7 @@ impl Token {
         Arc::new(Self {
             id,
             unique,
+            origin: origin.map_or(unique, |of| of.origin),
             numbers: Arc::clone(numbers),
             holds,
             pins: AtomicUsize::new(0),
@@ -349,7 +351,6 @@ impl Token {
             flags: AtomicU32::new(0),
             expiry: AtomicBool::new(false),
             unmounted: AtomicBool::new(false),
-            gone: std::sync::OnceLock::new(),
             kept: Mutex::default(),
             last: std::sync::OnceLock::new(),
             shows: std::sync::OnceLock::new(),
@@ -513,11 +514,11 @@ impl HeldMount {
     pub fn superblock(&self) -> usize {
         Arc::as_ptr(&self.0.token().state).addr()
     }
-    /// How it left its namespace, so that nothing is above its root, once it
-    /// has: not that namespace's own root mount, which has nothing above it.
+    /// The unique ID of the mount it was before mount namespaces were copied, which
+    /// tells it and its copies there from every other mount.
     #[must_use]
-    pub fn gone(&self) -> Option<MountGone> {
-        self.0.token().gone.get().copied()
+    pub fn origin(&self) -> u64 {
+        self.0.token().origin
     }
     /// The mount's flags now ([`mount_flags`]), or those it left its
     /// namespace with, `READONLY` for a read-only superblock too.
@@ -1455,12 +1456,15 @@ impl MountTable {
             };
             entries.push(Entry {
                 token: Token::numbered(
-                    id,
-                    if e.hidden {
-                        below
-                    } else {
-                        self.numbers.unique()
-                    },
+                    (
+                        id,
+                        if e.hidden {
+                            below
+                        } else {
+                            self.numbers.unique()
+                        },
+                    ),
+                    Some(&e.token),
                     &self.numbers,
                     e.token.holds.clone(),
                     Arc::clone(&e.token.state),
@@ -1641,13 +1645,6 @@ impl MountTable {
             return;
         }
         let entries = self.snapshot();
-        // Each is detached by itself, so nothing is above its root.
-        let root = NamespacedFs::root_index(&entries);
-        for (i, e) in entries.iter().enumerate() {
-            if i != root {
-                let _ = e.token.gone.set(MountGone::Ended);
-            }
-        }
         let hook = lock(&self.mount_hook).take();
         if let Some(hook) = hook
             && !entries.is_empty()
@@ -2196,16 +2193,6 @@ impl NamespacedFs {
             Err(e) if (e == Errno::ENOENT || e == Errno::ENOTDIR) && !self.fast() => None,
             out => Some(out),
         }
-    }
-    /// Takes the mounts numbered `gone`, which are unmounted, out of `entries`.
-    fn without(entries: &mut Vec<Entry>, gone: &BTreeSet<u64>) {
-        entries.retain(|e| {
-            let stays = !gone.contains(&e.id());
-            if !stays {
-                let _ = e.token.gone.set(MountGone::Unmounted);
-            }
-            stays
-        });
     }
     /// The index of the mount numbered `id` that `mount` made, none for a
     /// boot one.
@@ -3018,7 +3005,13 @@ impl NamespacedFs {
         entries.insert(
             0,
             Entry {
-                token: Token::numbered(parent, below, numbers, Holds::Nothing, Arc::default()),
+                token: Token::numbered(
+                    (parent, below),
+                    None,
+                    numbers,
+                    Holds::Nothing,
+                    Arc::default(),
+                ),
                 parent,
                 point: b"/".to_vec(),
                 backing: Backing::Boot { kind, device },
@@ -3662,7 +3655,13 @@ impl NamespacedFs {
             })
             .unwrap_or(("rootfs", 0));
         let hidden = Entry {
-            token: Token::numbered(root.parent, below, numbers, Holds::Nothing, Arc::default()),
+            token: Token::numbered(
+                (root.parent, below),
+                None,
+                numbers,
+                Holds::Nothing,
+                Arc::default(),
+            ),
             parent: root.parent,
             point: b"/".to_vec(),
             backing: Backing::Boot { kind, device },
@@ -4259,7 +4258,6 @@ impl NamespacedFs {
             for e in entries.iter_mut().filter(|e| tree.contains(&e.id())) {
                 told.push(e.token.unique);
                 left.push((e.group, e.master));
-                let _ = e.token.gone.set(MountGone::Unmounted);
                 if kept.contains(&e.id()) {
                     (e.group, e.master) = (0, 0);
                     e.point = alone(e.id());
@@ -4476,7 +4474,7 @@ impl NamespacedFs {
                 .filter(|e| !detached(&e.point))
                 .map(|e| e.token.unique)
                 .collect();
-            Self::without(entries, &gone);
+            entries.retain(|e| !gone.contains(&e.id()));
             Ok((left, told))
         })?;
         let (mut left, told) = gone;
@@ -4506,7 +4504,7 @@ impl NamespacedFs {
                         e.parent = *to;
                     }
                 }
-                Self::without(entries, &gone);
+                entries.retain(|e| !gone.contains(&e.id()));
                 Ok(removed)
             })?;
             left.extend(removed.iter().map(|(_, group, master)| (*group, *master)));
