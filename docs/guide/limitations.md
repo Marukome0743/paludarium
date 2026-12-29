@@ -2709,10 +2709,11 @@ still follow 7.0 and are moving to master
   well as on the file it leads to, where Linux asks for the file alone, if that
   is in a hierarchy at all; for a file of a proc file system mounted elsewhere
   than on `/proc`, the link is looked for in that one. A device opened so never keeps the right to an
-  `ioctl` where a rule set handles that. Of an open file that was removed, or
-  whose mount is covered by now, only the rules on the file itself count, and,
-  while its mount is still in the namespace, those on the root, where Linux
-  counts those on the directory it was in too; of a file the kernel makes that
+  `ioctl` under a rule set that handles any right on files. Of an open file that
+  was removed, or whose mount is covered by now, only the rules on the file itself
+  count, and, unless its mount was detached, those on the root, where Linux
+  counts those on the directory it was in too, as this does for a queue
+  removed from `/dev/mqueue`; of a file the kernel makes that
   is covered, those on the file count only where the kernel's own mount still
   shows it. These are being implemented.
 - **seccomp**: a call that `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` keeps

@@ -496,6 +496,14 @@ pub const fn lets_read(flags: u32) -> bool {
 pub const fn lets_write(flags: u32) -> bool {
     matches!(flags & 3, 1 | 2)
 }
+/// How a mount left its namespace ([`FileHandle::mount_gone`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MountGone {
+    /// By an unmount.
+    Unmounted,
+    /// As the namespace ended, whose copies may have one like it.
+    Ended,
+}
 /// Which of read and write a file has, as Linux's `FMODE_CAN_READ` and
 /// `FMODE_CAN_WRITE`: a call for one it has not is `EINVAL` before its range
 /// or its memory is looked at.
@@ -619,6 +627,11 @@ pub trait FileHandle: Send + Sync {
     /// and no others while the file is open; none if it does not know its
     /// mount.
     fn mount_superblock(&self) -> Option<usize> {
+        None
+    }
+    /// How that mount left its namespace, once it has; none if it does not know
+    /// its mount.
+    fn mount_gone(&self) -> Option<MountGone> {
         None
     }
     /// The flags that mount has now, as `mount` takes them, `MS_RDONLY` for a

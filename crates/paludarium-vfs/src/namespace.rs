@@ -12,6 +12,7 @@
 //! (`follow_dotdot`).
 use crate::spellings::{Names, Spellings, last_name, renamed_last};
 use crate::*;
+use paludarium_host::fs::MountGone;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
@@ -293,6 +294,8 @@ struct Token {
     /// Unmounted while held, and alone since: in no tree that it could be
     /// attached with or that takes a mount (Linux's `is_mounted`).
     unmounted: AtomicBool,
+    /// How it left its namespace, held or not, once it has.
+    gone: std::sync::OnceLock<MountGone>,
     /// What the root of a detached tree keeps until it is attached or its
     /// last pin goes ([`MountPin::keep_while_detached`]).
     kept: Mutex<Option<WhileDetached>>,
@@ -346,6 +349,7 @@ impl Token {
             flags: AtomicU32::new(0),
             expiry: AtomicBool::new(false),
             unmounted: AtomicBool::new(false),
+            gone: std::sync::OnceLock::new(),
             kept: Mutex::default(),
             last: std::sync::OnceLock::new(),
             shows: std::sync::OnceLock::new(),
@@ -508,6 +512,12 @@ impl HeldMount {
     #[must_use]
     pub fn superblock(&self) -> usize {
         Arc::as_ptr(&self.0.token().state).addr()
+    }
+    /// How it left its namespace, so that nothing is above its root, once it
+    /// has: not that namespace's own root mount, which has nothing above it.
+    #[must_use]
+    pub fn gone(&self) -> Option<MountGone> {
+        self.0.token().gone.get().copied()
     }
     /// The mount's flags now ([`mount_flags`]), or those it left its
     /// namespace with, `READONLY` for a read-only superblock too.
@@ -1631,6 +1641,13 @@ impl MountTable {
             return;
         }
         let entries = self.snapshot();
+        // Each is detached by itself, so nothing is above its root.
+        let root = NamespacedFs::root_index(&entries);
+        for (i, e) in entries.iter().enumerate() {
+            if i != root {
+                let _ = e.token.gone.set(MountGone::Ended);
+            }
+        }
         let hook = lock(&self.mount_hook).take();
         if let Some(hook) = hook
             && !entries.is_empty()
@@ -2179,6 +2196,16 @@ impl NamespacedFs {
             Err(e) if (e == Errno::ENOENT || e == Errno::ENOTDIR) && !self.fast() => None,
             out => Some(out),
         }
+    }
+    /// Takes the mounts numbered `gone`, which are unmounted, out of `entries`.
+    fn without(entries: &mut Vec<Entry>, gone: &BTreeSet<u64>) {
+        entries.retain(|e| {
+            let stays = !gone.contains(&e.id());
+            if !stays {
+                let _ = e.token.gone.set(MountGone::Unmounted);
+            }
+            stays
+        });
     }
     /// The index of the mount numbered `id` that `mount` made, none for a
     /// boot one.
@@ -4232,6 +4259,7 @@ impl NamespacedFs {
             for e in entries.iter_mut().filter(|e| tree.contains(&e.id())) {
                 told.push(e.token.unique);
                 left.push((e.group, e.master));
+                let _ = e.token.gone.set(MountGone::Unmounted);
                 if kept.contains(&e.id()) {
                     (e.group, e.master) = (0, 0);
                     e.point = alone(e.id());
@@ -4448,7 +4476,7 @@ impl NamespacedFs {
                 .filter(|e| !detached(&e.point))
                 .map(|e| e.token.unique)
                 .collect();
-            entries.retain(|e| !gone.contains(&e.id()));
+            Self::without(entries, &gone);
             Ok((left, told))
         })?;
         let (mut left, told) = gone;
@@ -4478,7 +4506,7 @@ impl NamespacedFs {
                         e.parent = *to;
                     }
                 }
-                entries.retain(|e| !gone.contains(&e.id()));
+                Self::without(entries, &gone);
                 Ok(removed)
             })?;
             left.extend(removed.iter().map(|(_, group, master)| (*group, *master)));
