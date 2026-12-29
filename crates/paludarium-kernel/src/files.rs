@@ -11691,6 +11691,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     Some(target) => crate::landlock::check(c, &target, crate::landlock::TRUNCATE),
                     None => Ok(()),
                 };
+                // What a link in `/proc/self/fd` leads to is asked for too, by
+                // the path it is opened by, or by the descriptor of a file that
+                // no path names: `holder`'s, or this process's.
+                let mut linked = None;
+                let holder = task_path(c, &p)
+                    .filter(|_| landlock_asks(c, 0))
+                    .and_then(|path| tasks::holder(&tasks::find(c, &path).ok()?));
                 let generated = |path: &[u8]| Generated::of(path).kernels();
                 let file = match reached(c, &p, true)? {
                     // A link in `/proc/self/fd` leads to the descriptor's
@@ -11701,15 +11708,19 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                             confined(c)?;
                         }
                         if let Some(changed) = change_generated(c, &path, follow, Change::Size) {
+                            changed?;
+                            landlock_truncates(c, &path)?;
                             return truncate_generated(c, &path, a[1], changed);
                         }
                         let stat = c.files.fs().metadata(&path, follow)?;
                         crate::permissions::truncate(&c.process.credentials, &stat, || {
                             crate::permissions::want_write(c.files, &path, follow)
                         })?;
-                        crate::leases::breaking(c, 1, |c| {
+                        let file = crate::leases::breaking(c, 1, |c| {
                             crate::inotify::unnoticed(|| open_to_truncate(c, &path))
-                        })?
+                        })?;
+                        linked = Some(landlock_truncates(c, &path));
+                        file
                     }
                     Some(Followed::File(d)) => {
                         crate::permissions::truncate(
@@ -11717,6 +11728,10 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                             &d.file.stat()?,
                             || crate::permissions::want_write_opened(c.files, &d),
                         )?;
+                        // A queue's own path is no link.
+                        if *p != d.path {
+                            linked = Some(landlock_truncates_itself(c, holder, &d));
+                        }
                         crate::leases::breaking(c, 1, |_| {
                             crate::inotify::unnoticed(|| d.file.reopen(1))
                         })?
@@ -11751,6 +11766,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     }
                 };
                 confined(c)?;
+                linked.unwrap_or(Ok(()))?;
                 file
             };
             truncate_to(c, &f, a[1], false)
@@ -14490,6 +14506,7 @@ pub(crate) fn open_with(
         None => (p, None),
     };
     REOPENED.set(None);
+    LINKED.set(None);
     // An open that may make the file, by a symbolic link into `/proc` or
     // `/dev`: the rest of the open takes the path the walk reached.
     let (reached, makes) = if resolve == 0 && flags & 0o100 != 0 && shown.is_none() {
@@ -14685,6 +14702,8 @@ pub(crate) fn open_with(
                 Some(rights) => rights,
                 None => landlock_after_open(c, named_or_made, flags)?,
             };
+            // Those of the link's file too.
+            let landlock = landlock & LINKED.take().unwrap_or(u64::MAX);
             if crate::fanotify::answers(c, pending)? {
                 opened.0.notify_event(crate::inotify::OPEN);
             }
@@ -14820,7 +14839,7 @@ pub(crate) fn in_net(path: &[u8]) -> bool {
 pub(crate) fn fill_peer(
     c: &Context<'_>,
     n: u32,
-    file: Arc<dyn FileHandle>,
+    (file, landlock): (Arc<dyn FileHandle>, u64),
     (path, shown): (Vec<u8>, Option<Vec<u8>>),
     keeps: Option<Arc<paludarium_vfs::MountPin>>,
     flags: u32,
@@ -14829,6 +14848,7 @@ pub(crate) fn fill_peer(
         path,
         shown,
         keeps,
+        landlock,
         ..Descriptor::unnamed(file, flags & 0x80000 != 0)
     };
     d.told = made_opened(c, &d, flags, None);
@@ -16904,6 +16924,9 @@ thread_local! {
     static REOPENED: std::cell::RefCell<Option<OpenedAt>> = const {
         std::cell::RefCell::new(None)
     };
+    /// The rights that Landlock's rules give the running open on the file which
+    /// a link of a process's directory led it to ([`landlock_linked`]).
+    static LINKED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 /// Whether an open of `p` with `flags` gives the file there, and not one that
 /// a link of a process's directory leads to.
@@ -17185,6 +17208,34 @@ fn open_jumped(
     may_open_target(c, &file, flags)?;
     let keeps = mount_reached(c, None, &file, place.as_deref(), flags);
     REOPENED.set(Some((place, keeps, None)));
+    if !landlock_asks(c, flags) {
+        return open_path(c, &file, flags, mode);
+    }
+    let confined = |c: &Context<'_>| {
+        // One that is not there is the open's to tell.
+        let Ok((stat, ..)) = named(c, &file, true) else {
+            return Ok(());
+        };
+        let mount = || crate::permissions::want_write(c.files, &file, true);
+        let running = || {
+            let key = c.files.fs().metadata_on(&file, true);
+            key.map_or(Ok(()), |(stat, device)| {
+                c.files.caches.write_access((device, stat.inode)).map(drop)
+            })
+        };
+        landlock_linked(&stat, flags, mount, running, |(read, write)| {
+            let target = landlock_target(c, &file, true).ok_or(Errno::EACCES)?;
+            crate::landlock::open(c, &target, &stat, read, write, false)
+        })
+    };
+    // An open of a file in `/proc` changes nothing, and tells its own error
+    // first.
+    if generated(&file) && in_proc(&file) {
+        let opened = open_path(c, &file, flags, mode)?;
+        confined(c)?;
+        return Ok(opened);
+    }
+    confined(c)?;
     open_path(c, &file, flags, mode)
 }
 /// The directory of a task `d` holds, once the task is gone.
@@ -17315,7 +17366,9 @@ fn reopened_descriptor(
     if let Some(directory) = gone_directory(&d) {
         enter_own(&d);
         if let Some(opened) = open_gone(c, &directory, flags) {
-            return opened.map(|file| (file, d.path));
+            let file = opened?;
+            landlock_reopened(c, h, &d, &file.stat()?, flags)?;
+            return Ok((file, d.path));
         }
     }
     // The link leads to the namespace's file, not to the link in `ns` it
@@ -17325,6 +17378,7 @@ fn reopened_descriptor(
             return Err(Errno::ENOTDIR);
         }
         let file = opened_namespace(c, Arc::clone(namespace), flags)?;
+        landlock_reopened(c, h, &d, &file.stat()?, flags)?;
         return Ok((Arc::new(file), d.path));
     }
     let stat = descriptor_stat(c, &d)?;
@@ -17350,7 +17404,17 @@ fn reopened_descriptor(
     may_open_linked(c, &stat, flags)?;
     if let Some(held) = left {
         let file = tasks::reopened(c, &d.file, held.entry, flags, stat)?;
+        landlock_reopened(c, h, &d, &stat, flags)?;
         return Ok((file, d.path));
+    }
+    // An open of a file in `/proc` changes nothing, and tells its own error
+    // first.
+    let of_proc = generated(&d.path)
+        && in_proc(&d.path)
+        && stat.mode & 0o170000 != 0o010000
+        && !crate::mqueue::is_queue(&*d.file);
+    if !of_proc {
+        landlock_reopened(c, h, &d, &stat, flags)?;
     }
     // A FIFO a path opened: its node opened again, at the same dentry.
     if stat.mode & 0o170000 == 0o010000
@@ -17388,7 +17452,13 @@ fn reopened_descriptor(
             Ok((PathOnly::of(Arc::clone(&d.file), flags), Vec::new()))
         }
         _ if d.path.is_empty() => Err(ENXIO),
-        _ if generated(&d.path) => open_path(c, &Route::from_root(&d.path[..]), flags, mode),
+        _ if generated(&d.path) => {
+            let opened = open_path(c, &Route::from_root(&d.path[..]), flags, mode)?;
+            if of_proc {
+                landlock_reopened(c, h, &d, &stat, flags)?;
+            }
+            Ok(opened)
+        }
         // A path in another file system than this process's (another
         // process's root or mount namespace) is not this one's to open:
         // the link leads to the file itself.
@@ -17584,6 +17654,279 @@ fn landlock_before_open(
         }
         None => Ok(Some(crate::landlock::FS)),
     }
+}
+/// Whether an open with `flags` by a link of a process's directory asks
+/// Landlock for the file it leads to.
+fn landlock_asks(c: &Context<'_>, flags: u32) -> bool {
+    #[cfg(test)]
+    if LINK_ALONE.get() {
+        return false;
+    }
+    flags & O_PATH == 0 && c.process.credentials.landlock.handles_fs()
+}
+#[cfg(test)]
+thread_local! {
+    /// Leaves Landlock's check of the path a call names alone, without that of
+    /// the file which a link of `/proc` leads to.
+    pub(crate) static LINK_ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Landlock's check of an open with `flags` of the file with status `stat` a
+/// link of a process's directory leads to, after that of the path the call
+/// names ([`landlock_before_open`]), and last before the file is opened:
+/// `rights` gives those on the file of an open to read and to write, which the
+/// open's description keeps no more than. Where they are too few, what the open
+/// itself refuses is told first, in Linux's order: a directory to write
+/// (`EISDIR`), and what `mount` has of a file's mount and `running` of a program
+/// that runs from it.
+fn landlock_linked(
+    stat: &FileStat,
+    flags: u32,
+    mount: impl Fn() -> Result<(), Errno>,
+    running: impl Fn() -> Result<(), Errno>,
+    rights: impl FnOnce((bool, bool)) -> Result<u64, Errno>,
+) -> Result<(), Errno> {
+    let writes = paludarium_host::fs::lets_write(flags);
+    let kind = stat.mode & 0o170000;
+    let empties = flags & 0o1000 != 0 && kind == 0o100000;
+    let rights = rights((paludarium_host::fs::lets_read(flags), writes));
+    if let Ok(rights) = rights
+        && (!empties || rights & crate::landlock::TRUNCATE != 0)
+    {
+        LINKED.set(Some(rights & LINKED.take().unwrap_or(u64::MAX)));
+        return Ok(());
+    }
+    if kind == DIRECTORY && (opens_to_write(flags) || flags & 0o100 != 0) {
+        return Err(Errno::EISDIR);
+    }
+    if empties {
+        mount()?;
+    }
+    if kind == 0o100000 && writes {
+        running()?;
+        mount()?;
+    }
+    // One to empty that may be read is open by then.
+    if empties && rights.is_ok() {
+        running()?;
+    }
+    Err(Errno::EACCES)
+}
+/// [`landlock_linked`] of the file of `d`, a descriptor of `h`.
+fn landlock_reopened(
+    c: &Context<'_>,
+    h: &Holder,
+    d: &Descriptor,
+    stat: &FileStat,
+    flags: u32,
+) -> Result<(), Errno> {
+    if !landlock_asks(c, flags) {
+        return Ok(());
+    }
+    let mount = || crate::permissions::want_write_opened(c.files, d);
+    let running = || {
+        let key = (descriptor_device_in(&*h.fs, d), stat.inode);
+        c.files.caches.write_access(key).map(drop)
+    };
+    landlock_linked(stat, flags, mount, running, |(read, write)| {
+        with_place_of(c, &*h.fs, d, stat, |identity, path| {
+            crate::landlock::open_as(c, identity, path, stat, (read, write, false))
+        })
+        .unwrap_or(Ok(crate::landlock::FS))
+    })
+}
+/// Landlock's check of a `truncate` that a link of a process's directory led to
+/// the file at `path`.
+fn landlock_truncates(c: &Context<'_>, path: &Route) -> Result<(), Errno> {
+    if !landlock_asks(c, 0) {
+        return Ok(());
+    }
+    let target = landlock_target(c, path, true).ok_or(Errno::EACCES)?;
+    crate::landlock::check(c, &target, crate::landlock::TRUNCATE)
+}
+/// [`landlock_truncates`] of the file of `d`, a descriptor of `holder` or of
+/// this process, which no path names.
+fn landlock_truncates_itself(
+    c: &Context<'_>,
+    holder: Option<Holder>,
+    d: &Descriptor,
+) -> Result<(), Errno> {
+    if !landlock_asks(c, 0) {
+        return Ok(());
+    }
+    let landlock = &c.process.credentials.landlock;
+    let fs = holder.map_or_else(|| Arc::clone(c.files.fs().whole()), |holder| holder.fs);
+    with_place_of(c, &*fs, d, &d.file.stat()?, |identity, path| {
+        crate::landlock::check_with(landlock, identity, path, crate::landlock::TRUNCATE)
+    })
+    .unwrap_or(Ok(()))
+}
+/// `check` with what names the open file of `d`, of a process that sees `fs`,
+/// and the directories above it to Landlock. The directories are those of a
+/// name that leads to that very file now, on the mount it was opened on. With
+/// no such name (removed, covered, renamed out of its sight) nothing tells for
+/// certain where it is, and it counts itself alone, and what is above every
+/// file there: the root, while its mount is in the namespace, and for a file the
+/// kernel makes the root of its file system where nothing covers that. Nor does
+/// the file count itself where nothing tells its device.
+///
+/// `None` for a file in no hierarchy: a pipe, a socket, a memfd or a namespace
+/// that no mount shows. A queue `mq_open` gave is on a mount of its own
+/// namespace's, which is nowhere.
+fn with_place_of<T>(
+    c: &Context<'_>,
+    fs: &dyn FileSystem,
+    d: &Descriptor,
+    stat: &FileStat,
+    check: impl FnOnce(crate::landlock::Identity<'_>, &Route) -> T,
+) -> Option<T> {
+    const MQUEUE: &[u8] = b"/dev/mqueue";
+    let queue = crate::mqueue::is_queue(&*d.file);
+    let mounted = d.path.starts_with(crate::namespaces::MOUNTED);
+    let any = d.file.as_any();
+    if d.path.is_empty() && !queue
+        || is_namespace(d) && !mounted
+        || any.is_some_and(|v| v.is::<crate::memfd::Memfd>())
+    {
+        return None;
+    }
+    let made = queue || generated(&d.path);
+    let seen = c.files.fs();
+    let own_view = std::ptr::addr_eq(fs, Arc::as_ptr(seen.whole()));
+    let walks = Walks::of(fs);
+    // The path that it was opened by, and the one that its mount shows it at.
+    let opened = Route::from_root(d.path.as_slice());
+    let shown = Route::from_root(d.shown.as_ref().unwrap_or(&d.path).as_slice());
+    // The mount it was opened on, if it is known.
+    let own = (d.file.mount_held()).or_else(|| d.keeps.as_ref().map(|pin| pin.mount().id()));
+    // Where the kernel has the file system of one that it makes.
+    let base = [MQUEUE, b"/dev/pts", b"/proc", b"/dev"]
+        .into_iter()
+        .find(|base| queue && *base == MQUEUE || made && in_directory(&d.path, base))
+        .filter(|_| !mounted);
+    let kernels = base.and_then(|base| c.files.namespaced().kernels_own(base));
+    let uncovered = |path: &[u8]| {
+        (kernels.as_ref())
+            .zip(seen.held_there(&Route::from_root(path)))
+            .is_none_or(|(own, now)| own.id() == now.id())
+    };
+    // The proc file system `mount` made that it was opened in is at `/proc`.
+    let proc_there = || {
+        (d.proc_view.as_ref())
+            .is_some_and(|view| view.device == seen.device(&Route::from_root(b"/proc")))
+    };
+    let root = base.filter(|base| {
+        if *base == b"/proc" {
+            return uncovered(base) || proc_there();
+        }
+        uncovered(base)
+            && (!queue || crate::mqueue::is_mounted(c, &d.file))
+            && d.shown.as_ref().is_none_or(|place| *place == d.path)
+            && own
+                .zip(kernels.as_ref())
+                .is_none_or(|(own, kernels)| own == kernels.id())
+    });
+    let on_own = |now: &paludarium_vfs::HeldMount| {
+        own == Some(now.id())
+            // Opened in another namespace, whose copy of the mount this has.
+            || own_view
+                && d.mount_namespace != Some(c.files.namespaced().table().namespace_id())
+                && d.file.mount_superblock() == Some(now.superblock())
+    };
+    let named = (!made && !d.path.is_empty())
+        .then(|| own_path_in(&walks, d, stat.inode))
+        .flatten()
+        .filter(|(path, now)| match (own, now) {
+            (Some(_), Some(now)) => on_own(now),
+            (Some(_), None) => walks.held_there(path).as_ref().is_none_or(on_own),
+            (None, _) => d.file.mount_device().is_some(),
+        })
+        .map(|(path, _)| path);
+    let itself = if queue {
+        root.and_then(|root| identity(c, &Route::from_root(root)))
+            .map(|(device, _)| (device, stat.inode))
+    } else {
+        let told = if made {
+            mounted
+                || if in_proc(&d.path) {
+                    uncovered(b"/proc") || proc_there()
+                } else {
+                    uncovered(&d.path)
+                }
+        } else {
+            named.is_some()
+                || d.told.is_some()
+                || d.file.mount_device().is_some()
+                || walks.held_there(&opened).as_ref().is_some_and(on_own)
+        };
+        told.then(|| (descriptor_device_in(fs, d), stat.inode))
+    };
+    let known = if made && !d.path.is_empty() {
+        // One that a bind mount shows is at its path in the kernel's own too.
+        let places = [Some(shown.clone()), in_proc(&d.path).then_some(opened)];
+        let mut places = places.into_iter().flatten();
+        places.find(|place| itself.is_some() && identity(c, place) == itself)
+    } else {
+        named
+    };
+    // Whether its mount is in the namespace, whatever is mounted there now.
+    let attached = || {
+        made || crate::landlock::upwards(shown.clone()).any(|above| match own {
+            Some(_) => walks.held_there(&above).as_ref().is_some_and(on_own),
+            None => (d.file.mount_device())
+                .is_some_and(|device| device == walks.device_at(&above, false)),
+        })
+    };
+    let path = known.clone().unwrap_or_else(|| {
+        // No name has a NUL.
+        Route::from_root([root.unwrap_or_default(), b"/\0"].concat())
+    });
+    let named = |p: &Route| {
+        if *p == path {
+            return itself;
+        }
+        if known.is_none() {
+            // The root is the caller's own, which the link is below too.
+            let counts = root.is_some_and(|root| *p == root || !d.path.is_empty())
+                || *p == b"/" && !d.path.is_empty() && attached();
+            return counts.then(|| identity(c, p)).flatten();
+        }
+        if made || own_view {
+            return identity(c, p);
+        }
+        // What the kernel has at a path tells nothing of another's view.
+        let (stat, device) = (!Generated::of(p).kernels())
+            .then(|| walks.metadata_on(p, false).ok())
+            .flatten()?;
+        Some((device, stat.inode))
+    };
+    Some(check(&named, &path))
+}
+/// Whether `path` is below the directory `dir`.
+fn in_directory(path: &[u8], dir: &[u8]) -> bool {
+    path.strip_prefix(dir)
+        .is_some_and(|below| below.first() == Some(&b'/'))
+}
+/// Landlock's check of an open with `flags` of the terminal `path` by its
+/// master, in the devpts where it is at `place`: as of one by that name,
+/// whatever is mounted on that. Gives the rights its description keeps.
+pub(crate) fn landlock_peer(
+    c: &Context<'_>,
+    path: &[u8],
+    place: &[u8],
+    flags: u32,
+) -> Result<u64, Errno> {
+    if flags & O_PATH != 0 || c.process.credentials.landlock == Default::default() {
+        return Ok(crate::landlock::FS);
+    }
+    let (path, place) = (Route::from_root(path), Route::from_root(place));
+    let stat = landlock_stat(c, &path).ok_or(Errno(5))?;
+    let access = (
+        paludarium_host::fs::lets_read(flags),
+        paludarium_host::fs::lets_write(flags),
+        false,
+    );
+    let named = |p: &Route| identity(c, if *p == place { &path } else { p });
+    crate::landlock::open_as(c, &named, &place, &stat, access)
 }
 /// Landlock's check of making or removing the name `p`: `request` on the
 /// directory that holds it. Nothing when the thread has no domain.

@@ -11312,7 +11312,15 @@ one only with an `--allow-net`.
   device and inode, so a rule follows a renamed directory. Opening a file
   checks `LANDLOCK_ACCESS_FS_READ_FILE`, `WRITE_FILE`, `READ_DIR` and, for
   `execve` and its interpreters, `EXECUTE`, on the program a path reaches
-  (through a link in `/proc`, such as `/proc/self/exe`, too); making a name
+  (through a link in `/proc`, such as `/proc/self/exe`, too). An open or a
+  `truncate` by a link in `/proc/<pid>/fd`, or by `cwd`, `root` or `exe`, needs
+  the rights on the file the link leads to, where that file is now.
+  `TIOCGPTPEER` asks as an open of the terminal by its name does, in the devpts
+  its master was opened in, and one refused leaves no descriptor and no
+  controlling terminal. A pipe, a
+  socket, a memfd and a namespace no mount shows are in no hierarchy, so there
+  is no file to ask for; a queue `mq_open` gave is only in its own file system,
+  whose root `/dev/mqueue` shows. Making a name
   checks its
   directory for the `MAKE_*` right of its type, removing one `REMOVE_FILE` or
   `REMOVE_DIR`, and truncating `TRUNCATE`, which an open file description
