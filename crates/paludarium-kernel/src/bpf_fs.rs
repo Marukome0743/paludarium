@@ -145,12 +145,8 @@ pub(crate) fn pin(
     crate::page_cache::before_writer();
     // Held until the file is the thread's own.
     let writes = at.mount.writer().map_err(|error| {
-        // What the lookup of the name tells comes first.
-        let fs = c.files.fs();
-        match fs.metadata(&p, false) {
-            Ok(_) => Errno::EEXIST,
-            Err(_) => fs.metadata(&split(&p).0, true).err().unwrap_or(error),
-        }
+        use paludarium_vfs::HostFs as _;
+        paludarium_vfs::refused_new(error, &at.path, |path, follow| at.fs.metadata(path, follow))
     })?;
     at.fs.make_object(&at.path, mode, object)?;
     if let Some(parent) = &found.parent {

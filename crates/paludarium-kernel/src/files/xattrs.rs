@@ -101,11 +101,13 @@ impl Target {
                 return Ok(Self::File { d, stat });
             }
             let own = d.clone();
-            return match super::descriptor_followed(c.files, d)? {
-                Followed::Path { path, follow } => {
-                    Self::found(c, path, follow, None).map(|target| target.opened_by(own))
+            return match super::descriptor_named(c.files, d)? {
+                (Followed::Path { path, follow }, on) => {
+                    let gone = super::link_gone(c.files, &own, &path, on.as_ref());
+                    let target = Self::found(c, path, follow, None)?;
+                    Ok(if gone { target } else { target.opened_by(own) })
                 }
-                Followed::File(d) => {
+                (Followed::File(d), _) => {
                     let stat = d.file.stat()?;
                     Ok(Self::File { d, stat })
                 }
@@ -189,12 +191,9 @@ impl Target {
     }
     /// A path that the link of the descriptor `d` led to: the mount `d` was
     /// opened on allows its changes, whatever shows the path now. A symbolic
-    /// link's leads to whatever has its name now, which that mount says nothing
-    /// of.
+    /// link's own does so while the path names that link ([`super::link_gone`]).
     fn opened_by(mut self, d: super::Descriptor) -> Self {
-        let link = d.file.as_any().is_some_and(|v| v.is::<super::LinkPath>());
         if let Self::Path { by, .. } = &mut self
-            && !link
             && crate::permissions::held_read_only(&*d.file, &d.path).is_some()
         {
             *by = Some(Box::new(d));

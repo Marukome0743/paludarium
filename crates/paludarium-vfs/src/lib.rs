@@ -263,8 +263,9 @@ pub trait FileSystem: HostFs {
         None
     }
     /// This filesystem for paths that [`HostFs::walk_end`] gave, which it
-    /// takes as they are, with no walk of its own: a call is then where the
-    /// caller found it to be. `None` when it cannot be.
+    /// takes as they are: they tell the mount, which no second walk finds. The
+    /// files of that mount are found by their path all the same. `None` when it
+    /// cannot be.
     fn settled(&self) -> Option<Arc<dyn FileSystem>> {
         None
     }
@@ -1142,7 +1143,7 @@ pub use namespace::{
     MountChange, MountHook, MountPin, MountTable, NamespacedFs, NewTmpfs, Place, Propagation,
     Reach, ReleaseHook, ST_OF_SUPERBLOCK, Settings, Show, Showing, Shown, Staying, SuperblockHook,
     Target, UNIQUE_OFFSET, WeakGeneratedSuper, keeping_expiry, keeping_writer, mount_flags,
-    next_namespace_id,
+    next_namespace_id, refused_new,
 };
 
 mod open_file;

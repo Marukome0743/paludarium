@@ -18551,6 +18551,21 @@ fn descriptor_named(
         None => (Followed::File(d), None),
     })
 }
+/// Whether `d` is a symbolic link's own descriptor and `path`, which it was
+/// opened at and which is on the mount `on` now, names another file by now.
+fn link_gone(
+    files: &Files,
+    d: &Descriptor,
+    path: &Route,
+    on: Option<&paludarium_vfs::HeldMount>,
+) -> bool {
+    let inode = |stat: Result<FileStat, Errno>| stat.ok().map(|stat| stat.inode);
+    d.file.as_any().is_some_and(|v| v.is::<LinkPath>())
+        && d.file.mount_superblock().is_some_and(|own| {
+            on.map(paludarium_vfs::HeldMount::superblock) != Some(own)
+                || inode(d.file.stat()) != inode(files.fs().metadata(path, false))
+        })
+}
 /// The path `execveat(dir, raw, ..)` runs when a link on the way leads into
 /// `/proc` or `/dev`, a magic link on the way leads out of them
 /// ([`through_magic_links`]), or `raw` is a link of a process's `/proc`
@@ -19168,17 +19183,7 @@ fn reached_to_change(
     let Followed::Path { path, .. } = &target else {
         return Ok(Some((target, None)));
     };
-    let elsewhere = |own: usize| {
-        named.as_ref().map(paludarium_vfs::HeldMount::superblock) != Some(own)
-            || d.file.stat().ok().map(|stat| stat.inode)
-                != c.files
-                    .fs()
-                    .metadata(path, false)
-                    .ok()
-                    .map(|stat| stat.inode)
-    };
-    let gone = d.file.as_any().is_some_and(|v| v.is::<LinkPath>())
-        && d.file.mount_superblock().is_some_and(elsewhere);
+    let gone = link_gone(c.files, &d, path, named.as_ref());
     Ok(Some(
         match crate::permissions::held_read_only(&*d.file, &d.path) {
             Some(true) => return Err(Errno(30)),

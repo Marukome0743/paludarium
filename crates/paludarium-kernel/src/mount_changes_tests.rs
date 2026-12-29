@@ -636,6 +636,30 @@ fn a_change_by_a_descriptors_link_asks_its_own_mount_alone() {
         assert_eq!(*told.lock().unwrap(), Some(Ok(())), "{name}");
         assert_eq!(e.on(CHMOD, "/tmp/m/f", [0o600, 0]), -30, "{name}");
     }
+    // A symbolic link's own too, while the path names it.
+    for name in ["setxattr", "removexattr"] {
+        let mut e = Env::new();
+        let fd = e.on(OPEN, "/tmp/m/l", [0o10_400_000, 0]);
+        assert!(fd >= 0);
+        let route = Route::from_root("/tmp/m/l");
+        let old = b"trusted.old".to_vec();
+        (e.k.files.fs())
+            .change_xattrs(&route, false, &mut |map| {
+                drop(map.insert(old.clone(), vec![1]))
+            })
+            .unwrap();
+        assert_eq!(e.bind("/tmp/m", "/tmp/m"), 0);
+        let told = read_only_between(&e, "/tmp/m");
+        let link = format!("/proc/self/fd/{fd}");
+        let out = if name == "setxattr" {
+            let (at, new) = (e.put(0, &link), e.put(1, "trusted.new"));
+            e.call(SETXATTR, [at, new, new, 4, 0])
+        } else {
+            e.two(REMOVEXATTR, &link, "trusted.old")
+        };
+        assert_eq!(out, 0, "{name}");
+        assert_eq!(*told.lock().unwrap(), Some(Ok(())), "{name}");
+    }
     // A symbolic link's descriptor allows nothing of the file that has its name
     // now.
     for (name, call) in calls {
@@ -735,13 +759,18 @@ fn a_fifo_takes_the_time_of_a_write_by_the_writers_mount() {
 #[test]
 fn a_pin_in_a_removed_directory_finds_none() {
     const BPF: u64 = 321;
-    for (removed, wanted) in [(true, -2), (false, -30)] {
+    for (dir, wanted) in [
+        ("removed", -2),
+        ("a link", -2),
+        ("a file", -20),
+        ("there", -30),
+    ] {
         let mut e = Env::new();
         let (at, kind) = (e.put(0, "/tmp/w"), e.put(1, "bpf"));
         assert_eq!(e.on(MKDIR, "/tmp/w", [0o755, 0]), 0);
         assert_eq!(e.call(165, [kind, at, kind, 0, 0]), 0);
         assert_eq!(e.on(MKDIR, "/tmp/w/d", [0o755, 0]), 0);
-        let name = e.put(0, "/tmp/w/d/pin");
+        let (name, first) = (e.put(0, "/tmp/w/d/pin"), e.put(1, "/tmp/w/o"));
         let attr = e.put(4, "");
         let mut bpf = |command: u64, bytes: &[u8]| {
             e.m.write(GuestAddr(attr), bytes).unwrap();
@@ -750,20 +779,28 @@ fn a_pin_in_a_removed_directory_finds_none() {
         // An array of one value of 8 bytes.
         let map = [2u32, 4, 8, 1, 0].map(u32::to_le_bytes).concat();
         let fd = u32::try_from(bpf(0, &map)).unwrap();
-        let pin = [&name.to_le_bytes()[..], &fd.to_le_bytes(), &[0; 4]].concat();
+        let pin = |name: u64| [&name.to_le_bytes()[..], &fd.to_le_bytes(), &[0; 4]].concat();
+        assert_eq!(bpf(6, &pin(first)), 0);
         let (read_only, told) = remount(&e, "/tmp/w", mount_flags::READONLY);
         let fs = e.k.files.fs();
         BEFORE_WRITER.with(|before| {
             *before.borrow_mut() = Some(Box::new(move || {
-                if removed {
-                    fs.unlink(&Route::from_root("/tmp/w/d"), true).unwrap();
+                let at = Route::from_root("/tmp/w/d");
+                if dir != "there" {
+                    fs.unlink(&at, true).unwrap();
+                }
+                // To the first pin, or to nothing.
+                match dir {
+                    "a file" => fs.symlink(b"o", &at).unwrap(),
+                    "a link" => fs.symlink(b"none", &at).unwrap(),
+                    _ => {}
                 }
                 read_only();
             }));
         });
-        e.m.write(GuestAddr(attr), &pin).unwrap();
+        e.m.write(GuestAddr(attr), &pin(name)).unwrap();
         let out = e.call(BPF, [6, attr, 16, 0, 0]);
-        assert_eq!(out, wanted, "{removed}");
-        assert_eq!(*told.lock().unwrap(), Some(Ok(())), "{removed}");
+        assert_eq!(out, wanted, "{dir}");
+        assert_eq!(*told.lock().unwrap(), Some(Ok(())), "{dir}");
     }
 }

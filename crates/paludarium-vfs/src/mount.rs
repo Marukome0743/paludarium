@@ -372,8 +372,10 @@ impl FileSystem for MountedFs {
         m: u32,
         hold: Hold<'_>,
     ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
-        let (p, there) = self.opening(p, f)?;
-        let f = hold(&p, &|| there.then(|| self.raw_metadata(&p)).transpose())?;
+        let (p, _) = self.opening(p, f)?;
+        let f = hold(&p, &|| {
+            crate::namespace::looked_up_new(&p, |path, follow| self.metadata(path, follow))
+        })?;
         let device = self.device_of(&p);
         let (_, fs, p) = self.route(&p)?;
         Ok((fs.open(&p, f, m)?, Some(device)))

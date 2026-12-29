@@ -3113,7 +3113,7 @@ fn a_change_holds_the_mount_it_is_made_on() {
             fs.mkdir(&[at, b"/"].concat(), 0o755)
         }),
         ("chown", false, |fs, at| {
-            fs.set_owner(at, true, Some(7), None)
+            fs.set_owner(at, true, Some(7), Some(7))
         }),
     ];
     for (name, new, change) in changes {
@@ -3134,6 +3134,9 @@ fn a_change_holds_the_mount_it_is_made_on() {
             if found {
                 fs.symlink(b"/data", b"/tmp/l").unwrap();
             }
+            // The host may give the file the number of the last one, whose
+            // owner is kept.
+            fs.set_owner(b"/data/x", false, Some(5), None).unwrap();
             let late = Arc::clone(&fs);
             AFTER_WALK.with(|after| {
                 *after.borrow_mut() = Some(Box::new(move || {
@@ -3156,6 +3159,60 @@ fn a_change_holds_the_mount_it_is_made_on() {
             let on = fs.held_mount(b"/data", false).unwrap();
             let held = held.unwrap().mount();
             assert_eq!(held.superblock(), on.superblock(), "{label}");
+        }
+    }
+}
+
+/// A new name in a directory that is gone, or that a file has replaced, is told
+/// of that before the mount, which became read-only too, by every call.
+#[test]
+fn a_new_name_is_looked_up_before_the_mount_is_asked() {
+    type Make = fn(&NamespacedFs, &[u8]) -> Result<(), Errno>;
+    let calls: [(&str, Make); 7] = [
+        ("mkdir", |fs, at| fs.mkdir(at, 0o755)),
+        ("mkfifo", |fs, at| fs.make_fifo(at, 0o644).map(drop)),
+        ("socket", |fs, at| fs.make_socket(at, 0o644).map(drop)),
+        ("symlink", |fs, at| fs.symlink(b"x", at)),
+        ("link", |fs, at| fs.link(b"/tmp/w/f", at)),
+        ("link a file", |fs, at| {
+            let file = fs.open(b"/tmp/w/f", 0, 0).unwrap();
+            fs.link_file(&*file, at)
+        }),
+        ("open", |fs, at| fs.open(at, 0o100, 0o644).map(drop)),
+    ];
+    for (name, call) in calls {
+        for (dir, wanted) in [
+            ("there", Errno(30)),
+            ("taken", Errno::EEXIST),
+            ("removed", Errno::ENOENT),
+            ("a file", Errno::ENOTDIR),
+        ] {
+            let (fs, point) = writable("later");
+            let fs = Arc::new(fs);
+            let late = Arc::clone(&fs);
+            let id = fs.target(point).unwrap().id;
+            AFTER_WALK.with(|after| {
+                *after.borrow_mut() = Some(Box::new(move || {
+                    match dir {
+                        "there" => {}
+                        "taken" => drop(late.open(b"/tmp/w/d/n", 0o101, 0o644).unwrap()),
+                        _ => late.unlink(b"/tmp/w/d", true).unwrap(),
+                    }
+                    if dir == "a file" {
+                        late.open(b"/tmp/w/d", 0o101, 0o644).unwrap();
+                    }
+                    late.reconfigure_mount(id, mount_flags::READONLY).unwrap();
+                }));
+            });
+            let out = call(&fs, b"/tmp/w/d/n");
+            assert!(AFTER_WALK.with(|after| after.borrow().is_none()));
+            // An open opens the file that is there.
+            let wanted = if name == "open" && dir == "taken" {
+                Ok(())
+            } else {
+                Err(wanted)
+            };
+            assert_eq!(out, wanted, "{name}, {dir}");
         }
     }
 }
