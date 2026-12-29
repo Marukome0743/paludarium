@@ -227,53 +227,206 @@ fn read_only_between(e: &Env, at: &str) -> Told {
 }
 const EBUSY: Option<Result<(), Errno>> = Some(Err(Errno(16)));
 
+type Make = fn(&mut Env, &str) -> i64;
+/// The calls that make `new` in a directory.
+const MAKING: [(&str, Make); 6] = [
+    ("mkdir", |e, new| e.on(MKDIR, new, [0o755, 0])),
+    ("symlink", |e, new| e.two(SYMLINK, "to", new)),
+    ("mknod", |e, new| e.on(MKNOD, new, [0o100_600, 0])),
+    ("mkfifo", |e, new| e.on(MKNOD, new, [0o010_600, 0])),
+    ("open", |e, new| e.on(OPEN, new, [0o100, 0o600]).min(0)),
+    ("bind", |e, new| {
+        let fd = e.call(SOCKET, [1, 1, 0, 0, 0]) as u64;
+        bound(e, fd, new)
+    }),
+];
+/// `bind` of the socket `fd` to `path`.
+fn bound(e: &mut Env, fd: u64, path: &str) -> i64 {
+    let at = e.put(0, &format!("\u{1}\0{path}"));
+    e.call(BIND, [fd, at, 3 + path.len() as u64, 0, 0])
+}
+const SETFSUID: u64 = 122;
+/// The owner of the file at `path`, none where there is none.
+fn owner(e: &Env, path: &str) -> Option<u32> {
+    let stat = e.k.files.fs().metadata(&Route::from_root(path), false);
+    stat.ok().map(|stat| stat.uid)
+}
+
 /// A new file is its maker's own whenever a remount read-only comes.
 #[test]
 fn a_new_file_is_its_makers_on_a_mount_that_stays_writable() {
-    const SETFSUID: u64 = 122;
-    let calls: [(&str, Call); 6] = [
-        ("mkdir", |e| e.on(MKDIR, "/tmp/m/new", [0o755, 0])),
-        ("symlink", |e| e.two(SYMLINK, "to", "/tmp/m/new")),
-        ("mknod", |e| e.on(MKNOD, "/tmp/m/new", [0o100_600, 0])),
-        ("mkfifo", |e| e.on(MKNOD, "/tmp/m/new", [0o010_600, 0])),
-        ("open", |e| e.on(OPEN, "/tmp/m/new", [0o100, 0o600]).min(0)),
-        ("bind", |e| {
-            let fd = e.call(SOCKET, [1, 1, 0, 0, 0]) as u64;
-            let at = e.put(0, "\u{1}\0/tmp/m/new");
-            e.call(BIND, [fd, at, 13, 0, 0])
-        }),
-    ];
-    for (name, call) in calls {
+    for dir in ["/tmp/m", "/dev"] {
+        let new = format!("{dir}/new");
+        for (name, call) in MAKING {
+            let mut e = Env::new();
+            assert_eq!(e.on(CHMOD, dir, [0o777, 0]), 0);
+            assert_eq!(e.call(SETFSUID, [1000, 0, 0, 0, 0]), 0);
+            let told = read_only_between(&e, dir);
+            assert_eq!(call(&mut e, &new), 0, "{name} {dir}");
+            assert_eq!(*told.lock().unwrap(), EBUSY, "{name} {dir}");
+            assert_eq!(owner(&e, &new), Some(1000), "{name} {dir}");
+            // It is held no longer.
+            let (run, told) = remount(&e, dir, mount_flags::READONLY);
+            run();
+            assert_eq!(*told.lock().unwrap(), Some(Ok(())), "{name} {dir}");
+        }
+    }
+}
+
+/// None is made on a mount that was read-only when the call asked it, though
+/// it is writable again by the time the file would be made.
+#[test]
+fn a_refused_file_is_not_made_after_all() {
+    for (name, call) in MAKING {
         let mut e = Env::new();
         assert_eq!(e.on(CHMOD, "/tmp/m", [0o777, 0]), 0);
         assert_eq!(e.call(SETFSUID, [1000, 0, 0, 0, 0]), 0);
-        let told = read_only_between(&e, "/tmp/m");
-        assert_eq!(call(&mut e), 0, "{name}");
-        assert_eq!(*told.lock().unwrap(), EBUSY, "{name}");
-        let made =
-            e.k.files
-                .fs()
-                .metadata(&Route::from_root("/tmp/m/new"), false);
-        assert_eq!(made.unwrap().uid, 1000, "{name}");
-        // It is held no longer.
-        let (run, told) = remount(&e, "/tmp/m", mount_flags::READONLY);
-        run();
-        assert_eq!(*told.lock().unwrap(), Some(Ok(())), "{name}");
+        let (read_only, first) = remount(&e, "/tmp/m", mount_flags::READONLY);
+        let (writable, second) = remount(&e, "/tmp/m", 0);
+        BEFORE_WRITER.with(|before| *before.borrow_mut() = Some(read_only));
+        BETWEEN_STEPS.with(|between| *between.borrow_mut() = Some(writable));
+        assert_eq!(call(&mut e, "/tmp/m/new"), -30, "{name}");
+        assert_eq!(*first.lock().unwrap(), Some(Ok(())), "{name}");
+        assert_eq!(*second.lock().unwrap(), Some(Ok(())), "{name}");
+        assert_eq!(owner(&e, "/tmp/m/new"), None, "{name}");
     }
+}
+
+/// A name that another thread made just before the mount became read-only is
+/// there: an open opens that file, which stays its maker's.
+#[test]
+fn a_name_made_meanwhile_on_a_read_only_mount_is_there() {
+    for (name, call) in MAKING {
+        let mut e = Env::new();
+        assert_eq!(e.on(CHMOD, "/tmp/m", [0o777, 0]), 0);
+        assert_eq!(e.call(SETFSUID, [1000, 0, 0, 0, 0]), 0);
+        let (read_only, told) = remount(&e, "/tmp/m", mount_flags::READONLY);
+        let fs = e.k.files.fs();
+        BEFORE_WRITER.with(|before| {
+            *before.borrow_mut() = Some(Box::new(move || {
+                fs.open(&Route::from_root("/tmp/m/new"), 0o101, 0o644)
+                    .unwrap();
+                read_only();
+            }));
+        });
+        let wanted = match name {
+            "open" => 0,
+            "bind" => -98,
+            _ => -17,
+        };
+        assert_eq!(call(&mut e, "/tmp/m/new"), wanted, "{name}");
+        assert_eq!(*told.lock().unwrap(), Some(Ok(())), "{name}");
+        assert_eq!(owner(&e, "/tmp/m/new"), Some(0), "{name}");
+    }
+}
+
+/// An open that made a file holds the mount no longer while a fanotify group
+/// answers it.
+#[test]
+fn a_new_file_that_waits_for_an_answer_lets_its_mount_become_read_only() {
+    const NONBLOCK: u64 = 0o4000;
+    const OPEN_PERM_IN_IT: u64 = 0x0800_0000 | 0x1_0000;
+    let mut e = Env::new();
+    assert_eq!(e.on(CHMOD, "/tmp/m", [0o777, 0]), 0);
+    let group = e.call(300, [0x6, 0, 0, 0, 0]) as u64;
+    let at = e.put(0, "/tmp/m");
+    assert_eq!(e.call(301, [group, 1, OPEN_PERM_IN_IT, HERE, at]), 0);
+    let (read_only, told) = remount(&e, "/tmp/m", mount_flags::READONLY);
+    let mut read_only = Some(read_only);
+    assert_eq!(e.call(SETFSUID, [1000, 0, 0, 0, 0]), 0);
+    let path = e.put(0, "/tmp/m/new");
+    assert!(e.call(FORK, [0; 5]) > 0);
+    let (mut k, mut t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let opener = std::thread::spawn(move || {
+        use paludarium_cpu::reg;
+        k.enter_thread(t.tid);
+        t.cpu.gpr[reg::RAX] = OPEN;
+        t.cpu.gpr[reg::RDI] = path;
+        t.cpu.gpr[reg::RSI] = 0o100 | NONBLOCK;
+        t.cpu.gpr[reg::RDX] = 0o600;
+        let rip = t.cpu.rip;
+        k.handle(&mut t, &m, paludarium_types::ExitReason::Syscall { rip });
+        t.cpu.gpr[reg::RAX] as i64
+    });
+    let event = e.put(4, "");
+    let until = Instant::now() + Duration::from_secs(60);
+    while !opener.is_finished() {
+        assert!(Instant::now() < until, "no answer was asked for");
+        if e.call(0, [group, event, 24, 0, 0]) == 24 {
+            if let Some(read_only) = read_only.take() {
+                read_only();
+            }
+            let file = e.m.read_u64(GuestAddr(event + 16)).unwrap() & 0xffff_ffff;
+            // FAN_ALLOW.
+            e.m.write_u64(GuestAddr(event), file | 1 << 32).unwrap();
+            assert_eq!(e.call(1, [group, event, 8, 0, 0]), 8);
+            assert_eq!(e.call(CLOSE, [file, 0, 0, 0, 0]), 0);
+        }
+        std::thread::yield_now();
+    }
+    assert!(opener.join().unwrap() >= 0);
+    assert_eq!(*told.lock().unwrap(), Some(Ok(())));
+    assert_eq!(owner(&e, "/tmp/m/new"), Some(1000));
+}
+
+/// An open that would have made a file and finds a FIFO of another thread's
+/// waits for its other end without holding the mount, and leaves it its owner.
+#[test]
+fn an_open_that_waits_at_anothers_fifo_holds_no_mount() {
+    const NONBLOCK: u64 = 0o4000;
+    let mut e = Env::new();
+    assert_eq!(e.on(CHMOD, "/tmp/m", [0o777, 0]), 0);
+    assert_eq!(e.call(SETFSUID, [1000, 0, 0, 0, 0]), 0);
+    let (read_only, told) = remount(&e, "/tmp/m", mount_flags::READONLY);
+    let fs = e.k.files.fs();
+    BEFORE_WRITER.with(|before| {
+        *before.borrow_mut() = Some(Box::new(move || {
+            fs.make_fifo(&Route::from_root("/tmp/m/new"), 0o666)
+                .unwrap();
+            BEFORE_WRITER.with(|before| *before.borrow_mut() = Some(read_only));
+        }));
+    });
+    assert!(e.on(OPEN, "/tmp/m/new", [0o100 | NONBLOCK, 0o600]) >= 0);
+    assert_eq!(*told.lock().unwrap(), Some(Ok(())));
+    assert_eq!(owner(&e, "/tmp/m/new"), Some(0));
 }
 
 /// A `bind` of a socket that has a name takes the file it made away again.
 #[test]
 fn a_second_bind_leaves_no_file() {
-    let mut e = Env::new();
-    let fd = e.call(SOCKET, [1, 1, 0, 0, 0]) as u64;
-    let at = e.put(0, "\u{1}\0/tmp/m/one");
-    assert_eq!(e.call(BIND, [fd, at, 13, 0, 0]), 0);
-    let told = read_only_between(&e, "/tmp/m");
-    let at = e.put(0, "\u{1}\0/tmp/m/two");
-    assert_eq!(e.call(BIND, [fd, at, 13, 0, 0]), -22);
-    assert_eq!(*told.lock().unwrap(), EBUSY);
-    assert_eq!(e.stat("/tmp/m/two"), -2);
+    for dir in ["/tmp/m", "/dev"] {
+        let mut e = Env::new();
+        let fd = e.call(SOCKET, [1, 1, 0, 0, 0]) as u64;
+        assert_eq!(bound(&mut e, fd, &format!("{dir}/one")), 0);
+        let told = read_only_between(&e, dir);
+        assert_eq!(bound(&mut e, fd, &format!("{dir}/two")), -22, "{dir}");
+        assert_eq!(*told.lock().unwrap(), EBUSY, "{dir}");
+        assert_eq!(e.stat(&format!("{dir}/two")), -2, "{dir}");
+    }
+}
+
+/// The link of a descriptor of a queue, or of the directory of them, changes
+/// the owner as its path does.
+#[test]
+fn a_queue_takes_an_owner_by_a_descriptors_link() {
+    for (path, flags) in [
+        ("/dev/mqueue/name", 0o100),
+        ("/dev/mqueue/name", 0o10_000_000),
+        ("/dev/mqueue", 0),
+        ("/dev/mqueue", 0o10_000_000),
+    ] {
+        let mut e = Env::new();
+        assert!(e.on(OPEN, "/dev/mqueue/name", [0o100, 0o600]) >= 0);
+        let fd = e.on(OPEN, path, [flags, 0o600]);
+        assert!(fd >= 0, "{path}");
+        for (n, link) in ["/proc/self/fd", "/dev/fd"].into_iter().enumerate() {
+            let (link, id) = (format!("{link}/{fd}"), 5 + n as u64);
+            assert_eq!(e.on(CHOWN, &link, [id, id]), 0, "{path} {link}");
+            let stat = e.k.files.descriptor(fd as u64).unwrap().file.stat();
+            assert_eq!(u64::from(stat.unwrap().uid), id, "{path} {link}");
+        }
+    }
 }
 
 /// `chown` takes the set-user-ID bit and the capabilities with the old owner.

@@ -196,9 +196,27 @@ pub(crate) fn want_write_whole(
 }
 /// What keeps the mount of the directory of the new name `path` writable, for
 /// a call to hold from before it makes the file until that is its own
-/// ([`own`]). None on a read-only one, which the making itself refuses.
-pub(crate) fn while_made(files: &Files, path: &Route) -> Option<MountPin> {
-    want_write_whole(files, &path.parent(), true).ok().flatten()
+/// ([`own`]). It is `EROFS` on one that became read-only since the call's
+/// checks, so that nothing is made there if it is writable again, and `EEXIST`
+/// first where another thread made the name meanwhile. None where mounts allow
+/// all.
+pub(crate) fn while_made(files: &Files, path: &Route) -> Result<Option<MountPin>, Errno> {
+    if !path.starts_with(b"/") {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    crate::page_cache::before_writer();
+    let Some(mount) = files.fs().held_mount(&path.parent(), true) else {
+        return Ok(None);
+    };
+    mount.writer().map(Some).map_err(|error| {
+        #[cfg(test)]
+        crate::page_cache::between_steps();
+        match files.fs().metadata(path, false) {
+            Ok(_) => Errno::EEXIST,
+            Err(_) => error,
+        }
+    })
 }
 /// [`want_write`] for the file `d` holds: of the mount it was opened on,
 /// wherever that is now, not of the one its path leads to. A namespace's file
@@ -1336,7 +1354,8 @@ pub(crate) fn create(
 /// user ID, and its filesystem group ID unless the directory `parent` is
 /// set-group-ID, whose group the file already took. In a mounted host
 /// directory these are kept for the run, not on the host file. The caller
-/// holds [`while_made`] since before it made the file.
+/// holds the mount writable since before it made the file: by [`while_made`],
+/// or by having it open to write.
 pub(crate) fn own(
     files: &Files,
     creds: &Credentials,

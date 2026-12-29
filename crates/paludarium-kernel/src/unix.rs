@@ -626,7 +626,7 @@ impl UnixSocket {
         // Landlock's MAKE_SOCK on its directory, for a name not there yet.
         crate::files::landlock_name(c, &full, crate::landlock::MAKE_SOCK)?;
         // Until the file is the thread's own, or gone again.
-        let _writes = crate::permissions::while_made(c.files, &full);
+        let _writes = crate::permissions::while_made(c.files, &full).map_err(in_use)?;
         let stat = c
             .files
             .fs()

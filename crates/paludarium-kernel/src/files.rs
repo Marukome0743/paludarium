@@ -272,6 +272,9 @@ struct Starts {
     /// The mount the root left, if it did.
     root_left: std::cell::RefCell<Option<Option<Left>>>,
     descriptors: std::cell::RefCell<Vec<(u64, Box<Descriptor>)>>,
+    /// What keeps the mount writable on which the running open makes a file,
+    /// until that is the thread's own ([`crate::permissions::while_made`]).
+    making: std::cell::RefCell<Option<MountPin>>,
 }
 impl Clone for Starts {
     fn clone(&self) -> Self {
@@ -1388,8 +1391,10 @@ impl Files {
             .clone()
     }
     /// Lets go of the files the running call's paths started from, before it
-    /// waits: another thread may close them.
+    /// waits: another thread may close them. So may one make the mount
+    /// read-only on which the call found a file that it would have made.
     pub(crate) fn let_go_of_starts(&self) {
+        self.starts.making.take();
         self.starts.descriptors.borrow_mut().clear();
     }
     fn machine_fs(&self) -> Arc<dyn FileSystem> {
@@ -6131,6 +6136,8 @@ fn chown_path(
     gid: u64,
 ) -> Result<u64, Errno> {
     match reached_to_change(c, path, follow, true)? {
+        // One of the kernel's own may be a queue, which its path reaches.
+        Some((Followed::Path { path, follow }, None)) => chown_path(c, &path, follow, uid, gid),
         Some((Followed::Path { path, follow }, writes)) => {
             chown_there(c, (&path, follow), writes, uid, gid)
         }
@@ -12165,8 +12172,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             }
             // Its set-user-ID and set-group-ID bits are not the call's to give.
             let mode = mode as u32 & 0o1777 & !c.files.umask();
-            let _writes =
-                (created.as_ref()).and_then(|_| crate::permissions::while_made(c.files, &p));
+            let _writes = (created.as_ref())
+                .map(|_| crate::permissions::while_made(c.files, &p))
+                .transpose()?;
             c.files.fs().mkdir(&p, mode)?;
             if let Some(parent) = created {
                 crate::permissions::own(c.files, &c.process.credentials, &p, false, &parent);
@@ -12263,8 +12271,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if landlock_named(c, &p).is_some_and(|(_, there)| there.is_none()) {
                 landlock_name(c, &p, crate::landlock::MAKE_SYM)?;
             }
-            let _writes =
-                (created.as_ref()).and_then(|_| crate::permissions::while_made(c.files, &p));
+            let _writes = (created.as_ref())
+                .map(|_| crate::permissions::while_made(c.files, &p))
+                .transpose()?;
             c.files.fs().symlink(&target, &p)?;
             if let Some(parent) = created {
                 crate::permissions::own(c.files, &c.process.credentials, &p, false, &parent);
@@ -14527,6 +14536,7 @@ pub(crate) fn open_with(
     const O_DIRECTORY: u32 = 0o200000;
     const O_TMPFILE: u32 = 0o20000000 | O_DIRECTORY;
     const O_CREAT: u32 = 0o100;
+    const O_EXCL: u32 = 0o200;
     let (p, mut shown) = match generated_place(c, &p, flags & O_NOFOLLOW == 0) {
         Some((file, shown)) => (file, Some(shown)),
         None => (p, None),
@@ -14688,8 +14698,23 @@ pub(crate) fn open_with(
             {
                 return Err(Errno::ENOTDIR);
             }
-            let _writes = (created.as_ref())
-                .and_then(|_| crate::permissions::while_made(c.files, named_or_made));
+            let writes = (created.as_ref())
+                .map(|_| crate::permissions::while_made(c.files, named_or_made))
+                .transpose();
+            let (created, granted, writes) = match writes {
+                // Another thread made the name since: that file is opened, and
+                // none is made.
+                Err(Errno::EEXIST) if flags & O_EXCL == 0 => {
+                    let there = c.files.fs().metadata(named_or_made, true)?;
+                    if there.mode & 0o170_000 == DIRECTORY {
+                        return Err(Errno::EISDIR);
+                    }
+                    (None, granted & !O_CREAT, None)
+                }
+                writes => (created, granted, writes?.flatten()),
+            };
+            let holds = writes.is_some();
+            c.files.starts.making.replace(writes);
             // Its `FAN_OPEN_PERM`, asked once Landlock's check passed (as
             // `do_dentry_open` calls `security_file_open` first), waits for
             // the groups' answers, then its `IN_OPEN`; a file refused or
@@ -14714,10 +14739,16 @@ pub(crate) fn open_with(
                 Ok((PathOnly::of(file, flags), path))
             });
             let opened = opened.inspect(|_| {
-                if let Some(parent) = created {
+                // Not one of another thread's, which the open let go of the
+                // mount to wait for.
+                let made = c.files.starts.making.borrow().is_some() == holds;
+                if let Some(parent) = created.filter(|_| made) {
                     crate::permissions::own(c.files, &c.process.credentials, &p, true, &parent);
                 }
-            })?;
+            });
+            // Before it waits for any answer.
+            c.files.starts.making.take();
+            let opened = opened?;
             // `do_dentry_open`: `O_DIRECT` without `FMODE_CAN_ODIRECT` is
             // refused once the file is open (a FIFO too, unlike
             // `F_SETFL`), so a file it created stays, with no `IN_OPEN`.
@@ -21030,7 +21061,9 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
         crate::permissions::new_mode(&c.process.credentials, parent, mode)
     });
     let permissions = permissions & 0o7777 & !c.files.umask();
-    let _writes = (created.as_ref()).and_then(|_| crate::permissions::while_made(c.files, &p));
+    let _writes = (created.as_ref())
+        .map(|_| crate::permissions::while_made(c.files, &p))
+        .transpose()?;
     match kind {
         0o010000 => {
             c.files.fs().make_fifo(&p, permissions)?;

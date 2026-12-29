@@ -178,22 +178,25 @@ fn a_link_keeps_its_name_while_another_is_looked_up() {
     }
 }
 /// A name by another spelling is told also in a directory that may be searched
-/// and not listed, which a Unix host's modes tell apart.
-#[cfg(unix)]
+/// and not listed, of a file with several links too, where the host itself
+/// tells a file's name.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_spelling_is_told_where_no_name_is_listed() {
     let x = Fixture::new();
     x.fs().mkdir(b"Sub", 0o755).unwrap();
     x.fs().open(b"One", 66, 0o600).unwrap();
+    x.fs().open(b"Two", 66, 0o600).unwrap();
+    x.fs().link(b"Two", b"Other").unwrap();
     let folds = x.fs().metadata(b"SUB", false).is_ok();
     let mode = |mode| {
         let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
         std::fs::set_permissions(x.root.join("root"), mode).unwrap();
     };
     mode(0o311);
-    let told = [&b"SUB"[..], b"ONE"].map(|name| x.fs().listed_name(name));
+    let told = [&b"SUB"[..], b"ONE", b"TWO"].map(|name| x.fs().listed_name(name));
     mode(0o755);
-    let wanted = [&b"Sub"[..], b"One"].map(|name| folds.then(|| name.to_vec()));
+    let wanted = [&b"Sub"[..], b"One", b"Two"].map(|name| folds.then(|| name.to_vec()));
     assert_eq!(told, wanted);
 }
 #[test]

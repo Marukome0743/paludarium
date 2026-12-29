@@ -6164,7 +6164,8 @@ kernel.
   `sock_alloc` leaves it, and a pipe's the time it is made, which its
   reads and writes leave (`anon_pipe_write`). A write that puts bytes in a
   FIFO stamps its time, on its file too while a name still names it
-  (`fifo_pipe_write`). A FIFO's descriptor sets its file's times, and
+  (`fifo_pipe_write`), unless the mount that its writer was opened on is
+  read-only. A FIFO's descriptor sets its file's times, and
   the times set on a FIFO's file show in its open descriptors too; so do
   the mode and owner, which `fchmod` and `fchown` of a descriptor also set
   on its file while its name still names it, as they are one inode on
