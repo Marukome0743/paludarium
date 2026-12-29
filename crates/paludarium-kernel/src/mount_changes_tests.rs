@@ -273,22 +273,94 @@ fn a_new_file_is_its_makers_on_a_mount_that_stays_writable() {
     }
 }
 
-/// None is made on a mount that was read-only when the call asked it, though
-/// it is writable again by the time the file would be made.
+/// None is made on a mount that becomes read-only just before the call would
+/// make it.
 #[test]
 fn a_refused_file_is_not_made_after_all() {
     for (name, call) in MAKING {
         let mut e = Env::new();
         assert_eq!(e.on(CHMOD, "/tmp/m", [0o777, 0]), 0);
         assert_eq!(e.call(SETFSUID, [1000, 0, 0, 0, 0]), 0);
-        let (read_only, first) = remount(&e, "/tmp/m", mount_flags::READONLY);
-        let (writable, second) = remount(&e, "/tmp/m", 0);
+        let (read_only, told) = remount(&e, "/tmp/m", mount_flags::READONLY);
         BEFORE_WRITER.with(|before| *before.borrow_mut() = Some(read_only));
-        BETWEEN_STEPS.with(|between| *between.borrow_mut() = Some(writable));
         assert_eq!(call(&mut e, "/tmp/m/new"), -30, "{name}");
-        assert_eq!(*first.lock().unwrap(), Some(Ok(())), "{name}");
-        assert_eq!(*second.lock().unwrap(), Some(Ok(())), "{name}");
+        assert_eq!(*told.lock().unwrap(), Some(Ok(())), "{name}");
         assert_eq!(owner(&e, "/tmp/m/new"), None, "{name}");
+    }
+}
+
+/// On a read-only mount a call that would make a file tells what is wrong with
+/// the name first.
+#[test]
+fn a_wrong_name_comes_before_a_read_only_mount() {
+    let mut e = Env::new();
+    assert_eq!(e.on(CHMOD, "/tmp/m", [0o777, 0]), 0);
+    assert_eq!(e.mount("/tmp/m", MS_REMOUNT | MS_BIND | MS_RDONLY), 0);
+    assert_eq!(e.call(SETFSUID, [1000, 0, 0, 0, 0]), 0);
+    let long = format!("/tmp/m/{}", "n".repeat(256));
+    for flags in [0o100, 0o101, 0o102, 0o300] {
+        assert_eq!(e.on(OPEN, &long, [flags, 0o600]), -36, "{flags:o}");
+    }
+    for (path, error) in [
+        ("/tmp/m/missing/s", -2),
+        ("/tmp/m/f/s", -20),
+        ("/tmp/m/f", -98),
+        ("/tmp/m/s", -30),
+    ] {
+        let fd = e.call(SOCKET, [1, 1, 0, 0, 0]) as u64;
+        assert_eq!(bound(&mut e, fd, path), error, "{path}");
+    }
+}
+
+/// Another thread points the link `/tmp/l` to `/tmp/w` just before this one's
+/// next call takes write access to a mount.
+fn lead_to_w(e: &Env) {
+    let fs = e.k.files.fs();
+    BEFORE_WRITER.with(|before| {
+        *before.borrow_mut() = Some(Box::new(move || {
+            let link = Route::from_root("/tmp/l");
+            fs.unlink(&link, false).unwrap();
+            fs.symlink(b"/tmp/w", &link).unwrap();
+        }));
+    });
+}
+
+/// A new file is its maker's on the mount it was made on, whichever the links
+/// to it are on, or led to when the call began.
+#[test]
+fn a_new_file_is_held_on_the_mount_it_was_made_on() {
+    const CHDIR: u64 = 80;
+    // A link on a read-only mount leads to a name on another.
+    for flags in [0o100, 0o101, 0o102] {
+        let mut e = Env::new();
+        assert_eq!(e.on(MKDIR, "/tmp/w", [0o755, 0]), 0);
+        assert_eq!(e.mount("/tmp/w", 0), 0);
+        assert_eq!(e.on(CHMOD, "/tmp/w", [0o777, 0]), 0);
+        assert_eq!(e.two(SYMLINK, "/tmp/w/new", "/tmp/m/to"), 0);
+        assert_eq!(e.two(SYMLINK, "/proc/self/cwd/to", "/tmp/l"), 0);
+        assert_eq!(e.mount("/tmp/m", MS_REMOUNT | MS_BIND | MS_RDONLY), 0);
+        assert_eq!(e.on(CHDIR, "/tmp/m", [0, 0]), 0);
+        assert_eq!(e.call(SETFSUID, [1000, 0, 0, 0, 0]), 0);
+        let told = read_only_between(&e, "/tmp/w");
+        assert!(e.on(OPEN, "/tmp/l", [flags, 0o600]) >= 0, "{flags:o}");
+        assert_eq!(*told.lock().unwrap(), EBUSY, "{flags:o}");
+        assert_eq!(owner(&e, "/tmp/w/new"), Some(1000), "{flags:o}");
+    }
+    // Another thread points a link on the way to another mount.
+    for (name, call) in MAKING {
+        let mut e = Env::new();
+        assert_eq!(e.on(MKDIR, "/tmp/w", [0o755, 0]), 0);
+        assert_eq!(e.mount("/tmp/w", 0), 0);
+        for dir in ["/tmp/w", "/tmp/m"] {
+            assert_eq!(e.on(CHMOD, dir, [0o777, 0]), 0);
+        }
+        assert_eq!(e.two(SYMLINK, "/tmp/m", "/tmp/l"), 0);
+        assert_eq!(e.call(SETFSUID, [1000, 0, 0, 0, 0]), 0);
+        let told = read_only_between(&e, "/tmp/w");
+        lead_to_w(&e);
+        assert_eq!(call(&mut e, "/tmp/l/new"), 0, "{name}");
+        assert_eq!(*told.lock().unwrap(), EBUSY, "{name}");
+        assert_eq!(owner(&e, "/tmp/w/new"), Some(1000), "{name}");
     }
 }
 
@@ -371,24 +443,81 @@ fn a_new_file_that_waits_for_an_answer_lets_its_mount_become_read_only() {
 }
 
 /// An open that would have made a file and finds a FIFO of another thread's
-/// waits for its other end without holding the mount, and leaves it its owner.
+/// waits for its other end without holding the mount, and leaves it its owner,
+/// also where the mount stays writable.
 #[test]
 fn an_open_that_waits_at_anothers_fifo_holds_no_mount() {
     const NONBLOCK: u64 = 0o4000;
+    for remounted in [true, false] {
+        let mut e = Env::new();
+        assert_eq!(e.on(CHMOD, "/tmp/m", [0o777, 0]), 0);
+        assert_eq!(e.call(SETFSUID, [1000, 0, 0, 0, 0]), 0);
+        let (read_only, told) = remount(&e, "/tmp/m", mount_flags::READONLY);
+        let fs = e.k.files.fs();
+        BEFORE_WRITER.with(|before| {
+            *before.borrow_mut() = Some(Box::new(move || {
+                fs.make_fifo(&Route::from_root("/tmp/m/new"), 0o666)
+                    .unwrap();
+                if remounted {
+                    BEFORE_WRITER.with(|before| *before.borrow_mut() = Some(read_only));
+                }
+            }));
+        });
+        assert!(e.on(OPEN, "/tmp/m/new", [0o100 | NONBLOCK, 0o600]) >= 0);
+        assert_eq!(*told.lock().unwrap(), remounted.then_some(Ok(())));
+        assert_eq!(owner(&e, "/tmp/m/new"), Some(0));
+    }
+}
+
+/// An open that would have made a file and finds one of another thread's with
+/// a lease on it waits for that without holding the mount.
+#[test]
+fn an_open_that_waits_for_a_lease_holds_no_mount() {
+    const FCNTL: u64 = 72;
+    const SETLEASE: u64 = 1024;
+    const GETLEASE: u64 = 1025;
     let mut e = Env::new();
     assert_eq!(e.on(CHMOD, "/tmp/m", [0o777, 0]), 0);
-    assert_eq!(e.call(SETFSUID, [1000, 0, 0, 0, 0]), 0);
+    let fd = e.on(OPEN, "/tmp/m/leased", [0o100, 0o666]) as u64;
+    assert_eq!(e.on(CHMOD, "/tmp/m/leased", [0o666, 0]), 0);
+    // A write lease.
+    assert_eq!(e.call(FCNTL, [fd, SETLEASE, 1, 0, 0]), 0);
     let (read_only, told) = remount(&e, "/tmp/m", mount_flags::READONLY);
     let fs = e.k.files.fs();
-    BEFORE_WRITER.with(|before| {
-        *before.borrow_mut() = Some(Box::new(move || {
-            fs.make_fifo(&Route::from_root("/tmp/m/new"), 0o666)
-                .unwrap();
-            BEFORE_WRITER.with(|before| *before.borrow_mut() = Some(read_only));
-        }));
+    let path = e.put(0, "/tmp/m/new");
+    assert!(e.call(FORK, [0; 5]) > 0);
+    let (mut k, mut t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let opener = std::thread::spawn(move || {
+        use paludarium_cpu::reg;
+        BEFORE_WRITER.with(|before| {
+            *before.borrow_mut() = Some(Box::new(move || {
+                let [old, new] = ["/tmp/m/leased", "/tmp/m/new"].map(Route::from_root);
+                fs.rename_with(&old, &new, 0).unwrap();
+            }));
+        });
+        k.enter_thread(t.tid);
+        let mut call = |t: &mut crate::Thread, n, a: [u64; 3]| {
+            t.cpu.gpr[reg::RAX] = n;
+            t.cpu.gpr[reg::RDI] = a[0];
+            t.cpu.gpr[reg::RSI] = a[1];
+            t.cpu.gpr[reg::RDX] = a[2];
+            let rip = t.cpu.rip;
+            k.handle(t, &m, paludarium_types::ExitReason::Syscall { rip });
+            t.cpu.gpr[reg::RAX] as i64
+        };
+        assert_eq!(call(&mut t, SETFSUID, [1000, 0, 0]), 0);
+        call(&mut t, OPEN, [path, 0o100, 0o600])
     });
-    assert!(e.on(OPEN, "/tmp/m/new", [0o100 | NONBLOCK, 0o600]) >= 0);
+    let until = Instant::now() + Duration::from_secs(60);
+    while e.call(FCNTL, [fd, GETLEASE, 0, 0, 0]) == 1 {
+        assert!(!opener.is_finished() && Instant::now() < until, "no wait");
+        std::thread::yield_now();
+    }
+    read_only();
     assert_eq!(*told.lock().unwrap(), Some(Ok(())));
+    assert_eq!(e.call(FCNTL, [fd, SETLEASE, 2, 0, 0]), 0);
+    assert!(opener.join().unwrap() >= 0);
     assert_eq!(owner(&e, "/tmp/m/new"), Some(0));
 }
 
@@ -447,6 +576,23 @@ fn a_new_owner_and_the_lost_rights_are_one_change() {
     fs.with_xattrs(&file, false, &mut |map| left = map.len())
         .unwrap();
     assert_eq!(left, 0);
+    // They are of the mount it reached, wherever a link on the way led first.
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/w", [0o755, 0]), 0);
+    assert_eq!(e.mount("/tmp/w", 0), 0);
+    assert!(e.on(OPEN, "/tmp/w/f", [0o100, 0o600]) >= 0);
+    for file in ["/tmp/m/f", "/tmp/w/f"] {
+        assert_eq!(e.on(CHMOD, file, [0o4755, 0]), 0);
+    }
+    assert_eq!(e.two(SYMLINK, "/tmp/m", "/tmp/l"), 0);
+    let told = read_only_between(&e, "/tmp/w");
+    lead_to_w(&e);
+    assert_eq!(e.on(CHOWN, "/tmp/l/f", [7, 7]), 0);
+    assert_eq!(*told.lock().unwrap(), EBUSY);
+    let stat = (e.k.files.fs())
+        .metadata(&Route::from_root("/tmp/w/f"), false)
+        .unwrap();
+    assert_eq!((stat.uid, stat.mode & 0o7777), (7, 0o755));
 }
 
 /// A change by a descriptor's link asks the mount the file was opened on, also
@@ -454,7 +600,15 @@ fn a_new_owner_and_the_lost_rights_are_one_change() {
 #[test]
 fn a_change_by_a_descriptors_link_asks_its_own_mount_alone() {
     type ByLink = fn(&mut Env, &str) -> i64;
-    let calls: [(&str, ByLink); 3] = [
+    let calls: [(&str, ByLink); 5] = [
+        ("setxattr", |e, link| {
+            let (at, name) = (e.put(0, link), e.put(1, "user.new"));
+            e.call(SETXATTR, [at, name, name, 4, 0])
+        }),
+        ("removexattr", |e, link| {
+            let (at, name) = (e.put(0, link), e.put(1, "user.old"));
+            e.call(REMOVEXATTR, [at, name, 0, 0, 0])
+        }),
         ("chmod", |e, link| e.on(CHMOD, link, [0o640, 0])),
         ("chown", |e, link| e.on(CHOWN, link, [7, 7])),
         ("utimensat", |e, link| {
@@ -466,6 +620,8 @@ fn a_change_by_a_descriptors_link_asks_its_own_mount_alone() {
         let mut e = Env::new();
         let fd = e.on(OPEN, "/tmp/m/f", [0, 0]);
         assert!(fd >= 0);
+        let (at, old) = (e.put(0, "/tmp/m/f"), e.put(1, "user.old"));
+        assert_eq!(e.call(SETXATTR, [at, old, old, 4, 0]), 0);
         assert_eq!(e.bind("/tmp/m", "/tmp/m"), 0);
         let told = read_only_between(&e, "/tmp/m");
         let link = format!("/proc/self/fd/{fd}");

@@ -196,8 +196,11 @@ fn a_spelling_is_told_where_no_name_is_listed() {
     mode(0o311);
     let told = [&b"SUB"[..], b"ONE", b"TWO"].map(|name| x.fs().listed_name(name));
     mode(0o755);
-    let wanted = [&b"Sub"[..], b"One", b"Two"].map(|name| folds.then(|| name.to_vec()));
-    assert_eq!(told, wanted);
+    let [sub, one, two] = told;
+    let wanted = |name: &[u8]| folds.then(|| name.to_vec());
+    assert_eq!((sub, one), (wanted(b"Sub"), wanted(b"One")));
+    // The host may give either link, if another process looks one up meanwhile.
+    assert!([wanted(b"Two"), wanted(b"Other")].contains(&two), "{two:?}");
 }
 #[test]
 fn macos_fs_flock_contention() {

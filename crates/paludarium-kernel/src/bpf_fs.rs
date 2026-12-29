@@ -141,10 +141,16 @@ pub(crate) fn pin(
         crate::permissions::may_create(creds, parent)?;
     }
     let mode = 0o600 & !c.files.umask();
-    let _writes = crate::permissions::while_made(c.files, &p)?;
+    #[cfg(test)]
+    crate::page_cache::before_writer();
+    // Held until the file is the thread's own.
+    let writes = at.mount.writer().map_err(|error| {
+        let there = c.files.fs().metadata(&p, false).is_ok();
+        if there { Errno::EEXIST } else { error }
+    })?;
     at.fs.make_object(&at.path, mode, object)?;
     if let Some(parent) = &found.parent {
-        crate::permissions::own(c.files, creds, &p, false, parent);
+        crate::permissions::own(c.files, creds, &p, false, parent, Some(&writes));
     } else {
         let group = c
             .files
@@ -154,7 +160,8 @@ pub(crate) fn pin(
             .filter(|d| d.mode & 0o2000 == 0)
             .map(|_| creds.fsgid);
         let _ = crate::inotify::unnoticed(|| {
-            c.files.fs().set_owner(&p, false, Some(creds.fsuid), group)
+            let fs = c.files.fs().allowed_by(Some(&writes));
+            fs.set_owner(&p, false, Some(creds.fsuid), group)
         });
     }
     c.files.caches.notify.created(&*c.files.namespaced(), &p);

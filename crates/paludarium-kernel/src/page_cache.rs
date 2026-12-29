@@ -1803,10 +1803,10 @@ struct Cut {
 }
 #[cfg(test)]
 thread_local! {
-    /// Run once by this thread's next open before it takes write access to its
-    /// mount, all it asks before that being done; or, of a FIFO, before it
-    /// waits for the other end, and of a queue, before it is made or emptied,
-    /// with that access taken.
+    /// Run once by this thread's next call that makes a file, or by its next
+    /// open, before it takes write access to the mount, all it asks before that
+    /// being done; or, of a FIFO, before it waits for the other end, and of a
+    /// queue, before it is made or emptied, with that access taken.
     pub(crate) static BEFORE_WRITER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -1819,7 +1819,7 @@ pub(crate) fn before_writer() {
 #[cfg(test)]
 thread_local! {
     /// Run once by this thread's next call that changes a file in several
-    /// steps, between two of them.
+    /// steps, between two of them, the first of which may be to ask the mount.
     pub(crate) static BETWEEN_STEPS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -2998,6 +2998,12 @@ impl HostFs for CoherentFs {
         };
         // Until the description holds write access of its own.
         let made = on.as_mut().and_then(|found| found.making.take());
+        // Or until a new file is its maker's own.
+        let keep = |made: Option<paludarium_vfs::MountPin>| {
+            if let Some(made) = made.filter(|_| flags & O_CREAT != 0) {
+                made.keep_writer();
+            }
+        };
         let on = match on {
             Some(found) => OnMount::on(Some(found.mount), found.pin.map(|pin| pin.unique())),
             None => OnMount::at(&*self.inner, path, follow),
@@ -3029,7 +3035,7 @@ impl HostFs for CoherentFs {
         .writing(flags)?;
         if later {
             let file = file.emptying(flags)?.opened(flags);
-            drop(made);
+            keep(made);
             // `handle_truncate`, after the open: at once where nobody was
             // asked.
             if !file.held.load(Ordering::SeqCst) {
@@ -3037,7 +3043,7 @@ impl HostFs for CoherentFs {
             }
             return Ok(Arc::new(file));
         }
-        drop(made);
+        keep(made);
         let file = file.opened(flags);
         if flags & O_TRUNC != 0
             && let Some(cache) = file.cache()

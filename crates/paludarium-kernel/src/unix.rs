@@ -625,15 +625,12 @@ impl UnixSocket {
         }
         // Landlock's MAKE_SOCK on its directory, for a name not there yet.
         crate::files::landlock_name(c, &full, crate::landlock::MAKE_SOCK)?;
-        // Until the file is the thread's own, or gone again.
-        let _writes = crate::permissions::while_made(c.files, &full).map_err(in_use)?;
-        let stat = c
-            .files
-            .fs()
-            .make_socket(&full, 0o777 & !c.files.umask())
-            .map_err(in_use)?;
+        let mode = 0o777 & !c.files.umask();
+        // Held until the file is the thread's own, or gone again.
+        let (made, writes) = crate::permissions::making(|| c.files.fs().make_socket(&full, mode));
+        let stat = made.map_err(in_use)?;
         if let Some(parent) = parent {
-            crate::permissions::own(c.files, creds, &full, false, &parent);
+            crate::permissions::own(c.files, creds, &full, false, &parent, writes.as_ref());
         }
         let key = inode(c, &full, stat.inode);
         let mut s = self.lock();
@@ -641,7 +638,8 @@ impl UnixSocket {
             drop(s);
             #[cfg(test)]
             crate::page_cache::between_steps();
-            let _ = c.files.fs().unlink(&full, false);
+            let fs = c.files.fs().allowed_by(writes.as_ref());
+            let _ = fs.unlink(&full, false);
             return Err(Errno::EINVAL);
         }
         self.names.files().insert(key, Weak::clone(&self.this));

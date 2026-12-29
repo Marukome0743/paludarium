@@ -272,9 +272,6 @@ struct Starts {
     /// The mount the root left, if it did.
     root_left: std::cell::RefCell<Option<Option<Left>>>,
     descriptors: std::cell::RefCell<Vec<(u64, Box<Descriptor>)>>,
-    /// What keeps the mount writable on which the running open makes a file,
-    /// until that is the thread's own ([`crate::permissions::while_made`]).
-    making: std::cell::RefCell<Option<MountPin>>,
 }
 impl Clone for Starts {
     fn clone(&self) -> Self {
@@ -1391,10 +1388,8 @@ impl Files {
             .clone()
     }
     /// Lets go of the files the running call's paths started from, before it
-    /// waits: another thread may close them. So may one make the mount
-    /// read-only on which the call found a file that it would have made.
+    /// waits: another thread may close them.
     pub(crate) fn let_go_of_starts(&self) {
-        self.starts.making.take();
         self.starts.descriptors.borrow_mut().clear();
     }
     fn machine_fs(&self) -> Arc<dyn FileSystem> {
@@ -2827,9 +2822,11 @@ impl Files {
             let _ = self.fs().unlink(&path, false);
         }
         let parent = crate::permissions::open(self, creds, AT_FDCWD, b"core", FLAGS, None, None)?;
-        let file = self.fs().open(&path, FLAGS, 0o600 & !self.umask())?;
+        let mode = 0o600 & !self.umask();
+        let (file, writes) = crate::permissions::making(|| self.fs().open(&path, FLAGS, mode));
+        let file = file?;
         if let Some(parent) = parent {
-            crate::permissions::own(self, creds, &path, false, &parent);
+            crate::permissions::own(self, creds, &path, false, &parent, writes.as_ref());
         }
         Ok(file)
     }
@@ -6159,15 +6156,16 @@ fn chown_there(
         return change_generated_file(c, path, follow, None, Change::Owner(uid, gid));
     }
     let stat = c.files.fs().metadata(path, follow)?;
-    // One access for all that it changes (`chown_common`).
-    let writes = match writes {
-        None => crate::permissions::want_write_whole(c.files, path, follow)?,
-        writes => writes,
-    };
-    let fs = c.files.fs().allowed_by(writes.as_ref());
+    if writes.is_none() {
+        crate::permissions::want_write(c.files, path, follow)?;
+    }
     let (uid, gid) = owner_ids(c, uid, gid)?;
     let keeps_sgid = crate::permissions::chown(&c.process.credentials, &stat, uid, gid)?;
-    fs.set_owner(path, follow, uid, gid)?;
+    let fs = c.files.fs().allowed_by(writes.as_ref());
+    // One access for all that it changes (`chown_common`).
+    let (changed, writes) = crate::permissions::making(|| fs.set_owner(path, follow, uid, gid));
+    changed?;
+    let fs = c.files.fs().allowed_by(writes.as_ref());
     #[cfg(test)]
     crate::page_cache::between_steps();
     if let Some(mode) = mode_after_chown(stat.mode, keeps_sgid) {
@@ -12172,12 +12170,11 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             }
             // Its set-user-ID and set-group-ID bits are not the call's to give.
             let mode = mode as u32 & 0o1777 & !c.files.umask();
-            let _writes = (created.as_ref())
-                .map(|_| crate::permissions::while_made(c.files, &p))
-                .transpose()?;
-            c.files.fs().mkdir(&p, mode)?;
+            let (made, writes) = crate::permissions::making(|| c.files.fs().mkdir(&p, mode));
+            made?;
             if let Some(parent) = created {
-                crate::permissions::own(c.files, &c.process.credentials, &p, false, &parent);
+                let creds = &c.process.credentials;
+                crate::permissions::own(c.files, creds, &p, false, &parent, writes.as_ref());
             }
             Ok(0)
         }
@@ -12271,12 +12268,11 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if landlock_named(c, &p).is_some_and(|(_, there)| there.is_none()) {
                 landlock_name(c, &p, crate::landlock::MAKE_SYM)?;
             }
-            let _writes = (created.as_ref())
-                .map(|_| crate::permissions::while_made(c.files, &p))
-                .transpose()?;
-            c.files.fs().symlink(&target, &p)?;
+            let (made, writes) = crate::permissions::making(|| c.files.fs().symlink(&target, &p));
+            made?;
             if let Some(parent) = created {
-                crate::permissions::own(c.files, &c.process.credentials, &p, false, &parent);
+                let creds = &c.process.credentials;
+                crate::permissions::own(c.files, creds, &p, false, &parent, writes.as_ref());
             }
             Ok(0)
         }
@@ -14536,7 +14532,6 @@ pub(crate) fn open_with(
     const O_DIRECTORY: u32 = 0o200000;
     const O_TMPFILE: u32 = 0o20000000 | O_DIRECTORY;
     const O_CREAT: u32 = 0o100;
-    const O_EXCL: u32 = 0o200;
     let (p, mut shown) = match generated_place(c, &p, flags & O_NOFOLLOW == 0) {
         Some((file, shown)) => (file, Some(shown)),
         None => (p, None),
@@ -14698,23 +14693,8 @@ pub(crate) fn open_with(
             {
                 return Err(Errno::ENOTDIR);
             }
-            let writes = (created.as_ref())
-                .map(|_| crate::permissions::while_made(c.files, named_or_made))
-                .transpose();
-            let (created, granted, writes) = match writes {
-                // Another thread made the name since: that file is opened, and
-                // none is made.
-                Err(Errno::EEXIST) if flags & O_EXCL == 0 => {
-                    let there = c.files.fs().metadata(named_or_made, true)?;
-                    if there.mode & 0o170_000 == DIRECTORY {
-                        return Err(Errno::EISDIR);
-                    }
-                    (None, granted & !O_CREAT, None)
-                }
-                writes => (created, granted, writes?.flatten()),
-            };
-            let holds = writes.is_some();
-            c.files.starts.making.replace(writes);
+            // What keeps the mount writable that the open made a file on.
+            let mut writes = None;
             // Its `FAN_OPEN_PERM`, asked once Landlock's check passed (as
             // `do_dentry_open` calls `security_file_open` first), waits for
             // the groups' answers, then its `IN_OPEN`; a file refused or
@@ -14726,7 +14706,14 @@ pub(crate) fn open_with(
                     let mode = created.as_ref().map_or(mode, |parent| {
                         crate::permissions::new_mode(&c.process.credentials, parent, mode)
                     });
-                    open_granted(c, &p, (flags, granted), mode)?
+                    let mut open = || open_granted(c, &p, (flags, granted), mode);
+                    let (made, held) = if created.is_some() {
+                        crate::permissions::making(open)
+                    } else {
+                        (open(), None)
+                    };
+                    writes = held;
+                    made?
                 };
                 // A generated file that is no directory, as `do_open` refuses
                 // it (an `O_TMPFILE` open has `O_DIRECTORY` too), or as the walk
@@ -14738,16 +14725,20 @@ pub(crate) fn open_with(
                 }
                 Ok((PathOnly::of(file, flags), path))
             });
-            let opened = opened.inspect(|_| {
-                // Not one of another thread's, which the open let go of the
-                // mount to wait for.
-                let made = c.files.starts.making.borrow().is_some() == holds;
-                if let Some(parent) = created.filter(|_| made) {
-                    crate::permissions::own(c.files, &c.process.credentials, &p, true, &parent);
+            let opened = opened.inspect(|(file, _)| {
+                // An open makes regular files alone: another is one that
+                // another thread made meanwhile.
+                let made = |file: &Arc<dyn FileHandle>| {
+                    file.stat()
+                        .is_ok_and(|stat| stat.mode & 0o170000 == 0o100000)
+                };
+                if let Some(parent) = created.filter(|_| made(file)) {
+                    let creds = &c.process.credentials;
+                    crate::permissions::own(c.files, creds, &p, true, &parent, writes.as_ref());
                 }
             });
             // Before it waits for any answer.
-            c.files.starts.making.take();
+            drop(writes);
             let opened = opened?;
             // `do_dentry_open`: `O_DIRECT` without `FMODE_CAN_ODIRECT` is
             // refused once the file is open (a FIFO too, unlike
@@ -21061,28 +21052,19 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
         crate::permissions::new_mode(&c.process.credentials, parent, mode)
     });
     let permissions = permissions & 0o7777 & !c.files.umask();
-    let _writes = (created.as_ref())
-        .map(|_| crate::permissions::while_made(c.files, &p))
-        .transpose()?;
-    match kind {
-        0o010000 => {
-            c.files.fs().make_fifo(&p, permissions)?;
-        }
-        0o140000 => {
-            c.files.fs().make_socket(&p, permissions)?;
-        }
-        _ => {
-            // O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW: a new empty file.
-            // Linux's `vfs_create` makes it without opening it.
-            crate::inotify::unopened(|| {
-                c.files
-                    .fs()
-                    .open(&p, 0o1 | 0o100 | 0o200 | 0o400000, permissions)
-            })?;
-        }
-    }
+    let fs = c.files.fs();
+    let (made, writes) = crate::permissions::making(|| match kind {
+        0o010000 => fs.make_fifo(&p, permissions).map(drop),
+        0o140000 => fs.make_socket(&p, permissions).map(drop),
+        // O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW: a new empty file.
+        // Linux's `vfs_create` makes it without opening it.
+        _ => crate::inotify::unopened(|| fs.open(&p, 0o1 | 0o100 | 0o200 | 0o400000, permissions))
+            .map(drop),
+    });
+    made?;
     if let Some(parent) = created {
-        crate::permissions::own(c.files, &c.process.credentials, &p, false, &parent);
+        let creds = &c.process.credentials;
+        crate::permissions::own(c.files, creds, &p, false, &parent, writes.as_ref());
     }
     Ok(())
 }

@@ -59,6 +59,8 @@ pub(super) enum Target {
         path: Route,
         follow: bool,
         stat: FileStat,
+        /// The descriptor whose link led to it, if one did ([`Self::opened_by`]).
+        by: Option<Box<super::Descriptor>>,
     },
     /// A descriptor's file.
     File {
@@ -98,8 +100,11 @@ impl Target {
                 let stat = super::descriptor_stat(c, &d).or_else(|_| d.file.stat())?;
                 return Ok(Self::File { d, stat });
             }
+            let own = d.clone();
             return match super::descriptor_followed(c.files, d)? {
-                Followed::Path { path, follow } => Self::found(c, path, follow, None),
+                Followed::Path { path, follow } => {
+                    Self::found(c, path, follow, None).map(|target| target.opened_by(own))
+                }
                 Followed::File(d) => {
                     let stat = d.file.stat()?;
                     Ok(Self::File { d, stat })
@@ -163,7 +168,13 @@ impl Target {
         if super::in_proc(&path) {
             return Ok(Self::Generated { path, follow, stat });
         }
-        Ok(Self::Path { path, follow, stat })
+        let by = None;
+        Ok(Self::Path {
+            path,
+            follow,
+            stat,
+            by,
+        })
     }
     fn at_descriptor(c: &Context<'_>, fd: u64) -> Result<Self, Errno> {
         Self::of(c.files.descriptor(fd)?)
@@ -176,11 +187,28 @@ impl Target {
         let stat = d.file.stat()?;
         Ok(Self::File { d, stat })
     }
+    /// A path that the link of the descriptor `d` led to: the mount `d` was
+    /// opened on allows its changes, whatever shows the path now.
+    fn opened_by(mut self, d: super::Descriptor) -> Self {
+        if let Self::Path { by, .. } = &mut self
+            && crate::permissions::held_read_only(&*d.file, &d.path).is_some()
+        {
+            *by = Some(Box::new(d));
+        }
+        self
+    }
     /// `mnt_want_write` of its mount: `EROFS` on a read-only one. An open
-    /// file's stays writable while the caller holds what this gives; a path's
-    /// is held by the change itself, which looks for it again.
+    /// file's stays writable while the caller holds what this gives, which the
+    /// change takes too; a path's is held by the change itself, which looks for
+    /// it again.
     pub(super) fn want_write(&self, c: &Context<'_>) -> Result<Option<MountPin>, Errno> {
         match self {
+            Self::Path { by: Some(d), .. } => {
+                let writes = crate::permissions::want_write_opened(c.files, d)?;
+                #[cfg(test)]
+                crate::page_cache::between_steps();
+                Ok(writes)
+            }
             Self::Path { path, follow, .. } | Self::Generated { path, follow, .. } => {
                 crate::permissions::want_write(c.files, path, *follow).map(|()| None)
             }
@@ -210,10 +238,14 @@ impl Target {
     pub(super) fn change_attributes(
         &self,
         c: &Context<'_>,
+        writes: Option<&MountPin>,
         f: &mut dyn FnMut(&mut u32),
     ) -> Result<(), Errno> {
         match self {
-            Self::Path { path, follow, .. } => c.files.fs().change_attributes(path, *follow, f),
+            Self::Path { path, follow, .. } => {
+                let fs = c.files.fs().allowed_by(writes);
+                fs.change_attributes(path, *follow, f)
+            }
             _ => self.with_attributes(c, f),
         }
     }
@@ -331,9 +363,17 @@ impl Target {
         }
     }
     /// [`Self::with`] for an `f` that may change them.
-    fn change(&self, c: &Context<'_>, f: &mut dyn FnMut(&mut Xattrs)) -> Result<(), Errno> {
+    fn change(
+        &self,
+        c: &Context<'_>,
+        writes: Option<&MountPin>,
+        f: &mut dyn FnMut(&mut Xattrs),
+    ) -> Result<(), Errno> {
         match self {
-            Self::Path { path, follow, .. } => c.files.fs().change_xattrs(path, *follow, f),
+            Self::Path { path, follow, .. } => {
+                let fs = c.files.fs().allowed_by(writes);
+                fs.change_xattrs(path, *follow, f)
+            }
             _ => self.with(c, f),
         }
     }
@@ -652,7 +692,7 @@ fn set(
         }
     };
     let target = target(c)?;
-    let _writes = target.want_write(c)?;
+    let writes = target.want_write(c)?;
     let creds = &c.process.credentials;
     // `vfs_setxattr` converts file capabilities before it checks anything
     // else of the change, an empty value too (since Linux's 0f4a9e682f7f; 7.0
@@ -671,7 +711,7 @@ fn set(
         None
     };
     let mut result = Ok(0);
-    target.change(c, &mut |map| {
+    target.change(c, writes.as_ref(), &mut |map| {
         let there = map.contains_key(&name);
         if limited.is_some_and(|limited| !within_limits(map, limited, value.len())) {
             result = Err(Errno::ENOSPC);
@@ -705,7 +745,7 @@ fn remove(
 ) -> Result<u64, Errno> {
     let name = name(c, ptr)?;
     let target = target(c)?;
-    let _writes = target.want_write(c)?;
+    let writes = target.want_write(c)?;
     permitted(c, &target, &name, true)?;
     security_permitted(&c.process.credentials, &target, &name, true)?;
     // What a security module would answer of a socket's
@@ -715,7 +755,7 @@ fn remove(
     }
     namespace(c, &target, &name)?;
     let mut result = Err(ENODATA);
-    target.change(c, &mut |map| {
+    target.change(c, writes.as_ref(), &mut |map| {
         if map.remove(&name).is_some() {
             result = Ok(0);
             crate::inotify::xattrs_changed();

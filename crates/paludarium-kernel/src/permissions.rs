@@ -180,43 +180,15 @@ pub(crate) fn want_write(files: &Files, path: &Route, follow: bool) -> Result<()
     }
     Err(EROFS)
 }
-/// [`want_write`] for a change of the file at `path`, which is there, that is
-/// made in several steps: what keeps the mount writable, for the caller to
-/// hold until the last of them.
-pub(crate) fn want_write_whole(
-    files: &Files,
-    path: &Route,
-    follow: bool,
-) -> Result<Option<MountPin>, Errno> {
-    if !path.starts_with(b"/") || crate::files::Generated::of(path).kernels() {
-        return want_write(files, path, follow).map(|()| None);
-    }
-    let mount = files.fs().held_mount(path, follow);
-    mount.map(|mount| mount.writer()).transpose()
-}
-/// What keeps the mount of the directory of the new name `path` writable, for
-/// a call to hold from before it makes the file until that is its own
-/// ([`own`]). It is `EROFS` on one that became read-only since the call's
-/// checks, so that nothing is made there if it is writable again, and `EEXIST`
-/// first where another thread made the name meanwhile. None where mounts allow
-/// all.
-pub(crate) fn while_made(files: &Files, path: &Route) -> Result<Option<MountPin>, Errno> {
-    if !path.starts_with(b"/") {
-        return Ok(None);
-    }
+/// Runs `make`, the first step of a change, which makes a file or gives one
+/// another owner, and gives what keeps the file's mount writable too, for the
+/// caller to hold until the last: a new file is its own then ([`own`]). `make`
+/// finds that mount on its own way there, so what it is refused for, and in
+/// which order, is all its own.
+pub(crate) fn making<T>(make: impl FnOnce() -> T) -> (T, Option<MountPin>) {
     #[cfg(test)]
     crate::page_cache::before_writer();
-    let Some(mount) = files.fs().held_mount(&path.parent(), true) else {
-        return Ok(None);
-    };
-    mount.writer().map(Some).map_err(|error| {
-        #[cfg(test)]
-        crate::page_cache::between_steps();
-        match files.fs().metadata(path, false) {
-            Ok(_) => Errno::EEXIST,
-            Err(_) => error,
-        }
-    })
+    paludarium_vfs::keeping_writer(make)
 }
 /// [`want_write`] for the file `d` holds: of the mount it was opened on,
 /// wherever that is now, not of the one its path leads to. A namespace's file
@@ -1353,22 +1325,22 @@ pub(crate) fn create(
 /// Makes a file the thread just made at `path` its own: its filesystem
 /// user ID, and its filesystem group ID unless the directory `parent` is
 /// set-group-ID, whose group the file already took. In a mounted host
-/// directory these are kept for the run, not on the host file. The caller
-/// holds the mount writable since before it made the file: by [`while_made`],
-/// or by having it open to write.
+/// directory these are kept for the run, not on the host file. The mount allows
+/// it by `writes`, held since the file was made ([`making`]).
 pub(crate) fn own(
     files: &Files,
     creds: &Credentials,
     path: &Route,
     follow: bool,
     parent: &FileStat,
+    writes: Option<&MountPin>,
 ) {
     #[cfg(test)]
     crate::page_cache::between_steps();
     let group = (parent.mode & 0o2000 == 0).then_some(creds.fsgid);
     // Linux gives the inode its owner as it makes it: no `IN_ATTRIB`.
-    let _ =
-        crate::inotify::unnoticed(|| files.fs().set_owner(path, follow, Some(creds.fsuid), group));
+    let fs = files.fs().allowed_by(writes);
+    let _ = crate::inotify::unnoticed(|| fs.set_owner(path, follow, Some(creds.fsuid), group));
 }
 
 /// `unlink` and `rmdir` (`directory`): a directory on a mount that is not
