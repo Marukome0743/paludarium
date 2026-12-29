@@ -1,0 +1,14 @@
+name: Quick
+on:
+  push:
+    branches: ['trial/quick-*']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - run: |
+          git init -q . && git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA" && git checkout -q FETCH_HEAD
+          cargo test --locked -p paludarium-kernel --lib -- --nocapture $(cat quick-filter) 2>&1 | tee log | grep -E "PROBE|panicked|FAILED|test result|error|left:|right:|^test " 
