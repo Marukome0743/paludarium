@@ -3180,14 +3180,19 @@ fn a_new_name_is_looked_up_before_the_mount_is_asked() {
         }),
         ("open", |fs, at| fs.open(at, 0o100, 0o644).map(drop)),
     ];
-    for (name, call) in calls {
+    // Straight through, only an open looks at the name itself.
+    let straight = [("start-up", &calls[6])];
+    let kinds = straight
+        .into_iter()
+        .chain(calls.iter().map(|call| ("later", call)));
+    for (kind, (name, call)) in kinds {
         for (dir, wanted) in [
             ("there", Errno(30)),
             ("taken", Errno::EEXIST),
             ("removed", Errno::ENOENT),
             ("a file", Errno::ENOTDIR),
         ] {
-            let (fs, point) = writable("later");
+            let (fs, point) = writable(kind);
             let fs = Arc::new(fs);
             let late = Arc::clone(&fs);
             let id = fs.target(point).unwrap().id;
@@ -3207,12 +3212,97 @@ fn a_new_name_is_looked_up_before_the_mount_is_asked() {
             let out = call(&fs, b"/tmp/w/d/n");
             assert!(AFTER_WALK.with(|after| after.borrow().is_none()));
             // An open opens the file that is there.
-            let wanted = if name == "open" && dir == "taken" {
+            let wanted = if *name == "open" && dir == "taken" {
                 Ok(())
             } else {
                 Err(wanted)
             };
-            assert_eq!(out, wanted, "{name}, {dir}");
+            assert_eq!(out, wanted, "{kind}, {name}, {dir}");
         }
+    }
+}
+
+/// Nor does it matter what becomes of a directory on the way once the walk of
+/// the namespace has ended: the lower filesystem's own look tells the mount.
+#[test]
+fn a_walked_change_holds_the_mount_it_is_made_on() {
+    type Steps = fn(&NamespacedFs, &[u8]) -> Result<(), Errno>;
+    let changes: [(&str, Steps); 7] = [
+        ("mkdir", |fs, at| fs.mkdir(at, 0o755)),
+        ("mkfifo", |fs, at| fs.make_fifo(at, 0o644).map(drop)),
+        ("socket", |fs, at| fs.make_socket(at, 0o644).map(drop)),
+        ("symlink", |fs, at| fs.symlink(b"x", at)),
+        ("chown", |fs, at| fs.set_owner(at, true, Some(7), Some(7))),
+        ("open", |fs, at| {
+            let (_file, on) = fs.open_held(at, 0o102, 0o644)?;
+            on.unwrap().making.unwrap().keep_writer();
+            Ok(())
+        }),
+        ("open a new one", |fs, at| {
+            let (_file, on) = fs.open_held(at, 0o302, 0o644)?;
+            on.unwrap().making.unwrap().keep_writer();
+            Ok(())
+        }),
+    ];
+    for bound in [false, true] {
+        for (name, change) in changes {
+            let label = format!("{name}, bound: {bound}");
+            let test = format!("walked-{}-{bound}", name.replace(' ', "-"));
+            let (fs, _host) = machine_with_data(&test);
+            let fs = Arc::new(fs);
+            // Calls are walked with this one.
+            fs.mount(b"/new", tmpfs(0)).unwrap();
+            fs.mkdir(b"/data/d", 0o755).unwrap();
+            fs.mkdir(b"/tmp/to", 0o755).unwrap();
+            let dir: &[u8] = if bound { b"/tmp/b" } else { b"/data" };
+            if bound {
+                fs.mkdir(dir, 0o755).unwrap();
+                fs.bind(b"/data", dir, false).unwrap();
+            }
+            if name == "chown" {
+                fs.open(b"/data/d/n", 0o102, 0o644).unwrap();
+                fs.open(b"/tmp/to/n", 0o102, 0o644).unwrap();
+            }
+            let late = Arc::clone(&fs);
+            AFTER_WALK.with(|after| {
+                *after.borrow_mut() = Some(Box::new(move || {
+                    late.rename(b"/data/d", b"/data/gone").unwrap();
+                    late.symlink(b"/tmp/to", b"/data/d").unwrap();
+                }));
+            });
+            let (out, held) = keeping_writer(|| change(&fs, &[dir, b"/d/n"].concat()));
+            assert!(AFTER_WALK.with(|after| after.borrow().is_none()), "{label}");
+            assert_eq!(out, Ok(()), "{label}");
+            let there = fs.metadata(b"/tmp/to/n", false).unwrap();
+            assert!(name != "chown" || there.uid == 7, "{label}");
+            let on = fs.held_mount(b"/tmp/to", false).unwrap();
+            let held = held.unwrap().mount();
+            assert_eq!(held.superblock(), on.superblock(), "{label}");
+        }
+    }
+}
+
+/// The name of a mount point from start-up is on the mount of its directory, and
+/// two such mounts are told apart before a read-only one of them is asked.
+#[test]
+fn a_mount_point_from_start_up_is_named_on_the_mount_above() {
+    let told = |later: bool, flags: u32| {
+        let (fs, _host) = machine_with_data(&format!("named-above-{later}-{flags}"));
+        if later {
+            fs.mount(b"/new", tmpfs(0)).unwrap();
+        }
+        let id = fs.target(b"/data").unwrap().id;
+        fs.reconfigure_mount(id, flags).unwrap();
+        [
+            fs.unlink(b"/data", true),
+            fs.unlink(b"/data", false),
+            fs.rename(b"/data", b"/other"),
+            fs.rename(b"/data/x", b"/tmp/x"),
+        ]
+    };
+    for later in [false, true] {
+        let out = told(later, mount_flags::READONLY);
+        assert_eq!(out, told(later, 0), "{later}");
+        assert_eq!(out[2..], [Err(EXDEV), Err(EXDEV)], "{later}");
     }
 }

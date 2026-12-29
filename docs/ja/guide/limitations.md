@@ -1973,8 +1973,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   起動したときからあるマウントのマウントし直しで変わるのは、
   スーパーブロックの共通のフラグだけです。`hostfs` のものは共通のもののほかに
   オプションを受け取らず（`EINVAL`）、ルートの tmpfs のオプションは確かめますが何も
-  残しません。`fchmod`、`fchown`、`futimens` と、`/proc/self/fd` のリンクを通した同じ変更と
-  open と、`fsetxattr`、`fremovexattr`、`FS_IOC_SETFLAGS`、`FS_IOC_FSSETXATTR`（フラグを
+  残しません。`fchmod`、`fchown`、`futimens` と、`/proc/self/fd` のリンクを通した同じ変更、
+  `setxattr`、`removexattr`、`file_setattr`、open と、`fsetxattr`、`fremovexattr`、`FS_IOC_SETFLAGS`、`FS_IOC_FSSETXATTR`（フラグを
   持たないファイルでも、`ENOTTY` より先）の `EROFS`、`mmap` の `noexec`、
   `fstatfs` の答えは、Linux と同じく、
   ファイルを開いたマウントで決まり、そのマウントがいまどこにあっても変わりません。
@@ -1993,7 +1993,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ホストが Linux でないときは、ホストのフォルダーのファイルをそのリンクで開くときも同じです。
   そのホストでは、ファイルをパスでしか開き直せないからです。シンボリックリンク自身の
   `O_PATH` 記述子のリンクを通した拡張属性の呼び出しと `file_getattr`・`file_setattr` は、
-  いまそのパスにあるものに届きます。Linux ではシンボリックリンク自身に届きます。消した FIFO や、マウントを
+  いまそのシンボリックリンクのパスにあるものに届きます。
+  Linux ではシンボリックリンク自身に届きます。消した FIFO や、マウントを
   切り離したり別のファイルシステムで覆ったりしてどのパスからも見えない FIFO の `O_PATH`
   ディスクリプタを、そのリンクで開くと、パイプではないディスクリプタになります。開いている
   FIFO のディスクリプタで与えたモード・所有者・時刻は、その開いた端には現れますが、

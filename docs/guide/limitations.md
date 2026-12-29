@@ -2491,8 +2491,8 @@ still follow 7.0 and are moving to master
   A remount of a mount from start-up changes only its superblock's common
   flags: a `hostfs` one takes no option but the common ones
   (`EINVAL`), and the root's tmpfs options are checked but keep nothing.
-  `fchmod`, `fchown`, `futimens`, the same changes and an open by a link in
-  `/proc/self/fd`, and `fsetxattr`, `fremovexattr`, `FS_IOC_SETFLAGS` and
+  `fchmod`, `fchown`, `futimens`, the same changes, `setxattr`, `removexattr`,
+  `file_setattr` and an open by a link in `/proc/self/fd`, and `fsetxattr`, `fremovexattr`, `FS_IOC_SETFLAGS` and
   `FS_IOC_FSSETXATTR` (also of a file that keeps no flags, before `ENOTTY`)
   ask the mount the file was opened on for `EROFS`, `mmap` asks it for
   `noexec`, and `fstatfs` tells of it, wherever that mount is now, as on
