@@ -2507,9 +2507,9 @@ still follow 7.0 and are moving to master
   `truncate`, `access` or an exec by a link in `/proc/self/fd` to a file that
   still has a name there finds the mount by the path the file was opened at, or
   by where it now is, so a remount or a mount on that path since the open
-  counts, where Linux's keep the file's own mount. A change of the extended
-  attributes asks the file's own mount, but one that another file system covers
-  since is still made by that path.
+  counts, where Linux's keep the file's own mount. Extended attributes
+  changed by the link of an `O_PATH` descriptor of a symbolic link are those of
+  whatever has the link's path now, where Linux's are the link's own.
   So does an open by such a link of a file in a host folder where the host is
   not Linux, as such a host opens a file again only by its path. An open by the
   link of an `O_PATH` descriptor of a FIFO that was removed, or that no path

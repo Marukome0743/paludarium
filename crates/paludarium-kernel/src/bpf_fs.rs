@@ -145,8 +145,12 @@ pub(crate) fn pin(
     crate::page_cache::before_writer();
     // Held until the file is the thread's own.
     let writes = at.mount.writer().map_err(|error| {
-        let there = c.files.fs().metadata(&p, false).is_ok();
-        if there { Errno::EEXIST } else { error }
+        // What the lookup of the name tells comes first.
+        let fs = c.files.fs();
+        match fs.metadata(&p, false) {
+            Ok(_) => Errno::EEXIST,
+            Err(_) => fs.metadata(&split(&p).0, true).err().unwrap_or(error),
+        }
     })?;
     at.fs.make_object(&at.path, mode, object)?;
     if let Some(parent) = &found.parent {

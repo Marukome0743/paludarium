@@ -476,7 +476,10 @@ fn an_open_that_waits_for_a_lease_holds_no_mount() {
     const FCNTL: u64 = 72;
     const SETLEASE: u64 = 1024;
     const GETLEASE: u64 = 1025;
+    const SIGIO: u64 = 29;
     let mut e = Env::new();
+    // The break's SIGIO stays pending.
+    e.t.state.signal_mask |= 1 << (SIGIO - 1);
     assert_eq!(e.on(CHMOD, "/tmp/m", [0o777, 0]), 0);
     let fd = e.on(OPEN, "/tmp/m/leased", [0o100, 0o666]) as u64;
     assert_eq!(e.on(CHMOD, "/tmp/m/leased", [0o666, 0]), 0);
@@ -600,7 +603,11 @@ fn a_new_owner_and_the_lost_rights_are_one_change() {
 #[test]
 fn a_change_by_a_descriptors_link_asks_its_own_mount_alone() {
     type ByLink = fn(&mut Env, &str) -> i64;
-    let calls: [(&str, ByLink); 5] = [
+    let calls: [(&str, ByLink); 6] = [
+        ("file_setattr", |e, link| {
+            let (at, attr) = (e.put(0, link), e.put(4, "\u{40}\0\0\0\0\0\0\0"));
+            e.call(FILE_SETATTR, [HERE, at, attr, 24, 0])
+        }),
         ("setxattr", |e, link| {
             let (at, name) = (e.put(0, link), e.put(1, "user.new"));
             e.call(SETXATTR, [at, name, name, 4, 0])
@@ -628,6 +635,37 @@ fn a_change_by_a_descriptors_link_asks_its_own_mount_alone() {
         assert_eq!(call(&mut e, &link), 0, "{name}");
         assert_eq!(*told.lock().unwrap(), Some(Ok(())), "{name}");
         assert_eq!(e.on(CHMOD, "/tmp/m/f", [0o600, 0]), -30, "{name}");
+    }
+    // A symbolic link's descriptor allows nothing of the file that has its name
+    // now.
+    for (name, call) in calls {
+        let mut e = Env::new();
+        for dir in ["/tmp/m/x", "/tmp/m/y"] {
+            assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+        }
+        assert_eq!(e.two(SYMLINK, "f", "/tmp/m/x/l"), 0);
+        assert!(e.on(OPEN, "/tmp/m/y/l", [0o100, 0o644]) >= 0);
+        let (at, old) = (e.put(0, "/tmp/m/y/l"), e.put(1, "user.old"));
+        assert_eq!(e.call(SETXATTR, [at, old, old, 4, 0]), 0);
+        let fd = e.on(OPEN, "/tmp/m/x/l", [0o10_400_000, 0]);
+        assert!(fd >= 0);
+        assert_eq!(e.bind("/tmp/m/y", "/tmp/m/x"), 0);
+        assert_eq!(e.mount("/tmp/m/x", MS_REMOUNT | MS_BIND | MS_RDONLY), 0);
+        let shown = |e: &Env| {
+            let (fs, file) = (e.k.files.fs(), Route::from_root("/tmp/m/y/l"));
+            let mut kept = String::new();
+            fs.with_xattrs(&file, false, &mut |map| kept += &format!("{map:?}"))
+                .unwrap();
+            fs.with_attributes(&file, false, &mut |f| kept += &format!("{f:x}"))
+                .unwrap();
+            (fs.metadata(&file, false).unwrap(), kept)
+        };
+        let before = shown(&e);
+        let out = call(&mut e, &format!("/proc/self/fd/{fd}"));
+        assert_eq!(shown(&e), before, "{name}");
+        if name.contains("attr") {
+            assert_eq!(out, -30, "{name}");
+        }
     }
 }
 
@@ -689,5 +727,43 @@ fn a_fifo_takes_the_time_of_a_write_by_the_writers_mount() {
         let after = times(&e);
         let later = [0, 1].map(|i| after[i] > before[i]);
         assert_eq!(later, [taken; 2], "{writer}");
+    }
+}
+
+/// A pin in a directory that another thread removed is told of that before the
+/// mount, which became read-only too (`BPF_OBJ_PIN`).
+#[test]
+fn a_pin_in_a_removed_directory_finds_none() {
+    const BPF: u64 = 321;
+    for (removed, wanted) in [(true, -2), (false, -30)] {
+        let mut e = Env::new();
+        let (at, kind) = (e.put(0, "/tmp/w"), e.put(1, "bpf"));
+        assert_eq!(e.on(MKDIR, "/tmp/w", [0o755, 0]), 0);
+        assert_eq!(e.call(165, [kind, at, kind, 0, 0]), 0);
+        assert_eq!(e.on(MKDIR, "/tmp/w/d", [0o755, 0]), 0);
+        let name = e.put(0, "/tmp/w/d/pin");
+        let attr = e.put(4, "");
+        let mut bpf = |command: u64, bytes: &[u8]| {
+            e.m.write(GuestAddr(attr), bytes).unwrap();
+            e.call(BPF, [command, attr, bytes.len() as u64, 0, 0])
+        };
+        // An array of one value of 8 bytes.
+        let map = [2u32, 4, 8, 1, 0].map(u32::to_le_bytes).concat();
+        let fd = u32::try_from(bpf(0, &map)).unwrap();
+        let pin = [&name.to_le_bytes()[..], &fd.to_le_bytes(), &[0; 4]].concat();
+        let (read_only, told) = remount(&e, "/tmp/w", mount_flags::READONLY);
+        let fs = e.k.files.fs();
+        BEFORE_WRITER.with(|before| {
+            *before.borrow_mut() = Some(Box::new(move || {
+                if removed {
+                    fs.unlink(&Route::from_root("/tmp/w/d"), true).unwrap();
+                }
+                read_only();
+            }));
+        });
+        e.m.write(GuestAddr(attr), &pin).unwrap();
+        let out = e.call(BPF, [6, attr, 16, 0, 0]);
+        assert_eq!(out, wanted, "{removed}");
+        assert_eq!(*told.lock().unwrap(), Some(Ok(())), "{removed}");
     }
 }

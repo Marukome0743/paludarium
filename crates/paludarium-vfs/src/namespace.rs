@@ -325,7 +325,7 @@ thread_local! {
 }
 /// Runs `f`, which makes a file or gives one another owner, and gives what that
 /// held of the file's mount too: with it held on, the mount stays writable for
-/// the steps that follow. None if `f` changed nothing.
+/// the steps that follow. None if `f` was refused.
 pub fn keeping_writer<T>(f: impl FnOnce() -> T) -> (T, Option<MountPin>) {
     let outer = WROTE.with(|wrote| wrote.replace(Some(None)));
     let value = f();
@@ -2282,34 +2282,38 @@ impl NamespacedFs {
             return None;
         }
         let entries = self.table.snapshot();
+        if entries.iter().filter(|e| !e.runtime()).nth(1).is_none() {
+            let on = &entries[self.table.boot_index(&entries, paths[held])];
+            let writes = self.writer_on(on).ok()?;
+            let out = self.quick(&paths, || call(&*self.view, paths))?;
+            return Some(writes.made(out));
+        }
         // With several mounts to choose from, one walk tells the mount, and
-        // the change is made where it ended.
-        let several = entries.iter().filter(|e| !e.runtime()).nth(1).is_some();
+        // the change is made where it ended. What this one does not find is
+        // left to the other, and so is a slash after the name, which asks for a
+        // directory, as the end does not tell of it.
+        let settled = self.settled.as_deref()?;
+        if paths.iter().any(|path| path.last() == Some(&b'/')) {
+            return None;
+        }
         let mut left = N;
         let ends = paths.map(|path| {
             left -= 1;
-            let end = several.then(|| self.view.walk_end(path, follow))?;
+            let end = self.view.walk_end(path, follow);
             end.filter(|(_, there)| *there || left == 0)
                 .map(|(end, _)| end)
         });
-        let on = ends[held].as_deref().unwrap_or(paths[held]);
-        let writes = self
-            .writer_on(&entries[self.table.boot_index(&entries, on)])
-            .ok()?;
-        // A slash after the name asks for a directory, which the end does not
-        // tell.
-        let slashed = paths.iter().any(|path| path.last() == Some(&b'/'));
-        let settled = self.settled.as_deref().filter(|_| !slashed);
-        if let Some(fs) = settled
-            && ends.iter().all(Option::is_some)
-        {
-            let ends = ends
-                .each_ref()
-                .map(|end| end.as_deref().unwrap_or_default());
-            let out = self.quick(&paths, || call(fs, ends))?;
-            return Some(writes.made(out));
+        #[cfg(test)]
+        tests::after_a_walk();
+        if ends.iter().any(Option::is_none) {
+            return None;
         }
-        let out = self.quick(&paths, || call(&*self.view, paths))?;
+        let ends = ends
+            .each_ref()
+            .map(|end| end.as_deref().unwrap_or_default());
+        let on = &entries[self.table.boot_index(&entries, ends[held])];
+        let writes = self.writer_on(on).ok()?;
+        let out = self.quick(&paths, || call(settled, ends))?;
         Some(writes.made(out))
     }
     /// The index of the mount numbered `id` that `mount` made, none for a
@@ -2436,6 +2440,21 @@ impl NamespacedFs {
         match loc.at.map(|i| &entries[i]) {
             Some(e) => (self.files_of(e), e.inside(&loc.path)),
             None => (&*self.lower, loc.path.clone()),
+        }
+    }
+    /// [`Self::backing`] for a change where a walk ended, whose mount is held:
+    /// the lower filesystem looks for no link on the way again, which could
+    /// lead to another mount by now.
+    fn backing_of_end<'a>(
+        &'a self,
+        entries: &'a [Entry],
+        loc: &Loc,
+    ) -> (&'a dyn FileSystem, Vec<u8>) {
+        #[cfg(test)]
+        tests::after_a_walk();
+        match &self.settled {
+            Some(settled) if loc.at.is_none() => (&**settled, loc.path.clone()),
+            _ => self.backing(entries, loc),
         }
     }
     /// The file system whose files the mount `e` shows.
@@ -5693,7 +5712,7 @@ impl HostFs for NamespacedFs {
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, false, true, false)?;
         let writes = self.writer_of_new(&entries, &loc)?;
-        let (fs, at) = self.backing(&entries, &loc);
+        let (fs, at) = self.backing_of_end(&entries, &loc);
         writes.made(fs.mkdir(&at, mode))
     }
     fn make_socket(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
@@ -5703,7 +5722,7 @@ impl HostFs for NamespacedFs {
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, false, true, false)?;
         let writes = self.writer_of_new(&entries, &loc)?;
-        let (fs, at) = self.backing(&entries, &loc);
+        let (fs, at) = self.backing_of_end(&entries, &loc);
         writes.made(fs.make_socket(&at, mode))
     }
     fn tmpfile(&self, dir: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
@@ -5713,7 +5732,7 @@ impl HostFs for NamespacedFs {
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, dir, true, false, true)?;
         let _writes = self.writer(&entries, &loc)?;
-        let (fs, at) = self.backing(&entries, &loc);
+        let (fs, at) = self.backing_of_end(&entries, &loc);
         fs.tmpfile(&at, flags, mode)
     }
     fn link_file(&self, file: &dyn FileHandle, new: &[u8]) -> Result<(), Errno> {
@@ -5723,7 +5742,7 @@ impl HostFs for NamespacedFs {
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, new, false, true, false)?;
         let _writes = self.writer_of_new(&entries, &loc)?;
-        let (fs, at) = self.backing(&entries, &loc);
+        let (fs, at) = self.backing_of_end(&entries, &loc);
         fs.link_file(file, &at)
             .inspect(|_| self.spellings().named())
     }
@@ -5734,7 +5753,7 @@ impl HostFs for NamespacedFs {
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, false, true, false)?;
         let writes = self.writer_of_new(&entries, &loc)?;
-        let (fs, at) = self.backing(&entries, &loc);
+        let (fs, at) = self.backing_of_end(&entries, &loc);
         writes.made(fs.make_fifo(&at, mode))
     }
     /// A mount point in this namespace is `EBUSY` to `rmdir` and `unlink`,
@@ -5756,7 +5775,7 @@ impl HostFs for NamespacedFs {
         {
             return Err(EBUSY);
         }
-        let (fs, at) = self.backing(&entries, &loc);
+        let (fs, at) = self.backing_of_end(&entries, &loc);
         let losing = self.losing(&entries, &loc);
         fs.unlink(&at, directory).inspect(|()| self.lost(losing))
     }
@@ -5772,8 +5791,8 @@ impl HostFs for NamespacedFs {
         if from.at != to.at {
             return Err(EXDEV);
         }
-        let (fs, a) = self.backing(&entries, &from);
-        let (_, b) = self.backing(&entries, &to);
+        let (fs, a) = self.backing_of_end(&entries, &from);
+        let (_, b) = self.backing_of_end(&entries, &to);
         fs.link(&a, &b).inspect(|()| self.spellings().named())
     }
     fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
@@ -5784,7 +5803,7 @@ impl HostFs for NamespacedFs {
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, false, true, false)?;
         let writes = self.writer_of_new(&entries, &loc)?;
-        let (fs, at) = self.backing(&entries, &loc);
+        let (fs, at) = self.backing_of_end(&entries, &loc);
         writes.made(fs.symlink(target, &at))
     }
     fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, Errno> {
@@ -5864,8 +5883,8 @@ impl HostFs for NamespacedFs {
         let _writes = self.writer(&entries, &from)?;
         let source = self.lstat(&entries, &from)?;
         let target = self.lstat(&entries, &to).ok();
-        let (fs, a) = self.backing(&entries, &from);
-        let (_, b) = self.backing(&entries, &to);
+        let (fs, a) = self.backing_of_end(&entries, &from);
+        let (_, b) = self.backing_of_end(&entries, &to);
         // Two names of one file.
         let same = target
             .as_ref()
@@ -5952,7 +5971,7 @@ impl HostFs for NamespacedFs {
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, follow, false, true)?;
         let _writes = self.writer(&entries, &loc)?;
-        let (fs, at) = self.backing(&entries, &loc);
+        let (fs, at) = self.backing_of_end(&entries, &loc);
         fs.with_xattrs(&at, false, f)
     }
     fn with_attributes(
@@ -5983,7 +6002,7 @@ impl HostFs for NamespacedFs {
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, follow, false, true)?;
         let _writes = self.writer(&entries, &loc)?;
-        let (fs, at) = self.backing(&entries, &loc);
+        let (fs, at) = self.backing_of_end(&entries, &loc);
         fs.with_attributes(&at, false, f)
     }
     fn set_mode(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
@@ -5993,7 +6012,7 @@ impl HostFs for NamespacedFs {
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, true, false, true)?;
         let _writes = self.writer(&entries, &loc)?;
-        let (fs, at) = self.backing(&entries, &loc);
+        let (fs, at) = self.backing_of_end(&entries, &loc);
         fs.set_mode(&at, mode)
     }
     fn set_owner(
@@ -6011,7 +6030,7 @@ impl HostFs for NamespacedFs {
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, follow, false, true)?;
         let writes = self.writer(&entries, &loc)?;
-        let (fs, at) = self.backing(&entries, &loc);
+        let (fs, at) = self.backing_of_end(&entries, &loc);
         writes.made(fs.set_owner(&at, false, uid, gid))
     }
     fn set_times(
@@ -6029,7 +6048,7 @@ impl HostFs for NamespacedFs {
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, follow, false, true)?;
         let _writes = self.writer(&entries, &loc)?;
-        let (fs, at) = self.backing(&entries, &loc);
+        let (fs, at) = self.backing_of_end(&entries, &loc);
         fs.set_times(&at, false, atime, mtime)
     }
 }

@@ -3090,3 +3090,72 @@ fn a_change_keeps_its_mount_writable() {
         assert_eq!(fs.reconfigure_mount(id, mount_flags::READONLY), Ok(()));
     }
 }
+
+thread_local! {
+    /// Run once after this thread's next walk for a change, before the change.
+    static AFTER_WALK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+pub(super) fn after_a_walk() {
+    if let Some(run) = AFTER_WALK.with(|after| after.borrow_mut().take()) {
+        run();
+    }
+}
+
+/// With several mounts from start-up a change and what is held on for the steps
+/// after it are of one mount, whatever becomes of the links on the way.
+#[test]
+fn a_change_holds_the_mount_it_is_made_on() {
+    type Steps = fn(&NamespacedFs, &[u8]) -> Result<(), Errno>;
+    let changes: [(&str, bool, Steps); 3] = [
+        ("mkdir", true, |fs, at| fs.mkdir(at, 0o755)),
+        ("mkdir/", true, |fs, at| {
+            fs.mkdir(&[at, b"/"].concat(), 0o755)
+        }),
+        ("chown", false, |fs, at| {
+            fs.set_owner(at, true, Some(7), None)
+        }),
+    ];
+    for (name, new, change) in changes {
+        // The link is made just after the first walk, or led to `/data` for it
+        // and leads elsewhere since.
+        for found in [false, true] {
+            // With a slash there is one walk alone, which finds no link yet.
+            if name == "mkdir/" && !found {
+                continue;
+            }
+            let label = format!("{name}, {found}");
+            let test = format!("one-walk-{}-{found}", name.replace('/', "-slashed"));
+            let (fs, _host) = machine_with_data(&test);
+            let fs = Arc::new(fs);
+            if !new {
+                fs.open(b"/new/x", 0o102, 0o644).unwrap();
+            }
+            if found {
+                fs.symlink(b"/data", b"/tmp/l").unwrap();
+            }
+            let late = Arc::clone(&fs);
+            AFTER_WALK.with(|after| {
+                *after.borrow_mut() = Some(Box::new(move || {
+                    let to: &[u8] = if found { b"/new" } else { b"/data" };
+                    if found {
+                        late.unlink(b"/tmp/l", false).unwrap();
+                    }
+                    late.symlink(to, b"/tmp/l").unwrap();
+                }));
+            });
+            let file: &[u8] = if new { b"n" } else { b"x" };
+            let at = |dir: &[u8]| [dir, b"/", file].concat();
+            let before = fs.metadata(&at(b"/new"), false).ok();
+            let (out, held) = keeping_writer(|| change(&fs, &at(b"/tmp/l")));
+            assert!(AFTER_WALK.with(|after| after.borrow().is_none()), "{label}");
+            assert_eq!(out, Ok(()), "{label}");
+            assert_eq!(fs.metadata(&at(b"/new"), false).ok(), before, "{label}");
+            let there = fs.metadata(&at(b"/data"), false).unwrap();
+            assert!(new || there.uid == 7, "{label}");
+            let on = fs.held_mount(b"/data", false).unwrap();
+            let held = held.unwrap().mount();
+            assert_eq!(held.superblock(), on.superblock(), "{label}");
+        }
+    }
+}

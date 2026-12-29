@@ -188,9 +188,13 @@ impl Target {
         Ok(Self::File { d, stat })
     }
     /// A path that the link of the descriptor `d` led to: the mount `d` was
-    /// opened on allows its changes, whatever shows the path now.
+    /// opened on allows its changes, whatever shows the path now. A symbolic
+    /// link's leads to whatever has its name now, which that mount says nothing
+    /// of.
     fn opened_by(mut self, d: super::Descriptor) -> Self {
+        let link = d.file.as_any().is_some_and(|v| v.is::<super::LinkPath>());
         if let Self::Path { by, .. } = &mut self
+            && !link
             && crate::permissions::held_read_only(&*d.file, &d.path).is_some()
         {
             *by = Some(Box::new(d));
