@@ -1021,6 +1021,11 @@ fn mounted(c: &Context<'_>) -> Queues {
     c.processes.mqueue_mount.clone()
 }
 
+/// Whether the queue `file` is one of those `/dev/mqueue` shows, or was.
+pub(crate) fn is_mounted(c: &Context<'_>, file: &Arc<dyn FileHandle>) -> bool {
+    Arc::ptr_eq(&as_queue(file).queue.count, &mounted(c).0.count)
+}
+
 /// `/dev/mqueue`'s status: the first IPC namespace's root
 /// ([`Queues::root_stat`]), a directory of mode 01777 until `chmod` changes
 /// it, whose mode then rules lookups, opens, making and unlinking there.
