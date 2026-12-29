@@ -767,11 +767,14 @@ impl FilesView {
     pub(crate) fn holder(&self) -> Option<Holder> {
         let space = self.space.upgrade()?;
         let root = self.root.upgrade()?;
-        let fs = match &*root.lock().unwrap_or_else(PoisonError::into_inner) {
+        let root = root.lock().unwrap_or_else(PoisonError::into_inner);
+        let space = space.lock().unwrap_or_else(PoisonError::into_inner);
+        let namespace = space.namespaced.table().namespace_id();
+        let fs = match &*root {
             Some(root) => Arc::clone(&root.fs),
-            None => Arc::clone(&space.lock().unwrap_or_else(PoisonError::into_inner).machine),
+            None => Arc::clone(&space.machine),
         };
-        Some(Holder { fs })
+        Some(Holder { fs, namespace })
     }
     /// Whether the working directory, or with `root` the root, left its
     /// mount ([`Left`]).
@@ -3011,12 +3014,15 @@ pub(crate) struct Table(u64);
 /// holds is found in the file system its root sees.
 pub(crate) struct Holder {
     fs: Arc<dyn FileSystem>,
+    /// Its mount namespace, by ID.
+    namespace: u64,
 }
 impl Holder {
     /// This process.
     pub(crate) fn of(c: &Context<'_>) -> Self {
         Self {
             fs: Arc::clone(c.files.fs().whole()),
+            namespace: c.files.namespaced().table().namespace_id(),
         }
     }
     /// The device of the file `d` holds ([`descriptor_device`]).
@@ -11695,9 +11701,17 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 // the path it is opened by, or by the descriptor of a file that
                 // no path names: `holder`'s, or this process's.
                 let mut linked = None;
-                let holder = task_path(c, &p)
-                    .filter(|_| landlock_asks(c, 0))
-                    .and_then(|path| tasks::holder(&tasks::find(c, &path).ok()?));
+                // The process and its descriptor by one look at it.
+                let holds = || {
+                    let path = task_path(c, &p).filter(|_| landlock_asks(c, 0))?;
+                    let task = tasks::find(c, &path).ok()?;
+                    let descriptor = match path.entry {
+                        crate::proc::TaskEntry::Descriptor(n) => tasks::descriptor(&task, n),
+                        _ => None,
+                    };
+                    Some((tasks::holder(&task)?, descriptor))
+                };
+                let holder = holds();
                 let generated = |path: &[u8]| Generated::of(path).kernels();
                 let file = match reached(c, &p, true)? {
                     // A link in `/proc/self/fd` leads to the descriptor's
@@ -11716,10 +11730,12 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         crate::permissions::truncate(&c.process.credentials, &stat, || {
                             crate::permissions::want_write(c.files, &path, follow)
                         })?;
+                        // By the path as the open finds it, not as it is later.
+                        let asked = landlock_truncates(c, &path);
                         let file = crate::leases::breaking(c, 1, |c| {
                             crate::inotify::unnoticed(|| open_to_truncate(c, &path))
                         })?;
-                        linked = Some(landlock_truncates(c, &path));
+                        linked = Some(asked);
                         file
                     }
                     Some(Followed::File(d)) => {
@@ -11730,6 +11746,11 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         )?;
                         // A queue's own path is no link.
                         if *p != d.path {
+                            let same = |held: &(Holder, Option<Descriptor>)| {
+                                (held.1.as_ref()).is_none_or(|own| Arc::ptr_eq(&own.file, &d.file))
+                            };
+                            let holder = holder.filter(same).or_else(holds);
+                            let holder = holder.map(|(holder, _)| holder);
                             linked = Some(landlock_truncates_itself(c, holder, &d));
                         }
                         crate::leases::breaking(c, 1, |_| {
@@ -17671,7 +17692,8 @@ thread_local! {
 }
 /// Landlock's check of an open with `flags` of the file with status `stat` a
 /// link of a process's directory leads to, after that of the path the call
-/// names ([`landlock_before_open`]), and last before the file is opened:
+/// names ([`landlock_before_open`]), and before the file is opened, but for one
+/// whose own open tells its errors first and changes nothing:
 /// `rights` gives those on the file of an open to read and to write, which the
 /// open's description keeps no more than. Where they are too few, what the open
 /// itself refuses is told first, in Linux's order: a directory to write
@@ -17727,7 +17749,7 @@ fn landlock_reopened(
         c.files.caches.write_access(key).map(drop)
     };
     landlock_linked(stat, flags, mount, running, |(read, write)| {
-        with_place_of(c, &*h.fs, d, stat, |identity, path| {
+        with_place_of(c, h, d, stat, |identity, path| {
             crate::landlock::open_as(c, identity, path, stat, (read, write, false))
         })
         .unwrap_or(Ok(crate::landlock::FS))
@@ -17753,32 +17775,32 @@ fn landlock_truncates_itself(
         return Ok(());
     }
     let landlock = &c.process.credentials.landlock;
-    let fs = holder.map_or_else(|| Arc::clone(c.files.fs().whole()), |holder| holder.fs);
-    with_place_of(c, &*fs, d, &d.file.stat()?, |identity, path| {
+    let holder = holder.unwrap_or_else(|| Holder::of(c));
+    with_place_of(c, &holder, d, &d.file.stat()?, |identity, path| {
         crate::landlock::check_with(landlock, identity, path, crate::landlock::TRUNCATE)
     })
     .unwrap_or(Ok(()))
 }
-/// `check` with what names the open file of `d`, of a process that sees `fs`,
-/// and the directories above it to Landlock. The directories are those of a
-/// name that leads to that very file now, on the mount it was opened on. With
-/// no such name (removed, covered, renamed out of its sight) nothing tells for
-/// certain where it is, and it counts itself alone, and what is above every
-/// file there: the root, while its mount is in the namespace, and for a file the
-/// kernel makes the root of its file system where nothing covers that. Nor does
-/// the file count itself where nothing tells its device.
+/// `check` with what names the open file of `d`, a descriptor of `h`, and the
+/// directories above it to Landlock. The directories are those of a name that
+/// leads to that very file now, on the mount it was opened on, or in another
+/// mount namespace on the copy of that. With no such name (removed, covered,
+/// renamed out of its sight) nothing tells for certain where it is, and it counts
+/// itself alone, and what is above every file there: the root, while its mount is
+/// in the namespace, covered or not, and for a file the kernel makes what is above
+/// any on a mount that is still where it was. Nor does the file count itself where nothing tells
+/// its device.
 ///
 /// `None` for a file in no hierarchy: a pipe, a socket, a memfd or a namespace
 /// that no mount shows. A queue `mq_open` gave is on a mount of its own
 /// namespace's, which is nowhere.
 fn with_place_of<T>(
     c: &Context<'_>,
-    fs: &dyn FileSystem,
+    h: &Holder,
     d: &Descriptor,
     stat: &FileStat,
     check: impl FnOnce(crate::landlock::Identity<'_>, &Route) -> T,
 ) -> Option<T> {
-    const MQUEUE: &[u8] = b"/dev/mqueue";
     let queue = crate::mqueue::is_queue(&*d.file);
     let mounted = d.path.starts_with(crate::namespaces::MOUNTED);
     let any = d.file.as_any();
@@ -17788,122 +17810,127 @@ fn with_place_of<T>(
     {
         return None;
     }
-    let made = queue || generated(&d.path);
-    let seen = c.files.fs();
-    let own_view = std::ptr::addr_eq(fs, Arc::as_ptr(seen.whole()));
+    let fs = &*h.fs;
+    let own_view = std::ptr::addr_eq(fs, Arc::as_ptr(c.files.fs().whole()));
     let walks = Walks::of(fs);
-    // The path that it was opened by, and the one that its mount shows it at.
-    let opened = Route::from_root(d.path.as_slice());
-    let shown = Route::from_root(d.shown.as_ref().unwrap_or(&d.path).as_slice());
-    // The mount it was opened on, if it is known.
-    let own = (d.file.mount_held()).or_else(|| d.keeps.as_ref().map(|pin| pin.mount().id()));
-    // Where the kernel has the file system of one that it makes.
-    let base = [MQUEUE, b"/dev/pts", b"/proc", b"/dev"]
-        .into_iter()
-        .find(|base| queue && *base == MQUEUE || made && in_directory(&d.path, base))
-        .filter(|_| !mounted);
-    let kernels = base.and_then(|base| c.files.namespaced().kernels_own(base));
-    let uncovered = |path: &[u8]| {
-        (kernels.as_ref())
-            .zip(seen.held_there(&Route::from_root(path)))
-            .is_none_or(|(own, now)| own.id() == now.id())
-    };
-    // The proc file system `mount` made that it was opened in is at `/proc`.
-    let proc_there = || {
-        (d.proc_view.as_ref())
-            .is_some_and(|view| view.device == seen.device(&Route::from_root(b"/proc")))
-    };
-    let root = base.filter(|base| {
-        if *base == b"/proc" {
-            return uncovered(base) || proc_there();
-        }
-        uncovered(base)
-            && (!queue || crate::mqueue::is_mounted(c, &d.file))
-            && d.shown.as_ref().is_none_or(|place| *place == d.path)
-            && own
-                .zip(kernels.as_ref())
-                .is_none_or(|(own, kernels)| own == kernels.id())
-    });
+    // The mount it was opened on, if it is known, and that mount's file system.
+    let pinned = d.keeps.as_ref().map(|pin| pin.mount());
+    let own = (d.file.mount_held()).or_else(|| pinned.as_ref().map(|mount| mount.id()));
+    let superblock =
+        (d.file.mount_superblock()).or_else(|| pinned.as_ref().map(|mount| mount.superblock()));
     let on_own = |now: &paludarium_vfs::HeldMount| {
         own == Some(now.id())
             // Opened in another namespace, whose copy of the mount this has.
-            || own_view
-                && d.mount_namespace != Some(c.files.namespaced().table().namespace_id())
-                && d.file.mount_superblock() == Some(now.superblock())
+            || d.mount_namespace != Some(h.namespace) && superblock == Some(now.superblock())
     };
-    let named = (!made && !d.path.is_empty())
-        .then(|| own_path_in(&walks, d, stat.inode))
-        .flatten()
-        .filter(|(path, now)| match (own, now) {
-            (Some(_), Some(now)) => on_own(now),
-            (Some(_), None) => walks.held_there(path).as_ref().is_none_or(on_own),
-            (None, _) => d.file.mount_device().is_some(),
+    // The kernel's own path of what a mount of the files it makes has at `p`.
+    let kernels = |p: &Route| {
+        let mount = walks.held_there(p)?;
+        let point = walks.mount_root(p);
+        let below = p.strip_prefix(crate::permissions::trimmed(&point))?;
+        let below = below.strip_prefix(b"/").unwrap_or(below);
+        let root = Route::from_root(mount.kernels_root()?);
+        Some(match below {
+            b"" => root,
+            _ => root.join(below),
         })
-        .map(|(path, _)| path);
-    let itself = if queue {
-        root.and_then(|root| identity(c, &Route::from_root(root)))
-            .map(|(device, _)| (device, stat.inode))
-    } else {
-        let told = if made {
-            mounted
-                || if in_proc(&d.path) {
-                    uncovered(b"/proc") || proc_there()
-                } else {
-                    uncovered(&d.path)
-                }
-        } else {
-            named.is_some()
-                || d.told.is_some()
-                || d.file.mount_device().is_some()
-                || walks.held_there(&opened).as_ref().is_some_and(on_own)
-        };
-        told.then(|| (descriptor_device_in(fs, d), stat.inode))
     };
-    let known = if made && !d.path.is_empty() {
-        // One that a bind mount shows is at its path in the kernel's own too.
-        let places = [Some(shown.clone()), in_proc(&d.path).then_some(opened)];
-        let mut places = places.into_iter().flatten();
-        places.find(|place| itself.is_some() && identity(c, place) == itself)
-    } else {
-        named
+    let names = |p: &Route| match kernels(p) {
+        Some(path) => identity(c, &path),
+        None if own_view => identity(c, p),
+        // What the kernel has at a path tells nothing of another's view.
+        None if Generated::of(p).kernels() => None,
+        None => (walks.metadata_on(p, false).ok()).map(|(stat, device)| (device, stat.inode)),
     };
+    let device =
+        |place: Option<crate::landlock::Object>| place.map(|(device, _)| (device, stat.inode));
+    let shown = Route::from_root(d.shown.as_ref().unwrap_or(&d.path).as_slice());
     // Whether its mount is in the namespace, whatever is mounted there now.
     let attached = || {
-        made || crate::landlock::upwards(shown.clone()).any(|above| match own {
+        crate::landlock::upwards(shown.clone()).any(|above| match own {
             Some(_) => walks.held_there(&above).as_ref().is_some_and(on_own),
             None => (d.file.mount_device())
                 .is_some_and(|device| device == walks.device_at(&above, false)),
-        })
+        }) || own.is_some_and(|own| fs.mounts().iter().any(|mount| mount.id == own))
     };
-    let path = known.clone().unwrap_or_else(|| {
-        // No name has a NUL.
-        Route::from_root([root.unwrap_or_default(), b"/\0"].concat())
-    });
-    let named = |p: &Route| {
+    // No name has a NUL.
+    let nameless =
+        |dir: &[u8]| Route::from_root([crate::permissions::trimmed(dir), b"/\0"].concat());
+    // Its place, itself, and whether each directory above that place counts.
+    let (path, itself, counts) = if d.path.is_empty() {
+        const MQUEUE: &str = "/dev/mqueue";
+        let root = c.files.namespaced().kernels_own(MQUEUE.as_bytes());
+        let there = c.files.fs().held_there(&Route::from_root(MQUEUE));
+        let shows = (root.zip(there)).is_none_or(|(own, now)| own.id() == now.id())
+            && crate::mqueue::is_mounted(c, &d.file);
+        let root = shows
+            .then(|| identity(c, &Route::from_root(MQUEUE)))
+            .flatten();
+        let itself = device(root);
+        let path = nameless(MQUEUE.as_bytes());
+        return Some(check(
+            &|p: &Route| match p {
+                p if *p == path => itself,
+                p if *p == MQUEUE.as_bytes() => root,
+                _ => None,
+            },
+            &path,
+        ));
+    } else if !mounted && (queue || generated(&d.path)) {
+        let there = walks.held_there(&shown).as_ref().is_some_and(on_own)
+            && kernels(&shown).is_some_and(|path| *path == d.path);
+        let itself = names(&shown).filter(|&(_, inode)| there && inode == stat.inode);
+        if itself.is_some() {
+            (shown.clone(), itself, true)
+        } else if there {
+            let point = walks.mount_root(&shown);
+            (
+                nameless(&point),
+                device(names(&Route::from_root(&point[..]))),
+                true,
+            )
+        } else {
+            // It is itself wherever the kernel's own still has it.
+            let opened = Route::from_root(d.path.as_slice());
+            let itself = kernels(&opened).filter(|path| *path == opened);
+            let itself = itself.and_then(|path| identity(c, &path));
+            let itself = itself.filter(|&(_, inode)| inode == stat.inode);
+            (nameless(b""), itself, own.is_none() || attached())
+        }
+    } else if mounted {
+        let itself = Some((descriptor_device_in(fs, d), stat.inode));
+        if names(&shown) == itself {
+            (shown.clone(), itself, true)
+        } else {
+            (nameless(b""), itself, true)
+        }
+    } else {
+        let named = own_path_in(&walks, d, stat.inode)
+            .filter(|(path, now)| match (own, now) {
+                (Some(_), Some(now)) => on_own(now),
+                (Some(_), None) => walks.held_there(path).as_ref().is_none_or(on_own),
+                (None, _) => d.file.mount_device().is_some(),
+            })
+            .map(|(path, _)| path);
+        let opened = Route::from_root(d.path.as_slice());
+        let told = named.is_some()
+            || d.told.is_some()
+            || d.file.mount_device().is_some()
+            || walks.held_there(&opened).as_ref().is_some_and(on_own);
+        let itself = told.then(|| (descriptor_device_in(fs, d), stat.inode));
+        match named {
+            Some(path) => (path, itself, true),
+            None => (nameless(b""), itself, attached()),
+        }
+    };
+    let above = |p: &Route| {
         if *p == path {
-            return itself;
+            itself
+        } else {
+            counts.then(|| names(p)).flatten()
         }
-        if known.is_none() {
-            // The root is the caller's own, which the link is below too.
-            let counts = root.is_some_and(|root| *p == root || !d.path.is_empty())
-                || *p == b"/" && !d.path.is_empty() && attached();
-            return counts.then(|| identity(c, p)).flatten();
-        }
-        if made || own_view {
-            return identity(c, p);
-        }
-        // What the kernel has at a path tells nothing of another's view.
-        let (stat, device) = (!Generated::of(p).kernels())
-            .then(|| walks.metadata_on(p, false).ok())
-            .flatten()?;
-        Some((device, stat.inode))
     };
-    Some(check(&named, &path))
-}
-/// Whether `path` is below the directory `dir`.
-fn in_directory(path: &[u8], dir: &[u8]) -> bool {
-    path.strip_prefix(dir)
-        .is_some_and(|below| below.first() == Some(&b'/'))
+    Some(check(&above, &path))
 }
 /// Landlock's check of making or removing the name `p`: `request` on the
 /// directory that holds it. Nothing when the thread has no domain.

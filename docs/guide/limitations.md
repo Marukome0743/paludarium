@@ -2506,7 +2506,7 @@ still follow 7.0 and are moving to master
   alone. For a master opened by a `ptmx` in a bind mount of `/dev/pts` or `/dev`,
   `TIOCGPTPEER` is `ENOENT` once that mount is moved, detached or covered by a
   tmpfs, and `ENODEV` once a devtmpfs, or `/dev` without the mounts on it,
-  covers one of `/dev/pts`. Linux opens the terminal in each of these cases but
+  covers it. Linux opens the terminal in each of these cases but
   where the detached mount is one of `/dev`, which is `ENODEV`. After a
   `pivot_root` that leaves `/dev` in the old root, and a detach of that,
   `TIOCGPTPEER` of a master from `/dev/ptmx` opens the terminal, where Linux's is
@@ -2704,13 +2704,17 @@ still follow 7.0 and are moving to master
   keyrings in `/proc/keys` count their new credentials at once. An open
   checks the file its path reaches before it opens it (and the file it made
   after), so another thread renaming the name in between can make the two
-  differ. An open or a `truncate` by a link in `/proc/<pid>/fd`, or by `cwd`,
-  `root` or `exe`, needs the rights on the link in `/proc` as well as on the
-  file it leads to, where Linux asks for the file alone. Of a file that was
-  removed, or that another mount covers by now, only the rules on the file
-  itself count, and, while its mount is still in the namespace, those on the
-  root, where Linux counts those on the directory it was in too. These are
-  being implemented.
+  differ. An open or a `truncate` by a link in `/proc/<pid>/fd`, `map_files` or
+  `ns`, or by `cwd`, `root` or `exe`, needs the rights on the link in `/proc` as
+  well as on the file it leads to, where Linux asks for the file alone, if that
+  is in a hierarchy at all; for a file of a proc file system mounted elsewhere
+  than on `/proc`, the link is looked for in that one. A device opened so never keeps the right to an
+  `ioctl` where a rule set handles that. Of an open file that was removed, or
+  whose mount is covered by now, only the rules on the file itself count, and,
+  while its mount is still in the namespace, those on the root, where Linux
+  counts those on the directory it was in too; of a file the kernel makes that
+  is covered, those on the file count only where the kernel's own mount still
+  shows it. These are being implemented.
 - **seccomp**: a call that `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` keeps
   waiting for its listener looks for a fatal signal every 10 ms rather than
   waking for it. Nothing is logged (`SECCOMP_FILTER_FLAG_LOG`,

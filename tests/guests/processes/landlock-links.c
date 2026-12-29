@@ -420,6 +420,172 @@ static void of_proc_again(void) {
     end();
 }
 
+// Rules on `place` and on the links alone.
+static void only(const char *place) {
+    int rules = ruleset();
+    beneath(rules, place);
+    beneath(rules, "/proc/self/fd");
+    enforce(rules);
+}
+
+// A file the kernel makes, through its own mount or a bind mount of that, and in
+// a copy of the namespace: under a rule on each directory above it.
+static void where_its_mount_is(const char *from, const char *name, int flags) {
+    char in[2][64] = {"", "a"}, path[96];
+    snprintf(in[0], sizeof in[0], "%s", from);
+    fresh();
+    need(unshare(CLONE_NEWNS), "unshare");
+    need(mount(from, "a", NULL, MS_BIND, NULL), "bind");
+    for (int i = 0; i < 4; i++) {
+        const char *at = in[i / 2];
+        snprintf(path, sizeof path, "%s/%s", at, name);
+        const char *const rules[] = {at, from, path, "/", ".", "b"};
+        printf(" %s%s", i / 2 ? "bound" : "own", i % 2 ? ", copied" : "");
+        for (int j = 0; j < 6; j++) {
+            fflush(stdout);
+            pid_t child = fork();
+            need(child, "fork");
+            if (!child) {
+                alarm(20);
+                int fd = open(path, flags | O_NOCTTY, 0600);
+                need(fd, path);
+                if (i % 2)
+                    need(unshare(CLONE_NEWNS), "unshare");
+                only(rules[j]);
+                char link[64];
+                snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+                printf(" %d", opens(link, O_RDONLY | O_NOCTTY));
+                fflush(stdout);
+                _exit(0);
+            }
+            done(child);
+        }
+    }
+    end();
+}
+
+// The directories the kernel makes: under a rule on each, and on another.
+static void of_its_directories(void) {
+    static const char *const all[] = {"/dev", "/dev/pts", "/dev/mqueue", "/proc"};
+    fresh();
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 2; j++) {
+            fflush(stdout);
+            pid_t child = fork();
+            need(child, "fork");
+            if (!child) {
+                int fd = open(all[i], O_PATH);
+                need(fd, all[i]);
+                only(j ? "b" : all[i]);
+                char link[64];
+                snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+                printf(" %d", opens(link, O_RDONLY | O_DIRECTORY));
+                fflush(stdout);
+                _exit(0);
+            }
+            done(child);
+        }
+    end();
+}
+
+// A file of a proc file system on a, bound or new, while another is on /proc.
+static void of_another_proc(int bound) {
+    fresh();
+    need(unshare(CLONE_NEWNS), "unshare");
+    need(mount(bound ? "/proc" : "proc", "a", "proc", bound ? MS_BIND : 0, NULL), "a");
+    need(mount("proc", "/proc", "proc", 0, NULL), "proc");
+    static const char *const rules[] = {"a", ".", "/", "/proc", "b"};
+    for (int i = 0; i < 5; i++) {
+        // paludarium asks for the link in the new one too (limitations.md).
+        if (i == 1 && !bound)
+            continue;
+        fflush(stdout);
+        pid_t child = fork();
+        need(child, "fork");
+        if (!child) {
+            int fd = open("a/version", O_RDONLY);
+            need(fd, "version");
+            only(rules[i]);
+            char link[64];
+            snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+            printf(" %d", opens(link, O_RDONLY));
+            fflush(stdout);
+            _exit(0);
+        }
+        done(child);
+    }
+    end();
+}
+
+// A file on a mount that another covers in its place, or that is detached.
+static void of_a_mount_gone(void) {
+    static const char *const from[] = {"a", "/dev"}, *const name[] = {"m/f", "m/null"}, *const rules[] = {"/", "b"};
+    fresh();
+    make("a/f");
+    need(mkdir("m", 0755), "m");
+    for (int i = 0; i < 8; i++) {
+        fflush(stdout);
+        pid_t child = fork();
+        need(child, "fork");
+        if (!child) {
+            need(unshare(CLONE_NEWNS), "unshare");
+            need(mount(from[i / 4], "m", NULL, MS_BIND, NULL), "bind");
+            int fd = open(name[i / 4], O_PATH);
+            need(fd, name[i / 4]);
+            if (i / 2 % 2)
+                need(umount2("m", MNT_DETACH), "detach");
+            else
+                need(mount("b", "m", NULL, MS_BIND, NULL), "cover");
+            only(rules[i % 2]);
+            char link[64];
+            snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+            printf(" %d", opens(link, O_RDONLY));
+            fflush(stdout);
+            _exit(0);
+        }
+        done(child);
+    }
+    end();
+}
+
+// A file of the parent, which left the mount namespace that it opened it in.
+static void of_one_that_left(void) {
+    fresh();
+    make("a/f");
+    int fd = open("a/f", O_RDWR);
+    need(fd, "a/f");
+    static const char *const rules[] = {"/", "a", "b"};
+    for (int i = 0; i < 3; i++) {
+        fflush(stdout);
+        pid_t child = begin();
+        if (!child) {
+            int all = ruleset(), ready[2];
+            beneath(all, rules[i]);
+            beneath(all, "/proc");
+            enforce(all);
+            need(pipe(ready), "pipe");
+            pid_t parent = getpid(), last = fork();
+            need(last, "fork");
+            if (!last) {
+                char byte, link[64];
+                need(read(ready[0], &byte, 1), "ready");
+                snprintf(link, sizeof link, "/proc/%d/fd/%d", (int)parent, fd);
+                printf(" %d", opens(link, O_RDONLY));
+                printf("/%d", failed(truncate(link, 0)));
+                fflush(stdout);
+                _exit(0);
+            }
+            need(unshare(CLONE_NEWNS), "unshare");
+            need(write(ready[1], "", 1), "write");
+            done(last);
+            fflush(stdout);
+            _exit(0);
+        }
+        done(child);
+    }
+    end();
+}
+
 int main(void) {
     char top[] = "/tmp/landlock-links-XXXXXX";
     if (!mkdtemp(top))
@@ -516,6 +682,40 @@ int main(void) {
     if (!(child = begin())) {
         need(chdir("proc"), "proc");
         of_proc_again();
+    }
+    done(child);
+    static const struct {
+        const char *from, *name;
+        int flags;
+    } kernels[] = {
+        {"/dev", "null", O_RDONLY},
+        {"/dev/pts", "ptmx", O_RDONLY},
+        {"/dev/mqueue", "landlock-links", O_RDWR | O_CREAT},
+        {"/proc", "version", O_RDONLY},
+    };
+    for (int i = 0; i < 8; i++) {
+        char own[32];
+        snprintf(own, sizeof own, "%d", row++);
+        need(mkdir(own, 0755), own);
+        printf("mounts of the kernel's %d:", i);
+        if (!(child = begin())) {
+            need(chdir(own), own);
+            if (i < 4)
+                where_its_mount_is(kernels[i].from, kernels[i].name, kernels[i].flags);
+            if (i == 4)
+                of_its_directories();
+            if (i == 7)
+                of_a_mount_gone();
+            of_another_proc(i - 5);
+        }
+        done(child);
+    }
+    unlink("/dev/mqueue/landlock-links");
+    need(mkdir("left", 0755), "left");
+    printf("of one that left:");
+    if (!(child = begin())) {
+        need(chdir("left"), "left");
+        of_one_that_left();
     }
     done(child);
     printf("in no hierarchy:");
