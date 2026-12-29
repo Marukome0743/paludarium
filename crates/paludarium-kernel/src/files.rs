@@ -4563,7 +4563,11 @@ impl HostFs for DevNames {
         self.fs().set_times(path, follow, atime, mtime)
     }
 }
-impl FileSystem for DevNames {}
+impl FileSystem for DevNames {
+    fn file_itself(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::KeptFile> {
+        self.fs().file_itself(path, follow)
+    }
+}
 /// The root of the kernel's own devtmpfs as a new mount of it shows it
 /// (`devtmpfs_get_tree`, which mounts the one superblock again), mounted
 /// with the flags `flags` ([`paludarium_vfs::mount_flags`]): its names, as a

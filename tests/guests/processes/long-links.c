@@ -1,9 +1,10 @@
 /* Symbolic links whose text is long: how long it may be, that a name in it may
    be longer than a file's, and what following or making a file by it gives. On
-   the root, on a tmpfs and in /dev/shm. Run as root. */
+   a tmpfs and in /dev/shm. Run as root. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,7 +75,8 @@ static void in(const char *where) {
 
 int main(void) {
     char point[] = "/tmp/long-links-XXXXXX";
-    in("/tmp");
+    /* What is mounted here stays out of the host's own namespace. */
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 1;
     in("/dev/shm");
     if (!mkdtemp(point) || mount("t", point, "tmpfs", 0, NULL)) printf("no tmpfs: %d\n", errno);
     else {

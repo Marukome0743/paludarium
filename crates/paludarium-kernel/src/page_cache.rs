@@ -99,7 +99,8 @@ pub(crate) struct InUse {
     /// `umount2` of the mount is `EBUSY`.
     _mount: Option<paludarium_vfs::MountPin>,
     /// Once the file has no name left, a remount of its whole file system
-    /// read-only is `EBUSY`.
+    /// read-only is `EBUSY`, but for one from start-up other than `/dev/shm`,
+    /// whose file only a FIFO keeps here ([`Self::of_fifo`]).
     file: Option<paludarium_vfs::KeptFile>,
 }
 impl InUse {
