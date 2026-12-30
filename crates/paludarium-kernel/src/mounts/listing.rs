@@ -342,12 +342,11 @@ fn statmount(
             if at.windows(2).any(|w| w == b"/\0") {
                 return Err(Errno::ENOENT);
             }
-            let id = space.fs.mount_id(&at);
-            space
-                .fs
-                .mounts()
-                .into_iter()
-                .find(|m| m.id == id)
+            let mounts = space.fs.mounts();
+            let of = |id: u64| mounts.iter().find(|m| m.id == id).cloned();
+            // The one it was opened on, also below what covers it.
+            (d.file.mount_held().and_then(of))
+                .or_else(|| of(space.fs.mount_id(&at)))
                 .ok_or(Errno::ENOENT)?
         }
         None => {

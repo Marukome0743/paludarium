@@ -623,7 +623,7 @@ fn walk(
             .map(<[u8]>::to_vec)
             .collect()
     };
-    let root = Route::from_root(files.root());
+    let root = files.root();
     let mut place = start;
     let led_to = |path: &[u8]| {
         let names = components(path);
@@ -670,7 +670,7 @@ fn walk(
             match &part[..] {
                 b"." => continue,
                 b".." if here != b"/proc" && here != root => {
-                    place.climb();
+                    place = files.fs().up(&place);
                     continue;
                 }
                 b".." if here == root => continue,
@@ -721,7 +721,7 @@ fn walk(
             b"." => continue,
             b".." => {
                 if here != root {
-                    place.climb();
+                    place = files.fs().up(&place);
                 }
                 continue;
             }
@@ -814,7 +814,7 @@ fn walk(
             link_slash |= last && target.last() == Some(&b'/');
             slash |= link_slash;
             if target.first() == Some(&b'/') {
-                place.clone_from(&root);
+                place = Route::from_root(&root[..]);
             }
             pending.extend(components(&target).into_iter().rev());
             continue;
@@ -855,7 +855,8 @@ fn up_out_of_a_mount(files: &Files, dir: u64, raw: &[u8]) -> Result<Option<Route
             .generated_in(&root, place, false)
             .map(|at| at.mount)
     };
-    let Ok(place) = files.named(dir, b".".to_vec())?.normalized() else {
+    let place = files.named(dir, b".".to_vec())?;
+    let Ok(place) = files.fs().normalized(&place) else {
         return Ok(None);
     };
     let Some(mount) = on(&place) else {
@@ -1717,7 +1718,10 @@ pub(crate) fn exec(
     if let Some(resolved) = crate::files::resolved(files, path) {
         crate::landlock::check_with(
             &creds.landlock,
-            &|p| crate::files::file_identity(files, p),
+            &crate::landlock::Tree {
+                fs: files.fs(),
+                identity: Box::new(|p| crate::files::file_identity(files, p)),
+            },
             &resolved,
             crate::landlock::READ_FILE | crate::landlock::EXECUTE,
         )?;

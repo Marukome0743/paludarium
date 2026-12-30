@@ -29,7 +29,7 @@
 use crate::syscalls::Context;
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr};
-use paludarium_vfs::Route;
+use paludarium_vfs::{Route, Walks};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -149,7 +149,7 @@ impl Domain {
     /// them add up to. Looks at no more of them than it takes.
     fn rights(
         &self,
-        identity: Identity<'_>,
+        tree: &Tree<'_>,
         places: impl Iterator<Item = Route>,
         wanted: u64,
     ) -> Vec<u64> {
@@ -158,7 +158,7 @@ impl Domain {
             if rights.iter().all(|r| *r == wanted) {
                 break;
             }
-            let Some(object) = identity(&place) else {
+            let Some(object) = (tree.identity)(&place) else {
                 continue;
             };
             for (right, layer) in rights.iter_mut().zip(&self.0) {
@@ -168,8 +168,8 @@ impl Domain {
         rights
     }
     /// What all the layers allow of `wanted` on the file at `path`.
-    fn allowed(&self, identity: Identity<'_>, path: &Route, wanted: u64) -> u64 {
-        let rights = self.rights(identity, upwards(path.clone()), wanted);
+    fn allowed(&self, tree: &Tree<'_>, path: &Route, wanted: u64) -> u64 {
+        let rights = self.rights(tree, tree.upwards(path.clone()), wanted);
         rights.iter().fold(wanted, |all, r| all & r)
     }
 }
@@ -277,39 +277,51 @@ pub(crate) fn may_trace(tracer: &Landlock, tracee: &Landlock) -> bool {
         .is_none_or(|newest| tracee.inside(newest))
 }
 
-/// The parent directory of an absolute, normalised path; `/` is its own.
-pub(crate) fn parent(path: &Route) -> Route {
-    path.parent()
+/// The files a check looks at, by resolved paths.
+pub(crate) struct Tree<'a> {
+    pub(crate) fs: Walks,
+    /// How the object at a path is named.
+    pub(crate) identity: Box<Identity<'a>>,
 }
-
-/// `path` and the directories above it, up to `/`.
-fn upwards(path: Route) -> impl Iterator<Item = Route> {
-    std::iter::successors(Some(path), |at| (*at != b"/").then(|| at.parent()))
+type Identity<'a> = dyn Fn(&Route) -> Option<Object> + 'a;
+impl<'a> Tree<'a> {
+    fn of(c: &'a Context<'_>) -> Self {
+        Self {
+            fs: c.files.fs(),
+            identity: Box::new(|path| crate::files::identity(c, path)),
+        }
+    }
+    /// `path` and the directories that hold it, up to `/`: each the one the
+    /// last is in, whatever covers it.
+    fn upwards(&self, path: Route) -> impl Iterator<Item = Route> {
+        std::iter::successors(Some(path), |at| (*at != b"/").then(|| self.fs.holder(at)))
+    }
+    /// Whether `a` and `b` are one directory: the way to each may start on
+    /// another one.
+    fn same(&self, a: &Route, b: &Route) -> bool {
+        a == b || (self.identity)(a).is_some_and(|object| (self.identity)(b) == Some(object))
+    }
 }
-
-/// How a check names the object at a resolved path.
-type Identity<'a> = &'a dyn Fn(&Route) -> Option<Object>;
 
 /// `request` on the file or directory at the resolved path `path`, `EACCES`
 /// when a layer does not allow it.
 pub(crate) fn check(c: &Context<'_>, path: &Route, request: u64) -> Result<(), Errno> {
-    check_with(
-        &c.process.credentials.landlock,
-        &|p| crate::files::identity(c, p),
-        path,
-        request,
-    )
+    let landlock = &c.process.credentials.landlock;
+    if landlock.on_files().is_none() {
+        return Ok(());
+    }
+    check_with(landlock, &Tree::of(c), path, request)
 }
 
-/// [`check`] for a caller with no context, naming objects with `identity`.
+/// [`check`] for a caller with no context, of the files of `tree`.
 pub(crate) fn check_with(
     landlock: &Landlock,
-    identity: Identity<'_>,
+    tree: &Tree<'_>,
     path: &Route,
     request: u64,
 ) -> Result<(), Errno> {
     match &landlock.0 {
-        Some(domain) if domain.allowed(identity, path, request) != request => Err(Errno::EACCES),
+        Some(domain) if domain.allowed(tree, path, request) != request => Err(Errno::EACCES),
         _ => Ok(()),
     }
 }
@@ -322,8 +334,8 @@ pub(crate) fn resolve_unix(c: &Context<'_>, path: &Route, server: &Landlock) -> 
     let Some(domain) = c.process.credentials.landlock.on_files() else {
         return Ok(());
     };
-    let identity = |p: &Route| crate::files::identity(c, p);
-    let rights = domain.rights(&identity, upwards(path.clone()), RESOLVE_UNIX);
+    let tree = Tree::of(c);
+    let rights = domain.rights(&tree, tree.upwards(path.clone()), RESOLVE_UNIX);
     let mut layers = rights.iter().zip(&domain.0);
     if layers.all(|(right, layer)| *right != 0 || server.inside(layer)) {
         Ok(())
@@ -366,7 +378,8 @@ pub(crate) fn open(
     if is_device(stat) {
         full |= IOCTL_DEV;
     }
-    let allowed = domain.allowed(&|p| crate::files::identity(c, p), path, full);
+    let tree = Tree::of(c);
+    let allowed = domain.allowed(&tree, path, full);
     if request & !allowed != 0 {
         return Err(Errno::EACCES);
     }
@@ -545,6 +558,7 @@ impl Move {
 /// One of the two names of a move between directories.
 struct End<'a> {
     path: &'a Route,
+    directory: Route,
     /// The rights to make and remove names that the move needs in its
     /// directory.
     needs: u64,
@@ -578,22 +592,25 @@ pub(crate) fn moved(
         }
     };
     let arriving = arriving | made(old_stat);
-    let identity = |p: &Route| crate::files::identity(c, p);
-    if parent(old) == parent(new) {
-        return check_with(landlock, &identity, &parent(new), leaving | arriving);
+    let tree = Tree::of(c);
+    let (old_dir, new_dir) = (tree.fs.holder(old), tree.fs.holder(new));
+    if tree.same(&old_dir, &new_dir) {
+        return check_with(landlock, &tree, &new_dir, leaving | arriving);
     }
     let from = End {
         path: old,
+        directory: old_dir,
         needs: leaving,
         leaves: Some(old_stat),
     };
     let to = End {
         path: new,
+        directory: new_dir,
         needs: arriving,
         leaves: new_stat.filter(|_| how == Move::Exchange),
     };
-    let mount = c.files.fs().mount_root(&parent(new));
-    between(domain, &identity, &mount, &from, &to)
+    let mount = tree.fs.mount_root(&to.directory);
+    between(domain, &tree, &mount, &from, &to)
 }
 
 /// A move between the directories of `a` and `b`, on the mount at `mount`.
@@ -602,7 +619,7 @@ pub(crate) fn moved(
 /// it is `EXDEV`, on which a program copies the file instead.
 fn between(
     domain: &Domain,
-    identity: Identity<'_>,
+    tree: &Tree<'_>,
     mount: &[u8],
     a: &End<'_>,
     b: &End<'_>,
@@ -611,11 +628,11 @@ fn between(
     // mount had a right, so it is apart from what those below it allow.
     let root = Route::from_root("/");
     let below = |end: &End<'_>| {
-        let places = upwards(parent(end.path)).filter(|p| *p != b"/" || mount == b"/");
-        domain.rights(identity, places, FS)
+        let places = tree.upwards(end.directory.clone());
+        domain.rights(tree, places.filter(|p| *p != b"/" || mount == b"/"), FS)
     };
     let (at_a, at_b) = (below(a), below(b));
-    let top = domain.rights(identity, std::iter::once(root), FS);
+    let top = domain.rights(tree, std::iter::once(root), FS);
     let allowed = |below: &[u64]| below.iter().zip(&top).fold(FS, |all, (x, y)| all & (x | y));
     let (all_a, all_b) = (allowed(&at_a), allowed(&at_b));
     if a.needs & !all_a | b.needs & !all_b != 0 {
@@ -629,7 +646,7 @@ fn between(
     let gains = |end: &End<'_>, here: &[u64], there: &[u64]| {
         end.leaves.is_some_and(|stat| {
             let counts = if is_directory(stat) { FS } else { ACCESS_FILE };
-            let own = domain.rights(identity, std::iter::once(end.path.clone()), FS);
+            let own = domain.rights(tree, std::iter::once(end.path.clone()), FS);
             let had = here.iter().zip(&own).map(|(x, y)| x | y);
             there.iter().zip(had).any(|(t, h)| t & !h & counts != 0)
         })

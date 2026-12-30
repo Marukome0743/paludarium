@@ -605,6 +605,12 @@ pub trait FileHandle: Send + Sync {
     fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
         None
     }
+    /// The path `_own` without the links and dots it was opened by, where that
+    /// is [`Self::guest_path_hint`] and has some: none too for a file out of its
+    /// mount or in a tree of its own, whose name is no path.
+    fn plain_path(&self, _own: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
     /// The device of the mount it was opened on, which stays its own once
     /// that mount is gone from its place; none if it does not know.
     fn mount_device(&self) -> Option<u64> {

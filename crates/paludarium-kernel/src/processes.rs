@@ -8449,13 +8449,14 @@ fn check_held(
     removed: Option<&[u8]>,
 ) -> Result<(paludarium_host::FileStat, bool, u64), Errno> {
     let stat = file.stat()?;
-    let on = |path: &[u8]| files.fs().device_at(&Route::from_root(path), false);
+    let on = |path: &Route| files.fs().device_at(path, false);
+    let removed = removed.map(|path| files.place_of(&**file, path));
     if stat.mode & 0o170000 != 0o100000 {
         return Err(Errno::EACCES);
     }
     // A removed file is still on its mount (`path_noexec`).
-    if let Some(path) = removed
-        && crate::files::runs_nothing(files, &**file, &Route::from_root(path))
+    if let Some(path) = &removed
+        && crate::files::runs_nothing(files, &**file, path)
     {
         return Err(Errno::EACCES);
     }
@@ -8465,18 +8466,21 @@ fn check_held(
     // Landlock's check of the open for execution, which for a removed file
     // walks up from where it was, the file itself still the object it was
     // (a memfd is in no hierarchy).
-    if let Some(path) = removed {
+    if let Some(path) = &removed {
         let device = on(path);
         crate::landlock::check_with(
             &creds.landlock,
-            &|p| {
-                if *p == path {
-                    Some((device, stat.inode))
-                } else {
-                    crate::files::file_identity(files, p)
-                }
+            &crate::landlock::Tree {
+                fs: files.fs(),
+                identity: Box::new(|p| {
+                    if p == path {
+                        Some((device, stat.inode))
+                    } else {
+                        crate::files::file_identity(files, p)
+                    }
+                }),
             },
-            &Route::from_root(path),
+            path,
             crate::landlock::READ_FILE | crate::landlock::EXECUTE,
         )?;
     }
@@ -8484,7 +8488,7 @@ fn check_held(
     // system's; a removed file still on that of the mount it was opened on,
     // whatever is at its path now.
     let device = match removed {
-        Some(path) => file.mount_device().unwrap_or_else(|| on(path)),
+        Some(path) => file.mount_device().unwrap_or_else(|| on(&path)),
         None => file
             .as_any()
             .and_then(|any| any.downcast_ref::<crate::memfd::Memfd>())

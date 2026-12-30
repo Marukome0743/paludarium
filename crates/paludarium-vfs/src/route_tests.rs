@@ -175,28 +175,30 @@ fn a_step_up_leaves_the_covered_directory_and_what_holds_a_file_does_not() {
     let (fs, dir) = covered(true);
     let walks = Walks::new(Arc::clone(&fs) as _);
     let deep = dir.join(b"sub/deep");
-    let sub = walks.holder(&deep).unwrap();
+    let sub = walks.holder(&deep);
     assert_eq!(sub, dir.join(b"sub"));
     // The covered directory itself, whose file is there still.
-    let holder = walks.holder(&sub).unwrap();
+    let holder = walks.holder(&sub);
     assert_eq!(holder, dir);
     assert_eq!(
         text(&walks, &holder.join(b"both")).as_deref(),
         Some("below")
     );
-    let mut up = sub.clone();
-    up.climb();
+    let up = walks.up(&sub);
     assert_eq!(up, Route::from_root(b"/a/dir".to_vec()));
     assert_ne!(up, dir);
     assert_eq!(text(&walks, &up.join(b"both")).as_deref(), Some("on top"));
-    let above = walks.holder(&dir).unwrap();
+    let above = walks.holder(&dir);
     assert_eq!(above.shown(), b"/a");
     assert_eq!(
         text(&walks, &above.join(b"beside")).as_deref(),
         Some("beside")
     );
-    let root = walks.holder(&above).unwrap();
-    assert_eq!((root.shown(), walks.holder(&root)), (&b"/"[..], None));
+    let root = walks.holder(&above);
+    assert_eq!(
+        (root.shown(), walks.holder(&root).shown()),
+        (&b"/"[..], &b"/"[..])
+    );
     // Out of a mount by its root, to the directory that one is in.
     let on = fs.held_mount(b"/a/dir", true).unwrap();
     let cover = Route::on(on, b"/a/dir".to_vec());
@@ -204,7 +206,7 @@ fn a_step_up_leaves_the_covered_directory_and_what_holds_a_file_does_not() {
         text(&walks, &cover.join(b"both")).as_deref(),
         Some("on top")
     );
-    assert_eq!(walks.holder(&cover), Some(above));
+    assert_eq!(walks.holder(&cover), above);
 }
 
 #[test]
@@ -304,9 +306,89 @@ fn a_call_with_two_places_takes_them_from_one_start() {
     assert_eq!(text(&walks, &top).as_deref(), Some("cover"));
 }
 
+/// `/a/dir` and `/a/dir/sub` of [`covered`], once `/a` is covered too.
+#[test]
+fn a_cover_farther_up_covers_what_is_below_it() {
+    let (fs, dir) = covered(true);
+    let under = fs.held_mount(b"/a", true).unwrap();
+    let cover = fs.held_mount(b"/a/dir", true).unwrap();
+    let walks = Walks::new(Arc::clone(&fs) as _);
+    let on = |mount: &HeldMount, place: &str| {
+        walks.on(Some(MountNumber::Unique(mount.unique())), place.as_bytes())
+    };
+    let root = |place: &str| Route::from_root(place);
+    // Only the directory below the cover needs a start.
+    assert_eq!(on(&under, "/a"), root("/a"));
+    assert_eq!(on(&under, "/a/dir"), dir);
+    assert_eq!(on(&cover, "/a/dir"), root("/a/dir"));
+    fs.mount(b"/a", tmpfs()).unwrap();
+    fs.mkdir(b"/a/dir", 0o755).unwrap();
+    put(&*fs, "/a/dir/both", "topmost");
+    for (mount, both) in [(&under, "below"), (&cover, "on top")] {
+        let dir = on(mount, "/a/dir");
+        assert_eq!(text(&walks, &dir.join(b"both")).as_deref(), Some(both));
+        // Up from the directory the walk is on top of all that is on `/a`.
+        assert_eq!(walks.up(&dir), root("/a"));
+        assert_eq!(walks.up(&dir.join(b"sub")), on(&cover, "/a/dir"));
+        // What holds it stays below.
+        assert_eq!(walks.holder(&dir), Route::on(under.clone(), b"/a".to_vec()));
+        assert_eq!(walks.normalized(&dir.join(b"../dir")), Ok(root("/a/dir")));
+        // The end of a walk there leads there again.
+        let end = |rest: &[u8]| walks.walk_end(&dir.join(rest), true).unwrap().0;
+        assert_eq!(text(&walks, &end(b"both")).as_deref(), Some(both));
+        assert_eq!(
+            text(&walks, &end(b"sub/../both")).as_deref(),
+            Some("on top")
+        );
+        assert_eq!(
+            text(&walks, &end(b"../dir/both")).as_deref(),
+            Some("topmost")
+        );
+    }
+    assert_eq!(
+        text(&walks, &root("/a/dir/both")).as_deref(),
+        Some("topmost")
+    );
+    assert_eq!(on(&under, "/a").shown(), b"/a");
+    assert_ne!(on(&under, "/a"), root("/a"));
+    assert_eq!(on(&under, "/other"), root("/other"));
+}
+
+/// The two names of a call, each from a start of its own, on one mount.
+#[test]
+fn a_call_with_two_starts_on_one_mount_does_what_one_start_does() {
+    for same in [true, false] {
+        let (fs, dir) = covered(true);
+        let walks = Walks::new(Arc::clone(&fs) as _);
+        let on = fs.held_mount(b"/a", true).unwrap();
+        let sub = Route::on(on, b"/a/dir/sub".to_vec());
+        let (old, new) = if same {
+            (dir.join(b"own"), dir.join(b"sub/new"))
+        } else {
+            (dir.join(b"own"), sub.join(b"new"))
+        };
+        let there = |place: &Route| text(&walks, place);
+        assert_eq!(walks.link(&old, &new), Ok(()));
+        assert_eq!(there(&new).as_deref(), Some("own"));
+        let back = dir.join(b"back");
+        assert_eq!(walks.rename_with(&new, &back, 0), Ok(()));
+        assert_eq!((there(&new), there(&back).as_deref()), (None, Some("own")));
+        assert_eq!(walks.rename_with(&sub.join(b"deep"), &back, 2), Ok(()));
+        assert_eq!(there(&back).as_deref(), Some("deep below"));
+        // One on the covered mount by a path, which leads there from outside.
+        let outside = Route::from_root("/a/beside");
+        assert_eq!(walks.rename_with(&back, &outside, 0), Ok(()));
+        assert_eq!(there(&outside).as_deref(), Some("deep below"));
+        // A directory does not go into itself, whichever way it is named.
+        let into = walks.rename_with(&dir.join(b"sub"), &sub.join(b"itself"), 0);
+        assert_eq!(into, Err(Errno::EINVAL));
+    }
+}
+
 #[test]
 fn a_route_keeps_its_start_while_its_path_goes_through_it() {
-    let (_, dir) = covered(true);
+    let (fs, dir) = covered(true);
+    let walks = Walks::new(fs as _);
     let deep = dir.join(b"sub/deep");
     // The start is told apart, but not from the text.
     let from_root = |path: &str| Route::from_root(path);
@@ -320,18 +402,16 @@ fn a_route_keeps_its_start_while_its_path_goes_through_it() {
     assert_eq!(deep.prefix(b"/a/dir/sub".len()), dir.join(b"sub"));
     assert_eq!(deep.prefix(b"/a/dir".len()), dir);
     assert_eq!(deep.prefix(b"/a".len()), from_root("/a"));
-    assert_eq!(deep.parent().parent(), dir);
-    assert_eq!(dir.parent(), from_root("/a"));
-    assert_eq!(from_root("/a").parent(), from_root("/"));
-    assert_eq!(from_root("/").parent(), from_root("/"));
-    assert_eq!(from_root("").parent(), from_root("/"));
+    for (path, above) in [("/a", "/"), ("/", "/"), ("", "/")] {
+        assert_eq!(walks.holder(&from_root(path)), from_root(above), "{path}");
+    }
     let on = dir.start().unwrap().0.clone();
     assert_eq!(Route::on(on, b"/a/dir//".to_vec()), dir);
     let mut slashed = dir.clone();
     slashed.end_in_slash();
     slashed.end_in_slash();
     assert_eq!(slashed, dir.clone().followed_by(b"/"));
-    assert_eq!(slashed.normalized(), Ok(dir.clone()));
+    assert_eq!(walks.normalized(&slashed), Ok(dir.clone()));
     for (rest, whole) in [
         (&b"./sub//deep/"[..], dir.join(b"sub/deep")),
         (b"sub/../own", from_root("/a/dir/own")),
@@ -339,7 +419,10 @@ fn a_route_keeps_its_start_while_its_path_goes_through_it() {
         (b"../dir/own", from_root("/a/dir/own")),
         (b"../../../b", from_root("/b")),
     ] {
-        assert_eq!(dir.join(rest).normalized(), Ok(whole), "{rest:?}");
+        assert_eq!(walks.normalized(&dir.join(rest)), Ok(whole), "{rest:?}");
     }
-    assert_eq!(from_root("/a/./b/../c").normalized(), Ok(from_root("/a/c")));
+    assert_eq!(
+        walks.normalized(&from_root("/a/./b/../c")),
+        Ok(from_root("/a/c"))
+    );
 }

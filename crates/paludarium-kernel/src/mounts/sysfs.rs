@@ -2,6 +2,7 @@
 //! checks before the mount is made, and the mount itself, which shows the
 //! superblock of the caller's network namespace
 //! ([`crate::sysfs::SysFs::super_of`]).
+use crate::Route;
 use std::sync::Arc;
 
 use paludarium_types::Errno;
@@ -87,7 +88,7 @@ impl Sysfs {
     pub(super) fn mount(
         self,
         c: &Context<'_>,
-        (target, refused): (&[u8], bool),
+        (target, refused): (&Route, bool),
         sb_flags: u64,
         mount_flags: u32,
     ) -> Result<u64, Errno> {

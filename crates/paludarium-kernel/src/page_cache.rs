@@ -12,7 +12,7 @@ use crate::inotify::Notifier;
 use paludarium_host::{DirectoryEntry, FileHandle, FileStat, FsStats, HostFs};
 use paludarium_mmu::{FileSize, MemoryMeter, SharedPages};
 use paludarium_types::{Errno, PAGE_SIZE};
-use paludarium_vfs::{FileSystem, HeldMount, MountPoint};
+use paludarium_vfs::{FileSystem, HeldMount, MountNumber, MountPoint, Route, Walks};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -195,8 +195,11 @@ type Open = (Weak<dyn FileHandle>, Device, OnceLock<Key>);
 #[derive(Default)]
 pub(crate) struct Place {
     path: Vec<u8>,
-    /// The file system that resolves the path, until it has.
-    unresolved: Option<Arc<dyn FileSystem>>,
+    /// The unique ID of the mount it is on, below whatever covers it.
+    on: Option<u64>,
+    /// The file system that resolves the path, until it has, and where the walk
+    /// of that starts, if not at the root.
+    unresolved: Option<(Arc<dyn FileSystem>, Option<Route>)>,
     unlinked: bool,
     /// Where it was named from once a rename through another mount moved
     /// it out of the root of the mount it was opened through, which Linux's
@@ -231,11 +234,13 @@ struct Inner {
     file: paludarium_vfs::Place,
 }
 impl Place {
-    /// The place of an open of `path` in `fs`.
-    fn new(fs: &Arc<dyn FileSystem>, path: &[u8]) -> Self {
+    /// The place of an open of `path` in `fs`, on the mount `on`.
+    fn new(fs: &Arc<dyn FileSystem>, path: Route, on: Option<u64>) -> Self {
+        let started = (!path.is_from_root()).then(|| path.clone());
         Place {
-            path: path.to_vec(),
-            unresolved: Some(Arc::clone(fs)),
+            path: path.into_shown(),
+            on,
+            unresolved: Some((Arc::clone(fs), started)),
             unlinked: false,
             out: None,
             detached: None,
@@ -245,12 +250,12 @@ impl Place {
     /// [`Self::new`] for an open by a system call: out of the mount that
     /// the directory its walk started from left, when `path` is below that
     /// directory ([`walking_from_out`]).
-    fn opened_at(fs: &Arc<dyn FileSystem>, path: &[u8]) -> Self {
-        let mut place = Self::new(fs, path);
+    fn opened_at(fs: &Arc<dyn FileSystem>, path: Route, on: Option<u64>) -> Self {
+        let mut place = Self::new(fs, path, on);
         place.out = OUT_START.with(|start| {
             let start = start.borrow();
             let start = start.as_ref()?;
-            below(path, &start.from)?;
+            below(&place.path, &start.from)?;
             Some(Out {
                 point: start.point.clone(),
                 root: start.root.clone(),
@@ -264,11 +269,48 @@ impl Place {
         let place = place.lock().unwrap_or_else(PoisonError::into_inner);
         (place.path.clone(), place.unlinked)
     }
-    /// [`Self::at`], with the symbolic links of the name resolved.
-    fn resolved(place: &Mutex<Self>) -> (Vec<u8>, bool) {
+    /// [`Self::at`], to look the file up in `fs`, also below what covers it.
+    pub(crate) fn leads(place: &Mutex<Self>, fs: &dyn FileSystem) -> (Route, bool) {
+        let place = place.lock().unwrap_or_else(PoisonError::into_inner);
+        (place.route(fs), place.unlinked)
+    }
+    fn route(&self, fs: &dyn FileSystem) -> Route {
+        if let Some((_, Some(started))) = &self.unresolved {
+            return started.clone();
+        }
+        // One out of its mount is where another shows it.
+        let on = self.on.filter(|_| self.out.is_none());
+        Walks::of(fs).on(on.map(MountNumber::Unique), &self.path)
+    }
+    /// [`Self::leads`], with the symbolic links of the name resolved.
+    fn resolved(place: &Mutex<Self>, fs: &dyn FileSystem) -> (Route, bool) {
         let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
         place.resolve();
-        (place.path.clone(), place.unlinked)
+        (place.route(fs), place.unlinked)
+    }
+    /// The path `own` with its symbolic links resolved, if it is this place's
+    /// and has some left ([`FileHandle::plain_path`]). One of the kernel's own
+    /// files that a link led to, where something is mounted, stays as it was
+    /// written, which tells it from the kernel's file.
+    fn plain(place: &Mutex<Self>, own: &[u8]) -> Option<Vec<u8>> {
+        let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
+        if place.unresolved.is_none()
+            || place.out.is_some()
+            || place.path != own
+            || place.detached_name().is_some()
+        {
+            return None;
+        }
+        let found = place.found();
+        let kernels = |at: &[u8]| crate::files::Generated::of(at).kernels();
+        if let Some(found) = &found
+            && kernels(found)
+            && !kernels(&place.path)
+        {
+            return Some(found.to_vec());
+        }
+        place.settle(found);
+        Some(place.path.clone())
     }
     /// Its name as Linux's `d_path` gives it, and whether that name was
     /// taken away: where the file is now, or `/` while it is out of its
@@ -368,11 +410,20 @@ impl Place {
     }
     /// Resolves the symbolic links of the path, the first time.
     fn resolve(&mut self) {
-        if let Some(fs) = self.unresolved.take()
-            && let Some(path) = crate::files::resolved_in(&*fs, &self.path)
-        {
-            self.path = path;
+        let found = self.found();
+        self.settle(found);
+    }
+    /// Keeps the path that [`Self::found`] gave.
+    fn settle(&mut self, found: Option<Route>) {
+        self.unresolved = None;
+        if let Some(path) = found {
+            self.path = path.into_shown();
         }
+    }
+    /// Where the path leads, until that is resolved.
+    fn found(&self) -> Option<Route> {
+        let (fs, _) = self.unresolved.as_ref()?;
+        crate::files::resolved_in(&**fs, &self.route(&**fs))
     }
 }
 
@@ -453,21 +504,43 @@ enum Opened {
 type Viewed = (Arc<Mutex<Place>>, usize, Option<Option<u64>>);
 
 /// Where a mount shows a file whose name changes.
-struct Lead {
-    at: Vec<u8>,
-    to: paludarium_vfs::Shown,
+pub(crate) struct Lead {
+    pub(crate) at: Vec<u8>,
+    pub(crate) to: paludarium_vfs::Shown,
     /// The mounts it is shown on: none where no mount namespace is known.
     mounts: Option<paludarium_vfs::Along>,
     /// Whether the path leads to that file, and not to one of a mount on
     /// top.
-    visible: bool,
+    pub(crate) visible: bool,
 }
 impl Lead {
+    /// Those of `showings`, whose paths lead to the file where `visible` says so.
+    pub(crate) fn all(
+        showings: Vec<paludarium_vfs::Showing>,
+        visible: impl Fn(&Vec<u8>) -> bool,
+    ) -> Vec<Self> {
+        let of = |showing: paludarium_vfs::Showing| Self {
+            visible: visible(&showing.path),
+            at: showing.path,
+            to: showing.shown,
+            mounts: Some(showing.mounts),
+        };
+        showings.into_iter().map(of).collect()
+    }
+    /// Of the file at `at`, which goes to `to`, by its path alone.
+    pub(crate) fn by_path(at: &[u8], to: &[u8]) -> Self {
+        Self {
+            at: at.to_vec(),
+            to: paludarium_vfs::Shown::At(to.to_vec()),
+            mounts: None,
+            visible: true,
+        }
+    }
     /// Whether it is of a place opened on the mount `on`, which tells it
     /// from one of the same path on another mount, covered or on top: by
     /// what the path leads to for one whose mount is not known (`None`).
     /// With `along`, also of one on a mount that goes along.
-    fn of(&self, on: Option<Option<u64>>, along: bool) -> bool {
+    pub(crate) fn of(&self, on: Option<Option<u64>>, along: bool) -> bool {
         match (&self.mounts, on) {
             (Some(mounts), Some(on)) if along => mounts.takes(on),
             (Some(mounts), Some(on)) => mounts.shown_on(on),
@@ -494,19 +567,12 @@ fn below<'a>(path: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
 
 /// `path` with the directories above its last name resolved, as the entry a
 /// rename or a removal changes: none for the root or a missing directory.
-fn entry_path(fs: &dyn FileSystem, path: &[u8]) -> Option<Vec<u8>> {
-    let trimmed = path.trim_suffix(b"/");
-    let at = trimmed.iter().rposition(|&b| b == b'/')?;
-    let name = &trimmed[at + 1..];
-    if name.is_empty() || name == b"." || name == b".." {
+fn entry_path(fs: &dyn FileSystem, path: &Route) -> Option<Route> {
+    let (directory, name) = crate::inotify::split(fs, path)?;
+    if name == b"." || name == b".." {
         return None;
     }
-    let mut entry = crate::files::resolved_in(fs, if at == 0 { b"/" } else { &trimmed[..at] })?;
-    if entry != b"/" {
-        entry.push(b'/');
-    }
-    entry.extend_from_slice(name);
-    Some(entry)
+    Some(crate::files::resolved_in(fs, &directory)?.join(name))
 }
 
 /// One count of [`PageCaches`]' `writes`, given back when dropped: write
@@ -708,13 +774,13 @@ impl PageCaches {
         fs: &Arc<dyn FileSystem>,
         whole: &Arc<paludarium_vfs::NamespacedFs>,
         key: Key,
-        path: &[u8],
+        path: &Route,
     ) -> Arc<Mutex<Place>> {
+        let on = Walks::of(&**fs).mount_unique(path);
         let place = Arc::new(Mutex::new(Place {
             table: Some(Arc::downgrade(whole.table())),
-            ..Place::new(fs, path)
+            ..Place::new(fs, path.clone(), on)
         }));
-        let on = fs.mount_unique(path);
         let _use = self.notify.fan.using();
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         // Those let go are dropped here too, not only at a rename, once
@@ -901,7 +967,7 @@ impl PageCaches {
         &self,
         fs: &Arc<dyn FileSystem>,
         whole: &Arc<dyn FileSystem>,
-        (old, new): (&[u8], &[u8]),
+        (old, new): (&Route, &Route),
         exchange: bool,
     ) -> Option<Moving> {
         let all = self.places_on();
@@ -909,8 +975,8 @@ impl PageCaches {
             return None;
         }
         let (old_entry, new_entry) = (entry_path(&**fs, old)?, entry_path(&**fs, new)?);
-        let key = |fs: &dyn FileSystem, path: &[u8]| {
-            let (stat, device) = fs.metadata_on(path, false).ok()?;
+        let key = |fs: &dyn FileSystem, path: &Route| {
+            let (stat, device) = Walks::of(fs).metadata_on(path, false).ok()?;
             Some((device, stat.inode))
         };
         let here = self.namespaced_of(whole);
@@ -936,17 +1002,10 @@ impl PageCaches {
                 if file.is_none() {
                     return Vec::new();
                 }
-                theirs
-                    .showings(from, to)
-                    .into_iter()
-                    .map(|showing| Lead {
-                        visible: key(theirs, &showing.path) == *file
-                            || on && theirs.place_of(&showing.path).is_ok_and(|at| at.is(from)),
-                        at: showing.path,
-                        to: showing.shown,
-                        mounts: Some(showing.mounts),
-                    })
-                    .collect()
+                Lead::all(theirs.showings(from, to), |path| {
+                    key(theirs, &Route::from_root(&path[..])) == *file
+                        || on && theirs.place_of(path).is_ok_and(|at| at.is(from))
+                })
             };
             (
                 showing(from, to, &Some(*old_file), true),
@@ -957,14 +1016,11 @@ impl PageCaches {
         // bind mount) shows them.
         let mut entries = vec![{
             let (forward, backward) = here.as_deref().map(shown).unwrap_or_default();
-            let with = |leads: Vec<Lead>, at: &Vec<u8>, to: &Vec<u8>| -> Vec<Lead> {
-                let known = leads.iter().any(|lead| lead.visible && lead.at == *at);
-                let own = (!known).then(|| Lead {
-                    at: at.clone(),
-                    to: paludarium_vfs::Shown::At(to.clone()),
-                    mounts: None,
-                    visible: true,
-                });
+            let with = |leads: Vec<Lead>, at: &Route, to: &Route| -> Vec<Lead> {
+                // One that something covers is only known by its mount.
+                let known =
+                    !at.is_from_root() || leads.iter().any(|lead| lead.visible && *at == lead.at);
+                let own = (!known).then(|| Lead::by_path(at, to));
                 own.into_iter().chain(leads).collect()
             };
             (
@@ -1018,8 +1074,9 @@ impl PageCaches {
         if places.is_empty() {
             return None;
         }
+        let files = Walks::of(&**fs);
         if let (Ok((from, on)), Ok((to, to_on))) =
-            (fs.metadata_on(old, false), fs.metadata_on(new, false))
+            (files.metadata_on(old, false), files.metadata_on(new, false))
             && (from.inode, on) == (to.inode, to_on)
         {
             return None;
@@ -1038,7 +1095,7 @@ impl PageCaches {
         &self,
         fs: &Arc<dyn FileSystem>,
         whole: &Arc<dyn FileSystem>,
-        path: &[u8],
+        path: &Route,
     ) -> Vec<Arc<Mutex<Place>>> {
         let all = self.places_on();
         if all.is_empty() {
@@ -1047,8 +1104,8 @@ impl PageCaches {
         let Some(entry) = entry_path(&**fs, path) else {
             return Vec::new();
         };
-        let key = |fs: &dyn FileSystem, path: &[u8]| {
-            let (stat, device) = fs.metadata_on(path, false).ok()?;
+        let key = |fs: &dyn FileSystem, path: &Route| {
+            let (stat, device) = Walks::of(fs).metadata_on(path, false).ok()?;
             Some((device, stat.inode))
         };
         let here = self.namespaced_of(whole);
@@ -1061,28 +1118,17 @@ impl PageCaches {
             let Some((at, file)) = &ours else {
                 return Vec::new();
             };
-            theirs
-                .showings(at, at)
-                .into_iter()
-                .map(|showing| Lead {
-                    visible: key(theirs, &showing.path).as_ref() == Some(file),
-                    at: showing.path,
-                    to: showing.shown,
-                    mounts: Some(showing.mounts),
-                })
-                .collect()
+            Lead::all(theirs.showings(at, at), |path| {
+                key(theirs, &Route::from_root(&path[..])).as_ref() == Some(file)
+            })
         };
         // This namespace's: the entry, then where another mount here (a
         // bind mount) shows it.
         let mut entries = vec![{
             let leads = here.as_deref().map(shown).unwrap_or_default();
-            let known = leads.iter().any(|lead| lead.visible && lead.at == entry);
-            let own = (!known).then(|| Lead {
-                at: entry.clone(),
-                to: paludarium_vfs::Shown::At(entry),
-                mounts: None,
-                visible: true,
-            });
+            let known =
+                !entry.is_from_root() || leads.iter().any(|lead| lead.visible && entry == lead.at);
+            let own = (!known).then(|| Lead::by_path(&entry, &entry));
             own.into_iter().chain(leads).collect::<Vec<_>>()
         }];
         let mut places = self.by_view(all, whole, here.as_ref(), &mut entries, shown);
@@ -1193,11 +1239,11 @@ impl PageCaches {
     }
     /// A hold on the file at `path` in `fs`, by the key inotify knows it
     /// by; none if it cannot be looked at.
-    pub(crate) fn hold(self: &Arc<Self>, fs: &dyn FileSystem, path: &[u8]) -> Option<Hold> {
-        let path = crate::files::resolved_in(fs, path)?;
+    pub(crate) fn hold(self: &Arc<Self>, fs: &Walks, path: &Route) -> Option<Hold> {
+        let path = crate::files::resolved_in(&**fs.whole(), path)?;
         let (stat, device) = fs.metadata_on(&path, false).ok()?;
         let mut hold = self.hold_of((device, stat.inode));
-        hold.in_use = InUse::at(fs, &path);
+        hold.in_use = InUse::at(&*fs.at(&path), &path);
         Some(hold)
     }
     /// What keeps file `key`, of status `stat`, that an open's lookup found,
@@ -1757,6 +1803,10 @@ struct OnMount {
     unique: Option<u64>,
 }
 impl OnMount {
+    /// The unique ID of the mount of the description's [`Place`].
+    fn place(&self) -> Option<u64> {
+        (self.unique).or_else(|| Some(self.held.as_ref()?.unique()))
+    }
     /// `mount`, a copy of this one that is in no namespace.
     fn apart(&self, mount: &paludarium_vfs::HeldMount) -> Self {
         Self::on(Some(mount.clone()), self.unique)
@@ -1946,10 +1996,11 @@ fn reopened(
     };
     let stat = inner.stat()?;
     // The file's own name, where it was opened by a symbolic link.
-    let (path, unlinked) = Place::resolved(place);
+    let (path, unlinked) = Place::resolved(place, &**fs);
+    let files = Walks::new(Arc::clone(fs));
     let named = !unlinked
         && matches!(stat.mode & 0o170000, REGULAR | 0o040000)
-        && fs
+        && files
             .metadata_on(&path, false)
             .is_ok_and(|(now, device)| (device, now.inode) == (*number, stat.inode));
     if !named {
@@ -1957,6 +2008,7 @@ fn reopened(
     }
     // Another file may have the name by now: a FIFO's open would wait.
     // A link is not the file, whatever it leads to.
+    let fs = files.at(&path);
     let (file, on) = fs.open_held(&path, flags | O_NONBLOCK | O_NOFOLLOW, 0)?;
     let device = on.map_or_else(|| fs.device_at(&path, false), |on| on.device);
     let same = device == *number && file.stat()?.inode == stat.inode;
@@ -2280,7 +2332,7 @@ impl CoherentFile {
             Device::Mount(fs, device, place, ..) => {
                 let place = place.lock().unwrap_or_else(PoisonError::into_inner);
                 (
-                    Some((Arc::clone(fs), place.path.clone(), place.unlinked)),
+                    Some((Arc::clone(fs), place.route(&**fs), place.unlinked)),
                     *device,
                 )
             }
@@ -2288,7 +2340,7 @@ impl CoherentFile {
         };
         let place = place
             .as_ref()
-            .map(|(fs, path, unlinked)| (&**fs, &path[..], *unlinked));
+            .map(|(fs, path, unlinked)| (&**fs, path, *unlinked));
         if content {
             let held = self.mount_held();
             notify.file_event(place, device, &stat, mask, held, &|| self.opener());
@@ -2485,6 +2537,12 @@ impl FileHandle for CoherentFile {
             return None;
         };
         Some(Place::name(place))
+    }
+    fn plain_path(&self, own: &[u8]) -> Option<Vec<u8>> {
+        match &self.device {
+            Device::Mount(_, _, place, ..) => Place::plain(place, own),
+            Device::Fixed(_) => None,
+        }
     }
     fn out_of_mount(&self) -> bool {
         match &self.device {
@@ -2683,10 +2741,57 @@ pub(crate) struct CoherentFs {
     /// The file system `inner` is a root of (`chroot`), or `inner`: what a
     /// change of names through either moves.
     whole: Arc<dyn FileSystem>,
+    /// Where the paths of [`FileSystem::below`] start.
+    started: Option<Started>,
     caches: Arc<PageCaches>,
+}
+/// What a [`CoherentFs`] is below a mount of.
+struct Started {
+    /// The file system whose paths all start at the root.
+    base: Arc<dyn FileSystem>,
+    mount: HeldMount,
+    starts: Vec<Vec<u8>>,
 }
 
 impl CoherentFs {
+    /// The file system whose paths start at the root, and `path` in it from
+    /// where its walk starts here.
+    fn place(&self, path: &[u8]) -> (&Arc<dyn FileSystem>, Route) {
+        let Some(Started {
+            base,
+            mount,
+            starts,
+        }) = &self.started
+        else {
+            return (&self.inner, Route::from_root(path));
+        };
+        let start = (starts.iter())
+            .filter(|start| *start == b"/" || below(path, start).is_some())
+            .max_by_key(|start| start.len());
+        let route = match start {
+            Some(start) => {
+                Route::on(mount.clone(), start.clone()).followed_by(&path[start.len()..])
+            }
+            None => Route::from_root(path),
+        };
+        (base, route)
+    }
+    /// What `notice` makes of the file `path`, while anything is watched.
+    fn noticed<T>(
+        &self,
+        path: &[u8],
+        notice: impl FnOnce(&Notifier, &dyn FileSystem, &Route) -> T,
+    ) -> Option<T> {
+        self.caches.notify.watching().then(|| {
+            let (fs, route) = self.place(path);
+            notice(&self.caches.notify, &**fs, &route)
+        })
+    }
+    /// Tells of a change to the file `path` ([`Notifier::changed`]).
+    fn changed(&self, path: &[u8], follow: bool, mask: u32) {
+        let (fs, route) = self.place(path);
+        self.caches.notify.changed(&**fs, &route, follow, mask);
+    }
     /// A file was made at `path`: a hint an earlier inode of its number
     /// left goes ([`crate::write_hints`]).
     fn made(&self, path: &[u8]) {
@@ -2738,6 +2843,7 @@ impl CoherentFs {
         CoherentFs {
             inner,
             whole,
+            started: None,
             caches,
         }
     }
@@ -2748,23 +2854,40 @@ impl FileSystem for CoherentFs {
         Some(Arc::new(CoherentFs {
             inner: self.inner.rooted(root)?,
             whole: Arc::clone(&self.whole),
+            started: None,
             caches: Arc::clone(&self.caches),
         }))
     }
-    fn below(&self, mount: &HeldMount, start: &[u8]) -> Option<Arc<dyn FileSystem>> {
+    fn below(&self, mount: &HeldMount, starts: &[&[u8]]) -> Option<Arc<dyn FileSystem>> {
+        let base = (self.started.as_ref()).map_or(&self.inner, |started| &started.base);
         Some(Arc::new(CoherentFs {
-            inner: self.inner.below(mount, start)?,
+            inner: base.below(mount, starts)?,
             whole: Arc::clone(&self.whole),
+            started: Some(Started {
+                base: Arc::clone(base),
+                mount: mount.clone(),
+                starts: starts.iter().map(|start| start.to_vec()).collect(),
+            }),
             caches: Arc::clone(&self.caches),
         }))
     }
     fn above(&self, mount: &HeldMount, place: &[u8]) -> Option<(HeldMount, Vec<u8>)> {
         self.inner.above(mount, place)
     }
+    fn covered_there(&self, on: MountNumber, place: &[u8]) -> Option<HeldMount> {
+        self.inner.covered_there(on, place)
+    }
+    fn on_top(&self, mount: &HeldMount, place: &[u8]) -> Route {
+        self.inner.on_top(mount, place)
+    }
+    fn route_end(&self, path: &[u8], follow: bool) -> Option<(Route, bool)> {
+        self.inner.route_end(path, follow)
+    }
     fn failfs_rooted(&self) -> Option<Arc<dyn FileSystem>> {
         Some(Arc::new(CoherentFs {
             inner: self.inner.failfs_rooted()?,
             whole: Arc::clone(&self.whole),
+            started: None,
             caches: Arc::clone(&self.caches),
         }))
     }
@@ -2921,14 +3044,9 @@ impl HostFs for CoherentFs {
         {
             crate::leases::check(&self.caches, (device, stat.inode), flags).inspect_err(|_| {
                 if quiet_now().is_none() {
-                    let place = Place::opened_at(&self.inner, path);
-                    crate::inotify::Closing::ask_open(
-                        &self.caches,
-                        &self.inner,
-                        place,
-                        device,
-                        &stat,
-                    );
+                    let (fs, route) = self.place(path);
+                    let place = Place::opened_at(fs, route, None);
+                    crate::inotify::Closing::ask_open(&self.caches, fs, place, device, &stat);
                 }
             })?;
         }
@@ -2961,7 +3079,7 @@ impl HostFs for CoherentFs {
         };
         let created = matches!(existed, Some(None)) && flags & O_CREAT != 0;
         if created {
-            notify.created(&*self.inner, path);
+            self.noticed(path, Notifier::created);
         }
         let device = match &on {
             Some(found) => found.device,
@@ -2976,13 +3094,14 @@ impl HostFs for CoherentFs {
         if making && let Ok(stat) = inner.stat() {
             self.caches.write_hints.forget((device, stat.inode));
         }
+        let (fs, route) = self.place(path);
         let file = CoherentFile {
             inner,
             caches: Arc::clone(&self.caches),
             device: Device::Mount(
-                Arc::clone(&self.inner),
+                Arc::clone(fs),
                 device,
-                Arc::new(Mutex::new(Place::opened_at(&self.inner, path))),
+                Arc::new(Mutex::new(Place::opened_at(fs, route, on.place()))),
                 on,
                 Arc::clone(&self.whole),
             ),
@@ -3020,7 +3139,7 @@ impl HostFs for CoherentFs {
             && flags & (O_TRUNC | O_PATH) == O_TRUNC
             && stat.mode & 0o170000 == REGULAR
         {
-            notify.changed(&*self.inner, path, true, crate::inotify::MODIFY);
+            self.changed(path, true, crate::inotify::MODIFY);
         }
         Ok(Arc::new(file))
     }
@@ -3033,25 +3152,26 @@ impl HostFs for CoherentFs {
     fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
         self.inner.mkdir(path, mode)?;
         self.made(path);
-        self.caches.notify.created(&*self.inner, path);
+        self.noticed(path, Notifier::created);
         Ok(())
     }
     fn make_socket(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
         let stat = self.inner.make_socket(path, mode)?;
         self.made_as(path, &stat);
-        self.caches.notify.created(&*self.inner, path);
+        self.noticed(path, Notifier::created);
         Ok(stat)
     }
     fn make_fifo(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
         let stat = self.inner.make_fifo(path, mode)?;
         self.made_as(path, &stat);
-        self.caches.notify.created(&*self.inner, path);
+        self.noticed(path, Notifier::created);
         Ok(stat)
     }
     fn unlink(&self, path: &[u8], directory: bool) -> Result<(), Errno> {
         let notify = &self.caches.notify;
-        let removed = notify.before_removal(&*self.inner, path);
-        let places = self.caches.before_unlink(&self.inner, &self.whole, path);
+        let removed = self.noticed(path, Notifier::before_removal).flatten();
+        let (fs, route) = self.place(path);
+        let places = self.caches.before_unlink(fs, &self.whole, &route);
         let ending = self.last_name(path);
         self.inner.unlink(path, directory)?;
         self.name_gone(ending);
@@ -3076,22 +3196,21 @@ impl HostFs for CoherentFs {
                 .write_hints
                 .forget((self.inner.device(dir), stat.inode));
         }
-        let mut path = crate::files::resolved_in(&*self.inner, dir).unwrap_or_else(|| dir.to_vec());
-        if path.last() != Some(&b'/') {
-            path.push(b'/');
-        }
-        path.extend_from_slice(format!("#{}", inner.stat()?.inode).as_bytes());
-        let mut place = Place::opened_at(&self.inner, &path);
+        let (fs, route) = self.place(dir);
+        let path = crate::files::resolved_in(&**fs, &route).unwrap_or(route);
+        let path = path.join(format!("#{}", inner.stat()?.inode).as_bytes());
+        let on = OnMount::at(&*self.inner, dir, true);
+        let mut place = Place::opened_at(fs, path, on.place());
         place.unresolved = None;
         place.unlinked = true;
         let file = CoherentFile {
             inner,
             caches: Arc::clone(&self.caches),
             device: Device::Mount(
-                Arc::clone(&self.inner),
+                Arc::clone(fs),
                 self.inner.device(dir),
                 Arc::new(Mutex::new(place)),
-                OnMount::at(&*self.inner, dir, true),
+                on,
                 Arc::clone(&self.whole),
             ),
             key: OnceLock::new(),
@@ -3116,18 +3235,18 @@ impl HostFs for CoherentFs {
         {
             self.caches.write_hints.named((device, stat.inode));
         }
-        self.caches.notify.linked(&*self.inner, new);
+        self.noticed(new, Notifier::linked);
         Ok(())
     }
     fn link(&self, old: &[u8], new: &[u8]) -> Result<(), Errno> {
         self.inner.link(old, new)?;
-        self.caches.notify.linked(&*self.inner, new);
+        self.noticed(new, Notifier::linked);
         Ok(())
     }
     fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
         self.inner.symlink(target, path)?;
         self.made(path);
-        self.caches.notify.created(&*self.inner, path);
+        self.noticed(path, Notifier::created);
         Ok(())
     }
     fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, Errno> {
@@ -3138,10 +3257,11 @@ impl HostFs for CoherentFs {
     }
     fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), Errno> {
         let notify = &self.caches.notify;
-        let moved = notify.before_rename(&*self.inner, old, new);
+        let ((fs, from), (_, to)) = (self.place(old), self.place(new));
+        let moved = notify.before_rename(&**fs, &from, &to);
         let places = self
             .caches
-            .before_rename(&self.inner, &self.whole, (old, new), false);
+            .before_rename(fs, &self.whole, (&from, &to), false);
         let ending = self.replaced(old, new);
         self.inner.rename(old, new)?;
         self.name_gone(ending);
@@ -3156,10 +3276,11 @@ impl HostFs for CoherentFs {
     fn rename_with(&self, old: &[u8], new: &[u8], flags: u32) -> Result<(), Errno> {
         let exchange = flags & crate::inotify::EXCHANGE != 0;
         let notify = &self.caches.notify;
-        let moved = notify.before_rename(&*self.inner, old, new);
+        let ((fs, from), (_, to)) = (self.place(old), self.place(new));
+        let moved = notify.before_rename(&**fs, &from, &to);
         let places = self
             .caches
-            .before_rename(&self.inner, &self.whole, (old, new), exchange);
+            .before_rename(fs, &self.whole, (&from, &to), exchange);
         // An exchange keeps both files.
         let ending = (!exchange).then(|| self.replaced(old, new)).flatten();
         self.inner.rename_with(old, new, flags)?;
@@ -3187,9 +3308,7 @@ impl HostFs for CoherentFs {
         let (result, changed) =
             crate::inotify::changing_xattrs(|| self.inner.with_xattrs(path, follow, f));
         if result.is_ok() && changed {
-            self.caches
-                .notify
-                .changed(&*self.inner, path, follow, crate::inotify::ATTRIB);
+            self.changed(path, follow, crate::inotify::ATTRIB);
         }
         result
     }
@@ -3202,17 +3321,13 @@ impl HostFs for CoherentFs {
         let (result, changed) =
             crate::inotify::changing_xattrs(|| self.inner.with_attributes(path, follow, f));
         if result.is_ok() && changed {
-            self.caches
-                .notify
-                .changed(&*self.inner, path, follow, crate::inotify::ATTRIB);
+            self.changed(path, follow, crate::inotify::ATTRIB);
         }
         result
     }
     fn set_mode(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
         self.inner.set_mode(path, mode)?;
-        self.caches
-            .notify
-            .changed(&*self.inner, path, true, crate::inotify::ATTRIB);
+        self.changed(path, true, crate::inotify::ATTRIB);
         Ok(())
     }
     fn set_owner(
@@ -3224,9 +3339,7 @@ impl HostFs for CoherentFs {
     ) -> Result<(), Errno> {
         self.inner.set_owner(path, follow, uid, gid)?;
         if uid.is_some() || gid.is_some() {
-            self.caches
-                .notify
-                .changed(&*self.inner, path, follow, crate::inotify::ATTRIB);
+            self.changed(path, follow, crate::inotify::ATTRIB);
         }
         Ok(())
     }
@@ -3239,7 +3352,7 @@ impl HostFs for CoherentFs {
     ) -> Result<(), Errno> {
         self.inner.set_times(path, follow, atime, mtime)?;
         let mask = Notifier::times_mask(atime.is_some(), mtime.is_some());
-        self.caches.notify.changed(&*self.inner, path, follow, mask);
+        self.changed(path, follow, mask);
         Ok(())
     }
 }
@@ -3378,7 +3491,11 @@ mod tests {
             let device = Device::Mount(
                 Arc::clone(&fs),
                 fs.device(at),
-                Arc::new(Mutex::new(Place::opened_at(&fs, at))),
+                Arc::new(Mutex::new(Place::opened_at(
+                    &fs,
+                    Route::from_root(at),
+                    None,
+                ))),
                 OnMount::at(&*fs, at, true),
                 Arc::clone(&fs),
             );
