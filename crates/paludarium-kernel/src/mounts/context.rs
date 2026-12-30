@@ -2,6 +2,7 @@
 //! `fs/fsopen.c`), which `fsconfig` fills and acts on and `fsmount` mounts,
 //! in Linux master's order of checks. The types are those `mount`
 //! takes.
+use crate::Route;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -328,7 +329,7 @@ fn fspick(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64, Er
             crate::devices::Entry::Pts,
         )? =>
         {
-            b"/dev/pts".to_vec()
+            Route::from_root("/dev/pts")
         }
         None if crate::files::names_node_at(
             c,
@@ -337,10 +338,10 @@ fn fspick(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64, Er
             crate::devices::Entry::Directory,
         )? =>
         {
-            b"/dev".to_vec()
+            Route::from_root("/dev")
         }
         None if crate::files::names_proc_at(c, dfd, raw.clone(), follow, empty)? => {
-            b"/proc".to_vec()
+            Route::from_root("/proc")
         }
         // The queues' file system is not supported.
         None if crate::files::names_node_at(
@@ -859,7 +860,8 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
     if namespace {
         // The namespace has a copy of the mount, which then goes; the
         // context reconfigures the copy's superblock, the same one.
-        let (fd, root, table) = super::namespace_from(c, (&point, false), false, cloexec)?;
+        let (fd, root, table) =
+            super::namespace_from(c, (&Route::from_root(&point[..]), false), false, cloexec)?;
         if let Purpose::Reconfigure { mount, held, .. } = &mut state.purpose {
             *mount = root;
             *held = Some(table);

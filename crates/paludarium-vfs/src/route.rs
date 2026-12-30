@@ -6,7 +6,7 @@ use std::sync::Arc;
 use paludarium_host::{DirectoryEntry, FileHandle, FileStat, FsStats, Xattrs};
 use paludarium_types::Errno;
 
-use crate::{FileSystem, HeldMount, MountPin, MountPoint, ReadOnly};
+use crate::{FileSystem, HeldMount, MountNumber, MountPin, MountPoint, ReadOnly};
 
 /// Where the walk of a [`Route`]'s path starts.
 #[derive(Clone)]
@@ -48,6 +48,12 @@ impl Route {
             start: Start::Mount { mount, length },
             path,
         }
+    }
+    /// Whether its walk starts at the machine's root, where its text alone leads
+    /// to the place too.
+    #[must_use]
+    pub fn is_from_root(&self) -> bool {
+        matches!(self.start, Start::Root)
     }
     /// The path as programs are told it, and by its length: another place may
     /// have the same one.
@@ -107,53 +113,9 @@ impl Route {
             path: self.path[..length].to_vec(),
         }
     }
-    /// The directory that holds its last name, from a path without spare
-    /// slashes: `/` for one in the root, and for one that names no directory,
-    /// as the empty path of a file that has none.
-    #[must_use]
-    pub fn parent(&self) -> Self {
-        match self.path.iter().rposition(|&b| b == b'/') {
-            Some(end) => self.prefix(end.max(1)),
-            None => Self::from_root("/"),
-        }
-    }
-    /// The path without `.`, `..` and spare slashes, as
-    /// [`crate::normalize_path`] takes them out, from the same start unless a
-    /// `..` goes up to it or above.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`crate::normalize_path`].
-    pub fn normalized(&self) -> Result<Self, Errno> {
-        let path = crate::normalize_path(&self.path)?;
-        let Start::Mount { length, .. } = self.start else {
-            return Ok(Self::from_root(path));
-        };
-        let mut at = self.prefix(length);
-        for name in self.path[length..].split(|&b| b == b'/') {
-            match name {
-                b"" | b"." => {}
-                b".." => at.climb(),
-                name => at = at.join(name),
-            }
-        }
-        Ok(at)
-    }
-    /// Takes the last name off a path without `.`, `..`, links and spare
-    /// slashes. What is left is walked from the root once it is the directory
-    /// the walk started in, or one above. That is where `..` leads if that
-    /// directory itself is covered. If one above it is, the file system's `..`
-    /// stays below the cover, as [`Walks::holder`] does.
-    pub fn climb(&mut self) {
-        let end = self.path.iter().rposition(|&b| b == b'/').unwrap_or(0);
-        self.path.truncate(end.max(1));
-        if matches!(self.start, Start::Mount { length, .. } if self.path.len() <= length) {
-            self.start = Start::Root;
-        }
-    }
     /// The mount the walk starts on and its directory there, if not at the
     /// root.
-    fn start(&self) -> Option<(&HeldMount, &[u8])> {
+    pub(crate) fn start(&self) -> Option<(&HeldMount, &[u8])> {
         match &self.start {
             Start::Root => None,
             Start::Mount { mount, length } => Some((mount, &self.path[..*length])),
@@ -191,6 +153,47 @@ impl fmt::Debug for Route {
     }
 }
 
+/// What names a place to a call that changes mounts: a [`Route`], or a path from
+/// the root.
+pub trait Placed {
+    fn text(&self) -> &[u8];
+    /// [`Route::start`].
+    fn begins(&self) -> Option<(&HeldMount, &[u8])> {
+        None
+    }
+}
+impl Placed for Route {
+    fn text(&self) -> &[u8] {
+        &self.path
+    }
+    fn begins(&self) -> Option<(&HeldMount, &[u8])> {
+        self.start()
+    }
+}
+impl Placed for [u8] {
+    fn text(&self) -> &[u8] {
+        self
+    }
+}
+impl<const N: usize> Placed for [u8; N] {
+    fn text(&self) -> &[u8] {
+        self
+    }
+}
+impl Placed for Vec<u8> {
+    fn text(&self) -> &[u8] {
+        self
+    }
+}
+impl<T: Placed + ?Sized> Placed for &T {
+    fn text(&self) -> &[u8] {
+        (**self).text()
+    }
+    fn begins(&self) -> Option<(&HeldMount, &[u8])> {
+        (**self).begins()
+    }
+}
+
 /// What a [`Walks`] has its file system by.
 pub trait OfFiles {
     fn files(&self) -> &dyn FileSystem;
@@ -224,30 +227,8 @@ impl Walks {
     /// whose mount this namespace has not is walked from the root.
     #[must_use]
     pub fn at(&self, place: &Route) -> Arc<dyn FileSystem> {
-        let below = place.start().and_then(|(on, at)| self.0.below(on, at));
+        let below = place.start().and_then(|(on, at)| self.0.below(on, &[at]));
         below.unwrap_or_else(|| Arc::clone(&self.0))
-    }
-    /// The directory that holds `place`, a path as [`Route::climb`] takes:
-    /// unlike there, the one the file is in, also below what covers it. None
-    /// for the root. Not for the root of a detached tree, which nothing holds:
-    /// this gives the machine's for it.
-    #[must_use]
-    pub fn holder(&self, place: &Route) -> Option<Route> {
-        if place.path == b"/" {
-            return None;
-        }
-        let mut above = place.clone();
-        above.climb();
-        let Some((on, at)) = place.start() else {
-            return Some(above);
-        };
-        if place.path == at {
-            let held = self.0.above(on, at);
-            return Some(held.map_or(above, |(on, above)| Route::on(on, above)));
-        }
-        // Still in the directory it starts in, or that one.
-        above.start = place.start.clone();
-        Some(above)
     }
 }
 impl<'a> Walks<&'a dyn FileSystem> {
@@ -262,10 +243,76 @@ impl<F: OfFiles> Walks<F> {
     /// `call` on the file system of [`Walks::at`] and the path there.
     fn walked<T>(&self, route: &Route, call: impl FnOnce(&dyn FileSystem, &[u8]) -> T) -> T {
         let fs = self.0.files();
-        match route.start().and_then(|(on, at)| fs.below(on, at)) {
+        match route.start().and_then(|(on, at)| fs.below(on, &[at])) {
             Some(below) => call(&*below, &route.path),
             None => call(fs, &route.path),
         }
+    }
+    /// The place `place` on the mount `on`, also below what covers it. By its
+    /// path alone where nothing does, and without such a mount here.
+    #[must_use]
+    pub fn on(&self, on: Option<MountNumber>, place: &[u8]) -> Route {
+        on.and_then(|on| self.covered(on, place))
+            .unwrap_or_else(|| Route::from_root(place))
+    }
+    /// [`Self::on`], none where the path alone leads to the place.
+    #[must_use]
+    pub fn covered(&self, on: MountNumber, place: &[u8]) -> Option<Route> {
+        let mount = self.0.files().covered_there(on, place)?;
+        Some(Route::on(mount, place.to_vec()))
+    }
+    /// The directory that holds `place`, a path without `.`, `..`, links and
+    /// spare slashes: the one the file is in, also below what covers it. The
+    /// root for itself, for a path that names no directory, as the empty one of
+    /// a file that has none, and for the root of a detached tree, which nothing
+    /// holds.
+    #[must_use]
+    pub fn holder(&self, place: &Route) -> Route {
+        let end = place.path.iter().rposition(|&b| b == b'/').unwrap_or(0);
+        let above = || Route::from_root(&place.path[..end.max(1).min(place.path.len())]);
+        match place.start() {
+            Some((on, at)) if place.path == at => match self.0.files().above(on, at) {
+                Some((on, above)) => Route::on(on, above),
+                None => above(),
+            },
+            // Still in the directory it starts in, or that one.
+            Some(_) => place.prefix(end.max(1)),
+            None if place.path.is_empty() => Route::from_root("/"),
+            None => above(),
+        }
+    }
+    /// Where `..` leads from the directory `at`, a path as [`Self::holder`]
+    /// takes: on top of what is mounted there.
+    #[must_use]
+    pub fn up(&self, at: &Route) -> Route {
+        self.top(self.holder(at))
+    }
+    /// The directory `at`, or what is mounted there on top of it, where a walk
+    /// that comes to it goes on.
+    #[must_use]
+    pub fn top(&self, at: Route) -> Route {
+        match at.start() {
+            // The walk to one farther down goes on top by itself.
+            Some((on, start)) if at.path == start => self.0.files().on_top(on, start),
+            _ => at,
+        }
+    }
+    /// `place` without `.`, `..` and spare slashes, as
+    /// [`crate::normalize_path`] takes them out.
+    pub fn normalized(&self, place: &Route) -> Result<Route, Errno> {
+        let path = crate::normalize_path(&place.path)?;
+        if place.start().is_none() {
+            return Ok(Route::from_root(path));
+        }
+        let (mut at, rest) = place.parted();
+        for name in rest.split(|&b| b == b'/') {
+            match name {
+                b"" | b"." => {}
+                b".." => at = self.up(&at),
+                name => at = at.join(name),
+            }
+        }
+        Ok(at)
     }
     /// The root that a `..` stays at, a path from the machine's.
     #[must_use]
@@ -281,8 +328,9 @@ impl<F: OfFiles> Walks<F> {
     pub fn open(&self, route: &Route, flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         self.walked(route, |fs, path| fs.open(path, flags, mode))
     }
-    pub fn walk_end(&self, route: &Route, follow: bool) -> Option<(Vec<u8>, bool)> {
-        self.walked(route, |fs, path| fs.walk_end(path, follow))
+    /// Where the walk of `route` ends, and whether there is a file.
+    pub fn walk_end(&self, route: &Route, follow: bool) -> Option<(Route, bool)> {
+        self.walked(route, |fs, path| fs.route_end(path, follow))
     }
     pub fn mkdir(&self, route: &Route, mode: u32) -> Result<(), Errno> {
         self.walked(route, |fs, path| fs.mkdir(path, mode))
@@ -359,8 +407,14 @@ impl<F: OfFiles> Walks<F> {
     pub fn device_at(&self, route: &Route, follow: bool) -> u64 {
         self.walked(route, |fs, path| fs.device_at(path, follow))
     }
+    pub fn mount_on(&self, route: &Route, follow: bool) -> (u64, u64) {
+        self.walked(route, |fs, path| fs.mount_on(path, follow))
+    }
     pub fn mount_id(&self, route: &Route) -> u64 {
         self.walked(route, |fs, path| fs.mount_id(path))
+    }
+    pub fn mount_unique(&self, route: &Route) -> Option<u64> {
+        self.walked(route, |fs, path| fs.mount_unique(path))
     }
     pub fn mount_id_at(&self, route: &Route, follow: bool) -> u64 {
         self.walked(route, |fs, path| fs.mount_id_at(path, follow))
@@ -386,24 +440,46 @@ impl<F: OfFiles> Walks<F> {
     pub fn memory_path(&self, route: &Route, inode: u64) -> Option<Vec<u8>> {
         self.walked(route, |fs, path| fs.memory_path(path, inode))
     }
-    /// `old` and `new` are walked by one file system, which has one start:
-    /// two that start in different directories are `EXDEV`.
+    /// `call` on the names `old` and `new`, which one file system walks: two
+    /// that start in different directories are walked first to the directories
+    /// that hold them, which have to be on one mount (`EXDEV`).
     fn both<T>(
         &self,
         (old, new): (&Route, &Route),
-        call: impl FnOnce(&dyn FileSystem) -> Result<T, Errno>,
+        call: impl FnOnce(&dyn FileSystem, &[u8], &[u8]) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
-        let start = |route: &Route| route.start().map(|(on, at)| (on.unique(), at.to_vec()));
-        if start(old) != start(new) {
+        let same = match (old.start(), new.start()) {
+            (Some((on, at)), Some((to_on, to))) => on.unique() == to_on.unique() && at == to,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return self.walked(old, |fs, _| call(fs, &old.path, &new.path));
+        }
+        let end = |name: &Route| {
+            let named =
+                name.path.len() - name.path.iter().rev().take_while(|b| **b == b'/').count();
+            let at = name.path[..named].iter().rposition(|&b| b == b'/');
+            let at = at.ok_or(Errno::ENOENT)?;
+            let directory = name.prefix(at.max(1));
+            self.metadata(&directory, true)?;
+            let on = self.held_mount(&directory, true).ok_or(Errno(18))?;
+            let (directory, _) = self.walk_end(&directory, true).ok_or(Errno::ENOENT)?;
+            let whole = Route::from_root(&directory.path[..]).join(&name.path[at + 1..]);
+            Ok::<_, Errno>((on, directory.path, whole.path))
+        };
+        let ((on, from, old), (to_on, to, new)) = (end(old)?, end(new)?);
+        if on.unique() != to_on.unique() {
             return Err(Errno(18)); // EXDEV
         }
-        self.walked(old, |fs, _| call(fs))
+        let fs = self.0.files().below(&on, &[&from, &to]);
+        call(&*fs.ok_or(Errno::ENOENT)?, &old, &new)
     }
     pub fn link(&self, old: &Route, new: &Route) -> Result<(), Errno> {
-        self.both((old, new), |fs| fs.link(&old.path, &new.path))
+        self.both((old, new), |fs, old, new| fs.link(old, new))
     }
     pub fn rename_with(&self, old: &Route, new: &Route, flags: u32) -> Result<(), Errno> {
-        self.both((old, new), |fs| fs.rename_with(&old.path, &new.path, flags))
+        self.both((old, new), |fs, old, new| fs.rename_with(old, new, flags))
     }
     pub fn symlink(&self, target: &[u8], route: &Route) -> Result<(), Errno> {
         self.walked(route, |fs, path| fs.symlink(target, path))

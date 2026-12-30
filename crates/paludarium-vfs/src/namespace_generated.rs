@@ -455,12 +455,12 @@ impl NamespacedFs {
     pub fn bind_generated(
         &self,
         source: GeneratedSource,
-        target: &[u8],
+        target: &(impl Placed + ?Sized),
         recurse: bool,
     ) -> Result<(), Errno> {
         self.swept();
         let entries = self.table.snapshot();
-        let to = self.walk_to_mount(&entries, target, true)?;
+        let to = self.walk_onto(&entries, target, true)?;
         let parent = self.entry(&entries, &to).id();
         let directory = source.stat.mode & S_IFMT == S_IFDIR;
         let of = Copied {
@@ -657,7 +657,7 @@ impl NamespacedFs {
     /// `read_only` the superblock is, and `common` are its other flags.
     pub fn mount_generated(
         &self,
-        path: &[u8],
+        path: &(impl Placed + ?Sized),
         mut source: GeneratedSource,
         from: Vec<u8>,
         locks: u32,
@@ -687,7 +687,7 @@ impl NamespacedFs {
     /// `ENOTDIR`.
     pub fn mount_generated_super(
         &self,
-        path: &[u8],
+        path: &(impl Placed + ?Sized),
         mut source: GeneratedSource,
         superblock: &GeneratedSuper,
         from: Vec<u8>,
@@ -701,7 +701,7 @@ impl NamespacedFs {
     /// for one that mounts share.
     fn graft_generated(
         &self,
-        path: &[u8],
+        path: &(impl Placed + ?Sized),
         source: GeneratedSource,
         from: Vec<u8>,
         locks: u32,
@@ -709,7 +709,7 @@ impl NamespacedFs {
     ) -> Result<(), Errno> {
         self.swept();
         let entries = self.table.snapshot();
-        let loc = self.walk_to_mount(&entries, path, true)?;
+        let loc = self.walk_onto(&entries, path, true)?;
         let shared = state.device.is_some();
         let parent = self.entry(&entries, &loc);
         if shared && parent.point == loc.path && Arc::ptr_eq(&parent.token.state, &state) {
@@ -1118,9 +1118,11 @@ impl NamespacedFs {
     }
     /// Whether the resolved `path` is a directory, its last link and the
     /// mounts on it gone into, as the kernel told of it ([`Self::telling`]).
-    pub fn directory(&self, path: &[u8]) -> Result<bool, Errno> {
+    pub fn directory(&self, place: &(impl Placed + ?Sized)) -> Result<bool, Errno> {
+        let started = self.started(place);
+        let from = started.as_ref().unwrap_or(self);
         let entries = self.table.snapshot();
-        let loc = self.walk(&entries, path, true, false, true)?;
+        let loc = from.walk(&entries, place.text(), true, false, true)?;
         self.is_directory(&entries, &loc)
     }
     /// Whether what is at `loc` is a directory, as the kernel told of it

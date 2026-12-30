@@ -7,7 +7,7 @@ use crate::sockets::{PipeEnd, Stamp};
 use crate::syscalls::Context;
 use paludarium_host::{ClockId, FileHandle, FileStat};
 use paludarium_types::Errno;
-use paludarium_vfs::Route;
+use paludarium_vfs::{MountNumber, Route};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -96,7 +96,7 @@ pub(crate) fn open(
     let description = join(c, path, key, node, flags)?;
     if let Some(closing) = crate::inotify::Closing::opened(
         &c.files.caches,
-        &c.files.fs().at(path),
+        c.files.fs().whole(),
         &c.files.namespaced(),
         path,
         key.0,
@@ -134,17 +134,20 @@ pub(crate) fn reopen(
 /// shows it already (Linux's `inode_needs_update_time`), which its node
 /// takes too while `path` still names it, as the node is the pipe's inode
 /// on Linux. No `IN_ATTRIB` reports it, as the write's own event does.
-/// The pipe may outlive the open, so it keeps the path's text alone.
+/// The pipe may outlive the open, so it holds no mount: it keeps the path's text
+/// and the number of the mount it is on.
 fn stamp(c: &Context<'_>, path: &Route, node: &FileStat) -> Stamp {
     let host = Arc::clone(c.shared_host);
     let fs = c.files.fs();
-    let path = Route::from_root(path.shown());
+    let on = fs.mount_unique(path).map(MountNumber::Unique);
+    let path = path.shown().to_vec();
     let inode = node.inode;
     Box::new(move |shown| {
         let now = coarse_now(&*host)?;
         if now == shown {
             return None;
         }
+        let path = fs.on(on, &path);
         if fs.metadata(&path, false).is_ok_and(|n| n.inode == inode) {
             let _ = crate::inotify::unnoticed(|| fs.set_times(&path, false, None, Some(now)));
         }

@@ -744,7 +744,7 @@ fn moved_mounts_from_start_up_are_found_by_every_spelling() {
                         fs.mkdir(put.as_bytes(), 0o755).unwrap();
                         fs.mkdir(b"/tmp/b/x", 0o755).unwrap();
                     }
-                    fs.pivot_root(b"/tmp/b", Some(put.as_bytes()), b"/", &[])
+                    fs.pivot_root(b"/tmp/b", Some(&put.as_bytes()), b"/", &[])
                         .unwrap();
                 }
                 "move" => {

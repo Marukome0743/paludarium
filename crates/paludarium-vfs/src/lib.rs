@@ -268,11 +268,28 @@ pub trait FileSystem: HostFs {
     fn uncovered(&self, _point: &[u8]) -> Option<Arc<dyn FileSystem>> {
         None
     }
-    /// This file system where a path that starts with `start`, a directory on
-    /// `mount`, is walked from there, below whatever covers it: none without
-    /// such a mount here. All its calls walk alike.
-    fn below(&self, _mount: &HeldMount, _start: &[u8]) -> Option<Arc<dyn FileSystem>> {
+    /// This file system where a path that starts with one of `starts`,
+    /// directories on `mount`, is walked from there (the longest that it starts
+    /// with), below whatever covers it: none without such a mount here. All its
+    /// calls walk alike.
+    fn below(&self, _mount: &HeldMount, _starts: &[&[u8]]) -> Option<Arc<dyn FileSystem>> {
         None
+    }
+    /// The mount `on`, where another covers `place` or a directory above it
+    /// there: none where the path itself leads to the place, and without such a
+    /// mount here.
+    fn covered_there(&self, _on: MountNumber, _place: &[u8]) -> Option<HeldMount> {
+        None
+    }
+    /// Where a walk goes on that came to the directory `place` on `mount`: on
+    /// top of what is mounted there.
+    fn on_top(&self, _mount: &HeldMount, place: &[u8]) -> Route {
+        Route::from_root(place)
+    }
+    /// [`HostFs::walk_end`], also below what covers the end.
+    fn route_end(&self, path: &[u8], follow: bool) -> Option<(Route, bool)> {
+        let (end, there) = self.walk_end(path, follow)?;
+        Some((Route::from_root(end), there))
     }
     /// The directory that holds `place`, one on `mount`, and the mount that is
     /// on, whatever covers it: none for the root and without such a mount.
@@ -1127,9 +1144,10 @@ mod namespace;
 pub use namespace::{
     Along, CommonFlags, Departure, EndHook, Escape, FIRST_NAMESPACE_ID, FoundMount, GeneratedAt,
     GeneratedBacking, GeneratedSource, GeneratedSuper, HeldMount, InUse, Kept, Leaving, MemoryAt,
-    MountChange, MountHook, MountPin, MountTable, NamespacedFs, NewTmpfs, Place, Propagation,
-    Reach, ReleaseHook, ST_OF_SUPERBLOCK, Settings, Show, Showing, Shown, Staying, SuperblockHook,
-    Target, UNIQUE_OFFSET, WeakGeneratedSuper, keeping_expiry, mount_flags, next_namespace_id,
+    MountChange, MountHook, MountNumber, MountPin, MountTable, NamespacedFs, NewTmpfs, Place,
+    Propagation, Reach, ReleaseHook, ST_OF_SUPERBLOCK, Settings, Show, Showing, Shown, Staying,
+    SuperblockHook, Target, UNIQUE_OFFSET, WeakGeneratedSuper, keeping_expiry, mount_flags,
+    next_namespace_id,
 };
 
 mod open_file;
@@ -1138,5 +1156,5 @@ mod operations;
 mod pending;
 mod route;
 use pending::Pending;
-pub use route::{OfFiles, Route, Walks};
+pub use route::{OfFiles, Placed, Route, Walks};
 mod spellings;

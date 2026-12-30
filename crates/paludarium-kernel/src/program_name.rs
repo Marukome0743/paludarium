@@ -73,12 +73,9 @@ impl ProgramName {
         let path = crate::files::resolved(files, path).unwrap_or_else(|| path.clone());
         let fs = files.fs();
         let place = fs.metadata_on(&path, false).ok().map(|(stat, device)| {
-            files.caches.keep_place(
-                &fs.at(&path),
-                &files.namespaced(),
-                (device, stat.inode),
-                &path,
-            )
+            files
+                .caches
+                .keep_place(fs.whole(), &files.namespaced(), (device, stat.inode), &path)
         });
         let file =
             crate::inotify::unnoticed(|| crate::page_cache::nonotify(0, || fs.open(&path, 0, 0)))

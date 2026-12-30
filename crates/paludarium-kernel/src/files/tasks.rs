@@ -2274,6 +2274,14 @@ pub(super) fn program(task: &Task) -> Option<crate::program_name::ProgramName> {
     task.holds().then(|| task.view.group.program())
 }
 
+/// Where a walk of the caller goes on that follows [`link`].
+pub(super) fn jump(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Option<Result<Route, Errno>> {
+    let target = link(task, entry)?;
+    Some(target.map(|target| match entry {
+        TaskEntry::Cwd => c.files.cwd_start_of(&task.public.files, &target),
+        _ => Route::from_root(target),
+    }))
+}
 /// Where `exe` or `cwd` leads: the program and the current directory, or
 /// ENOENT once the process has ended; `thread-self`, the thread's
 /// directory, relative to /proc as Linux's link reads; what a link of
@@ -2499,7 +2507,7 @@ pub(super) fn stat(
                     super::descriptor_block_size(c, &d),
                 ));
             }
-            let target = Route::from_root(link(task, entry).ok_or(Errno::ENOENT)??);
+            let target = jump(c, task, entry).ok_or(Errno::ENOENT)??;
             let stat = c.files.fs().metadata(&target, true)?;
             return Ok((stat, device(c, &target), BLOCK_SIZE));
         }

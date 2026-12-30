@@ -553,7 +553,7 @@ fn renamed_top(
 ) -> Result<u64, Errno> {
     let creds = &c.process.credentials;
     let fs = c.files.fs();
-    let normal = |p: &Route| p.normalized().unwrap_or_else(|_| p.clone());
+    let normal = |p: &Route| fs.normalized(p).unwrap_or_else(|_| p.clone());
     let (old, new) = (normal(old), normal(new));
     elsewhere(c, &old)?;
     elsewhere(c, &new)?;

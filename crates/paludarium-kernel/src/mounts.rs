@@ -266,7 +266,7 @@ fn wanted_change(
 /// `do_mount_setattr` at the resolved `path`: a mount's root (`EINVAL`),
 /// of the namespace or a detached tree's root (`EINVAL`), then the change
 /// ([`paludarium_vfs::NamespacedFs::set_attributes`]).
-fn apply_change(c: &Context<'_>, path: &[u8], change: &Change) -> Result<(), Errno> {
+fn apply_change(c: &Context<'_>, path: &Route, change: &Change) -> Result<(), Errno> {
     let namespaced = c.files.namespaced();
     let found = namespaced.target(path)?;
     if !found.root {
@@ -572,7 +572,7 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
 /// table.
 fn namespace_from(
     c: &mut Context<'_>,
-    (source, follow): (&[u8], bool),
+    (source, follow): (&Route, bool),
     recurse: bool,
     cloexec: bool,
 ) -> Result<(u64, u64, Arc<paludarium_vfs::MountTable>), Errno> {
@@ -670,9 +670,7 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if unlinked_copy {
         let directory = |mode: u32| mode & 0o170000 == 0o040000;
         let source = c.files.starting_descriptor(a[0])?.file.stat()?.mode;
-        let target = to
-            .as_deref()
-            .map(|to| c.files.fs().metadata(&Route::from_root(to), true));
+        let target = to.as_ref().map(|to| c.files.fs().metadata(to, true));
         return Err(match target {
             Some(Ok(target)) if directory(source) != directory(target.mode) => Errno::EINVAL,
             _ => Errno::ENOENT,
@@ -683,9 +681,9 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         && let Some(from) = &from
     {
         let place = (a[2], raw_to.clone());
-        let refused = crate::files::takes_no_mount(c, to.as_deref(), place, follow_to)?;
+        let refused = crate::files::takes_no_mount(c, to.as_ref(), place, follow_to)?;
         if flags & MOVE_MOUNT_BENEATH == 0 {
-            lock_moved(c, from, to.as_deref().map(|to| (to, follow_to)), refused)?;
+            lock_moved(c, from, to.as_ref().map(|to| (to, follow_to)), refused)?;
         } else if refused && to.is_none() {
             // Beneath a mount there, which there is none of.
             return Err(Errno::EINVAL);
@@ -700,7 +698,7 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                 .is_ok_and(|found| found.kind == procfs::KIND && !found.kernel_own)
                 && crate::files::names_proc_at(c, a[2], raw_to, follow_to, empty_to)? =>
         {
-            Some(b"/proc".to_vec())
+            Some(Route::from_root("/proc"))
         }
         (_, to) => to,
     };
@@ -820,13 +818,13 @@ fn lock_mount(refused: bool) -> Result<(), Errno> {
 /// for a removed one (`EINVAL`).
 fn lock_moved(
     c: &Context<'_>,
-    source: &[u8],
-    target: Option<(&[u8], bool)>,
+    source: &Route,
+    target: Option<(&Route, bool)>,
     refused: bool,
 ) -> Result<(), Errno> {
     let namespaced = c.files.namespaced();
     let onto = || {
-        let gone = |(to, follow): (&[u8], bool)| namespaced.on_removed_root(to, follow);
+        let gone = |(to, follow): (&Route, bool)| namespaced.on_removed_root(to, follow);
         target.and_then(gone) == Some(true)
     };
     if refused
@@ -925,7 +923,7 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         AT_FDCWD,
         crate::files::mount_name(c, AT_FDCWD, place, true)?,
     );
-    let refused = crate::files::takes_no_mount(c, target.as_deref(), place, true)?;
+    let refused = crate::files::takes_no_mount(c, target.as_ref(), place, true)?;
     let target = match target {
         Some(target) => target,
         // A proc file system may go on the kernel's own `/proc`, which a
@@ -933,18 +931,18 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         None if (new_proc || flags & MS_REMOUNT != 0)
             && crate::files::names_proc(c, a[1], true)? =>
         {
-            b"/proc".to_vec()
+            Route::from_root("/proc")
         }
         // The kernel's own devtmpfs, which a remount reconfigures and a new
         // devtmpfs mounts again.
         None if (new_dev || flags & MS_REMOUNT != 0) && crate::files::names_dev(c, a[1])? => {
-            b"/dev".to_vec()
+            Route::from_root("/dev")
         }
         // devpts, which a remount reconfigures too.
         None if flags & MS_REMOUNT != 0
             && crate::files::names_node(c, a[1], crate::devices::Entry::Pts)? =>
         {
-            b"/dev/pts".to_vec()
+            Route::from_root("/dev/pts")
         }
         // Another file the kernel generates is no mount's root, but for the
         // queues' file system, whose remount is not supported.
@@ -963,7 +961,7 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             return Err(Errno::EINVAL);
         }
         // What is mounted is checked, then the target is refused.
-        None if refused => Vec::new(),
+        None if refused => Route::from_root(""),
         // `/proc` and `/dev`, which the kernel generates, hold no other
         // mounts.
         None => return Err(Errno::EOPNOTSUPP),
@@ -1071,7 +1069,7 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
 fn bind(
     c: &Context<'_>,
     source: Option<Vec<u8>>,
-    (target, refused): (&[u8], bool),
+    (target, refused): (&Route, bool),
     recurse: bool,
     ns: &Namespace,
 ) -> Result<u64, Errno> {
@@ -1127,7 +1125,7 @@ fn bind(
 fn move_mount(
     c: &mut Context<'_>,
     source: Option<Vec<u8>>,
-    (target, refused): (&[u8], bool),
+    (target, refused): (&Route, bool),
     ns: &Namespace,
 ) -> Result<u64, Errno> {
     let source = source.filter(|s| !s.is_empty()).ok_or(Errno::EINVAL)?;
@@ -1182,7 +1180,8 @@ fn pivot_root(c: &mut Context<'_>, new: u64, put_old: u64) -> Result<u64, Errno>
     let namespaced = c.files.namespaced();
     c.files
         .relocate(crate::files::Relocation::Pivot, |paths, _| {
-            namespaced.pivot_root(&new, put_old.as_deref(), &root, paths)
+            let put_old = put_old.as_ref().map(|at| at as &dyn paludarium_vfs::Placed);
+            namespaced.pivot_root(&new, put_old, &root, paths)
         })?;
     Ok(0)
 }
@@ -1192,7 +1191,7 @@ fn pivot_root(c: &mut Context<'_>, new: u64, put_old: u64) -> Result<u64, Errno>
 /// over the mount's namespace (`may_change_propagation`); then the mount,
 /// with `MS_REC` each mount on it too, takes the type
 /// ([`paludarium_vfs::NamespacedFs::change_type`]).
-fn change_type(c: &Context<'_>, target: &[u8], flags: u64, ns: &Namespace) -> Result<u64, Errno> {
+fn change_type(c: &Context<'_>, target: &Route, flags: u64, ns: &Namespace) -> Result<u64, Errno> {
     let found = c.files.namespaced().target(target)?;
     if !found.root {
         return Err(Errno::EINVAL);
@@ -1392,7 +1391,7 @@ fn devtmpfs_reconfigured(c: &Context<'_>, asked: &Tmpfs) -> Result<(), Refused> 
 fn new_devtmpfs(
     c: &Context<'_>,
     source: Option<Vec<u8>>,
-    (target, refused): (&[u8], bool),
+    (target, refused): (&Route, bool),
     data: Option<&[u8]>,
     mount_flags: u32,
     ns: &Namespace,
@@ -2295,7 +2294,7 @@ fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
     // nothing else there may.
     let on_proc =
         target.is_none() && crate::files::names_proc(c, ptr, flags & UMOUNT_NOFOLLOW == 0)?;
-    let Some(target) = target.or_else(|| on_proc.then(|| b"/proc".to_vec())) else {
+    let Some(target) = target.or_else(|| on_proc.then(|| Route::from_root("/proc"))) else {
         return Err(Errno::EINVAL);
     };
     let namespaced = c.files.namespaced();

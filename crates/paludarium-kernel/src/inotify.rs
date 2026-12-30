@@ -16,7 +16,7 @@ use crate::page_cache::{Key, PageCaches, Place};
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr};
-use paludarium_vfs::FileSystem;
+use paludarium_vfs::{FileSystem, Route, Walks};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
@@ -216,7 +216,7 @@ impl Closing {
         caches: &Arc<PageCaches>,
         fs: &Arc<dyn FileSystem>,
         whole: &Arc<paludarium_vfs::NamespacedFs>,
-        path: &[u8],
+        path: &Route,
         device: u64,
         node: &FileStat,
         flags: u32,
@@ -234,7 +234,8 @@ impl Closing {
             return None;
         }
         let mut node = self.node;
-        if let Ok(now) = self.fs.metadata(&Place::at(&self.place).0, false)
+        if let Ok(now) =
+            Walks::of(&*self.fs).metadata(&Place::leads(&self.place, &*self.fs).0, false)
             && now.inode == node.inode
         {
             node = now;
@@ -324,14 +325,14 @@ impl Closing {
         caches: &Arc<PageCaches>,
         fs: &Arc<dyn FileSystem>,
         whole: &Arc<paludarium_vfs::NamespacedFs>,
-        path: &[u8],
+        path: &Route,
         (device, node): (u64, &FileStat),
         file: Option<Arc<dyn FileHandle>>,
     ) -> Self {
         let place = caches.keep_place(fs, whole, (device, node.inode), path);
         let mut closing = Self::unopened(caches, fs, place, device, node, 0);
         closing.file = file;
-        closing.in_use = crate::page_cache::InUse::at(&**fs, path);
+        closing.in_use = crate::page_cache::InUse::at(&*Walks::new(Arc::clone(fs)).at(path), path);
         closing.ask_exec();
         closing
     }
@@ -456,11 +457,11 @@ impl Closing {
             }
             return;
         }
-        let (path, unlinked) = Place::at(&self.place);
+        let (path, unlinked) = Place::leads(&self.place, &*self.fs);
         // The links the node has now: none once its name is gone, or names
         // another file.
         let mut node = self.node;
-        node.links = match self.fs.metadata(&path, false) {
+        node.links = match Walks::of(&*self.fs).metadata(&path, false) {
             Ok(now) if now.inode == node.inode && !unlinked => now.links,
             _ => 0,
         };
@@ -589,20 +590,16 @@ impl Found {
     }
 }
 
-/// `path` with every symbolic link of it resolved, as
-/// [`crate::files::resolved`] gives it, in the file system `fs`.
-fn resolved(fs: &dyn FileSystem, path: &[u8]) -> Option<Vec<u8>> {
-    crate::files::resolved_in(fs, path)
-}
-/// `path`'s directory and last name; none for the root.
-fn split(path: &[u8]) -> Option<(&[u8], &[u8])> {
+/// The directory that holds `path` in the file system `fs`, also below what
+/// covers it, and the last name; none for the root.
+pub(crate) fn split<'a>(fs: &dyn FileSystem, path: &'a Route) -> Option<(Route, &'a [u8])> {
     let trimmed = path.trim_suffix(b"/");
     let at = trimmed.iter().rposition(|&b| b == b'/')?;
     let name = &trimmed[at + 1..];
     if name.is_empty() {
         return None;
     }
-    Some((if at == 0 { b"/" } else { &trimmed[..at] }, name))
+    Some((Walks::of(fs).holder(&path.prefix(trimmed.len())), name))
 }
 
 impl Notifier {
@@ -633,37 +630,34 @@ impl Notifier {
     }
     /// What `path` names in `fs`: the file itself with `follow`, the last
     /// symbolic link otherwise.
-    pub(crate) fn named(&self, fs: &dyn FileSystem, path: &[u8], follow: bool) -> Option<Named> {
+    pub(crate) fn named(&self, fs: &dyn FileSystem, path: &Route, follow: bool) -> Option<Named> {
+        let files = Walks::of(fs);
         let path = if follow {
-            resolved(fs, path)?
+            crate::files::resolved_in(fs, path)?
         } else {
-            let (directory, name) = split(path)?;
-            let mut path = resolved(fs, directory)?;
-            if path != b"/" {
-                path.push(b'/');
-            }
-            path.extend_from_slice(name);
-            path
+            let (directory, name) = split(fs, path)?;
+            crate::files::resolved_in(fs, &directory)?.join(name)
         };
         // The file systems fanotify's handles name, looked at only for it.
         let kinds = self.fan.active();
-        let kind = |p: &[u8]| {
+        let kind = |p: &Route| {
             if kinds {
-                fs.statfs(p).map_or(0, |s| s.kind)
+                files.statfs(p).map_or(0, |s| s.kind)
             } else {
                 0
             }
         };
-        let file = fs
+        let file = files
             .metadata_on(&path, false)
             .ok()
             .map(|(stat, device)| Found::of(device, &stat, kind(&path)));
-        let (parent, parent_kind, name) = match split(&path) {
+        let (parent, parent_kind, name) = match split(fs, &path) {
             Some((directory, name)) => (
-                fs.metadata_on(directory, true)
+                files
+                    .metadata_on(&directory, true)
                     .ok()
                     .map(|(stat, device)| (device, stat.inode)),
-                kind(directory),
+                kind(&directory),
                 name.to_vec(),
             ),
             None => (None, 0, Vec::new()),
@@ -823,7 +817,7 @@ impl Notifier {
     }
 
     /// A new entry at `path` (`fsnotify_create`, `fsnotify_mkdir`).
-    pub(crate) fn created(&self, fs: &dyn FileSystem, path: &[u8]) {
+    pub(crate) fn created(&self, fs: &dyn FileSystem, path: &Route) {
         if !self.watching() {
             return;
         }
@@ -863,7 +857,7 @@ impl Notifier {
     }
     /// A new link at `path` to a file (`fsnotify_link`): the file's link
     /// count, then the entry.
-    pub(crate) fn linked(&self, fs: &dyn FileSystem, path: &[u8]) {
+    pub(crate) fn linked(&self, fs: &dyn FileSystem, path: &Route) {
         if !self.watching() {
             return;
         }
@@ -876,7 +870,7 @@ impl Notifier {
         }
     }
     /// What an `unlink` or `rmdir` of `path` is about to remove.
-    pub(crate) fn before_removal(&self, fs: &dyn FileSystem, path: &[u8]) -> Option<Named> {
+    pub(crate) fn before_removal(&self, fs: &dyn FileSystem, path: &Route) -> Option<Named> {
         self.watching()
             .then(|| self.named(fs, path, false))
             .flatten()
@@ -900,8 +894,8 @@ impl Notifier {
     pub(crate) fn before_rename(
         &self,
         fs: &dyn FileSystem,
-        old: &[u8],
-        new: &[u8],
+        old: &Route,
+        new: &Route,
     ) -> Option<(Named, Named)> {
         if !self.watching() {
             return None;
@@ -967,7 +961,7 @@ impl Notifier {
     }
     /// A change to the file `path` names (`notify_change`, which tells
     /// `fsnotify_change`): `IN_ATTRIB`, `IN_MODIFY` or `IN_ACCESS`.
-    pub(crate) fn changed(&self, fs: &dyn FileSystem, path: &[u8], follow: bool, mask: u32) {
+    pub(crate) fn changed(&self, fs: &dyn FileSystem, path: &Route, follow: bool, mask: u32) {
         if mask == 0 || kept_change(mask) || !self.watching() {
             return;
         }
@@ -983,7 +977,7 @@ impl Notifier {
     /// name once no name links the file.
     pub(crate) fn changed_file(
         &self,
-        place: Option<(&dyn FileSystem, &[u8], bool)>,
+        place: Option<(&dyn FileSystem, &Route, bool)>,
         device: u64,
         stat: &FileStat,
         mask: u32,
@@ -998,7 +992,7 @@ impl Notifier {
     /// ID of the mount the file holds, where it knows it.
     pub(crate) fn file_event(
         &self,
-        place: Option<(&dyn FileSystem, &[u8], bool)>,
+        place: Option<(&dyn FileSystem, &Route, bool)>,
         device: u64,
         stat: &FileStat,
         mask: u32,
@@ -1010,7 +1004,7 @@ impl Notifier {
     /// [`Self::file_event`] for fanotify's groups alone.
     pub(crate) fn fan_event(
         &self,
-        place: (&dyn FileSystem, &[u8], bool),
+        place: (&dyn FileSystem, &Route, bool),
         device: u64,
         stat: &FileStat,
         mask: u32,
@@ -1022,7 +1016,7 @@ impl Notifier {
     }
     fn of_file(
         &self,
-        place: Option<(&dyn FileSystem, &[u8], bool)>,
+        place: Option<(&dyn FileSystem, &Route, bool)>,
         device: u64,
         stat: &FileStat,
         mask: u32,
@@ -1039,8 +1033,12 @@ impl Notifier {
         let kind = if self.fan.active() {
             place
                 .and_then(|(fs, path, _)| {
-                    fs.statfs(path)
-                        .or_else(|_| fs.statfs(split(path).map_or(b"/", |(dir, _)| dir)))
+                    let files = Walks::of(fs);
+                    let above = || split(fs, path).map(|(directory, _)| directory);
+                    (files.statfs(path))
+                        .or_else(|_| {
+                            files.statfs(&above().unwrap_or_else(|| Route::from_root("/")))
+                        })
                         .ok()
                 })
                 .map_or(paludarium_vfs::TMPFS_MAGIC, |s| s.kind)
@@ -1072,7 +1070,7 @@ impl Notifier {
             } else {
                 0
             };
-            (path, mount, opener)
+            (path.shown(), mount, opener)
         });
         self.child(
             named.as_ref(),

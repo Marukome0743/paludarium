@@ -312,8 +312,11 @@ pub(crate) type Opener = Arc<dyn Fn(u32) -> Result<Arc<dyn FileHandle>, Errno> +
 
 /// An [`Opener`] of the file at `path` in `fs`, which a file the kernel
 /// does not keep as a description (a program exec runs) has.
-pub(crate) fn path_opener(fs: &Arc<dyn paludarium_vfs::FileSystem>, path: &[u8]) -> Opener {
-    let (fs, path) = (Arc::clone(fs), path.to_vec());
+pub(crate) fn path_opener(
+    fs: &Arc<dyn paludarium_vfs::FileSystem>,
+    path: &paludarium_vfs::Route,
+) -> Opener {
+    let (fs, path) = (paludarium_vfs::Walks::new(Arc::clone(fs)), path.clone());
     Arc::new(move |flags| crate::page_cache::nonotify(flags, || fs.open(&path, flags, 0)))
 }
 

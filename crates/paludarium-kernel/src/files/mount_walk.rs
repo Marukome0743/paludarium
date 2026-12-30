@@ -439,7 +439,8 @@ impl Walk<'_, '_> {
     }
     /// `nd_jump_link` to `path` in the namespace numbered `namespace`.
     fn jump(&mut self, path: Vec<u8>, namespace: u64) -> Result<(), Unled> {
-        self.go_to(super::jumped_to(path)?.into_shown(), namespace)
+        let path = super::jumped_to(Route::from_root(path))?;
+        self.go_to(path.into_shown(), namespace)
     }
     /// Where the link of the kernel's leads that the walk is at.
     fn generated_link(&mut self) -> Result<Link, Errno> {
@@ -556,11 +557,12 @@ impl Walk<'_, '_> {
                     _ => Link::Removed(false),
                 };
             }
+            let unled = |found| match found {
+                super::Followed::File(_) => true,
+                super::Followed::Path { path, .. } => !path.is_from_root(),
+            };
             if held == Some(self.own)
-                && matches!(
-                    super::descriptor_followed(self.c.files, d),
-                    Ok(super::Followed::File(_))
-                )
+                && super::descriptor_followed(self.c.files, d).is_ok_and(unled)
                 && !program
                     .followed()
                     .is_some_and(|(path, _)| self.fs.target(&path).is_ok_and(|at| at.root))

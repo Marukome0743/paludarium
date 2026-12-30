@@ -2,6 +2,7 @@
 //! `fs/proc/root.c`): the options `proc_parse_param` takes, the checks
 //! before the mount is made, and the mount itself, whose files are those of
 //! the kernel's own `/proc` ([`crate::files::proc_root`]).
+use crate::Route;
 use paludarium_types::Errno;
 
 use super::{Refused, Value, common_flag, common_flags};
@@ -184,7 +185,7 @@ impl Procfs {
     pub(super) fn mount(
         self,
         c: &Context<'_>,
-        target: &[u8],
+        target: &Route,
         refused: bool,
         sb_flags: u64,
         mount_flags: u32,
