@@ -3329,7 +3329,7 @@ fn a_covered_mount_point_from_start_up_is_busy() {
 /// after the walk, into another mount from start-up as well.
 #[test]
 fn a_change_follows_a_link_that_replaced_the_file() {
-    let (fs, _host) = machine_with_data("link-in-place");
+    let (fs, host) = machine_with_data("link-in-place");
     let fs = Arc::new(fs);
     fs.mount(b"/new", tmpfs(0)).unwrap();
     fs.open(b"/tmp/f", 0o102, 0o644).unwrap();
@@ -3340,9 +3340,17 @@ fn a_change_follows_a_link_that_replaced_the_file() {
             late.rename(b"/tmp/l", b"/tmp/f").unwrap();
         }));
     });
-    assert_eq!(fs.set_mode(b"/tmp/f", 0o600), Ok(()));
+    // All that a Windows host keeps of a mode, and `stat` does not tell it there.
+    let read_only = || {
+        let there = std::fs::metadata(host.0.join("x")).unwrap();
+        there.permissions().readonly()
+    };
+    assert!(!read_only());
+    assert_eq!(fs.set_mode(b"/tmp/f", 0o444), Ok(()));
     assert!(AFTER_WALK.with(|after| after.borrow().is_none()));
-    assert_eq!(fs.metadata(b"/data/x", false).unwrap().mode & 0o777, 0o600);
+    assert!(read_only());
+    // For the folder to be removed there.
+    fs.set_mode(b"/data/x", 0o644).unwrap();
 }
 
 /// After `pivot_root` too an open that makes a file asks the mount from start-up
