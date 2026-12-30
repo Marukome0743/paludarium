@@ -2511,8 +2511,8 @@ still follow 7.0 and are moving to master
   open by such a link of a file in a host folder where the host is not Linux, as such a host opens a file again only by its path. The link of an
   `O_PATH` descriptor of a symbolic link leads the calls on extended attributes
   and `file_getattr` and `file_setattr` to whatever has that symbolic link's
-  path now, and to the mount that path is on, where Linux's leads to the
-  symbolic link itself. An open by the
+  path now, and, once that is another file, to the mount that path is on,
+  where Linux's leads to the symbolic link itself. An open by the
   link of an `O_PATH` descriptor of a FIFO that was removed, or that no path
   shows, since its mount is detached or another file system covers it, gives a
   descriptor that is no pipe. A mode, owner or times given by the descriptor

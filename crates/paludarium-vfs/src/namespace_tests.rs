@@ -3357,8 +3357,9 @@ fn a_change_follows_a_link_that_replaced_the_file() {
 /// that a link put on the way leads to.
 #[test]
 fn an_open_led_to_another_mount_asks_it_after_pivot_root() {
-    for flags in [0, mount_flags::READONLY] {
-        let (fs, _host) = machine_with_data(&format!("led-after-pivot-{flags}"));
+    let kinds = [false, true].map(|copies| [(copies, 0), (copies, mount_flags::READONLY)]);
+    for (copies, flags) in kinds.into_iter().flatten() {
+        let (fs, _host) = machine_with_data(&format!("led-after-pivot-{copies}-{flags}"));
         let fs = Arc::new(fs);
         let root = fs.mounts()[0].id;
         fs.mkdir(b"/tmp/to", 0o755).unwrap();
@@ -3367,6 +3368,17 @@ fn an_open_led_to_another_mount_asks_it_after_pivot_root() {
         fs.mkdir(b"/new/old", 0o755).unwrap();
         fs.pivot_root(b"/new", Some(b"/new/old"), b"/", &[])
             .unwrap();
+        // As in a namespace that holds copies of them alone, with one more
+        // mount of the root's files, which stays writable.
+        if copies {
+            fs.mkdir(b"/old/tmp/other", 0o755).unwrap();
+            fs.bind(b"/old", b"/old/tmp/other", false).unwrap();
+            let all = |entries: &mut Vec<Entry>| {
+                entries.iter_mut().for_each(|e| e.start_up = false);
+                Ok(())
+            };
+            fs.table.update(all).unwrap();
+        }
         let late = Arc::clone(&fs);
         AFTER_WALK.with(|after| {
             *after.borrow_mut() = Some(Box::new(move || {
@@ -3386,4 +3398,63 @@ fn an_open_led_to_another_mount_asks_it_after_pivot_root() {
             assert!(!made);
         }
     }
+}
+
+/// A change that follows a last link leaves a name that is not there to the walk
+/// of the namespace: it may be a link by then, which is not what changes.
+#[test]
+fn a_change_follows_a_link_made_just_after_its_first_look() {
+    type Change = fn(&NamespacedFs, &[u8]) -> Result<(), Errno>;
+    let changes: [(&str, Change); 5] = [
+        ("chown", |fs, at| fs.set_owner(at, true, Some(7), Some(7))),
+        ("chmod", |fs, at| fs.set_mode(at, 0o600)),
+        ("utimes", |fs, at| fs.set_times(at, true, None, Some(5))),
+        ("setxattr", |fs, at| {
+            fs.change_xattrs(at, true, &mut |map| {
+                map.insert(b"user.a".to_vec(), vec![1]);
+            })
+        }),
+        ("flags", |fs, at| {
+            fs.change_attributes(at, true, &mut |flags| *flags |= 0x40)
+        }),
+    ];
+    for (name, change) in changes {
+        let (fs, _host) = machine_with_data(&format!("link-just-made-{name}"));
+        let fs = Arc::new(fs);
+        fs.open(b"/tmp/g", 0o102, 0o644).unwrap();
+        let seen = |at: &[u8]| {
+            let (mut kept, mut flags) = (0, 0);
+            fs.with_xattrs(at, false, &mut |map| kept = map.len())
+                .unwrap();
+            // A link has none.
+            let _ = fs.with_attributes(at, false, &mut |now| flags = *now);
+            (fs.metadata(at, false).unwrap(), kept, flags)
+        };
+        let before = seen(b"/tmp/g");
+        let late = Arc::clone(&fs);
+        AFTER_WALK.with(|after| {
+            *after.borrow_mut() = Some(Box::new(move || {
+                late.symlink(b"/tmp/g", b"/tmp/f").unwrap();
+            }));
+        });
+        assert_eq!(change(&fs, b"/tmp/f"), Ok(()), "{name}");
+        assert!(AFTER_WALK.with(|after| after.borrow().is_none()), "{name}");
+        assert_ne!(seen(b"/tmp/g"), before, "{name}");
+        let link = seen(b"/tmp/f");
+        assert_eq!((link.0.uid, link.1, link.2), (0, 0, 0), "{name}");
+    }
+}
+
+/// What is not there is told so, by a change that makes no name.
+#[test]
+fn a_change_of_a_missing_name_tells_that_it_is_missing() {
+    let (fs, _host) = machine_with_data("missing-name");
+    let none = b"/data/none";
+    let missing = Err(Errno::ENOENT);
+    assert_eq!(fs.change_xattrs(none, false, &mut |_| {}), missing);
+    assert_eq!(fs.change_attributes(none, false, &mut |_| {}), missing);
+    assert_eq!(fs.set_owner(none, false, Some(7), None), missing);
+    assert_eq!(fs.set_times(none, false, None, Some(-1)), missing);
+    assert_eq!(fs.unlink(none, false), missing);
+    assert_eq!(fs.rename_with(b"/tmp", none, 2), missing);
 }

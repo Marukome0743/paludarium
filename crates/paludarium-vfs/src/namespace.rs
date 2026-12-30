@@ -2297,10 +2297,17 @@ impl NamespacedFs {
         if on.base().is_none() || there(on) {
             return on;
         }
-        // Wherever `pivot_root` put it.
+        // Wherever `pivot_root` put it, or a copy of it that shows the file: of
+        // several the one beside `on`, as the mounts copied with it are.
+        let trimmed = |path: &'a [u8]| if path == b"/" { &b""[..] } else { path };
+        let top = |e: &'a Entry| trimmed(&e.point).strip_suffix(trimmed(e.base()?));
         (entries.iter())
-            .filter(|e| e.start_up && there(e))
-            .max_by_key(|e| e.base().map(<[u8]>::len))
+            .filter(|e| !e.hidden && there(e))
+            .max_by_key(|e| {
+                let shows = within(end, &e.root);
+                let beside = top(e).is_some() && top(e) == top(on);
+                (e.base().map(<[u8]>::len), shows, e.start_up, beside)
+            })
             .unwrap_or(on)
     }
     /// What a change at `loc` holds of the mount there until it is made.
@@ -2369,14 +2376,22 @@ impl NamespacedFs {
         follow: bool,
         call: impl FnOnce(&dyn FileSystem, &[u8]) -> Result<T, Errno>,
     ) -> Option<Result<T, Errno>> {
-        self.quick_change_of([path], 0, follow, |fs, [path]| call(fs, path))
+        self.quick_change_of([path], (0, false), follow, |fs, [path]| call(fs, path))
+    }
+    /// [`Self::quick_change`] that makes the name `path`.
+    fn quick_new<T>(
+        &self,
+        path: &[u8],
+        call: impl FnOnce(&dyn FileSystem, &[u8]) -> Result<T, Errno>,
+    ) -> Option<Result<T, Errno>> {
+        self.quick_change_of([path], (0, true), false, |fs, [path]| call(fs, path))
     }
     /// [`Self::quick_change`] of `paths`, whose mount is that of the one at
-    /// `held`. Of several, the last may be a new name, and the others are there.
+    /// `held`. The last may be missing where the call `makes` it.
     fn quick_change_of<T, const N: usize>(
         &self,
         paths: [&[u8]; N],
-        held: usize,
+        (held, makes): (usize, bool),
         follow: bool,
         call: impl FnOnce(&dyn FileSystem, [&[u8]; N]) -> Result<T, Errno>,
     ) -> Option<Result<T, Errno>> {
@@ -2402,7 +2417,7 @@ impl NamespacedFs {
         let ends = paths.map(|path| {
             left -= 1;
             let end = self.view.walk_end(path, follow);
-            end.filter(|(_, there)| *there || left == 0)
+            end.filter(|(_, there)| *there || left == 0 && makes)
                 .map(|(end, _)| end)
         });
         #[cfg(test)]
@@ -5809,7 +5824,7 @@ impl HostFs for NamespacedFs {
         told.then_some((loc.path, !noted.missing))
     }
     fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
-        if let Some(out) = self.quick_change(path, false, |fs, path| fs.mkdir(path, mode)) {
+        if let Some(out) = self.quick_new(path, |fs, path| fs.mkdir(path, mode)) {
             return out;
         }
         let entries = self.table.snapshot();
@@ -5819,7 +5834,7 @@ impl HostFs for NamespacedFs {
         writes.made(fs.mkdir(&at, mode))
     }
     fn make_socket(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
-        if let Some(out) = self.quick_change(path, false, |fs, path| fs.make_socket(path, mode)) {
+        if let Some(out) = self.quick_new(path, |fs, path| fs.make_socket(path, mode)) {
             return out;
         }
         let entries = self.table.snapshot();
@@ -5839,7 +5854,7 @@ impl HostFs for NamespacedFs {
         fs.tmpfile(&at, flags, mode)
     }
     fn link_file(&self, file: &dyn FileHandle, new: &[u8]) -> Result<(), Errno> {
-        if let Some(out) = self.quick_change(new, false, |fs, new| fs.link_file(file, new)) {
+        if let Some(out) = self.quick_new(new, |fs, new| fs.link_file(file, new)) {
             return out.inspect(|_| self.spellings().named());
         }
         let entries = self.table.snapshot();
@@ -5851,7 +5866,7 @@ impl HostFs for NamespacedFs {
             .inspect(|_| self.spellings().named())
     }
     fn make_fifo(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
-        if let Some(out) = self.quick_change(path, false, |fs, path| fs.make_fifo(path, mode)) {
+        if let Some(out) = self.quick_new(path, |fs, path| fs.make_fifo(path, mode)) {
             return out;
         }
         let entries = self.table.snapshot();
@@ -5885,7 +5900,7 @@ impl HostFs for NamespacedFs {
     }
     fn link(&self, old: &[u8], new: &[u8]) -> Result<(), Errno> {
         let straight = |fs: &dyn FileSystem, [old, new]: [&[u8]; 2]| fs.link(old, new);
-        if let Some(out) = self.quick_change_of([old, new], 1, false, straight) {
+        if let Some(out) = self.quick_change_of([old, new], (1, true), false, straight) {
             return out.inspect(|()| self.spellings().named());
         }
         let entries = self.table.snapshot();
@@ -5901,7 +5916,7 @@ impl HostFs for NamespacedFs {
         fs.link(&a, &b).inspect(|()| self.spellings().named())
     }
     fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
-        if let Some(out) = self.quick_change(path, false, |fs, path| fs.symlink(target, path)) {
+        if let Some(out) = self.quick_new(path, |fs, path| fs.symlink(target, path)) {
             return out;
         }
         validate_text(target)?;
@@ -5958,7 +5973,7 @@ impl HostFs for NamespacedFs {
             // Another mount for `new` is `EXDEV`.
             let straight =
                 |fs: &dyn FileSystem, [old, new]: [&[u8]; 2]| fs.rename_with(old, new, flags);
-            if let Some(out) = self.quick_change_of([old, new], 0, false, straight) {
+            if let Some(out) = self.quick_change_of([old, new], (0, !exchange), false, straight) {
                 out?;
                 self.lost_by_rename(losing, &*self.view, old);
                 self.spellings().named();
