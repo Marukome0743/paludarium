@@ -3306,3 +3306,76 @@ fn a_mount_point_from_start_up_is_named_on_the_mount_above() {
         assert_eq!(out[2..], [Err(EXDEV), Err(EXDEV)], "{later}");
     }
 }
+
+/// Nor is a read-only mount from start-up asked for its own point's new name
+/// where another mount is on it: that is told as with a writable one.
+#[test]
+fn a_covered_mount_point_from_start_up_is_busy() {
+    for flags in [0, mount_flags::READONLY] {
+        let (fs, _host) = machine_with_data(&format!("covered-point-{flags}"));
+        let id = fs.target(b"/data").unwrap().id;
+        fs.reconfigure_mount(id, flags).unwrap();
+        fs.mount(b"/data", tmpfs(0)).unwrap();
+        fs.mkdir(b"/tmp/x", 0o755).unwrap();
+        let busy = Err(EBUSY);
+        assert_eq!(fs.rename(b"/data", b"/old"), busy, "{flags}");
+        assert_eq!(fs.rename(b"/tmp/x", b"/data"), busy, "{flags}");
+        assert_eq!(fs.rename_with(b"/data", b"/tmp/x", 2), busy, "{flags}");
+        assert_eq!(fs.unlink(b"/data", true), busy, "{flags}");
+    }
+}
+
+/// A change that follows a last link follows one that took the file's place
+/// after the walk, into another mount from start-up as well.
+#[test]
+fn a_change_follows_a_link_that_replaced_the_file() {
+    let (fs, _host) = machine_with_data("link-in-place");
+    let fs = Arc::new(fs);
+    fs.mount(b"/new", tmpfs(0)).unwrap();
+    fs.open(b"/tmp/f", 0o102, 0o644).unwrap();
+    fs.symlink(b"/data/x", b"/tmp/l").unwrap();
+    let late = Arc::clone(&fs);
+    AFTER_WALK.with(|after| {
+        *after.borrow_mut() = Some(Box::new(move || {
+            late.rename(b"/tmp/l", b"/tmp/f").unwrap();
+        }));
+    });
+    assert_eq!(fs.set_mode(b"/tmp/f", 0o600), Ok(()));
+    assert!(AFTER_WALK.with(|after| after.borrow().is_none()));
+    assert_eq!(fs.metadata(b"/data/x", false).unwrap().mode & 0o777, 0o600);
+}
+
+/// After `pivot_root` too an open that makes a file asks the mount from start-up
+/// that a link put on the way leads to.
+#[test]
+fn an_open_led_to_another_mount_asks_it_after_pivot_root() {
+    for flags in [0, mount_flags::READONLY] {
+        let (fs, _host) = machine_with_data(&format!("led-after-pivot-{flags}"));
+        let fs = Arc::new(fs);
+        let root = fs.mounts()[0].id;
+        fs.mkdir(b"/tmp/to", 0o755).unwrap();
+        fs.mkdir(b"/data/d", 0o755).unwrap();
+        fs.mount(b"/new", tmpfs(0)).unwrap();
+        fs.mkdir(b"/new/old", 0o755).unwrap();
+        fs.pivot_root(b"/new", Some(b"/new/old"), b"/", &[])
+            .unwrap();
+        let late = Arc::clone(&fs);
+        AFTER_WALK.with(|after| {
+            *after.borrow_mut() = Some(Box::new(move || {
+                late.rename(b"/old/data/d", b"/old/data/gone").unwrap();
+                late.symlink(b"/tmp/to", b"/old/data/d").unwrap();
+                late.reconfigure_mount(root, flags).unwrap();
+            }));
+        });
+        let opened = fs.open_held(b"/old/data/d/n", 0o102, 0o644);
+        assert!(AFTER_WALK.with(|after| after.borrow().is_none()));
+        let made = fs.metadata(b"/old/tmp/to/n", false).is_ok();
+        if flags == 0 {
+            assert_eq!(opened.unwrap().1.unwrap().mount.id(), root);
+            assert!(made);
+        } else {
+            assert_eq!(opened.map(drop), Err(Errno(30)));
+            assert!(!made);
+        }
+    }
+}
