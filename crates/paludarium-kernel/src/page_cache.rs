@@ -2709,6 +2709,22 @@ pub(crate) struct CoherentFs {
 }
 
 impl CoherentFs {
+    /// Runs `call`, which may change the attributes of the file at `path`, and
+    /// tells of the change it made.
+    fn telling(
+        &self,
+        path: &[u8],
+        follow: bool,
+        call: impl FnOnce() -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        let (result, changed) = crate::inotify::changing_xattrs(call);
+        if result.is_ok() && changed {
+            self.caches
+                .notify
+                .changed(&*self.inner, path, follow, crate::inotify::ATTRIB);
+        }
+        result
+    }
     /// A file was made at `path`: a hint an earlier inode of its number
     /// left goes ([`crate::write_hints`]).
     fn made(&self, path: &[u8]) {
@@ -3219,7 +3235,7 @@ impl HostFs for CoherentFs {
         follow: bool,
         f: &mut dyn FnMut(&mut paludarium_host::Xattrs),
     ) -> Result<(), Errno> {
-        self.inner.with_xattrs(path, follow, f)
+        self.telling(path, follow, || self.inner.with_xattrs(path, follow, f))
     }
     fn change_xattrs(
         &self,
@@ -3227,14 +3243,7 @@ impl HostFs for CoherentFs {
         follow: bool,
         f: &mut dyn FnMut(&mut paludarium_host::Xattrs),
     ) -> Result<(), Errno> {
-        let (result, changed) =
-            crate::inotify::changing_xattrs(|| self.inner.change_xattrs(path, follow, f));
-        if result.is_ok() && changed {
-            self.caches
-                .notify
-                .changed(&*self.inner, path, follow, crate::inotify::ATTRIB);
-        }
-        result
+        self.telling(path, follow, || self.inner.change_xattrs(path, follow, f))
     }
     fn with_attributes(
         &self,
@@ -3242,7 +3251,7 @@ impl HostFs for CoherentFs {
         follow: bool,
         f: &mut dyn FnMut(&mut u32),
     ) -> Result<(), Errno> {
-        self.inner.with_attributes(path, follow, f)
+        self.telling(path, follow, || self.inner.with_attributes(path, follow, f))
     }
     fn change_attributes(
         &self,
@@ -3250,14 +3259,9 @@ impl HostFs for CoherentFs {
         follow: bool,
         f: &mut dyn FnMut(&mut u32),
     ) -> Result<(), Errno> {
-        let (result, changed) =
-            crate::inotify::changing_xattrs(|| self.inner.change_attributes(path, follow, f));
-        if result.is_ok() && changed {
-            self.caches
-                .notify
-                .changed(&*self.inner, path, follow, crate::inotify::ATTRIB);
-        }
-        result
+        self.telling(path, follow, || {
+            self.inner.change_attributes(path, follow, f)
+        })
     }
     fn set_mode(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
         self.inner.set_mode(path, mode)?;

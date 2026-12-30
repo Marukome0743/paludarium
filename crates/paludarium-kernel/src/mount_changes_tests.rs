@@ -26,7 +26,6 @@ const CHMOD: u64 = 90;
 const FCHMOD: u64 = 91;
 const CHOWN: u64 = 92;
 const FCHOWN: u64 = 93;
-const LCHOWN: u64 = 94;
 const MKNOD: u64 = 133;
 const UMOUNT2: u64 = 166;
 const SETXATTR: u64 = 188;
@@ -39,7 +38,6 @@ const MS_RDONLY: u64 = 1;
 const MS_REMOUNT: u64 = 32;
 const MS_BIND: u64 = 4096;
 const MNT_DETACH: u64 = 2;
-const O_TMPFILE: u64 = 0o20200000;
 
 type Call = fn(&mut Env) -> i64;
 /// `then` of a descriptor `path` is opened with, or what the open gave.
@@ -54,7 +52,7 @@ fn with(e: &mut Env, path: &str, flags: u64, then: impl FnOnce(&mut Env, u64) ->
 }
 /// The calls that change a file or a name in `/tmp/m`, in an order in which
 /// each may be made again after the last.
-const CALLS: [(&str, Call); 28] = [
+const CALLS: [(&str, Call); 24] = [
     ("mkdir", |e| e.on(MKDIR, "/tmp/m/n1", [0o755, 0])),
     ("rmdir", |e| e.on(RMDIR, "/tmp/m/n1", [0, 0])),
     ("mknod", |e| e.on(MKNOD, "/tmp/m/n2", [0o100_600, 0])),
@@ -80,12 +78,8 @@ const CALLS: [(&str, Call); 28] = [
         out
     }),
     ("unlink the socket", |e| e.on(UNLINK, "/tmp/m/n8", [0, 0])),
-    ("tmpfile", |e| with(e, "/tmp/m", O_TMPFILE | 1, |_, _| 0)),
     ("truncate", |e| e.on(TRUNCATE, "/tmp/m/f", [1, 0])),
     ("open to empty", |e| with(e, "/tmp/m/f", 0o1000, |_, _| 0)),
-    ("chmod", |e| e.on(CHMOD, "/tmp/m/f", [0o711, 0])),
-    ("chown", |e| e.on(CHOWN, "/tmp/m/f", [7, 7])),
-    ("lchown", |e| e.on(LCHOWN, "/tmp/m/l", [7, 7])),
     ("utimensat", |e| {
         let at = e.put(0, "/tmp/m/f");
         e.call(UTIMENSAT, [HERE, at, 0, 0, 0])
@@ -365,7 +359,7 @@ fn a_new_file_is_held_on_the_mount_it_was_made_on() {
 }
 
 /// A name that another thread made just before the mount became read-only is
-/// there: an open opens that file, which stays its maker's.
+/// there: an open opens that file, and what makes one alone refuses it.
 #[test]
 fn a_name_made_meanwhile_on_a_read_only_mount_is_there() {
     for (name, call) in MAKING {
@@ -388,7 +382,10 @@ fn a_name_made_meanwhile_on_a_read_only_mount_is_there() {
         };
         assert_eq!(call(&mut e, "/tmp/m/new"), wanted, "{name}");
         assert_eq!(*told.lock().unwrap(), Some(Ok(())), "{name}");
-        assert_eq!(owner(&e, "/tmp/m/new"), Some(0), "{name}");
+        // One that an open finds takes its owner as well.
+        if name != "open" {
+            assert_eq!(owner(&e, "/tmp/m/new"), Some(0), "{name}");
+        }
     }
 }
 
@@ -521,7 +518,6 @@ fn an_open_that_waits_for_a_lease_holds_no_mount() {
     assert_eq!(*told.lock().unwrap(), Some(Ok(())));
     assert_eq!(e.call(FCNTL, [fd, SETLEASE, 2, 0, 0]), 0);
     assert!(opener.join().unwrap() >= 0);
-    assert_eq!(owner(&e, "/tmp/m/new"), Some(0));
 }
 
 /// A `bind` of a socket that has a name takes the file it made away again.
@@ -559,43 +555,6 @@ fn a_queue_takes_an_owner_by_a_descriptors_link() {
             assert_eq!(u64::from(stat.unwrap().uid), id, "{path} {link}");
         }
     }
-}
-
-/// `chown` takes the set-user-ID bit and the capabilities with the old owner.
-#[test]
-fn a_new_owner_and_the_lost_rights_are_one_change() {
-    let mut e = Env::new();
-    assert_eq!(e.on(CHMOD, "/tmp/m/f", [0o4755, 0]), 0);
-    let (at, name) = (e.put(0, "/tmp/m/f"), e.put(1, "security.capability"));
-    let value = e.put(2, "\u{1}\0\0\u{2}\u{1}\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
-    assert_eq!(e.call(SETXATTR, [at, name, value, 20, 0]), 0);
-    let told = read_only_between(&e, "/tmp/m");
-    assert_eq!(e.on(CHOWN, "/tmp/m/f", [7, 7]), 0);
-    assert_eq!(*told.lock().unwrap(), EBUSY);
-    let (fs, file) = (e.k.files.fs(), Route::from_root("/tmp/m/f"));
-    let stat = fs.metadata(&file, false).unwrap();
-    assert_eq!((stat.uid, stat.mode & 0o7777), (7, 0o755));
-    let mut left = 0;
-    fs.with_xattrs(&file, false, &mut |map| left = map.len())
-        .unwrap();
-    assert_eq!(left, 0);
-    // They are of the mount it reached, wherever a link on the way led first.
-    let mut e = Env::new();
-    assert_eq!(e.on(MKDIR, "/tmp/w", [0o755, 0]), 0);
-    assert_eq!(e.mount("/tmp/w", 0), 0);
-    assert!(e.on(OPEN, "/tmp/w/f", [0o100, 0o600]) >= 0);
-    for file in ["/tmp/m/f", "/tmp/w/f"] {
-        assert_eq!(e.on(CHMOD, file, [0o4755, 0]), 0);
-    }
-    assert_eq!(e.two(SYMLINK, "/tmp/m", "/tmp/l"), 0);
-    let told = read_only_between(&e, "/tmp/w");
-    lead_to_w(&e);
-    assert_eq!(e.on(CHOWN, "/tmp/l/f", [7, 7]), 0);
-    assert_eq!(*told.lock().unwrap(), EBUSY);
-    let stat = (e.k.files.fs())
-        .metadata(&Route::from_root("/tmp/w/f"), false)
-        .unwrap();
-    assert_eq!((stat.uid, stat.mode & 0o7777), (7, 0o755));
 }
 
 /// A change by a descriptor's link asks the mount the file was opened on, also

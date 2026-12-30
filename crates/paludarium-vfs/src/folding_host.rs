@@ -20,8 +20,6 @@ pub(crate) struct Folding<F> {
     pub(crate) reused: Option<Mutex<Vec<Option<u64>>>>,
     /// How often the host was asked for a listed name, or for its spellings.
     pub(crate) asked: Arc<AtomicUsize>,
-    /// How often it was asked for a file's status.
-    pub(crate) looked: Arc<AtomicUsize>,
 }
 fn folded(name: &[u8]) -> String {
     let name = String::from_utf8_lossy(name).to_lowercase();
@@ -51,7 +49,6 @@ impl<F: HostFs> Folding<F> {
             inode: None,
             reused: None,
             asked: Arc::default(),
-            looked: Arc::default(),
         }
     }
     fn folds(&self, directory: &[u8]) -> bool {
@@ -114,7 +111,6 @@ impl<F: HostFs> HostFs for Folding<F> {
         self.files.open(&self.listed(p), flags, mode)
     }
     fn metadata(&self, p: &[u8], follow: bool) -> Result<FileStat, Errno> {
-        self.looked.fetch_add(1, Ordering::SeqCst);
         let mut stat = self.files.metadata(&self.listed(p), follow)?;
         stat.inode = self.number(stat.inode);
         Ok(stat)
@@ -163,24 +159,6 @@ impl<F: HostFs> HostFs for Folding<F> {
     }
     fn set_mode(&self, p: &[u8], mode: u32) -> Result<(), Errno> {
         self.files.set_mode(&self.listed(p), mode)
-    }
-    fn set_owner(
-        &self,
-        p: &[u8],
-        follow: bool,
-        uid: Option<u32>,
-        gid: Option<u32>,
-    ) -> Result<(), Errno> {
-        self.files.set_owner(&self.listed(p), follow, uid, gid)
-    }
-    fn set_times(
-        &self,
-        p: &[u8],
-        follow: bool,
-        atime: Option<i128>,
-        mtime: Option<i128>,
-    ) -> Result<(), Errno> {
-        self.files.set_times(&self.listed(p), follow, atime, mtime)
     }
     fn read_dir(&self, p: &[u8]) -> Result<Vec<DirectoryEntry>, Errno> {
         self.files.read_dir(&self.listed(p))

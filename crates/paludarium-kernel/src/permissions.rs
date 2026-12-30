@@ -1325,22 +1325,21 @@ pub(crate) fn create(
 /// Makes a file the thread just made at `path` its own: its filesystem
 /// user ID, and its filesystem group ID unless the directory `parent` is
 /// set-group-ID, whose group the file already took. In a mounted host
-/// directory these are kept for the run, not on the host file. The mount allows
-/// it by `writes`, held since the file was made ([`making`]).
+/// directory these are kept for the run, not on the host file. The caller holds
+/// the mount since the file was made ([`making`]).
 pub(crate) fn own(
     files: &Files,
     creds: &Credentials,
     path: &Route,
     follow: bool,
     parent: &FileStat,
-    writes: Option<&MountPin>,
 ) {
     #[cfg(test)]
     crate::page_cache::between_steps();
     let group = (parent.mode & 0o2000 == 0).then_some(creds.fsgid);
     // Linux gives the inode its owner as it makes it: no `IN_ATTRIB`.
-    let fs = files.fs().allowed_by(writes);
-    let _ = crate::inotify::unnoticed(|| fs.set_owner(path, follow, Some(creds.fsuid), group));
+    let _ =
+        crate::inotify::unnoticed(|| files.fs().set_owner(path, follow, Some(creds.fsuid), group));
 }
 
 /// `unlink` and `rmdir` (`directory`): a directory on a mount that is not

@@ -630,7 +630,7 @@ impl UnixSocket {
         let (made, writes) = crate::permissions::making(|| c.files.fs().make_socket(&full, mode));
         let stat = made.map_err(in_use)?;
         if let Some(parent) = parent {
-            crate::permissions::own(c.files, creds, &full, false, &parent, writes.as_ref());
+            crate::permissions::own(c.files, creds, &full, false, &parent);
         }
         let key = inode(c, &full, stat.inode);
         let mut s = self.lock();

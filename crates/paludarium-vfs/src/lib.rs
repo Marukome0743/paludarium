@@ -262,12 +262,10 @@ pub trait FileSystem: HostFs {
     fn failfs_rooted(&self) -> Option<Arc<dyn FileSystem>> {
         None
     }
-    /// This filesystem for paths that [`HostFs::walk_end`] gave, which it
-    /// takes as they are: they tell the mount, which no second walk finds. The
-    /// files of that mount are found by their path all the same. `None` when it
-    /// cannot be.
-    fn settled(&self) -> Option<Arc<dyn FileSystem>> {
-        None
+    /// Whether all its files are on one mount, so that no path in it leads to
+    /// another of its own.
+    fn alone(&self) -> bool {
+        true
     }
     /// This filesystem without its mounts below the mount point `point`,
     /// so each shows the directory it covers, as a bind mount of that

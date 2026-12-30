@@ -26,8 +26,6 @@ pub struct MountedFs {
     /// Whether the root is failfs's, where no link's absolute target is
     /// found ([`FileSystem::failfs_rooted`]).
     failfs: bool,
-    /// Whether every path is where a walk ended ([`FileSystem::settled`]).
-    settled: bool,
 }
 /// What every view of one [`MountedFs`] shares.
 pub struct Shared {
@@ -101,7 +99,6 @@ impl MountedFs {
             root: b"/".to_vec(),
             above: None,
             failfs: false,
-            settled: false,
         }
     }
     /// Mounts `fs` at `path`, before any view of this filesystem is made
@@ -213,9 +210,6 @@ impl MountedFs {
         if p[0] != b'/' {
             return Err(Errno::ENOENT);
         }
-        if self.settled {
-            return Ok((p.to_vec(), true));
-        }
         let mut queue = Pending::new(p);
         let mut current = b"/".to_vec();
         let mut links = 0;
@@ -304,7 +298,6 @@ impl FileSystem for MountedFs {
             root: root.to_vec(),
             above: self.above.clone(),
             failfs: false,
-            settled: false,
         }))
     }
     fn failfs_rooted(&self) -> Option<Arc<dyn FileSystem>> {
@@ -313,17 +306,10 @@ impl FileSystem for MountedFs {
             root: b"/".to_vec(),
             above: self.above.clone(),
             failfs: true,
-            settled: false,
         }))
     }
-    fn settled(&self) -> Option<Arc<dyn FileSystem>> {
-        Some(Arc::new(MountedFs {
-            shared: Arc::clone(&self.shared),
-            root: b"/".to_vec(),
-            above: self.above.clone(),
-            failfs: false,
-            settled: true,
-        }))
+    fn alone(&self) -> bool {
+        self.mounts.is_empty()
     }
     fn uncovered(&self, point: &[u8]) -> Option<Arc<dyn FileSystem>> {
         Some(Arc::new(MountedFs {
@@ -331,7 +317,6 @@ impl FileSystem for MountedFs {
             root: self.root.clone(),
             above: Some(point.to_vec()),
             failfs: self.failfs,
-            settled: self.settled,
         }))
     }
     /// The in-memory root's file, where `anchor` is on that root: a path
@@ -372,10 +357,8 @@ impl FileSystem for MountedFs {
         m: u32,
         hold: Hold<'_>,
     ) -> Result<(Arc<dyn FileHandle>, Option<u64>), Errno> {
-        let (p, _) = self.opening(p, f)?;
-        let f = hold(&p, &|| {
-            crate::namespace::looked_up_new(&p, |path, follow| self.metadata(path, follow))
-        })?;
+        let (p, there) = self.opening(p, f)?;
+        let f = hold(&p, &|| there.then(|| self.raw_metadata(&p)).transpose())?;
         let device = self.device_of(&p);
         let (_, fs, p) = self.route(&p)?;
         Ok((fs.open(&p, f, m)?, Some(device)))

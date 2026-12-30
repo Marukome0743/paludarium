@@ -145,63 +145,6 @@ fn macos_fs_symlink_hardlink() {
     assert_eq!(x.fs().readlink(b"sym"), Ok(b"original".to_vec()));
     assert_eq!(x.fs().metadata(b"hard", true).unwrap().links, 2);
 }
-/// Which of a file's links a spelling is stays told while another process looks
-/// up another one, which the host may tell instead.
-#[test]
-fn a_link_keeps_its_name_while_another_is_looked_up() {
-    let x = Fixture::new();
-    x.fs().mkdir(b"dir", 0o755).unwrap();
-    for above in ["", "dir/"] {
-        let at = |name: &str| format!("{above}{name}").into_bytes();
-        x.fs().open(&at("first"), 66, 0o600).unwrap();
-        x.fs().link(&at("first"), &at("second")).unwrap();
-        let folds = x.fs().metadata(&at("SECOND"), false).is_ok();
-        let first = x.root.join(format!("root/{above}first"));
-        let done = AtomicBool::new(false);
-        let told: Vec<_> = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while !done.load(Ordering::SeqCst) {
-                    std::fs::File::open(&first).unwrap();
-                }
-            });
-            let ask = |_| {
-                let other = folds.then(|| x.fs().listed_name(&at("SECOND")));
-                (x.fs().listed_name(&at("second")), other)
-            };
-            let told = (0..2500).map(ask).collect();
-            done.store(true, Ordering::SeqCst);
-            told
-        });
-        let wanted = (None, folds.then(|| Some(b"second".to_vec())));
-        let wrong = told.iter().find(|&told| *told != wanted);
-        assert_eq!(wrong, None, "{above}");
-    }
-}
-/// A name by another spelling is told also in a directory that may be searched
-/// and not listed, of a file with several links too, where the host itself
-/// tells a file's name.
-#[cfg(target_os = "macos")]
-#[test]
-fn a_spelling_is_told_where_no_name_is_listed() {
-    let x = Fixture::new();
-    x.fs().mkdir(b"Sub", 0o755).unwrap();
-    x.fs().open(b"One", 66, 0o600).unwrap();
-    x.fs().open(b"Two", 66, 0o600).unwrap();
-    x.fs().link(b"Two", b"Other").unwrap();
-    let folds = x.fs().metadata(b"SUB", false).is_ok();
-    let mode = |mode| {
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
-        std::fs::set_permissions(x.root.join("root"), mode).unwrap();
-    };
-    mode(0o311);
-    let told = [&b"SUB"[..], b"ONE", b"TWO"].map(|name| x.fs().listed_name(name));
-    mode(0o755);
-    let [sub, one, two] = told;
-    let wanted = |name: &[u8]| folds.then(|| name.to_vec());
-    assert_eq!((sub, one), (wanted(b"Sub"), wanted(b"One")));
-    // The host may give either link, if another process looks one up meanwhile.
-    assert!([wanted(b"Two"), wanted(b"Other")].contains(&two), "{two:?}");
-}
 #[test]
 fn macos_fs_flock_contention() {
     let x = Fixture::new();

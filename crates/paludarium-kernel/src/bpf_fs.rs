@@ -144,13 +144,13 @@ pub(crate) fn pin(
     #[cfg(test)]
     crate::page_cache::before_writer();
     // Held until the file is the thread's own.
-    let writes = at.mount.writer().map_err(|error| {
+    let _writes = at.mount.writer().map_err(|error| {
         use paludarium_vfs::HostFs as _;
         paludarium_vfs::refused_new(error, &at.path, |path, follow| at.fs.metadata(path, follow))
     })?;
     at.fs.make_object(&at.path, mode, object)?;
     if let Some(parent) = &found.parent {
-        crate::permissions::own(c.files, creds, &p, false, parent, Some(&writes));
+        crate::permissions::own(c.files, creds, &p, false, parent);
     } else {
         let group = c
             .files
@@ -160,8 +160,7 @@ pub(crate) fn pin(
             .filter(|d| d.mode & 0o2000 == 0)
             .map(|_| creds.fsgid);
         let _ = crate::inotify::unnoticed(|| {
-            let fs = c.files.fs().allowed_by(Some(&writes));
-            fs.set_owner(&p, false, Some(creds.fsuid), group)
+            c.files.fs().set_owner(&p, false, Some(creds.fsuid), group)
         });
     }
     c.files.caches.notify.created(&*c.files.namespaced(), &p);

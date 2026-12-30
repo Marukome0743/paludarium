@@ -1475,55 +1475,31 @@ impl HostFs for NativeFs {
     fn listed_name(&self, p: &[u8]) -> Option<Vec<u8>> {
         let relative = path(p).ok()?;
         let name = relative.file_name()?;
-        let above = relative.parent().unwrap_or(Path::new(""));
-        let entries = || {
-            if above.as_os_str().is_empty() {
-                self.root.entries()
-            } else {
-                self.root.read_dir(above)
-            }
-        };
         #[cfg(target_os = "macos")]
         if let Some(listed) = self.opened_name(&relative) {
-            if listed == name {
-                return None;
-            }
-            // Of a file with several links, the host tells the one looked up
-            // last, by whichever process: the directory's own names tell
-            // first whether `p` is another of them. A directory has one name.
-            let mut listed = listed;
-            let several = self
-                .metadata(p, false)
-                .is_ok_and(|file| file.mode & 0o170_000 != 0o040_000 && file.links > 1);
-            let others = several.then(|| entries().ok()).flatten();
-            for entry in others.into_iter().flatten().flatten() {
-                let there = entry.file_name();
-                if there == name {
-                    return None;
-                }
-                if there.eq_ignore_ascii_case(name) {
-                    listed = there;
-                }
-            }
-            return Some(bytes(Path::new(&listed)));
+            return (listed != name).then(|| bytes(Path::new(&listed)));
         }
+        let above = relative.parent().unwrap_or(Path::new(""));
+        let entries = if above.as_os_str().is_empty() {
+            self.root.entries()
+        } else {
+            self.root.read_dir(above)
+        };
         let mut names = Vec::new();
-        for entry in entries().ok()? {
+        for entry in entries.ok()? {
             let listed = entry.ok()?.file_name();
             if listed == name {
                 return None;
             }
-            names.push(listed);
+            names.push(bytes(&above.join(listed)));
         }
         let key = self.key(p, false).ok()?;
-        names.retain(|other| self.key(&bytes(&above.join(other)), false) == Ok(key));
-        // Of several links to the file it is the one that differs in case
-        // alone; by any other spelling, which one it is cannot be told.
-        if names.len() > 1 {
-            names.retain(|other| other.eq_ignore_ascii_case(name));
-        }
-        match &names[..] {
-            [one] => Some(bytes(Path::new(one))),
+        let mut same = names
+            .into_iter()
+            .filter(|other| self.key(other, false) == Ok(key));
+        // Of several links to the file, which one it is cannot be told.
+        match (same.next(), same.next()) {
+            (Some(one), None) => Some(bytes(Path::new(path(&one).ok()?.file_name()?))),
             _ => None,
         }
     }

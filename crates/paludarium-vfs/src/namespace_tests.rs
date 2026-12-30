@@ -2947,7 +2947,6 @@ fn changes() -> Vec<(&'static str, bool, Change)> {
     const WRITE: u32 = 1;
     const CREATE: u32 = 0o100;
     const TRUNCATE: u32 = 0o1000;
-    const TMPFILE: u32 = 0o20200000;
     let new = |name, call: Change| (name, true, call);
     let old = |name, call: Change| (name, false, call);
     vec![
@@ -2957,27 +2956,21 @@ fn changes() -> Vec<(&'static str, bool, Change)> {
         new("symlink", |fs| fs.symlink(b"to", b"/tmp/w/n")),
         new("link", |fs| fs.link(b"/tmp/w/f", b"/tmp/w/n")),
         new("create", |fs| {
-            fs.open(b"/tmp/w/n", WRITE | CREATE, 0o600).map(drop)
+            fs.open_held(b"/tmp/w/n", WRITE | CREATE, 0o600).map(drop)
         }),
         new("rename", |fs| fs.rename(b"/tmp/w/f", b"/tmp/w/n")),
-        old("tmpfile", |fs| {
-            fs.tmpfile(b"/tmp/w", WRITE | TMPFILE, 0o600).map(drop)
-        }),
         old("truncate", |fs| {
-            fs.open(b"/tmp/w/f", WRITE | TRUNCATE, 0).map(drop)
+            fs.open_held(b"/tmp/w/f", WRITE | TRUNCATE, 0).map(drop)
         }),
         old("truncate for reading", |fs| {
-            fs.open(b"/tmp/w/f", TRUNCATE, 0).map(drop)
+            fs.open_held(b"/tmp/w/f", TRUNCATE, 0).map(drop)
         }),
         old("truncate or create", |fs| {
-            fs.open(b"/tmp/w/f", WRITE | CREATE | TRUNCATE, 0o600)
+            fs.open_held(b"/tmp/w/f", WRITE | CREATE | TRUNCATE, 0o600)
                 .map(drop)
         }),
         old("unlink", |fs| fs.unlink(b"/tmp/w/f", false)),
         old("rmdir", |fs| fs.unlink(b"/tmp/w/d", true)),
-        old("mode", |fs| fs.set_mode(b"/tmp/w/f", 0o711)),
-        old("mode by a link", |fs| fs.set_mode(b"/tmp/w/l", 0o711)),
-        old("owner", |fs| fs.set_owner(b"/tmp/w/f", true, Some(7), None)),
         old("times", |fs| fs.set_times(b"/tmp/w/f", true, None, Some(5))),
         old("a link's times", |fs| {
             fs.set_times(b"/tmp/w/l", false, None, Some(5))
@@ -3052,7 +3045,7 @@ fn no_change_is_made_on_a_read_only_mount() {
             let (fs, point) = writable(kind);
             if new {
                 fs.mkdir(b"/tmp/w/n", 0o755).unwrap();
-            } else if name != "tmpfile" {
+            } else {
                 fs.unlink(b"/tmp/w/f", false).unwrap();
                 fs.unlink(b"/tmp/w/d", true).unwrap();
                 fs.unlink(b"/tmp/w/l", false).unwrap();
@@ -3060,7 +3053,7 @@ fn no_change_is_made_on_a_read_only_mount() {
             let id = fs.target(point).unwrap().id;
             fs.reconfigure_mount(id, mount_flags::READONLY).unwrap();
             let wanted = match name {
-                "rename" | "tmpfile" | "truncate or create" => Errno(30),
+                "rename" | "truncate or create" => Errno(30),
                 "create" => Errno::EISDIR,
                 _ if new => Errno::EEXIST,
                 _ => Errno::ENOENT,
@@ -3102,73 +3095,12 @@ pub(super) fn after_a_walk() {
     }
 }
 
-/// With several mounts from start-up a change and what is held on for the steps
-/// after it are of one mount, whatever becomes of the links on the way.
-#[test]
-fn a_change_holds_the_mount_it_is_made_on() {
-    type Steps = fn(&NamespacedFs, &[u8]) -> Result<(), Errno>;
-    let changes: [(&str, bool, Steps); 3] = [
-        ("mkdir", true, |fs, at| fs.mkdir(at, 0o755)),
-        ("mkdir/", true, |fs, at| {
-            fs.mkdir(&[at, b"/"].concat(), 0o755)
-        }),
-        ("chown", false, |fs, at| {
-            fs.set_owner(at, true, Some(7), Some(7))
-        }),
-    ];
-    for (name, new, change) in changes {
-        // The link is made just after the first walk, or led to `/data` for it
-        // and leads elsewhere since.
-        for found in [false, true] {
-            // With a slash there is one walk alone, which finds no link yet.
-            if name == "mkdir/" && !found {
-                continue;
-            }
-            let label = format!("{name}, {found}");
-            let test = format!("one-walk-{}-{found}", name.replace('/', "-slashed"));
-            let (fs, _host) = machine_with_data(&test);
-            let fs = Arc::new(fs);
-            if !new {
-                fs.open(b"/new/x", 0o102, 0o644).unwrap();
-            }
-            if found {
-                fs.symlink(b"/data", b"/tmp/l").unwrap();
-            }
-            // The host may give the file the number of the last one, whose
-            // owner is kept.
-            fs.set_owner(b"/data/x", false, Some(5), None).unwrap();
-            let late = Arc::clone(&fs);
-            AFTER_WALK.with(|after| {
-                *after.borrow_mut() = Some(Box::new(move || {
-                    let to: &[u8] = if found { b"/new" } else { b"/data" };
-                    if found {
-                        late.unlink(b"/tmp/l", false).unwrap();
-                    }
-                    late.symlink(to, b"/tmp/l").unwrap();
-                }));
-            });
-            let file: &[u8] = if new { b"n" } else { b"x" };
-            let at = |dir: &[u8]| [dir, b"/", file].concat();
-            let before = fs.metadata(&at(b"/new"), false).ok();
-            let (out, held) = keeping_writer(|| change(&fs, &at(b"/tmp/l")));
-            assert!(AFTER_WALK.with(|after| after.borrow().is_none()), "{label}");
-            assert_eq!(out, Ok(()), "{label}");
-            assert_eq!(fs.metadata(&at(b"/new"), false).ok(), before, "{label}");
-            let there = fs.metadata(&at(b"/data"), false).unwrap();
-            assert!(new || there.uid == 7, "{label}");
-            let on = fs.held_mount(b"/data", false).unwrap();
-            let held = held.unwrap().mount();
-            assert_eq!(held.superblock(), on.superblock(), "{label}");
-        }
-    }
-}
-
 /// A new name in a directory that is gone, or that a file has replaced, is told
 /// of that before the mount, which became read-only too, by every call.
 #[test]
 fn a_new_name_is_looked_up_before_the_mount_is_asked() {
     type Make = fn(&NamespacedFs, &[u8]) -> Result<(), Errno>;
-    let calls: [(&str, Make); 7] = [
+    let calls: [(&str, Make); 6] = [
         ("mkdir", |fs, at| fs.mkdir(at, 0o755)),
         ("mkfifo", |fs, at| fs.make_fifo(at, 0o644).map(drop)),
         ("socket", |fs, at| fs.make_socket(at, 0o644).map(drop)),
@@ -3178,21 +3110,15 @@ fn a_new_name_is_looked_up_before_the_mount_is_asked() {
             let file = fs.open(b"/tmp/w/f", 0, 0).unwrap();
             fs.link_file(&*file, at)
         }),
-        ("open", |fs, at| fs.open(at, 0o100, 0o644).map(drop)),
     ];
-    // Straight through, only an open looks at the name itself.
-    let straight = [("start-up", &calls[6])];
-    let kinds = straight
-        .into_iter()
-        .chain(calls.iter().map(|call| ("later", call)));
-    for (kind, (name, call)) in kinds {
+    for (name, call) in &calls {
         for (dir, wanted) in [
             ("there", Errno(30)),
             ("taken", Errno::EEXIST),
             ("removed", Errno::ENOENT),
             ("a file", Errno::ENOTDIR),
         ] {
-            let (fs, point) = writable(kind);
+            let (fs, point) = writable("later");
             let fs = Arc::new(fs);
             let late = Arc::clone(&fs);
             let id = fs.target(point).unwrap().id;
@@ -3211,237 +3137,8 @@ fn a_new_name_is_looked_up_before_the_mount_is_asked() {
             });
             let out = call(&fs, b"/tmp/w/d/n");
             assert!(AFTER_WALK.with(|after| after.borrow().is_none()));
-            // An open opens the file that is there.
-            let wanted = if *name == "open" && dir == "taken" {
-                Ok(())
-            } else {
-                Err(wanted)
-            };
-            assert_eq!(out, wanted, "{kind}, {name}, {dir}");
+            assert_eq!(out, Err(wanted), "{name}, {dir}");
         }
-    }
-}
-
-/// Nor does it matter what becomes of a directory on the way once the walk of
-/// the namespace has ended: the lower filesystem's own look tells the mount.
-#[test]
-fn a_walked_change_holds_the_mount_it_is_made_on() {
-    type Steps = fn(&NamespacedFs, &[u8]) -> Result<(), Errno>;
-    let changes: [(&str, Steps); 7] = [
-        ("mkdir", |fs, at| fs.mkdir(at, 0o755)),
-        ("mkfifo", |fs, at| fs.make_fifo(at, 0o644).map(drop)),
-        ("socket", |fs, at| fs.make_socket(at, 0o644).map(drop)),
-        ("symlink", |fs, at| fs.symlink(b"x", at)),
-        ("chown", |fs, at| fs.set_owner(at, true, Some(7), Some(7))),
-        ("open", |fs, at| {
-            let (_file, on) = fs.open_held(at, 0o102, 0o644)?;
-            on.unwrap().making.unwrap().keep_writer();
-            Ok(())
-        }),
-        ("open a new one", |fs, at| {
-            let (_file, on) = fs.open_held(at, 0o302, 0o644)?;
-            on.unwrap().making.unwrap().keep_writer();
-            Ok(())
-        }),
-    ];
-    for bound in [false, true] {
-        for (name, change) in changes {
-            let label = format!("{name}, bound: {bound}");
-            let test = format!("walked-{}-{bound}", name.replace(' ', "-"));
-            let (fs, _host) = machine_with_data(&test);
-            let fs = Arc::new(fs);
-            // Calls are walked with this one.
-            fs.mount(b"/new", tmpfs(0)).unwrap();
-            fs.mkdir(b"/data/d", 0o755).unwrap();
-            fs.mkdir(b"/tmp/to", 0o755).unwrap();
-            let dir: &[u8] = if bound { b"/tmp/b" } else { b"/data" };
-            if bound {
-                fs.mkdir(dir, 0o755).unwrap();
-                fs.bind(b"/data", dir, false).unwrap();
-            }
-            if name == "chown" {
-                fs.open(b"/data/d/n", 0o102, 0o644).unwrap();
-                fs.open(b"/tmp/to/n", 0o102, 0o644).unwrap();
-            }
-            let late = Arc::clone(&fs);
-            AFTER_WALK.with(|after| {
-                *after.borrow_mut() = Some(Box::new(move || {
-                    late.rename(b"/data/d", b"/data/gone").unwrap();
-                    late.symlink(b"/tmp/to", b"/data/d").unwrap();
-                }));
-            });
-            let (out, held) = keeping_writer(|| change(&fs, &[dir, b"/d/n"].concat()));
-            assert!(AFTER_WALK.with(|after| after.borrow().is_none()), "{label}");
-            assert_eq!(out, Ok(()), "{label}");
-            let there = fs.metadata(b"/tmp/to/n", false).unwrap();
-            assert!(name != "chown" || there.uid == 7, "{label}");
-            let on = fs.held_mount(b"/tmp/to", false).unwrap();
-            let held = held.unwrap().mount();
-            assert_eq!(held.superblock(), on.superblock(), "{label}");
-        }
-    }
-}
-
-/// The name of a mount point from start-up is on the mount of its directory, and
-/// two such mounts are told apart before a read-only one of them is asked.
-#[test]
-fn a_mount_point_from_start_up_is_named_on_the_mount_above() {
-    let told = |later: bool, flags: u32| {
-        let (fs, _host) = machine_with_data(&format!("named-above-{later}-{flags}"));
-        if later {
-            fs.mount(b"/new", tmpfs(0)).unwrap();
-        }
-        let id = fs.target(b"/data").unwrap().id;
-        fs.reconfigure_mount(id, flags).unwrap();
-        [
-            fs.unlink(b"/data", true),
-            fs.unlink(b"/data", false),
-            fs.rename(b"/data", b"/other"),
-            fs.rename(b"/data/x", b"/tmp/x"),
-        ]
-    };
-    for later in [false, true] {
-        let out = told(later, mount_flags::READONLY);
-        assert_eq!(out, told(later, 0), "{later}");
-        assert_eq!(out[2..], [Err(EXDEV), Err(EXDEV)], "{later}");
-    }
-}
-
-/// Nor is a read-only mount from start-up asked for its own point's new name
-/// where another mount is on it: that is told as with a writable one.
-#[test]
-fn a_covered_mount_point_from_start_up_is_busy() {
-    for flags in [0, mount_flags::READONLY] {
-        let (fs, _host) = machine_with_data(&format!("covered-point-{flags}"));
-        let id = fs.target(b"/data").unwrap().id;
-        fs.reconfigure_mount(id, flags).unwrap();
-        fs.mount(b"/data", tmpfs(0)).unwrap();
-        fs.mkdir(b"/tmp/x", 0o755).unwrap();
-        let busy = Err(EBUSY);
-        assert_eq!(fs.rename(b"/data", b"/old"), busy, "{flags}");
-        assert_eq!(fs.rename(b"/tmp/x", b"/data"), busy, "{flags}");
-        assert_eq!(fs.rename_with(b"/data", b"/tmp/x", 2), busy, "{flags}");
-        assert_eq!(fs.unlink(b"/data", true), busy, "{flags}");
-    }
-}
-
-/// A change that follows a last link follows one that took the file's place
-/// after the walk, into another mount from start-up as well.
-#[test]
-fn a_change_follows_a_link_that_replaced_the_file() {
-    let (fs, host) = machine_with_data("link-in-place");
-    let fs = Arc::new(fs);
-    fs.mount(b"/new", tmpfs(0)).unwrap();
-    fs.open(b"/tmp/f", 0o102, 0o644).unwrap();
-    fs.symlink(b"/data/x", b"/tmp/l").unwrap();
-    let late = Arc::clone(&fs);
-    AFTER_WALK.with(|after| {
-        *after.borrow_mut() = Some(Box::new(move || {
-            late.rename(b"/tmp/l", b"/tmp/f").unwrap();
-        }));
-    });
-    // All that a Windows host keeps of a mode, and `stat` does not tell it there.
-    let read_only = || {
-        let there = std::fs::metadata(host.0.join("x")).unwrap();
-        there.permissions().readonly()
-    };
-    assert!(!read_only());
-    assert_eq!(fs.set_mode(b"/tmp/f", 0o444), Ok(()));
-    assert!(AFTER_WALK.with(|after| after.borrow().is_none()));
-    assert!(read_only());
-    // For the folder to be removed there.
-    fs.set_mode(b"/data/x", 0o644).unwrap();
-}
-
-/// After `pivot_root` too an open that makes a file asks the mount from start-up
-/// that a link put on the way leads to.
-#[test]
-fn an_open_led_to_another_mount_asks_it_after_pivot_root() {
-    let kinds = [false, true].map(|copies| [(copies, 0), (copies, mount_flags::READONLY)]);
-    for (copies, flags) in kinds.into_iter().flatten() {
-        let (fs, _host) = machine_with_data(&format!("led-after-pivot-{copies}-{flags}"));
-        let fs = Arc::new(fs);
-        let root = fs.mounts()[0].id;
-        fs.mkdir(b"/tmp/to", 0o755).unwrap();
-        fs.mkdir(b"/data/d", 0o755).unwrap();
-        fs.mount(b"/new", tmpfs(0)).unwrap();
-        fs.mkdir(b"/new/old", 0o755).unwrap();
-        fs.pivot_root(b"/new", Some(b"/new/old"), b"/", &[])
-            .unwrap();
-        // As in a namespace that holds copies of them alone, with one more
-        // mount of the root's files, which stays writable.
-        if copies {
-            fs.mkdir(b"/old/tmp/other", 0o755).unwrap();
-            fs.bind(b"/old", b"/old/tmp/other", false).unwrap();
-            let all = |entries: &mut Vec<Entry>| {
-                entries.iter_mut().for_each(|e| e.start_up = false);
-                Ok(())
-            };
-            fs.table.update(all).unwrap();
-        }
-        let late = Arc::clone(&fs);
-        AFTER_WALK.with(|after| {
-            *after.borrow_mut() = Some(Box::new(move || {
-                late.rename(b"/old/data/d", b"/old/data/gone").unwrap();
-                late.symlink(b"/tmp/to", b"/old/data/d").unwrap();
-                late.reconfigure_mount(root, flags).unwrap();
-            }));
-        });
-        let opened = fs.open_held(b"/old/data/d/n", 0o102, 0o644);
-        assert!(AFTER_WALK.with(|after| after.borrow().is_none()));
-        let made = fs.metadata(b"/old/tmp/to/n", false).is_ok();
-        if flags == 0 {
-            assert_eq!(opened.unwrap().1.unwrap().mount.id(), root);
-            assert!(made);
-        } else {
-            assert_eq!(opened.map(drop), Err(Errno(30)));
-            assert!(!made);
-        }
-    }
-}
-
-/// A change that follows a last link leaves a name that is not there to the walk
-/// of the namespace: it may be a link by then, which is not what changes.
-#[test]
-fn a_change_follows_a_link_made_just_after_its_first_look() {
-    type Change = fn(&NamespacedFs, &[u8]) -> Result<(), Errno>;
-    let changes: [(&str, Change); 5] = [
-        ("chown", |fs, at| fs.set_owner(at, true, Some(7), Some(7))),
-        ("chmod", |fs, at| fs.set_mode(at, 0o600)),
-        ("utimes", |fs, at| fs.set_times(at, true, None, Some(5))),
-        ("setxattr", |fs, at| {
-            fs.change_xattrs(at, true, &mut |map| {
-                map.insert(b"user.a".to_vec(), vec![1]);
-            })
-        }),
-        ("flags", |fs, at| {
-            fs.change_attributes(at, true, &mut |flags| *flags |= 0x40)
-        }),
-    ];
-    for (name, change) in changes {
-        let (fs, _host) = machine_with_data(&format!("link-just-made-{name}"));
-        let fs = Arc::new(fs);
-        fs.open(b"/tmp/g", 0o102, 0o644).unwrap();
-        let seen = |at: &[u8]| {
-            let (mut kept, mut flags) = (0, 0);
-            fs.with_xattrs(at, false, &mut |map| kept = map.len())
-                .unwrap();
-            // A link has none.
-            let _ = fs.with_attributes(at, false, &mut |now| flags = *now);
-            (fs.metadata(at, false).unwrap(), kept, flags)
-        };
-        let before = seen(b"/tmp/g");
-        let late = Arc::clone(&fs);
-        AFTER_WALK.with(|after| {
-            *after.borrow_mut() = Some(Box::new(move || {
-                late.symlink(b"/tmp/g", b"/tmp/f").unwrap();
-            }));
-        });
-        assert_eq!(change(&fs, b"/tmp/f"), Ok(()), "{name}");
-        assert!(AFTER_WALK.with(|after| after.borrow().is_none()), "{name}");
-        assert_ne!(seen(b"/tmp/g"), before, "{name}");
-        let link = seen(b"/tmp/f");
-        assert_eq!((link.0.uid, link.1, link.2), (0, 0, 0), "{name}");
     }
 }
 

@@ -2823,10 +2823,10 @@ impl Files {
         }
         let parent = crate::permissions::open(self, creds, AT_FDCWD, b"core", FLAGS, None, None)?;
         let mode = 0o600 & !self.umask();
-        let (file, writes) = crate::permissions::making(|| self.fs().open(&path, FLAGS, mode));
+        let (file, _writes) = crate::permissions::making(|| self.fs().open(&path, FLAGS, mode));
         let file = file?;
         if let Some(parent) = parent {
-            crate::permissions::own(self, creds, &path, false, &parent, writes.as_ref());
+            crate::permissions::own(self, creds, &path, false, &parent);
         }
         Ok(file)
     }
@@ -5964,16 +5964,14 @@ fn fifo_named(c: &Context<'_>, file: &dyn FileHandle, path: &Route, stat: &FileS
 /// `fchown`). The ends have changed already, as one inode does on Linux, so
 /// a node that cannot follow (its name removed meanwhile) leaves the call's
 /// success as it is, as [`crate::fifo::set_attributes`] does the other way.
-/// `writes`, of the mount the FIFO was opened on, allows the change.
-fn fifo_node_takes_attributes(c: &Context<'_>, d: &Descriptor, writes: Option<&MountPin>) {
-    let (file, path) = (&d.file, &Route::from_root(&d.path[..]));
+fn fifo_node_takes_attributes(c: &Context<'_>, file: &Arc<dyn FileHandle>, path: &Route) {
     let Ok(stat) = file.stat() else {
         return;
     };
     if !fifo_named(c, &**file, path, &stat) {
         return;
     }
-    let fs = c.files.fs().allowed_by(writes);
+    let fs = c.files.fs();
     let _ = fs.set_owner(path, false, Some(stat.uid), Some(stat.gid));
     let _ = fs.set_mode(path, stat.mode & 0o7777);
 }
@@ -6097,7 +6095,7 @@ fn chown_file(c: &Context<'_>, d: &Descriptor, uid: u64, gid: u64) -> Result<u64
         let (uid, gid) = owner_ids(c, uid, gid)?;
         return change_generated_file(c, path, false, Some(d), Change::Owner(uid, gid));
     }
-    let writes = crate::permissions::want_write_opened(c.files, d)?;
+    let _writes = crate::permissions::want_write_opened(c.files, d)?;
     let stat = file.stat()?;
     let (uid, gid) = owner_ids(c, uid, gid)?;
     let keeps_sgid = crate::permissions::chown(&c.process.credentials, &stat, uid, gid)?;
@@ -6119,7 +6117,7 @@ fn chown_file(c: &Context<'_>, d: &Descriptor, uid: u64, gid: u64) -> Result<u64
             map.remove(crate::permissions::CAPS);
         });
     }
-    fifo_node_takes_attributes(c, d, writes.as_ref());
+    fifo_node_takes_attributes(c, file, path);
     Ok(0)
 }
 /// `chown` of `path`; with `follow` false (`lchown`) a final symbolic link
@@ -6161,11 +6159,8 @@ fn chown_there(
     }
     let (uid, gid) = owner_ids(c, uid, gid)?;
     let keeps_sgid = crate::permissions::chown(&c.process.credentials, &stat, uid, gid)?;
-    let fs = c.files.fs().allowed_by(writes.as_ref());
-    // One access for all that it changes (`chown_common`).
-    let (changed, writes) = crate::permissions::making(|| fs.set_owner(path, follow, uid, gid));
-    changed?;
-    let fs = c.files.fs().allowed_by(writes.as_ref());
+    let fs = c.files.fs();
+    fs.set_owner(path, follow, uid, gid)?;
     #[cfg(test)]
     crate::page_cache::between_steps();
     if let Some(mode) = mode_after_chown(stat.mode, keeps_sgid) {
@@ -6173,7 +6168,7 @@ fn chown_there(
     }
     fifo_ends_take_attributes(c, path, follow);
     if stat.mode & 0o170000 != 0o040000 {
-        let _ = fs.change_xattrs(path, follow, &mut |map| {
+        let _ = fs.with_xattrs(path, follow, &mut |map| {
             map.remove(crate::permissions::CAPS);
         });
     }
@@ -6193,11 +6188,11 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             if let Some(changed) = change_open(c, &d, Change::Mode(a[2] as u32)) {
                 return changed;
             }
-            let writes = crate::permissions::want_write_opened(c.files, &d)?;
+            let _writes = crate::permissions::want_write_opened(c.files, &d)?;
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &d.file.stat()?, a[2] as u32)?;
             d.file.set_mode(mode)?;
-            fifo_node_takes_attributes(c, &d, writes.as_ref());
+            fifo_node_takes_attributes(c, &d.file, &Route::from_root(&d.path[..]));
             return Ok(0);
         }
         let cwd = c.files.cwd_reached()?;
@@ -6725,8 +6720,7 @@ fn chmod_followed(
                 return Err(Errno::EOPNOTSUPP);
             }
             let mode = crate::permissions::chmod(creds, &stat, mode)?;
-            let fs = c.files.fs().allowed_by(writes.as_ref());
-            fs.set_mode(&path, mode)?;
+            c.files.fs().set_mode(&path, mode)?;
             fifo_ends_take_attributes(c, &path, follow);
             Ok(0)
         }
@@ -6734,10 +6728,10 @@ fn chmod_followed(
             if let Some(changed) = change_open(c, &d, Change::Mode(mode)) {
                 return changed;
             }
-            let writes = crate::permissions::want_write_opened(c.files, &d)?;
+            let _writes = crate::permissions::want_write_opened(c.files, &d)?;
             let mode = crate::permissions::chmod(creds, &d.file.stat()?, mode)?;
             d.file.set_mode(mode)?;
-            fifo_node_takes_attributes(c, &d, writes.as_ref());
+            fifo_node_takes_attributes(c, &d.file, &Route::from_root(&d.path[..]));
             Ok(0)
         }
     }
@@ -12170,11 +12164,11 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             }
             // Its set-user-ID and set-group-ID bits are not the call's to give.
             let mode = mode as u32 & 0o1777 & !c.files.umask();
-            let (made, writes) = crate::permissions::making(|| c.files.fs().mkdir(&p, mode));
+            let (made, _writes) = crate::permissions::making(|| c.files.fs().mkdir(&p, mode));
             made?;
             if let Some(parent) = created {
                 let creds = &c.process.credentials;
-                crate::permissions::own(c.files, creds, &p, false, &parent, writes.as_ref());
+                crate::permissions::own(c.files, creds, &p, false, &parent);
             }
             Ok(0)
         }
@@ -12268,11 +12262,11 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if landlock_named(c, &p).is_some_and(|(_, there)| there.is_none()) {
                 landlock_name(c, &p, crate::landlock::MAKE_SYM)?;
             }
-            let (made, writes) = crate::permissions::making(|| c.files.fs().symlink(&target, &p));
+            let (made, _writes) = crate::permissions::making(|| c.files.fs().symlink(&target, &p));
             made?;
             if let Some(parent) = created {
                 let creds = &c.process.credentials;
-                crate::permissions::own(c.files, creds, &p, false, &parent, writes.as_ref());
+                crate::permissions::own(c.files, creds, &p, false, &parent);
             }
             Ok(0)
         }
@@ -12352,11 +12346,11 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if let Some(changed) = change_open(c, &d, Change::Mode(a[1] as u32)) {
                 return changed;
             }
-            let writes = crate::permissions::want_write_opened(c.files, &d)?;
+            let _writes = crate::permissions::want_write_opened(c.files, &d)?;
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &d.file.stat()?, a[1] as u32)?;
             d.file.set_mode(mode)?;
-            fifo_node_takes_attributes(c, &d, writes.as_ref());
+            fifo_node_takes_attributes(c, &d.file, &Route::from_root(&d.path[..]));
             Ok(0)
         }
         452 => fchmodat2(c, a),
@@ -14734,7 +14728,7 @@ pub(crate) fn open_with(
                 };
                 if let Some(parent) = created.filter(|_| made(file)) {
                     let creds = &c.process.credentials;
-                    crate::permissions::own(c.files, creds, &p, true, &parent, writes.as_ref());
+                    crate::permissions::own(c.files, creds, &p, true, &parent);
                 }
             });
             // Before it waits for any answer.
@@ -21058,7 +21052,7 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
     });
     let permissions = permissions & 0o7777 & !c.files.umask();
     let fs = c.files.fs();
-    let (made, writes) = crate::permissions::making(|| match kind {
+    let (made, _writes) = crate::permissions::making(|| match kind {
         0o010000 => fs.make_fifo(&p, permissions).map(drop),
         0o140000 => fs.make_socket(&p, permissions).map(drop),
         // O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW: a new empty file.
@@ -21069,7 +21063,7 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
     made?;
     if let Some(parent) = created {
         let creds = &c.process.credentials;
-        crate::permissions::own(c.files, creds, &p, false, &parent, writes.as_ref());
+        crate::permissions::own(c.files, creds, &p, false, &parent);
     }
     Ok(())
 }

@@ -450,14 +450,6 @@ impl MountPin {
             }
         });
     }
-    /// `out`, what the change gave that was made while this was held, which
-    /// [`Self::keep_writer`] takes if it was made.
-    fn made<T>(self, out: Result<T, Errno>) -> Result<T, Errno> {
-        if out.is_ok() {
-            self.keep_writer();
-        }
-        out
-    }
     fn take(&self) {
         let token = self.0.token();
         token.pins.fetch_add(1, Ordering::SeqCst);
@@ -652,8 +644,6 @@ impl HeldMount {
             return Ok((flags, None));
         }
         let makes = flags & O_CREAT != 0;
-        #[cfg(test)]
-        tests::after_a_walk();
         let error = match self.writer() {
             Ok(held) => return Ok((flags, Some(held))),
             Err(error) => error,
@@ -1898,7 +1888,7 @@ fn parent_path(path: &[u8]) -> Vec<u8> {
 /// The file at `path`, where a walk ended to make one, by a new look with
 /// `stat`: `None` where the name alone is missing. What is wrong with its
 /// directory by now is an error, as any other the lookup of the name tells.
-pub(crate) fn looked_up_new(
+fn looked_up_new(
     path: &[u8],
     stat: impl Fn(&[u8], bool) -> Result<FileStat, Errno>,
 ) -> Result<Option<FileStat>, Errno> {
@@ -2052,9 +2042,6 @@ pub struct NamespacedFs {
     lower: Arc<dyn FileSystem>,
     /// The same from `root`, which the calls of a table of boot mounts go to.
     view: Arc<dyn FileSystem>,
-    /// The same for the paths where a walk of `view` or `lower` ended
-    /// ([`FileSystem::settled`]).
-    settled: Option<Arc<dyn FileSystem>>,
     table: Arc<MountTable>,
     root: Vec<u8>,
     /// Whether the root is failfs's, where no link's absolute target is
@@ -2112,7 +2099,6 @@ impl NamespacedFs {
     pub fn new(lower: Arc<dyn FileSystem>, table: Arc<MountTable>) -> Self {
         Self {
             view: Arc::clone(&lower),
-            settled: lower.settled(),
             lower_devices: GENERATED_PLACES
                 .iter()
                 .any(|place| lower.metadata(place, false).is_ok()),
@@ -2130,9 +2116,7 @@ impl NamespacedFs {
         &self.table
     }
     fn fast(&self) -> bool {
-        self.below.is_none()
-            && self.table.boot_only.load(Ordering::SeqCst)
-            && !self.names().is_some_and(|names| names.lead())
+        self.below.is_none() && self.table.boot_only.load(Ordering::SeqCst)
     }
     /// Whether a call on `path` goes straight through, where every mount
     /// follows links: with boot mounts alone, or with mounts only in
@@ -2140,17 +2124,12 @@ impl NamespacedFs {
     /// no `proc`, no `dev`, no `sys` and no `..`, under a root outside them,
     /// where the lower filesystem has no `/proc`, `/dev` or `/sys` a link
     /// could lead into (a link into the kernel's then fails there, and
-    /// [`Self::quick`] walks it). While the walk finds a mount from start-up
-    /// by spellings that the lower filesystem does not ([`Names::lead`]),
-    /// every call walks, for all of them to end on one mount.
+    /// [`Self::quick`] walks it).
     fn fast_for(&self, path: &[u8]) -> bool {
         if self.fast() {
             return true;
         }
-        if self.below.is_some()
-            || !self.table.devices_only.load(Ordering::SeqCst)
-            || self.names().is_some_and(|names| names.lead())
-        {
+        if self.below.is_some() || !self.table.devices_only.load(Ordering::SeqCst) {
             return false;
         }
         if self.root != b"/" {
@@ -2203,32 +2182,19 @@ impl NamespacedFs {
             entries[i].token.used();
         }
         let (fs, at) = self.backing(&entries, &loc);
-        let mut let_through = flags;
-        let mut making = None;
-        let mut on = self.entry(&entries, &loc);
-        #[cfg(test)]
-        if flags & O_CREAT != 0 {
-            tests::after_a_walk();
-        }
-        let mut hold = |end: &[u8]| {
-            on = self.reached(&entries, &loc, end);
-            let mount = HeldMount(Arc::clone(&on.token) as Arc<dyn Pinned>);
-            let there = || looked_up_new(end, |path, follow| fs.metadata(path, follow));
-            (let_through, making) = mount.to_make(flags, there)?;
-            Ok(let_through)
+        let mount = HeldMount(Arc::clone(&self.entry(&entries, &loc).token) as Arc<dyn Pinned>);
+        // The walk found the directory it is in.
+        let there = || match fs.metadata(&at, false) {
+            Err(Errno::ENOENT) => Ok(None),
+            found => found.map(Some),
         };
-        // Files of one mount alone have no other for the open to end on.
-        let opened = if self.several(&entries, &loc) {
-            fs.open_holding(&at, flags, mode, &mut |end, _| hold(end))
-        } else {
-            hold(&at).and_then(|flags| Ok((fs.open(&at, flags, mode)?, None)))
-        };
-        let (file, device) = opened.map_err(|error| gone_since(flags, let_through, error))?;
+        let (let_through, making) = mount.to_make(flags, there)?;
+        let file = fs
+            .open(&at, let_through, mode)
+            .map_err(|error| gone_since(flags, let_through, error))?;
         let file = replaced_since(flags, let_through, file)?;
-        let mount = HeldMount(Arc::clone(&on.token) as Arc<dyn Pinned>);
-        let pin = on.runtime().then(|| mount.pin());
-        let device =
-            (device.filter(|_| !on.runtime())).unwrap_or_else(|| self.device_of(&entries, &loc));
+        let pin = loc.at.is_some().then(|| mount.pin());
+        let device = self.device_of(&entries, &loc);
         let found = FoundMount {
             mount,
             pin,
@@ -2278,80 +2244,27 @@ impl NamespacedFs {
             out => Some(out),
         }
     }
-    /// Whether the file system of `loc` is one that chooses between mounts from
-    /// start-up.
-    fn several(&self, entries: &[Entry], loc: &Loc) -> bool {
-        match loc.at {
-            Some(i) => entries[i].base().is_some(),
-            None => self.settled.is_some(),
-        }
+    /// Whether every path in the files of the mount `on` is on that mount. The
+    /// files of one from start-up are not where the lower filesystem has several
+    /// and chooses between them by a walk of its own.
+    fn alone(&self, on: &Entry) -> bool {
+        on.base().is_none() || self.lower.alone()
     }
-    /// The mount of what a new look for `loc` in its file system ended on,
-    /// `end`: that of `loc`, but where a link was put on the way since that
-    /// leads to another one from start-up.
-    fn reached<'a>(&self, entries: &'a [Entry], loc: &Loc, end: &[u8]) -> &'a Entry {
-        let Some(on) = loc.at.map(|i| &entries[i]) else {
-            return &entries[self.table.boot_index(entries, end)];
-        };
-        let there = |e: &Entry| e.base().is_some_and(|base| within(end, base));
-        if on.base().is_none() || there(on) {
-            return on;
-        }
-        // Wherever `pivot_root` put it, or a copy of it that shows the file: of
-        // several the one beside `on`, as the mounts copied with it are.
-        let trimmed = |path: &'a [u8]| if path == b"/" { &b""[..] } else { path };
-        let top = |e: &'a Entry| trimmed(&e.point).strip_suffix(trimmed(e.base()?));
-        (entries.iter())
-            .filter(|e| !e.hidden && there(e))
-            .max_by_key(|e| {
-                let shows = within(end, &e.root);
-                let beside = top(e).is_some() && top(e) == top(on);
-                (e.base().map(<[u8]>::len), shows, e.start_up, beside)
-            })
-            .unwrap_or(on)
-    }
-    /// What a change at `loc` holds of the mount there until it is made.
-    fn writer(&self, entries: &[Entry], loc: &Loc) -> Result<MountPin, Errno> {
+    /// What a change at `loc` holds of the mount there until it is made: none
+    /// where the change may end on another one ([`Self::alone`]), for which the
+    /// caller has asked before.
+    fn writer(&self, entries: &[Entry], loc: &Loc) -> Result<Option<MountPin>, Errno> {
         #[cfg(test)]
         tests::after_a_walk();
-        self.writer_on(self.entry(entries, loc))
-    }
-    /// The mount the name at `loc` is on: that of its directory, also where a
-    /// mount from start-up is on the name.
-    fn name_on<'a>(&self, entries: &'a [Entry], loc: &Loc) -> &'a Entry {
         let on = self.entry(entries, loc);
-        if on.runtime() || on.point != loc.path {
-            return on;
-        }
-        &entries[self.table.boot_index(entries, &parent_path(&loc.path))]
+        self.alone(on).then(|| self.writer_on(on)).transpose()
     }
-    /// [`Self::writer`] for a change whose later steps go by the mount held
-    /// ([`MountPin::made`]), with the file system and the path to make it by.
-    /// With several mounts from start-up to choose from, one more look tells the
-    /// mount and the path, and the change is made there without another. Where
-    /// that look fails, so does the call.
-    fn change_at<'a>(
-        &'a self,
-        entries: &'a [Entry],
-        loc: &Loc,
-    ) -> Result<(MountPin, Files<'a>, Vec<u8>), Errno> {
-        #[cfg(test)]
-        tests::after_a_walk();
-        let (fs, at) = self.backing(entries, loc);
-        let settled = match loc.at {
-            Some(_) => fs.settled().map(Files::Settled),
-            None => self.settled.as_deref().map(Files::Kept),
-        };
-        let Some(settled) = settled else {
-            let writes = self.writer_on(self.entry(entries, loc))?;
-            return Ok((writes, Files::Kept(fs), at));
-        };
-        let Some((end, _)) = fs.walk_end(&at, false) else {
-            let told = looked_up_new(&at, |path, follow| fs.metadata(path, follow));
-            return Err(told.err().unwrap_or(Errno::ENOENT));
-        };
-        let writes = self.writer_on(self.reached(entries, loc, &end))?;
-        Ok((writes, settled, end))
+    /// [`Self::writer`] for a new name, by the rule of [`refused_new`].
+    fn new_writer(&self, entries: &[Entry], loc: &Loc) -> Result<Option<MountPin>, Errno> {
+        self.writer(entries, loc).map_err(|error| {
+            let (fs, at) = self.backing(entries, loc);
+            refused_new(error, &at, |path, follow| fs.metadata(path, follow))
+        })
     }
     fn writer_on(&self, on: &Entry) -> Result<MountPin, Errno> {
         let mount = HeldMount(Arc::clone(&on.token) as Arc<dyn Pinned>);
@@ -2359,79 +2272,25 @@ impl NamespacedFs {
         let allowed = allowed.filter(|w| w.mount().superblock() == mount.superblock());
         allowed.map_or_else(|| mount.writer(), |writer| Ok(writer.clone()))
     }
-    /// `out` for a new name at `loc`, by the rule of [`refused_new`].
-    fn new_name<T>(&self, entries: &[Entry], loc: &Loc, out: Result<T, Errno>) -> Result<T, Errno> {
-        out.map_err(|error| {
-            let (fs, at) = self.backing(entries, loc);
-            refused_new(error, &at, |path, follow| fs.metadata(path, follow))
-        })
-    }
-    /// [`Self::quick`] for a change of `path`, on a mount held writable
-    /// meanwhile: `call` is given the filesystem and the path to make it by.
-    /// One on a read-only mount is left to the walk, which tells what else is
-    /// wrong first.
+    /// [`Self::quick`] for a change, on a mount held writable meanwhile where
+    /// there is one alone from start-up. One that is read-only is left to the
+    /// walk, which tells what else is wrong first.
     fn quick_change<T>(
         &self,
-        path: &[u8],
-        follow: bool,
-        call: impl FnOnce(&dyn FileSystem, &[u8]) -> Result<T, Errno>,
+        paths: &[&[u8]],
+        call: impl FnOnce() -> Result<T, Errno>,
     ) -> Option<Result<T, Errno>> {
-        self.quick_change_of([path], (0, false), follow, |fs, [path]| call(fs, path))
-    }
-    /// [`Self::quick_change`] that makes the name `path`.
-    fn quick_new<T>(
-        &self,
-        path: &[u8],
-        call: impl FnOnce(&dyn FileSystem, &[u8]) -> Result<T, Errno>,
-    ) -> Option<Result<T, Errno>> {
-        self.quick_change_of([path], (0, true), false, |fs, [path]| call(fs, path))
-    }
-    /// [`Self::quick_change`] of `paths`, whose mount is that of the one at
-    /// `held`. The last may be missing where the call `makes` it.
-    fn quick_change_of<T, const N: usize>(
-        &self,
-        paths: [&[u8]; N],
-        (held, makes): (usize, bool),
-        follow: bool,
-        call: impl FnOnce(&dyn FileSystem, [&[u8]; N]) -> Result<T, Errno>,
-    ) -> Option<Result<T, Errno>> {
+        if !self.lower.alone() {
+            return self.quick(paths, call);
+        }
         if !paths.iter().all(|path| self.fast_for(path)) {
             return None;
         }
         let entries = self.table.snapshot();
-        if entries.iter().filter(|e| !e.runtime()).nth(1).is_none() {
-            let on = &entries[self.table.boot_index(&entries, paths[held])];
-            let writes = self.writer_on(on).ok()?;
-            let out = self.quick(&paths, || call(&*self.view, paths))?;
-            return Some(writes.made(out));
-        }
-        // With several mounts to choose from, one walk tells the mount, and
-        // the change is made where it ended. What this one does not find is
-        // left to the other, and so is a slash after the name, which asks for a
-        // directory, as the end does not tell of it.
-        let settled = self.settled.as_deref()?;
-        if paths.iter().any(|path| path.last() == Some(&b'/')) {
-            return None;
-        }
-        let mut left = N;
-        let ends = paths.map(|path| {
-            left -= 1;
-            let end = self.view.walk_end(path, follow);
-            end.filter(|(_, there)| *there || left == 0 && makes)
-                .map(|(end, _)| end)
-        });
-        #[cfg(test)]
-        tests::after_a_walk();
-        if ends.iter().any(Option::is_none) {
-            return None;
-        }
-        let ends = ends
-            .each_ref()
-            .map(|end| end.as_deref().unwrap_or_default());
-        let on = &entries[self.table.boot_index(&entries, ends[held])];
+        let on = &entries[self.table.boot_index(&entries, b"/")];
         let writes = self.writer_on(on).ok()?;
-        let out = self.quick(&paths, || call(settled, ends))?;
-        Some(writes.made(out))
+        let out = self.quick(paths, call)?;
+        Some(kept_on(Some(writes), out))
     }
     /// The index of the mount numbered `id` that `mount` made, none for a
     /// boot one.
@@ -2982,12 +2841,6 @@ impl NamespacedFs {
                     if let Some(base) = e.base().filter(|_| e.runtime()) {
                         new.add_shown(old, self.files_of(e), base, &e.root);
                     }
-                }
-            }
-            for point in early.iter() {
-                let above = |on: &&Vec<u8>| *on != point && within(point, on);
-                if let Some(base) = early.iter().filter(above).max_by_key(|on| on.len()) {
-                    new.lead_to(base, point);
                 }
             }
         }))
@@ -5362,7 +5215,6 @@ impl FileSystem for NamespacedFs {
             table: Arc::clone(&self.table),
             root: root.to_vec(),
             failfs: false,
-            settled: self.settled.clone(),
             lower_devices: self.lower_devices,
             types: Vec::new(),
             below: None,
@@ -5376,7 +5228,6 @@ impl FileSystem for NamespacedFs {
             table: Arc::clone(&self.table),
             root: b"/".to_vec(),
             failfs: true,
-            settled: self.settled.clone(),
             lower_devices: self.lower_devices,
             types: Vec::new(),
             below: None,
@@ -5395,7 +5246,6 @@ impl FileSystem for NamespacedFs {
             table: Arc::clone(&self.table),
             root: self.root.clone(),
             failfs: self.failfs,
-            settled: self.settled.clone(),
             lower_devices: self.lower_devices,
             types: self.types.clone(),
             below: Some(below),
@@ -5409,7 +5259,6 @@ impl FileSystem for NamespacedFs {
             table: Arc::clone(&self.table),
             root: self.root.clone(),
             failfs: self.failfs,
-            settled: self.settled.clone(),
             lower_devices: self.lower_devices,
             types: self.types.clone(),
             below: self.below.clone(),
@@ -5768,20 +5617,13 @@ impl FileSystem for NamespacedFs {
     }
 }
 
-/// The file system a change is made on ([`NamespacedFs::change_at`]).
-enum Files<'a> {
-    Kept(&'a dyn FileSystem),
-    /// [`FileSystem::settled`] of a bind mount's.
-    Settled(Arc<dyn FileSystem>),
-}
-impl<'a> std::ops::Deref for Files<'a> {
-    type Target = dyn FileSystem + 'a;
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Kept(fs) => *fs,
-            Self::Settled(fs) => &**fs,
-        }
+/// `out`, what the change gave that was made while `writes` was held, which goes
+/// on to [`keeping_writer`] if it was made.
+fn kept_on<T>(writes: Option<MountPin>, out: Result<T, Errno>) -> Result<T, Errno> {
+    if let (Some(writes), Ok(_)) = (writes, &out) {
+        writes.keep_writer();
     }
+    out
 }
 
 /// What a walk of [`NamespacedFs`] met on its way.
@@ -5802,7 +5644,10 @@ impl HostFs for NamespacedFs {
         &self.root
     }
     fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
-        self.open_held(path, flags, mode).map(|(file, _)| file)
+        if let Some(out) = self.quick(&[path], || self.view.open(path, flags, mode)) {
+            return out;
+        }
+        Ok(self.open_walked(path, flags, mode)?.0)
     }
     fn metadata(&self, path: &[u8], follow: bool) -> Result<FileStat, Errno> {
         self.metadata_on(path, follow).map(|(stat, _)| stat)
@@ -5824,56 +5669,54 @@ impl HostFs for NamespacedFs {
         told.then_some((loc.path, !noted.missing))
     }
     fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
-        if let Some(out) = self.quick_new(path, |fs, path| fs.mkdir(path, mode)) {
+        if let Some(out) = self.quick_change(&[path], || self.view.mkdir(path, mode)) {
             return out;
         }
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, false, true, false)?;
-        let writes = self.change_at(&entries, &loc);
-        let (writes, fs, at) = self.new_name(&entries, &loc, writes)?;
-        writes.made(fs.mkdir(&at, mode))
+        let writes = self.new_writer(&entries, &loc)?;
+        let (fs, at) = self.backing(&entries, &loc);
+        kept_on(writes, fs.mkdir(&at, mode))
     }
     fn make_socket(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
-        if let Some(out) = self.quick_new(path, |fs, path| fs.make_socket(path, mode)) {
+        if let Some(out) = self.quick_change(&[path], || self.view.make_socket(path, mode)) {
             return out;
         }
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, false, true, false)?;
-        let writes = self.change_at(&entries, &loc);
-        let (writes, fs, at) = self.new_name(&entries, &loc, writes)?;
-        writes.made(fs.make_socket(&at, mode))
+        let writes = self.new_writer(&entries, &loc)?;
+        let (fs, at) = self.backing(&entries, &loc);
+        kept_on(writes, fs.make_socket(&at, mode))
     }
     fn tmpfile(&self, dir: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
-        if let Some(out) = self.quick_change(dir, true, |fs, dir| fs.tmpfile(dir, flags, mode)) {
+        if let Some(out) = self.quick(&[dir], || self.view.tmpfile(dir, flags, mode)) {
             return out;
         }
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, dir, true, false, true)?;
-        let _writes = self.writer(&entries, &loc)?;
         let (fs, at) = self.backing(&entries, &loc);
         fs.tmpfile(&at, flags, mode)
     }
     fn link_file(&self, file: &dyn FileHandle, new: &[u8]) -> Result<(), Errno> {
-        if let Some(out) = self.quick_new(new, |fs, new| fs.link_file(file, new)) {
+        if let Some(out) = self.quick_change(&[new], || self.view.link_file(file, new)) {
             return out.inspect(|_| self.spellings().named());
         }
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, new, false, true, false)?;
-        let writes = self.writer(&entries, &loc);
-        let _writes = self.new_name(&entries, &loc, writes)?;
+        let _writes = self.new_writer(&entries, &loc)?;
         let (fs, at) = self.backing(&entries, &loc);
         fs.link_file(file, &at)
             .inspect(|_| self.spellings().named())
     }
     fn make_fifo(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
-        if let Some(out) = self.quick_new(path, |fs, path| fs.make_fifo(path, mode)) {
+        if let Some(out) = self.quick_change(&[path], || self.view.make_fifo(path, mode)) {
             return out;
         }
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, false, true, false)?;
-        let writes = self.change_at(&entries, &loc);
-        let (writes, fs, at) = self.new_name(&entries, &loc, writes)?;
-        writes.made(fs.make_fifo(&at, mode))
+        let writes = self.new_writer(&entries, &loc)?;
+        let (fs, at) = self.backing(&entries, &loc);
+        kept_on(writes, fs.make_fifo(&at, mode))
     }
     /// A mount point in this namespace is `EBUSY` to `rmdir` and `unlink`,
     /// as Linux's `vfs_rmdir` and `vfs_unlink` find it
@@ -5882,13 +5725,13 @@ impl HostFs for NamespacedFs {
         let losing = (self.fast_for(path))
             .then(|| self.losing_elsewhere(path))
             .flatten();
-        if let Some(out) = self.quick_change(path, false, |fs, path| fs.unlink(path, directory)) {
+        if let Some(out) = self.quick_change(&[path], || self.view.unlink(path, directory)) {
             return out.inspect(|()| self.lost(losing));
         }
         let entries = self.table.snapshot();
         self.trailing_directory(&entries, path)?;
         let loc = self.walk(&entries, path, false, false, false)?;
-        let _writes = self.writer_on(self.name_on(&entries, &loc))?;
+        let _writes = self.writer(&entries, &loc)?;
         if self.mounted_on(&entries, &loc)
             && is_directory(&self.lstat(&entries, &loc)?) == directory
         {
@@ -5899,15 +5742,13 @@ impl HostFs for NamespacedFs {
         fs.unlink(&at, directory).inspect(|()| self.lost(losing))
     }
     fn link(&self, old: &[u8], new: &[u8]) -> Result<(), Errno> {
-        let straight = |fs: &dyn FileSystem, [old, new]: [&[u8]; 2]| fs.link(old, new);
-        if let Some(out) = self.quick_change_of([old, new], (1, true), false, straight) {
+        if let Some(out) = self.quick_change(&[old, new], || self.view.link(old, new)) {
             return out.inspect(|()| self.spellings().named());
         }
         let entries = self.table.snapshot();
         let from = self.walk(&entries, old, false, false, true)?;
         let to = self.walk(&entries, new, false, true, false)?;
-        let writes = self.writer(&entries, &to);
-        let _writes = self.new_name(&entries, &to, writes)?;
+        let _writes = self.new_writer(&entries, &to)?;
         if from.at != to.at {
             return Err(EXDEV);
         }
@@ -5916,15 +5757,15 @@ impl HostFs for NamespacedFs {
         fs.link(&a, &b).inspect(|()| self.spellings().named())
     }
     fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
-        if let Some(out) = self.quick_new(path, |fs, path| fs.symlink(target, path)) {
+        if let Some(out) = self.quick_change(&[path], || self.view.symlink(target, path)) {
             return out;
         }
         validate_text(target)?;
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, false, true, false)?;
-        let writes = self.change_at(&entries, &loc);
-        let (writes, fs, at) = self.new_name(&entries, &loc, writes)?;
-        writes.made(fs.symlink(target, &at))
+        let writes = self.new_writer(&entries, &loc)?;
+        let (fs, at) = self.backing(&entries, &loc);
+        kept_on(writes, fs.symlink(target, &at))
     }
     fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, Errno> {
         if let Some(out) = self.quick(&[path], || self.view.readlink(path)) {
@@ -5970,10 +5811,9 @@ impl HostFs for NamespacedFs {
             let losing = (!exchange && !same)
                 .then(|| self.losing_elsewhere(new))
                 .flatten();
-            // Another mount for `new` is `EXDEV`.
-            let straight =
-                |fs: &dyn FileSystem, [old, new]: [&[u8]; 2]| fs.rename_with(old, new, flags);
-            if let Some(out) = self.quick_change_of([old, new], (0, !exchange), false, straight) {
+            if let Some(out) =
+                self.quick_change(&[old, new], || self.view.rename_with(old, new, flags))
+            {
                 out?;
                 self.lost_by_rename(losing, &*self.view, old);
                 self.spellings().named();
@@ -6000,11 +5840,7 @@ impl HostFs for NamespacedFs {
         if from.at != to.at {
             return Err(EXDEV);
         }
-        let (on, other) = (self.name_on(&entries, &from), self.name_on(&entries, &to));
-        // Two mounts from start-up are told apart before the first is asked.
-        let _writes = self
-            .writer_on(on)
-            .map_err(|error| if on.id() == other.id() { error } else { EXDEV })?;
+        let _writes = self.writer(&entries, &from)?;
         let source = self.lstat(&entries, &from)?;
         let target = self.lstat(&entries, &to).ok();
         let (fs, a) = self.backing(&entries, &from);
@@ -6087,9 +5923,9 @@ impl HostFs for NamespacedFs {
         follow: bool,
         f: &mut dyn FnMut(&mut paludarium_host::Xattrs),
     ) -> Result<(), Errno> {
-        if let Some(out) = self.quick_change(path, follow, |fs, path| {
-            fs.with_xattrs(path, follow, &mut *f)
-        }) {
+        if let Some(out) =
+            self.quick_change(&[path], || self.view.with_xattrs(path, follow, &mut *f))
+        {
             return out;
         }
         let entries = self.table.snapshot();
@@ -6118,9 +5954,9 @@ impl HostFs for NamespacedFs {
         follow: bool,
         f: &mut dyn FnMut(&mut u32),
     ) -> Result<(), Errno> {
-        if let Some(out) = self.quick_change(path, follow, |fs, path| {
-            fs.with_attributes(path, follow, &mut *f)
-        }) {
+        if let Some(out) =
+            self.quick_change(&[path], || self.view.with_attributes(path, follow, &mut *f))
+        {
             return out;
         }
         let entries = self.table.snapshot();
@@ -6130,12 +5966,11 @@ impl HostFs for NamespacedFs {
         fs.with_attributes(&at, false, f)
     }
     fn set_mode(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
-        if let Some(out) = self.quick_change(path, true, |fs, path| fs.set_mode(path, mode)) {
+        if let Some(out) = self.quick(&[path], || self.view.set_mode(path, mode)) {
             return out;
         }
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, true, false, true)?;
-        let _writes = self.writer(&entries, &loc)?;
         let (fs, at) = self.backing(&entries, &loc);
         fs.set_mode(&at, mode)
     }
@@ -6146,15 +5981,13 @@ impl HostFs for NamespacedFs {
         uid: Option<u32>,
         gid: Option<u32>,
     ) -> Result<(), Errno> {
-        if let Some(out) = self.quick_change(path, follow, |fs, path| {
-            fs.set_owner(path, follow, uid, gid)
-        }) {
+        if let Some(out) = self.quick(&[path], || self.view.set_owner(path, follow, uid, gid)) {
             return out;
         }
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, follow, false, true)?;
-        let (writes, fs, at) = self.change_at(&entries, &loc)?;
-        writes.made(fs.set_owner(&at, false, uid, gid))
+        let (fs, at) = self.backing(&entries, &loc);
+        fs.set_owner(&at, false, uid, gid)
     }
     fn set_times(
         &self,
@@ -6163,9 +5996,9 @@ impl HostFs for NamespacedFs {
         atime: Option<i128>,
         mtime: Option<i128>,
     ) -> Result<(), Errno> {
-        if let Some(out) = self.quick_change(path, follow, |fs, path| {
-            fs.set_times(path, follow, atime, mtime)
-        }) {
+        if let Some(out) =
+            self.quick_change(&[path], || self.view.set_times(path, follow, atime, mtime))
+        {
             return out;
         }
         let entries = self.table.snapshot();
