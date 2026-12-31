@@ -154,7 +154,13 @@ impl Hold {
         hold
     }
     /// The file it holds.
-    #[cfg(test)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by `Files::start_lost`, which nothing calls yet"
+        )
+    )]
     pub(crate) fn key(&self) -> Key {
         self.key
     }

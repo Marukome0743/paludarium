@@ -1814,6 +1814,50 @@ impl Files {
         }
         Ok((Route::from_root(cwd.path), cwd.on))
     }
+    /// Whether a walk from `dir`, a descriptor or `AT_FDCWD`, starts elsewhere
+    /// than in the directory that is held as it: a relative path from there is
+    /// walked by the path of the directory, and that path leads to another
+    /// file by now, or to none, as where a mount covers it since
+    /// (`docs/guide/limitations.md`). So what such a walk tells of the
+    /// directory's own names is not to be relied on. It walks that path to
+    /// tell, each time it is asked: nothing is kept.
+    ///
+    /// False where `dir` is no directory to start a walk in, and where the
+    /// open file does not tell the device it is on, as a descriptor of a
+    /// directory the kernel makes (`/proc`, `/dev`): of those a cover is not
+    /// told. Nor is it told of a working directory whose hold was taken by
+    /// its path when a mount covered that already (`fchdir` to a covered
+    /// descriptor, a `pivot_root` since): the cover is what is held then. The
+    /// path and the hold of the working directory are read one after the
+    /// other, so a `chdir` of a thread that shares them may come between.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "for the calls that tell of a name before its lookup"
+        )
+    )]
+    pub(crate) fn start_lost(&self, dir: u64) -> bool {
+        // One that left its mount goes by its path too, for a plain name.
+        let (held, base) = match self.walk_from(dir) {
+            Ok(WalkFrom::Cwd(cwd)) => {
+                let held = self.fs_holds().home.as_ref().map(|home| home.key());
+                (held, cwd.path)
+            }
+            Ok(WalkFrom::Descriptor(d)) => {
+                let held = (d.file.stat().ok())
+                    .filter(|stat| stat.mode & 0o170_000 == 0o040_000)
+                    .and_then(|stat| Some((d.file.mount_device()?, stat.inode)));
+                (held, walk_base(&d))
+            }
+            Err(_) => return false,
+        };
+        let Some(held) = held else {
+            return false;
+        };
+        let found = self.fs().metadata_on(&Route::from_root(base), true);
+        !found.is_ok_and(|(stat, device)| (device, stat.inode) == held)
+    }
     /// The file the working directory holds.
     #[cfg(test)]
     pub(crate) fn held_home(&self) -> Option<(u64, u64)> {
@@ -2774,11 +2818,7 @@ impl Files {
                 let left = d.file.left_mount();
                 // One opened through a mount of a generated directory goes on
                 // from where that mount shows it, through the mount again.
-                let base = d
-                    .shown
-                    .clone()
-                    .or_else(|| d.file.guest_path_hint())
-                    .unwrap_or(d.path);
+                let base = walk_base(&d);
                 if let Some((point, mount_root)) = left {
                     if let OutWalk::Leaves(p) =
                         walk_out(&*self.machine_fs(), root, &base, &p, false)?
@@ -3317,6 +3357,14 @@ fn generated_mount_at(
         file: [&at.file[..], rest].concat(),
         ..at
     })
+}
+/// The path a walk from the directory of `d` goes on from. One opened through
+/// a mount of a generated directory goes on from where that mount shows it,
+/// through the mount again.
+fn walk_base(d: &Descriptor) -> Vec<u8> {
+    (d.shown.clone())
+        .or_else(|| d.file.guest_path_hint())
+        .unwrap_or_else(|| d.path.clone())
 }
 /// The path a walk that follows a link in `/proc` to `target` goes on
 /// at: none for failfs's root, which refuses the jump (`EOPNOTSUPP`, its
