@@ -386,7 +386,7 @@ pub struct ThreadGroup {
     /// What is due in the session with no system call.
     deadlines: std::sync::OnceLock<Arc<crate::deadlines::Deadlines>>,
     /// The process table the group is in, whose parent hears of a continue
-    /// a timer makes ([`Self::timer_prepares`]).
+    /// a timer makes ([`Self::continue_stopped`]).
     processes: std::sync::OnceLock<std::sync::Weak<crate::Processes>>,
 }
 /// An interval timer of the process's CPU time, as Linux's `cpu_itimer`:
@@ -1322,7 +1322,9 @@ impl ThreadGroup {
     /// is still armed.
     fn expire_foreign(&self, task: crate::processes::TaskRef, cpu: u64) -> bool {
         let prepares = RefCell::default();
-        let (directed, armed) = {
+        let continues;
+        let sending = self.sending();
+        let armed = {
             let mut pending = self
                 .process_pending
                 .lock()
@@ -1335,27 +1337,35 @@ impl ThreadGroup {
             // Counted as they are queued, for the processes sharing the
             // dispositions too ([`Self::count_queued`]).
             self.count_queued(&mut pending, queued);
-            let fired = pending.pending.len() > queued;
-            let fired: Vec<i32> = if fired {
-                pending.pending[queued..].iter().map(|s| s.number).collect()
-            } else {
-                Vec::new()
-            };
+            let fired: Vec<(i32, Sent)> = pending.pending[queued..]
+                .iter()
+                .map(|s| (s.number, Sent::Leader))
+                .collect();
+            let ends = self.timers_end(&sending, &pending, queued, &fired);
             pending
                 .pending
                 .change(|list| crate::sigpending::replace_bare(list, queued));
-            (directed, (timers.foreign_armed(task), fired))
+            continues = self.timer_prepares(&sending, &mut pending, &prepares.take());
+            let ends = ends.or(self.send_directed(&sending, &mut timers, directed));
+            let armed = timers.foreign_armed(task);
+            // Before the timers' lock is let go: see [`Self::send_directed`].
+            if let Some(number) = ends {
+                self.set_killed(number);
+            }
+            drop(timers);
+            (armed, fired)
         };
-        self.timer_prepares(&prepares.into_inner());
-        self.send_directed(directed);
+        drop(sending);
+        if continues {
+            self.continue_stopped();
+        }
         // A signal for the process waits in its pending set: the thread it
         // is for looks again.
         if !armed.1.is_empty() {
             self.timers_changed();
         }
-        for number in armed.1 {
-            self.inbox_of_process()
-                .queued_elsewhere(number, Sent::Leader);
+        for (number, sent) in armed.1 {
+            self.inbox_of_process().queued_elsewhere(number, sent);
         }
         armed.0
     }
@@ -1539,24 +1549,39 @@ impl ThreadGroup {
     /// a pending SIGCONT away. Each is with the thread its timer names, none
     /// for the process; one that has exited is sent nothing.
     ///
-    /// Called with no lock held, once the signals are queued: of those that
-    /// expired together only the last takes others away, so that none goes
-    /// that came after what would take it.
-    fn timer_prepares(&self, sent: &[(i32, Option<u32>)]) {
+    /// Called under [`Self::sending`] and the lock of `pending`, the
+    /// process's pending signals, once the process's signals are queued
+    /// there and before the threads' are ([`Self::send_directed`]), the
+    /// order they had when all of this came after the locks: of those that
+    /// expired together only the last takes others away, and a thread's,
+    /// queued after that, is taken away as its thread catches up, which
+    /// keeps a periodic timer's aside (but beside what takes it away for
+    /// the same thread, which takes it away in the thread's hands, on main
+    /// too). So nothing that is sent later, as a
+    /// thread's handler of the SIGCONT raises a stop signal, is taken away
+    /// with them. Whether a SIGCONT found the process stopped: the caller
+    /// continues it once the locks are let go
+    /// ([`Self::continue_stopped`]), and not one that stops after this.
+    fn timer_prepares(
+        &self,
+        _sending: &Sending<'_>,
+        pending: &mut ThreadState,
+        sent: &[(i32, Option<u32>)],
+    ) -> bool {
         let mut last = None;
+        let mut continues = false;
         for &(number, thread) in sent {
             if thread.is_none_or(|tid| self.has_member(tid)) {
                 last = Some(number);
-                if number == 18 {
-                    self.continue_stopped();
-                }
+                continues |= number == 18;
             }
         }
         match last {
-            Some(18) => (19..=22).for_each(|stop| self.flush(stop)),
-            Some(_) => self.flush(18),
+            Some(18) => (19..=22).for_each(|stop| self.flush_held(pending, stop)),
+            Some(_) => self.flush_held(pending, 18),
             None => {}
         }
+        continues && self.is_stopped()
     }
     /// Continues the process if it is stopped, and lets its parent see that
     /// ([`crate::Processes::continue_group`]).
@@ -1582,34 +1607,62 @@ impl ThreadGroup {
         stopped
     }
     /// Sends the signals of SIGEV_THREAD_ID timers to their threads'
-    /// inboxes. A thread that has exited loses its timer's signal, as on
-    /// Linux; one Linux drops as ignored, with none of its timer's pending
-    /// there, is kept aside.
-    fn send_directed(&self, directed: Vec<crate::timers::Directed>) {
-        for crate::timers::Directed {
-            tid,
-            signal,
-            queued,
-        } in directed
-        {
-            let inbox = self
-                .members
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&tid)
-                .cloned();
-            let (Some(inbox), Some(timer)) = (inbox, signal.timer) else {
-                continue;
-            };
-            let number = signal.number;
-            let sent = inbox.send_timer(signal, queued);
-            let mut timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
+    /// inboxes, and gives the first of them that ends the process. A thread
+    /// that has exited loses its timer's signal, as on Linux; one Linux
+    /// drops as ignored, with none of its timer's pending there, is kept
+    /// aside.
+    ///
+    /// One ends the process if it is fatal as it is sent
+    /// ([`Self::fatal_at_send`]) and no signal of its number is pending for
+    /// its thread already, in its inbox or in its hands: then it is one with
+    /// that, and left to the thread. It is decided first and queued next, as
+    /// any other sender's ([`Self::end_at_send`]), and one that is not sent
+    /// after all, to a thread that left, ends nothing.
+    ///
+    /// Called under [`Self::sending`], the process's pending signals' lock
+    /// and that of `timers`, as [`Self::timers_end`] is. Every sender holds
+    /// the first, so between the look and the queueing no other sends the
+    /// thread a signal; the thread itself can take in what waits, and
+    /// queue one that is forced on it. No signal is decided in one place
+    /// and queued in another, after the locks. The caller ends the process
+    /// by what this gives before it lets the timers' lock go: a thread
+    /// that reads its signals as data (a signal file, `rt_sigtimedwait`)
+    /// takes that lock first, so it does not get the fatal one of a
+    /// process that is not yet ended.
+    fn send_directed(
+        &self,
+        sending: &Sending<'_>,
+        timers: &mut crate::timers::Timers,
+        directed: Vec<crate::timers::Directed>,
+    ) -> Option<i32> {
+        // Each is decided before any is queued, as if it came alone: one
+        // that is queued marks its thread, which would hide a later one.
+        let decided: Vec<_> = directed
+            .into_iter()
+            .filter_map(|directed| {
+                let inbox = self.member(directed.tid)?;
+                let timer = directed.signal.timer?;
+                let number = directed.signal.number;
+                let fatal = directed.queued
+                    && inbox.own_pending() & signals::bit(number) == 0
+                    && self.fatal_at_send(sending, number, Sent::Thread(directed.tid), true);
+                Some((inbox, timer, directed, fatal))
+            })
+            .collect();
+        let mut ends = None;
+        for (inbox, timer, directed, fatal) in decided {
+            let number = directed.signal.number;
+            let sent = inbox.send_timer(directed.signal, directed.queued);
             match sent {
                 Some((id, overrun)) => timers.set_overrun(id, overrun),
-                None if !queued => timers.set_aside(timer, number),
+                None if !directed.queued => timers.set_aside(timer, number),
                 None => {}
             }
+            if fatal && sent.is_some() && ends.is_none() {
+                ends = Some(number);
+            }
         }
+        ends
     }
     /// Keeps aside the periodic timers' signals threads handed over as they
     /// caught up on a discard while those signals were ignored
@@ -1657,17 +1710,15 @@ impl ThreadGroup {
     fn queue_aside(&self, number: i32, caller: Option<u32>) {
         // Those a thread handed over since are kept aside first.
         self.keep_handed_aside();
-        let (directed, queued) = {
+        let sending = self.sending();
+        let queued = {
             let mut pending = self
                 .process_pending
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             let before = pending.pending.len();
-            let taken = self
-                .timers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take_aside(number);
+            let mut timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
+            let taken = timers.take_aside(number);
             let mut directed = Vec::new();
             let mut queued = false;
             for (thread, signal) in taken {
@@ -1683,17 +1734,58 @@ impl ThreadGroup {
                     }
                 }
             }
+            let fired = queued.then_some((number, caller.map_or(Sent::Leader, Sent::Thread)));
+            let ends = self.timers_end(&sending, &pending, before, fired.as_slice());
+            let ends = ends.or(self.send_directed(&sending, &mut timers, directed));
+            // Before the timers' lock is let go: see [`Self::send_directed`].
+            if let Some(number) = ends {
+                self.set_killed(number);
+            }
+            drop(timers);
             self.count_queued(&mut pending, before);
             pending
                 .pending
                 .change(|list| crate::sigpending::replace_bare(list, before));
-            (directed, queued)
+            queued
         };
+        drop(sending);
         if queued {
             self.inbox_of_process()
                 .queued_elsewhere(number, caller.map_or(Sent::Leader, Sent::Thread));
         }
-        self.send_directed(directed);
+    }
+    /// The signal that ends the process, of those its timers send it now:
+    /// of `fired`, queued in `pending`, the process's, from `before` on and
+    /// each sent to the task beside it. One ends it if it is fatal as it is
+    /// sent, as one of any other sender ([`Self::fatal_at_send`]), and no
+    /// signal of its number waits for the process already: then the expiry
+    /// may only add to the count of the timer's last signal, which is sent
+    /// no more, and it is left to the thread that takes it. One waits in
+    /// `pending`, in the process's inbox or in a thread's hands; what waits
+    /// in that inbox for the leader alone is not the process's.
+    ///
+    /// Asked under [`Self::sending`], the process's pending signals' lock
+    /// and the timers', as the signals are queued: so none is seen before it
+    /// is decided, and a timer is neither set anew nor deleted between its
+    /// expiry and this. Each is asked as if it came alone: the threads are
+    /// told of the process's only after the locks. A thread's own are
+    /// decided before any of them is queued ([`Self::send_directed`]).
+    fn timers_end(
+        &self,
+        sending: &Sending<'_>,
+        pending: &ThreadState,
+        before: usize,
+        fired: &[(i32, Sent)],
+    ) -> Option<i32> {
+        if fired.is_empty() {
+            return None;
+        }
+        let waits = self.shared_pending_of(&pending.pending[..before])
+            | self.inbox_of_process().queued_for_process();
+        fired.iter().find_map(|&(number, sent)| {
+            (waits & signals::bit(number) == 0 && self.fatal_at_send(sending, number, sent, false))
+                .then_some(number)
+        })
     }
     /// `prepare_signal` of signal `number`, sent to `sent`: a stop signal
     /// takes the pending SIGCONTs away, and SIGCONT the stop signals. Whether
@@ -1737,6 +1829,17 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner);
         pending.pending.retain(|signal| signal.number != number);
         drop(pending);
+        self.purge_inboxes(number);
+    }
+    /// [`Self::flush`] by one that holds the lock of `pending`, the
+    /// process's pending signals, and keeps it: a timer's expiry
+    /// ([`Self::timer_prepares`]).
+    fn flush_held(&self, pending: &mut ThreadState, number: i32) {
+        self.discards.mark(number);
+        pending.pending.retain(|signal| signal.number != number);
+        self.purge_inboxes(number);
+    }
+    fn purge_inboxes(&self, number: i32) {
         self.inbox_of_process().purge(number);
         for inbox in self
             .members
@@ -1920,16 +2023,18 @@ impl ThreadGroup {
     }
     /// The process is sent a signal while this is held: what becomes of it is
     /// decided and it is queued in one step, as under Linux's siglock. A
-    /// timer's signal is not sent so: it is decided as it is looked at
-    /// ([`Self::timer_ends`]).
+    /// timer's signal is decided under this too, and under the lock it is
+    /// queued under: one for the process ([`Self::timers_end`]) and one for
+    /// a thread ([`Self::send_directed`]).
     ///
     /// The order of the locks, each taken before those after it:
     /// 1. The table of processes, or the tracees', then the CPU timers'.
     /// 2. This one. Under it there is no wait, no call to another process, and
     ///    nothing let go of but signals: never what may end a file or a
     ///    process, whose end can need the table.
-    /// 3. The process's pending signals, then an inbox's queue; or the actions.
-    ///    The members' comes before their queues.
+    /// 3. The process's pending signals, then the POSIX timers', then an
+    ///    inbox's queue; or the actions. The members' comes before their
+    ///    queues.
     /// 4. [`Targets`]', a leaf.
     ///
     /// So no one asks for this one ([`Self::sent_before`] does too) who holds
@@ -1942,9 +2047,10 @@ impl ThreadGroup {
     /// The first steps of sending `signal` to `sent`, for the process or for
     /// that thread `alone`: `prepare_signal` ([`Self::prepare`]), then what
     /// becomes of it ([`Self::end_at_send`]). `None` for one that is not
-    /// sent at all, as `prepare` says. For a signal that its sender has
-    /// made already: one that is made here is stamped only after `prepare`
-    /// ([`Self::send`], [`Self::send_own`]).
+    /// sent at all, as `prepare` says. For a signal made before `prepare`,
+    /// handed in or the sender's own ([`Self::send_as_outside`]):
+    /// [`Self::send`] and [`Self::send_own`] make theirs, which is stamped
+    /// as it is made, only after `prepare`.
     fn decide(
         &self,
         sending: &Sending<'_>,
@@ -1959,7 +2065,9 @@ impl ThreadGroup {
     }
     /// Every signal decided by a mask or an action before it was changed is
     /// queued once this returns, so that the thread that changed it finds the
-    /// signal there: it was not decided to end a wait that begins later.
+    /// signal there: it was not decided to end a wait that begins later. A
+    /// timer's signal for one thread is queued under this as well
+    /// ([`Self::send_directed`]).
     fn sent_before(&self) {
         drop(self.sending());
     }
@@ -2470,6 +2578,7 @@ impl ThreadGroup {
             });
         // Before the locks, as a set it notices wakes the waits.
         let real = self.real_offset(now);
+        let sending = self.sending();
         let mut pending = self
             .process_pending
             .lock()
@@ -2506,13 +2615,6 @@ impl ThreadGroup {
             self.posix_cpu_armed
                 .store(timers.cpu_armed(), Ordering::SeqCst);
         }
-        drop(timers);
-        // The signals the timers queued count as they are queued, for the
-        // processes sharing the dispositions too, as Linux's
-        // `signalfd_notify` wakes their signal files then.
-        self.publish_process(&pending);
-        self.count_queued(&mut pending, queued);
-        let timer = pending.timer;
         // `it_real_fn` sends to the leader, a POSIX timer on a wall clock to
         // the thread its interrupt finds, and one on a CPU clock to the
         // thread that runs it out.
@@ -2529,16 +2631,31 @@ impl ThreadGroup {
                 (s.number, sent)
             })
             .collect();
+        let ends = self.timers_end(&sending, &pending, queued, &fired);
+        // The signals the timers queued count as they are queued, for the
+        // processes sharing the dispositions too, as Linux's
+        // `signalfd_notify` wakes their signal files then.
+        self.publish_process(&pending);
+        self.count_queued(&mut pending, queued);
+        let timer = pending.timer;
         pending
             .pending
             .change(|list| crate::sigpending::replace_bare(list, queued));
+        let continues = self.timer_prepares(&sending, &mut pending, &prepares.take());
+        let ends = ends.or(self.send_directed(&sending, &mut timers, directed));
+        // Before the timers' lock is let go: see [`Self::send_directed`].
+        if let Some(number) = ends {
+            self.set_killed(number);
+        }
+        drop(timers);
         drop(pending);
-        self.timer_prepares(&prepares.into_inner());
+        drop(sending);
+        if continues {
+            self.continue_stopped();
+        }
         for (number, sent) in fired {
             self.inbox_of_process().queued_elsewhere(number, sent);
         }
-        // A thread that has exited loses its timer's signal, as on Linux.
-        self.send_directed(directed);
         timer
     }
     pub(crate) fn register(&self, tid: u32, inbox: Arc<SignalInbox>) {
@@ -3794,29 +3911,6 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner)
             .notices()
     }
-    /// Whether a signal of a timer that waits ends the process, sent to it or
-    /// to `inbox`'s thread, which blocks `mask`, for a wait that only a fatal
-    /// signal ends and that takes none in: a timer's is not decided as it is
-    /// sent, as every other is ([`Self::end_at_send`]), but each time a wait
-    /// looks, and as a thread takes it.
-    pub(crate) fn timer_ends(&self, inbox: &SignalInbox, mask: u64) -> bool {
-        let actions = self.shared_actions();
-        let fatal = |signal: &signals::PendingSignal| {
-            let action = || {
-                let actions = actions.lock().unwrap_or_else(PoisonError::into_inner);
-                actions.get(&signal.number).copied().unwrap_or_default()
-            };
-            signal.is_a_timer_s() && signals::fatal(signal.number, mask, action())
-        };
-        self.process_pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pending
-            .iter()
-            .any(fatal)
-            || inbox.queued_any(fatal)
-            || self.inbox_of_process().queued_any(fatal)
-    }
     /// Takes in the process's signals, if this thread is to look at them
     /// ([`crate::targets`]); whether a signal has been sent to the process
     /// inbox since this thread last did, which is what woke a thread its own
@@ -4016,6 +4110,11 @@ impl ThreadGroup {
     /// threads, looked at under the lock they are taken in under.
     pub(crate) fn shared_pending(&self) -> u64 {
         let pending = self.waiting();
+        self.shared_pending_of(&pending.pending)
+    }
+    /// [`Self::shared_pending`] with `waiting` for those that wait here, under
+    /// the lock of the process's pending signals.
+    fn shared_pending_of(&self, waiting: &[signals::PendingSignal]) -> u64 {
         let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
         let inboxes: Vec<_> = members.values().cloned().collect();
         drop(members);
@@ -4025,12 +4124,10 @@ impl ThreadGroup {
             let periodic = signal.timer.is_some_and(|timer| timer.periodic);
             !self.discards.gone(signal.number, signal.born, periodic)
         };
-        let waiting = pending
-            .pending
+        let waiting = waiting
             .iter()
             .filter(kept)
             .fold(0, |set, signal| set | signals::bit(signal.number));
-        drop(pending);
         inboxes
             .iter()
             .zip(hands)
@@ -5631,12 +5728,19 @@ mod exec_thread_tests {
         let group = group();
         group.members.lock().unwrap().remove(&2);
         assert!(group.job_stop());
-        group.timer_prepares(&[]);
-        group.timer_prepares(&[(18, Some(2))]);
-        assert!(group.is_stopped());
+        let prepares = |sent: &[(i32, Option<u32>)]| {
+            let sending = group.sending();
+            let mut pending = group.process_pending.lock().unwrap();
+            group.timer_prepares(&sending, &mut pending, sent)
+        };
+        assert!(!prepares(&[]));
+        assert!(!prepares(&[(18, Some(2))]));
         // Of two timers, one to a live thread is enough.
-        group.timer_prepares(&[(18, Some(2)), (18, Some(1))]);
+        assert!(prepares(&[(18, Some(2)), (18, Some(1))]));
+        group.continue_stopped();
         assert!(!group.is_stopped());
+        // One that is not stopped is not continued later.
+        assert!(!prepares(&[(18, Some(1))]));
     }
     #[test]
     fn subsequent_exec_can_acquire_owner() {

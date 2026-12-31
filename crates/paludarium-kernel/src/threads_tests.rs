@@ -2988,7 +2988,7 @@ fn a_fatal_signal_ends_its_process_as_it_is_sent() {
         ..SignalAction::default()
     };
     for handled in [false, true] {
-        let (group, threads) = sleepers(&[1, 2]);
+        let (group, _threads) = sleepers(&[1, 2]);
         group.set_action(12, action(if handled { 0x1000 } else { 0 }));
         group.notify_exit(12, signals::CLD_EXITED, child, 1);
         let ended = (!handled).then_some(ExitStatus::Signaled(12));
@@ -2996,7 +2996,6 @@ fn a_fatal_signal_ends_its_process_as_it_is_sent() {
         assert_eq!(group.process_pending_set().0, signals::bit(12));
         group.set_action(12, action(0));
         assert_eq!(group.status(), ended, "its handler gone");
-        assert!(!group.timer_ends(&threads[0].0, 0));
     }
 }
 
@@ -3280,62 +3279,243 @@ fn a_threads_own_sigpipe_is_decided_as_it_is_raised() {
         assert_eq!(!state.pending.is_empty(), blocked || ends);
     }
 }
-/// A timer's signal, for the process or for one thread, waits until a thread
-/// takes it: a wait that only a fatal signal ends finds it there.
+/// A timer's signal, for the process or for one thread, ends the process as
+/// it is sent, as any other: not one that has a handler then, though the
+/// handler goes while it waits.
 #[test]
-fn a_killable_wait_finds_a_timers_fatal_signal() {
+fn a_timers_fatal_signal_ends_its_process_as_it_is_sent() {
+    let handled = SignalAction {
+        handler: 0x1000,
+        ..SignalAction::default()
+    };
     for thread in [None, Some(crate::processes::TaskRef::test(1, 1))] {
-        let (group, threads) = sleepers(&[1]);
-        let inbox = &threads[0].0;
+        for handles in [false, true] {
+            let (group, _threads) = sleepers(&[1]);
+            if handles {
+                group.set_action(12, handled);
+            }
+            let timer = crate::timers::PosixTimer {
+                signal: Some(12),
+                thread,
+                deadline: Some(10),
+                ..crate::timers::PosixTimer::default()
+            };
+            group.timers.lock().unwrap().create(timer).unwrap();
+            group.expire_due(9);
+            assert_eq!(group.status(), None);
+            group.expire_due(10);
+            let ended = (!handles).then_some(ExitStatus::Signaled(12));
+            assert_eq!(group.status(), ended, "{thread:?}");
+            group.set_action(12, SignalAction::default());
+            assert_eq!(group.status(), ended, "{thread:?}, its handler gone");
+        }
+    }
+    // ITIMER_REAL's.
+    for handles in [false, true] {
+        let (group, _threads) = sleepers(&[1]);
+        if handles {
+            group.set_action(14, handled);
+        }
+        group.set_timer(signals::RealTimer {
+            deadline: Some(10),
+            interval: 0,
+        });
+        group.expire_due(10);
+        let ended = (!handles).then_some(ExitStatus::Signaled(14));
+        assert_eq!(group.status(), ended);
+        group.set_action(14, SignalAction::default());
+        assert_eq!(group.status(), ended, "its handler gone");
+    }
+}
+
+/// A timer's signal that the leader blocks waits, and ends the process as
+/// it is sent if another thread leaves it open.
+#[test]
+fn a_timers_signal_ends_its_process_if_any_thread_leaves_it_open() {
+    for open in [false, true] {
+        let (group, threads) = sleepers(&[1, 2]);
+        threads[0].0.tif().set_blocked(signals::bit(12));
+        if !open {
+            threads[1].0.tif().set_blocked(signals::bit(12));
+        }
         let timer = crate::timers::PosixTimer {
             signal: Some(12),
-            thread,
             deadline: Some(10),
             ..crate::timers::PosixTimer::default()
         };
         group.timers.lock().unwrap().create(timer).unwrap();
-        group.expire_due(9);
-        assert!(!group.timer_ends(inbox, 0));
         group.expire_due(10);
-        assert_eq!(group.status(), None);
-        assert!(group.timer_ends(inbox, 0));
-        assert!(!group.timer_ends(inbox, signals::bit(12)));
-        let action = SignalAction {
+        assert_eq!(group.status(), open.then_some(ExitStatus::Signaled(12)));
+    }
+}
+
+/// Timers that one look finds run out are each decided as if alone: a
+/// handled signal that is queued first does not keep a fatal one of the
+/// same look from ending the process.
+#[test]
+fn a_timers_fatal_signal_ends_its_process_beside_a_handled_one() {
+    let (group, _threads) = sleepers(&[1]);
+    group.set_action(
+        14,
+        SignalAction {
             handler: 0x1000,
             ..SignalAction::default()
+        },
+    );
+    group.set_timer(signals::RealTimer {
+        deadline: Some(10),
+        interval: 0,
+    });
+    let timer = crate::timers::PosixTimer {
+        signal: Some(15),
+        thread: Some(crate::processes::TaskRef::test(1, 1)),
+        deadline: Some(9),
+        ..crate::timers::PosixTimer::default()
+    };
+    group.timers.lock().unwrap().create(timer).unwrap();
+    group.expire_due(10);
+    assert_eq!(group.status(), Some(ExitStatus::Signaled(15)));
+}
+/// A periodic timer's signal that still waits is not sent again, so its
+/// next expiry decides nothing, though the thread blocks it no more: for a
+/// thread and for the process.
+#[test]
+fn a_timers_signal_that_waits_is_not_decided_again() {
+    for thread in [None, Some(crate::processes::TaskRef::test(1, 1))] {
+        let (group, threads) = sleepers(&[1]);
+        let tif = threads[0].0.tif();
+        tif.set_blocked(signals::bit(12));
+        let timer = crate::timers::PosixTimer {
+            signal: Some(12),
+            thread,
+            deadline: Some(10),
+            interval: 10,
+            ..crate::timers::PosixTimer::default()
         };
-        group.set_action(12, action);
-        assert!(!group.timer_ends(inbox, 0));
+        group.timers.lock().unwrap().create(timer).unwrap();
+        group.expire_due(10);
+        assert_eq!(group.status(), None, "{thread:?}");
+        tif.set_blocked(0);
+        group.expire_due(20);
+        assert_eq!(group.status(), None, "{thread:?}, open at the next expiry");
     }
-    // ITIMER_REAL's.
+}
+/// A timer's signal is one with a signal of its number that was sent
+/// where it goes and that no thread has taken in yet: it decides nothing.
+/// For the process that is one sent to the process; for a thread, one sent
+/// to that thread.
+#[test]
+fn a_timers_signal_is_one_with_a_signal_not_taken_in_yet() {
     let (group, threads) = sleepers(&[1]);
+    let tif = threads[0].0.tif();
+    tif.set_blocked(signals::bit(14));
+    group.send_process_from(14, 2, 0).unwrap();
+    tif.set_blocked(0);
     group.set_timer(signals::RealTimer {
         deadline: Some(10),
         interval: 0,
     });
     group.expire_due(10);
-    assert!(group.timer_ends(&threads[0].0, 0));
-    // One a process sends itself can have the same `si_code`, but was decided
-    // as it was sent.
-    let (group, threads) = sleepers(&[1]);
-    let handled = SignalAction {
-        handler: 0x1000,
-        ..SignalAction::default()
-    };
-    group.set_action(14, handled);
-    let signal = signals::PendingSignal::user(14, signals::SI_KERNEL);
-    group.send_process_signal(signal).unwrap();
-    group.set_action(14, SignalAction::default());
-    assert_eq!(group.shared_pending(), signals::bit(14));
-    assert!(!group.timer_ends(&threads[0].0, 0));
-}
+    assert_eq!(group.status(), None, "sent to the process before");
 
+    for waits in [true, false] {
+        let (group, threads) = sleepers(&[1]);
+        let tif = threads[0].0.tif();
+        if waits {
+            tif.set_blocked(signals::bit(12));
+            threads[0].0.send_thread(12, 0).unwrap();
+            tif.set_blocked(0);
+        }
+        let timer = crate::timers::PosixTimer {
+            signal: Some(12),
+            thread: Some(crate::processes::TaskRef::test(1, 1)),
+            deadline: Some(10),
+            ..crate::timers::PosixTimer::default()
+        };
+        group.timers.lock().unwrap().create(timer).unwrap();
+        group.expire_due(10);
+        let ended = (!waits).then_some(ExitStatus::Signaled(12));
+        assert_eq!(group.status(), ended, "sent to the thread before: {waits}");
+    }
+}
+/// What waits in the process's inbox for the leader alone is not the
+/// process's: a timer's signal for the process is not one with it.
+#[test]
+fn a_timers_signal_is_not_one_with_the_leaders_own() {
+    let (group, threads) = sleepers(&[1]);
+    let tif = threads[0].0.tif();
+    tif.set_blocked(signals::bit(14));
+    group.inbox_of_process().send_thread(14, 0).unwrap();
+    tif.set_blocked(0);
+    group.set_timer(signals::RealTimer {
+        deadline: Some(10),
+        interval: 0,
+    });
+    group.expire_due(10);
+    assert_eq!(group.status(), Some(ExitStatus::Signaled(14)));
+}
+/// Two timers for one thread that one look finds run out are each decided as
+/// if alone, before either is queued: a handled signal, though its timer
+/// comes first, does not keep the other's fatal one from ending the process.
+/// Nor does one of the same number, which the first decides.
+#[test]
+fn a_threads_fatal_timer_signal_ends_its_process_beside_a_handled_one() {
+    for first in [10, 15] {
+        let (group, _threads) = sleepers(&[1]);
+        group.set_action(
+            10,
+            SignalAction {
+                handler: 0x1000,
+                ..SignalAction::default()
+            },
+        );
+        for (signal, deadline) in [(first, 10), (15, 9)] {
+            let timer = crate::timers::PosixTimer {
+                signal: Some(signal),
+                thread: Some(crate::processes::TaskRef::test(1, 1)),
+                deadline: Some(deadline),
+                ..crate::timers::PosixTimer::default()
+            };
+            group.timers.lock().unwrap().create(timer).unwrap();
+        }
+        group.expire_due(10);
+        assert_eq!(group.status(), Some(ExitStatus::Signaled(15)), "{first}");
+    }
+}
+/// A thread's periodic timer's stop signal that runs out in one look with a
+/// timer's SIGCONT is queued after the SIGCONT takes the stop signals away,
+/// not purged with them: its timer still has it, and it is seen again as
+/// the signal is asked for anew. (Queued before, it was purged and lost to
+/// its timer.)
+#[test]
+fn a_threads_timer_signal_is_queued_after_what_takes_it_away() {
+    {
+        let (first, last) = (20, 18);
+        let (group, mut threads) = sleepers(&[1]);
+        for (signal, deadline, interval) in [(first, 9, 10), (last, 10, 0)] {
+            let timer = crate::timers::PosixTimer {
+                signal: Some(signal),
+                thread: Some(crate::processes::TaskRef::test(1, 1)),
+                deadline: Some(deadline),
+                interval,
+                ..crate::timers::PosixTimer::default()
+            };
+            group.timers.lock().unwrap().create(timer).unwrap();
+        }
+        group.expire_due(10);
+        let (inbox, state) = &mut threads[0];
+        inbox.drain(state);
+        assert_eq!(group.own_pending(1) & signals::bit(first), 0, "{first}");
+        group.unignore_timers(first, None);
+        assert_ne!(group.own_pending(1) & signals::bit(first), 0, "{first}");
+    }
+}
 /// The init of a nested PID namespace drops the SIGKILL and the SIGSTOP of a
 /// timer, which no one forces.
 #[test]
 fn a_namespace_s_init_drops_a_timers_sigkill_and_sigstop() {
     for number in [9, 19] {
-        let (group, threads) = sleepers(&[1]);
+        let (group, _threads) = sleepers(&[1]);
         group.set_unkillable();
         let timer = crate::timers::PosixTimer {
             signal: Some(number),
@@ -3346,7 +3526,6 @@ fn a_namespace_s_init_drops_a_timers_sigkill_and_sigstop() {
         group.expire_due(10);
         assert_eq!((group.status(), group.shared_pending()), (None, 0));
         assert!(!group.is_stopped());
-        assert!(!group.timer_ends(&threads[0].0, 0));
     }
 }
 

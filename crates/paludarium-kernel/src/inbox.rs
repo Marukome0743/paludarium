@@ -320,6 +320,15 @@ impl SignalInbox {
         self.notify_listeners();
         Some((timer.id, timer.overrun))
     }
+    /// The signals for the process that wait here until a thread takes them
+    /// in, as a signal set: not those for this inbox's own thread, which
+    /// wait in the same queue.
+    pub(crate) fn queued_for_process(&self) -> u64 {
+        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let waiting: Vec<Shown> = queue.iter().map(Shown::from).collect();
+        drop(queue);
+        self.kept(&waiting, signals::PendingTarget::Process)
+    }
     pub(crate) fn send_pending(&self, signal: signals::PendingSignal) -> Result<(), Errno> {
         self.send_to(signal, Sent::Leader)
     }
@@ -659,6 +668,7 @@ impl SignalInbox {
         (set, coming as u64)
     }
     /// Whether a signal `picks` picks is queued, without taking it in.
+    #[cfg(test)]
     pub(crate) fn queued_any(&self, picks: impl Fn(&signals::PendingSignal) -> bool) -> bool {
         self.queue
             .lock()
