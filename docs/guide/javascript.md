@@ -36,7 +36,12 @@ try {
 ```
 
 - `createPaludarium({ wasmUrl })` loads `paludarium.wasm` (shipped in the
-  package) and starts the coordinator Worker.
+  package) and starts the coordinator Worker. `reserveHeap` says whether the
+  launcher grows its memory to the maximum of 1 GiB at its start: left out, it
+  does in WebKit, and on Node.js with a V8 before 15.7.100 except on Windows,
+  where growing the memory later can fail running threads (see the design
+  decisions). The pages are not written to, but on Linux they count against a
+  strict commit limit; `false` grows the memory as needed there too.
 - `run(options)` starts one guest and returns at once. `stdin` is a
   `WritableStream`: the guest's `poll`, `select` and `epoll` see it readable
   only once bytes are written or it is closed, as a terminal is, so an
@@ -201,7 +206,7 @@ with a `PaludariumError` whose `kind` is `"unimplemented"`, `"internal"`,
 If a Worker traps, the whole shared runtime is discarded, because the
 abandoned Worker may have held a lock. Such an error also keeps the shared
 memory's size in bytes when the Worker trapped (`memoryBytes`), and what the
-launcher's heap reserve did at its start (`heapReserve`, null outside WebKit;
+launcher's heap reserve did at its start (`heapReserve`, null where none ran;
 see the design decisions).
 
 ## Requirements in the browser

@@ -37,7 +37,12 @@ try {
 ```
 
 - `createPaludarium({ wasmUrl })` は、パッケージに入っている `paludarium.wasm` を
-  読み込み、まとめ役の Worker を起動します。
+  読み込み、まとめ役の Worker を起動します。`reserveHeap` は、launcher が起動時にメモリを
+  上限の 1 GiB まで grow しておくかどうかです。省略すると、WebKit と、V8 が 15.7.100 より
+  前の Node.js（Windows を除く）で grow します。そこでは、あとから grow すると動いている
+  スレッドが失敗することがあるためです（設計の判断を参照）。ページには書き込みませんが、
+  Linux では厳密なコミットの上限に数えられます。`false` にすると、そこでも必要になった
+  ときに grow します。
 - `run(options)` はゲストを 1 つ起動して、すぐに戻ります。`stdin` は
   `WritableStream` で、ゲストの `poll`・`select`・`epoll` は、端末と同じく、バイトが
   書かれるか閉じられたときだけ読めると見ます。そのため対話的なプログラムはキーを
@@ -189,7 +194,7 @@ snapshot の時点で置き換わっていて、アクセス時刻と変更時�
 Worker が trap したときは、共有のランタイム全体を捨てます。捨てた Worker が
 ロックを持っていたかもしれないためです。このエラーは、Worker が trap したときの共有メモリの
 大きさ（バイト数、`memoryBytes`）と、launcher の起動時のヒープの確保の結果（`heapReserve`。
-WebKit 以外では null。設計の判断を参照）も持っています。
+確保しなかったときは null。設計の判断を参照）も持っています。
 
 ## ブラウザで必要なもの
 

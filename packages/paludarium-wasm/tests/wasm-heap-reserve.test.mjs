@@ -1,13 +1,14 @@
-// In WebKit, the coordinator grows the memory to its maximum before any guest
-// runs, since WebKit fails threads or crashes the page when a shared memory
-// grows while other threads run in it. These check that the reserve takes
+// In WebKit, and on Node.js with a V8 before 15.7.100 but on Windows, the
+// coordinator grows the memory to its maximum before any guest runs, since
+// they fail threads (WebKit can crash the page) when a shared memory grows
+// while other threads run in it. These check that the reserve takes
 // smaller blocks once a whole one no longer fits, that it grows the memory to
 // its maximum wherever the heap ends, that later allocations reuse it instead
-// of growing it, and which browsers count as WebKit.
+// of growing it, which browsers count as WebKit and which Node.js reserve.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { imports, isWebKit } from "../worker-support.mjs";
+import { failsGrownMemory, imports, isWebKit, reservesHeap } from "../worker-support.mjs";
 
 const PAGE = 65536, MiB = 1 << 20, MAXIMUM = 16384 * PAGE;
 const module = await WebAssembly.compile(await readFile(new URL("../paludarium.wasm", import.meta.url)));
@@ -53,7 +54,7 @@ test("allocations after the reserve do not grow the memory", () => {
   assert.equal(memory.buffer.byteLength, before);
 });
 
-test("only WebKit browsers reserve the heap", () => {
+test("of the browsers, only WebKit ones reserve the heap", () => {
   const webkit = [
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15",
     "Mozilla/5.0 (iPhone; CPU iPhone OS 27_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/158.0.8127.18 Mobile/15E148 Safari/604.1",
@@ -70,4 +71,17 @@ test("only WebKit browsers reserve the heap", () => {
   ];
   for (const agent of webkit) assert.equal(isWebKit(agent), true, agent);
   for (const agent of others) assert.equal(isWebKit(agent), false, String(agent));
+});
+
+test("Node.js reserves the heap with a V8 before 15.7.100, but on Windows", () => {
+  for (const version of ["12.4.254.21-node.33", "14.6.202.34-node.20", "15.6.75.60-node.4", "15.7.1", "15.7.99.3"]) assert.equal(failsGrownMemory(version), true, version);
+  for (const version of ["15.7.100", "15.8.1", "15.9.128.74-node.2", "16.2.70", "", "1", undefined]) assert.equal(failsGrownMemory(version), false, String(version));
+  const old = "14.6.202.34-node.20", webkit = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15";
+  assert.equal(reservesHeap({ platform: "linux", v8: old }), true);
+  assert.equal(reservesHeap({ platform: "darwin", v8: old }), true);
+  assert.equal(reservesHeap({ platform: "win32", v8: old }), false);
+  assert.equal(reservesHeap({ platform: "linux", v8: "15.9.128.74-node.2" }), false);
+  // A browser gives no platform: Chromium's V8 is not asked.
+  assert.equal(reservesHeap({ userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36" }), false);
+  assert.equal(reservesHeap({ userAgent: webkit }), true);
 });
