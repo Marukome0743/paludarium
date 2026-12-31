@@ -911,6 +911,13 @@ impl Tree {
         if !directory && path.last() == Some(&b'/') {
             return Err(Errno::ENOENT);
         }
+        let new = match directory {
+            true => new,
+            false => New {
+                mode: new.settled(group),
+                ..new
+            },
+        };
         let id = self.allocate(kind, new)?;
         if inherited != 0 {
             lock(&*self.node(id)?).attributes = inherited;

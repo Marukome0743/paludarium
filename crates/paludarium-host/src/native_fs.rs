@@ -617,9 +617,9 @@ impl NativeFs {
     }
     /// [`made`] for the file just made at `p`, which is `new`'s; one that is
     /// gone already has nothing to record.
-    fn made(&self, p: &[u8], new: New) {
+    fn made(&self, p: &[u8], group: Option<u32>, new: New) {
         if let Ok(key) = self.key(p, false) {
-            made(key, self.group_above(p), new);
+            made(key, group, new);
         }
     }
     /// The group of the directory that `p` is in, if that gives it to what is
@@ -1166,9 +1166,9 @@ impl FileHandle for NativeFile {
     }
 }
 /// On a Linux host, a node of type `kind` (a socket or a FIFO) made with
-/// `mknodat` in the mounted directory, with exactly the permission bits of
-/// `new` where `/proc` is mounted (otherwise the host's umask takes some away),
-/// and `new`'s.
+/// `mknodat` in the mounted directory, with the permission bits of `new` as
+/// its directory settles them ([`New::settled`]) where `/proc` is mounted
+/// (otherwise the host's umask takes some away), and `new`'s.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn make_node(
     fs: &NativeFs,
@@ -1204,8 +1204,12 @@ fn make_node(
     // Without `/proc` (a chroot, a minimal container) the node keeps
     // the bits the host's umask left it, still a node that works.
     let own = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&node));
+    // The directory it is in may give it a group that the mode was not
+    // chosen for.
+    let group = fs.group_above(p);
+    let mode = Mode::from_raw_mode(new.settled(group) & 0o7777);
     let _ = rustix::fs::chmod(own.as_str(), mode);
-    fs.made(p, new);
+    fs.made(p, group, new);
     fs.metadata(p, false)
 }
 
@@ -1275,7 +1279,8 @@ impl NativeFs {
 }
 impl HostFs for NativeFs {
     /// A file with no name in the directory `dir`, with the access and
-    /// `O_APPEND` of `flags` and exactly the permission bits of `new`. On
+    /// `O_APPEND` of `flags` and the permission bits of `new`, as its
+    /// directory settles them ([`New::settled`]). On
     /// a Linux host, the host's own `O_TMPFILE` (and `O_EXCL`), which gives
     /// `EOPNOTSUPP` where its file system makes none; on a macOS host, a
     /// file with a [`Hidden`] name.
@@ -1368,13 +1373,14 @@ impl HostFs for NativeFs {
                 hook();
             }
         });
-        made(key, group_given(above.1, owner_of(above.0).1), new);
+        let group = group_given(above.1, owner_of(above.0).1);
+        made(key, group, new);
         let handle = NativeFile {
             #[cfg(target_os = "macos")]
             hidden: Some(hidden),
             ..NativeFile::new(file, flags)
         };
-        FileHandle::set_mode(&handle, new.mode)?;
+        FileHandle::set_mode(&handle, new.settled(group))?;
         Ok(Arc::new(handle))
     }
     /// The name `new` for `file`, which has none: on a Linux host as the
@@ -1687,7 +1693,7 @@ impl HostFs for NativeFs {
             builder
         };
         self.root.create_dir_with(path(p)?, &builder).map_err(err)?;
-        self.made(p, new);
+        self.made(p, self.group_above(p), new);
         Ok(())
     }
     fn unlink(&self, p: &[u8], d: bool) -> Result<(), Errno> {
@@ -1781,7 +1787,7 @@ impl HostFs for NativeFs {
             }
             .map_err(err)?;
         }
-        self.made(b, new);
+        self.made(b, self.group_above(b), new);
         Ok(())
     }
     fn readlink(&self, p: &[u8]) -> Result<Vec<u8>, Errno> {
@@ -3730,6 +3736,7 @@ mod files_tests {
             mode: 0o640,
             uid: 1000,
             gid: 1000,
+            above: None,
         };
         // The directory for temporary files may give its group to this one.
         x.fs().set_mode(b".", 0o755).unwrap();
@@ -3766,6 +3773,74 @@ mod files_tests {
             assert_eq!(whose("file"), (1000, group));
         }
     }
+    /// The mode [`New::settled`] gives for the group a directory gives, by
+    /// what the maker saw.
+    #[test]
+    fn a_mode_is_settled_by_the_group_a_directory_gives() {
+        let of = |mode, above| New {
+            mode,
+            above,
+            ..New::default()
+        };
+        // No look, the same group as at the look, or no group: the mode.
+        assert_eq!(of(0o2775, None).settled(Some(60)), 0o2775);
+        assert_eq!(of(0o2775, Some(Some(60))).settled(Some(60)), 0o2775);
+        assert_eq!(of(0o2775, Some(None)).settled(None), 0o2775);
+        assert_eq!(of(0o2775, Some(Some(60))).settled(None), 0o2775);
+        assert_eq!(of(0o775, Some(Some(60))).settled(None), 0o775);
+        // A group that was not seen: no bit with the group's execute bit.
+        assert_eq!(of(0o2775, Some(None)).settled(Some(60)), 0o775);
+        assert_eq!(of(0o2775, Some(Some(70))).settled(Some(60)), 0o775);
+        assert_eq!(of(0o2765, Some(None)).settled(Some(60)), 0o2765);
+        assert_eq!(of(0o775, Some(None)).settled(Some(60)), 0o775);
+    }
+    /// A FIFO or a file without a name has no set-group-ID bit beside a group
+    /// that its directory gives and its maker did not choose the mode for.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_has_no_set_group_id_bit_by_a_group_its_maker_did_not_see() {
+        let x = Fixture::new();
+        x.fs().mkdir(b"d", 0o755).unwrap();
+        x.fs().set_owner(b"d", true, None, Some(60)).unwrap();
+        x.fs().set_mode(b"d", 0o2775).unwrap();
+        let plain = New {
+            mode: 0o2777,
+            uid: 1000,
+            gid: 1000,
+            above: None,
+        };
+        let seen = New {
+            above: Some(None),
+            ..plain
+        };
+        // A host may not let this user set the bit on the directory.
+        if x.fs().metadata(b"d", true).unwrap().mode & 0o2000 == 0 {
+            eprintln!("the host keeps no set-group-ID bit: nothing checked");
+            return;
+        }
+        // Only that bit goes; a host that keeps it on no file of this user's
+        // has nothing to show.
+        let fifo = x.fs().make_fifo(b"d/kept", plain);
+        assert!(fifo.is_ok() || !cfg!(target_os = "linux"), "{fifo:?}");
+        if let Ok(kept) = fifo.map(|kept| kept.mode & 0o7777)
+            && kept & 0o2000 != 0
+        {
+            let fifo = x.fs().make_fifo(b"d/fifo", seen).unwrap();
+            assert_eq!((fifo.gid, fifo.mode & 0o7777), (60, kept & !0o2000));
+        }
+        // A file system that makes no file without a name has none either.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        match x.fs().tmpfile(b"d", 2, plain) {
+            Err(Errno(95)) => {}
+            kept => {
+                let kept = kept.unwrap().stat().unwrap().mode & 0o7777;
+                let file = x.fs().tmpfile(b"d", 2, seen).unwrap().stat().unwrap();
+                if kept & 0o2000 != 0 {
+                    assert_eq!((file.gid, file.mode & 0o7777), (60, kept & !0o2000));
+                }
+            }
+        }
+    }
     /// The group that a file without a name takes is that of the directory it
     /// was made in, whatever has that one's name by then.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3783,6 +3858,7 @@ mod files_tests {
             mode: 0o600,
             uid: 1000,
             gid: 1000,
+            above: None,
         };
         super::files_tests::AFTER_TMPFILE.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || {

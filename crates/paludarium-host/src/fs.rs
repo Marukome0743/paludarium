@@ -896,6 +896,27 @@ pub struct New {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
+    /// The group the directory gave when the maker chose `mode` for a file
+    /// that is no directory (`Some(None)`: none), for the file system to hold
+    /// against the directory it makes the file in ([`New::settled`]). `None`
+    /// where the maker did not look.
+    pub above: Option<Option<u32>>,
+}
+impl New {
+    /// The mode of a file that is no directory, made in a directory that
+    /// gives the group `now`: `mode`, less the set-group-ID bit where that
+    /// group is not the one the maker chose `mode` for and the file would
+    /// run as it. So no file has the bit beside a group that its maker's
+    /// choice was not about; the bit is never given here.
+    pub fn settled(self, now: Option<u32>) -> u32 {
+        const RUNS_AS_GROUP: u32 = 0o2010;
+        match (self.above, now) {
+            (Some(seen), Some(_)) if seen != now && self.mode & RUNS_AS_GROUP == RUNS_AS_GROUP => {
+                self.mode & !0o2000
+            }
+            _ => self.mode,
+        }
+    }
 }
 /// A file of root's.
 impl From<u32> for New {
@@ -904,6 +925,7 @@ impl From<u32> for New {
             mode,
             uid: 0,
             gid: 0,
+            above: None,
         }
     }
 }

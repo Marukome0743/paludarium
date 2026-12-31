@@ -20,6 +20,10 @@ struct Watched {
     files: paludarium_vfs::MemFs,
     seen: Mutex<Vec<(u32, u32, u32)>>,
     replaces: Mutex<bool>,
+    /// A mode the directory has by the time a file is made in it.
+    later: Mutex<Option<u32>>,
+    /// Whether that is another directory, of group 80, by the same name.
+    other: Mutex<bool>,
 }
 fn at(path: &[u8]) -> Vec<u8> {
     match path {
@@ -28,6 +32,16 @@ fn at(path: &[u8]) -> Vec<u8> {
     }
 }
 impl Watched {
+    fn turn(&self) {
+        if let Some(mode) = *self.later.lock().unwrap() {
+            if *self.other.lock().unwrap() {
+                self.files.rename(b"/d", b"/gone").unwrap();
+                self.files.mkdir_as(b"/d", 0o755.into()).unwrap();
+                self.files.set_owner(b"/d", true, None, Some(80)).unwrap();
+            }
+            self.files.set_mode(b"/d", mode).unwrap();
+        }
+    }
     fn look(&self, path: &[u8]) {
         let stat = self.files.metadata(&at(path), false).unwrap();
         self.seen
@@ -43,6 +57,9 @@ impl Watched {
 impl HostFs for Watched {
     fn open_as(&self, path: &[u8], flags: u32, new: New) -> Result<Arc<dyn FileHandle>, Errno> {
         let there = self.files.metadata(&at(path), true).is_ok();
+        if !there {
+            self.turn();
+        }
         let file = self.files.open_as(&at(path), flags, new)?;
         if !there {
             self.look(path);
@@ -66,16 +83,19 @@ impl HostFs for Watched {
         Ok(())
     }
     fn make_fifo(&self, path: &[u8], new: New) -> Result<FileStat, Errno> {
+        self.turn();
         let stat = self.files.make_fifo(&at(path), new)?;
         self.look(path);
         Ok(stat)
     }
     fn make_socket(&self, path: &[u8], new: New) -> Result<FileStat, Errno> {
+        self.turn();
         let stat = self.files.make_socket(&at(path), new)?;
         self.look(path);
         Ok(stat)
     }
     fn tmpfile(&self, dir: &[u8], flags: u32, new: New) -> Result<Arc<dyn FileHandle>, Errno> {
+        self.turn();
         let file = self.files.tmpfile(&at(dir), flags, new)?;
         let stat = file.stat()?;
         self.seen
@@ -158,6 +178,8 @@ fn watched(directory: u64) -> (Env, Arc<Watched>) {
         files: paludarium_vfs::MemFs::new(),
         seen: Mutex::default(),
         replaces: Mutex::new(false),
+        later: Mutex::default(),
+        other: Mutex::default(),
     });
     let mut mounted = paludarium_vfs::MountedFs::new(paludarium_vfs::MemFs::new());
     mounted
@@ -204,4 +226,103 @@ fn an_owner_belongs_to_the_file_not_the_name() {
         assert_eq!(whose(b"/d/new"), (0, 0), "{call}");
         assert_eq!(whose(b"/made"), (1000, 1000), "{call}");
     }
+}
+
+/// What a call that asks for a set-group-ID file gets, as (group, bit): in a
+/// directory of the mode `directory`, which by the time the file is made has
+/// the mode `later.0` and, with `later.1`, is another one of group 80. With
+/// `member` the maker is of group 70, the first directory's.
+fn agreed(member: bool, directory: u64, later: Option<(u32, bool)>) -> Vec<(u32, u32)> {
+    const CALLS: [(&str, u64, [u64; 2]); 5] = [
+        ("open", OPEN, [0o101, 0o2775]),
+        ("file", MKNOD, [0o102_775, 0]),
+        ("fifo", MKNOD, [0o012_775, 0]),
+        ("socket", MKNOD, [0o142_775, 0]),
+        ("unnamed", OPEN, [O_TMPFILE | 2, 0o2775]),
+    ];
+    let made = CALLS.map(|(call, number, arguments)| {
+        let (mut e, files) = watched(directory);
+        if member {
+            e.t.state.credentials.groups = vec![70];
+        }
+        *files.later.lock().unwrap() = later.map(|later| later.0);
+        *files.other.lock().unwrap() = later.is_some_and(|later| later.1);
+        let path = if call == "unnamed" {
+            "/data/d"
+        } else {
+            "/data/d/new"
+        };
+        assert!(e.on(number, path, arguments) >= 0, "{call}");
+        let seen = files.seen.lock().unwrap().clone();
+        let [(mode, uid, gid)] = seen[..] else {
+            panic!("{call}: {seen:?}");
+        };
+        assert_eq!(uid, 1000, "{call}");
+        (gid, mode & 0o2000)
+    });
+    made.to_vec()
+}
+
+/// A new file takes the group of a set-group-ID directory, and keeps a
+/// set-group-ID bit of its own only beside a group its maker is of.
+#[test]
+fn a_new_file_keeps_a_set_group_id_bit_only_by_a_group_of_its_makers() {
+    for (member, directory, found) in [
+        (false, 0o777, (1000, 0o2000)),
+        (false, 0o2777, (70, 0)),
+        (true, 0o777, (1000, 0o2000)),
+        (true, 0o2777, (70, 0o2000)),
+    ] {
+        let all = vec![found; 5];
+        assert_eq!(
+            agreed(member, directory, None),
+            all,
+            "{member} {directory:o}"
+        );
+    }
+}
+
+/// A new file has no set-group-ID bit beside a group that its directory gives
+/// only by the time the file is made.
+#[test]
+fn a_new_files_group_and_its_set_group_id_bit_agree() {
+    for member in [false, true] {
+        for (directory, later, found) in [
+            (0o777, (0o2777, false), (70, 0)),
+            (0o777, (0o2777, true), (80, 0)),
+            (0o2777, (0o2777, true), (80, 0)),
+        ] {
+            let all = vec![found; 5];
+            let made = agreed(member, directory, Some(later));
+            assert_eq!(made, all, "{member} {directory:o} {later:?}");
+        }
+    }
+}
+
+/// A new file that keeps its maker's group has the set-group-ID bit that the
+/// call chose, and no other.
+#[test]
+fn a_new_file_of_its_makers_group_has_the_bit_the_call_chose() {
+    for (member, chosen) in [(false, 0), (true, 0o2000)] {
+        for other in [false, true] {
+            let made = agreed(member, 0o2777, Some((0o777, other)));
+            assert_eq!(made, vec![(1000, chosen); 5], "{member} {other}");
+        }
+    }
+}
+
+/// So in `/dev`, whose mode the kernel keeps: a file made there by one who
+/// is not of its group has no set-group-ID bit.
+#[test]
+fn a_new_file_in_a_set_group_id_dev_has_no_bit_for_another() {
+    let mut e = Env::new();
+    assert_eq!(e.on(CHMOD, "/dev", [0o2777, 0]), 0);
+    e.t.state.credentials = (e.t.state.credentials.setresgid(1000, 1000, 1000))
+        .unwrap()
+        .setresuid(1000, 1000, 1000)
+        .unwrap();
+    assert!(e.on(OPEN, "/dev/new", [0o301, 0o2775]) >= 0);
+    let at = paludarium_vfs::Route::from_root(&b"/dev/new"[..]);
+    let made = e.k.files.fs().metadata(&at, false).unwrap();
+    assert_eq!(made.mode & 0o7777, 0o775 & !e.k.files.umask());
 }
