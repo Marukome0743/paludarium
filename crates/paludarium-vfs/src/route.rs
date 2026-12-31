@@ -6,7 +6,7 @@ use std::sync::Arc;
 use paludarium_host::{DirectoryEntry, FileHandle, FileStat, FsStats, New, Xattrs};
 use paludarium_types::Errno;
 
-use crate::{FileSystem, HeldMount, MountPin, MountPoint, ReadOnly};
+use crate::{FileSystem, HeldMount, MountPin, MountPoint, ReadOnly, StepUp};
 
 /// Where the walk of a [`Route`]'s path starts.
 #[derive(Clone)]
@@ -255,6 +255,67 @@ impl Walks {
         // Still in the directory it starts in, or that one.
         above.start = place.start.clone();
         Some(above)
+    }
+    /// Where `..` leads from `place`, a path as [`Route::climb`] takes: the
+    /// directory that holds it, and on into what is mounted on that one. Like
+    /// [`Route::climb`] while that directory is inside the one the walk
+    /// started in; at that one and above it, the directory is the one on the
+    /// mount the walk started on, whatever was mounted above it since. It is
+    /// the step of a walk: what asks which directory holds a file, as a check
+    /// that goes upwards does, takes [`Self::holder`], which enters no mount.
+    /// It knows no root of a process either: its caller stops there.
+    ///
+    /// None for the root, unless the walk started there below what is mounted
+    /// on it since: the step stays at the root and goes on into that. None
+    /// too for a start that is on a mount here which no directory holds, as
+    /// the root of a tree that was taken off. A start whose mount is not
+    /// here is walked by its text, and so is the step up from it.
+    #[must_use]
+    pub fn up(&self, place: &Route) -> Option<Route> {
+        if place.path == b"/" {
+            let (on, at) = place.start()?;
+            let top = self.0.over(on, at)?;
+            return (top.unique() != on.unique()).then(|| Route::on(top, at.to_vec()));
+        }
+        let mut above = place.clone();
+        above.climb();
+        let Some((on, at)) = place.start() else {
+            return Some(above);
+        };
+        if above.path.len() > at.len() {
+            return Some(above);
+        }
+        if place.path != at {
+            let top = self.0.over(on, at).unwrap_or_else(|| on.clone());
+            return Some(Route::on(top, at.to_vec()));
+        }
+        // One look at the mounts tells which of the three it is.
+        match self.0.step_up(on, at) {
+            StepUp::To(top, above) => Some(Route::on(top, above)),
+            StepUp::Stays => None,
+            // By the text, as the place is walked.
+            StepUp::NotHere => Some(above),
+        }
+    }
+    /// [`Route::normalized`], with each `..` leading where [`Self::up`] says.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`crate::normalize_path`].
+    pub fn normalized(&self, place: &Route) -> Result<Route, Errno> {
+        let whole = place.normalized()?;
+        let Some((_, start)) = place.start() else {
+            return Ok(whole);
+        };
+        let mut at = place.prefix(start.len());
+        for name in place.path[start.len()..].split(|&b| b == b'/') {
+            match name {
+                b"" | b"." => {}
+                b".." => at = self.up(&at).unwrap_or(at),
+                name => at = at.join(name),
+            }
+        }
+        Ok(at)
     }
 }
 impl<'a> Walks<&'a dyn FileSystem> {
