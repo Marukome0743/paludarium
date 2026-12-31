@@ -1784,7 +1784,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     255 バイトを超える名前のあとにスラッシュを付けた `O_CREAT` の `open` は `ENAMETOOLONG`、`.` か `..` を付けたものは `ENOENT` です（Linux は `EISDIR` と `ENAMETOOLONG`）。
     `fallocate` はキューを受け付けますが、Linux は断ります。この呼び出しは、キューのウォッチに何も知らせません。
     キューへ書く `sendfile`、`splice`、`copy_file_range` のうち、Linux と比べたのは、キューから読む `sendfile` と `copy_file_range` だけです。キューから読むものは、
-    Linux と同じく断ります。ただし、次の 3 つは違います。パイプへ 0 バイトを送る `sendfile` は 0 を返します（Linux は、空きのないパイプなら `EAGAIN`、読み手のいないパイプなら `EPIPE`）。`mq_open` で開いたキューとパスで開いたキューの間の `copy_file_range` は `EXDEV` を返します（Linux は `EINVAL`、0 バイトなら 0）。リングでのキューからの `splice` は、Linux と比べていません。リングでの読み書きはすぐに完了しますが、Linux はメッセージか空きを待ちます
+    Linux と同じく断ります。ただし、次の 2 つは違います。`mq_open` で開いたキューとパスで開いたキューの間の `copy_file_range` は `EXDEV` を返します（Linux は `EINVAL`、0 バイトなら 0）。リングでのキューからの `splice` は、Linux と比べていません。リングでの読み書きはすぐに完了しますが、Linux はメッセージか空きを待ちます
     （`O_NONBLOCK` を付けると、待つのは書き込みと、求めたより少ないバイトを得た読み取り（0 バイトを除く）だけです）。
     それをウォッチに知らせるのは、パスで開いたキューだけです。これらは実装中です。最初の名前空間の
     ルートの時刻は、そこでキューを作るか消すまではホストの起動時刻です。Linux では、起動の
@@ -2625,6 +2625,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `/dev/zero` と `/dev/full` からの `sendfile` は `EINVAL` ですが、Linux はゼロを送ります。
   `/dev/null` からの `splice` は 0 を返しますが、Linux は `EINVAL` です。
   `/proc/loadavg` と `/proc/<pid>/net/dev` の `mmap` は `ENODEV` ですが、Linux は `EIO` です。
+- **パイプを待つ間に伸びたファイルの末尾からの `sendfile`**：ファイルの末尾かその先から始めて、
+  パイプの空きを待つ `sendfile` は、パイプに空きができると 0 を返します。Linux は待ったあとで
+  ファイルを見て、その間に伸びた分を送ります。
 - **名前空間で Linux 7.0 と違うところ**：Linux master に従います。CI のランナーの
   Linux 7.0 には、次の変更がありません。chroot したスレッドは、自分のユーザーの名前空間での
   `CAP_SYS_CHROOT` がなければほかのものに入れません（2f5b01184af4）。exec の確かめのための
