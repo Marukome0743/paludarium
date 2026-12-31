@@ -835,6 +835,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   何を書いても、`SO_RCVBUFFORCE` で何を設定しても、スケールは 10（`tcp_rmem[2]` の
   32 MiB の分）までです。Linux では、それより大きいバッファーも収める値（14 まで）に
   なります。実装中です。
+- **分割できない IPv4 のパケットの ID**：接続のセグメントと SYN、接続したソケットのデータグラムでは、
+  Linux master と同じく 0 です。CI のランナーの古いカーネルは別の ID を付けるので、ここは単体テストと
+  最新のカーネルとの比較だけで確かめています。
 - **AF_UNIX のソケットのスレッドの pidfd**：`SO_PASSPIDFD_THREAD`・`SCM_PIDFD_THREAD`・
   `SO_PEERPIDFD_THREAD` は Linux master に従います（be3a5e06b9a1、e10899b2a0）。CI の
   ランナーのカーネルの Linux 7.0 にはどれもなく、これらのオプションを `ENOPROTOOPT` で
@@ -2301,7 +2304,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `ENOPROTOOPT` で断ります。Linux は受け付けます。AF_UNIX とインターネット以外の
   ソケットのフィルターと、[機能](./features)に挙げていない IP、IPv6、TCP、UDP のレベルの
   オプション（`IP_RETOPTS`、`UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO` を除く UDP のものすべてなど）と、
-  `SO_RCVMARK` です。`SO_RCVMARK` は実装中です。インターネットのソケットには、値を保持して
+  `SO_RCVMARK` です。`SO_RCVMARK` は実装中です。`IP_MTU` と `IPV6_MTU` は
+  `ENOPROTOOPT` です（実装中です）。経路 MTU のオプションは、ホストが運ぶ接続には伝わりません。
+  接続の閉じた側が、自分の終わりが相手に届いた後に送るものには、いつも DF ビットが立ちます。
+  相手がその終わりを自分の終わりと一緒にだけ確認する場合に Linux がどうするかは、測っていません。
+  `IP_MTU_DISCOVER` を設定したソケットが、閉じてからそのときまでに送るものも測っていません。
+  ここでは、開いているソケットと同じくオプションに従います。
+  コルクしたデータグラムは、`connect` が別の宛先を指した後は、その宛先へのものとして送るか断ります。
+  検査は最初の宛先のものです。Linux は最初の経路で送ります。インターネットのソケットには、値を保持して
   返すだけで、ここでは効き目のないオプションがあります。次のものは、Linux では効き目が
   あります。`SO_BUSY_POLL`、`SO_PREFER_BUSY_POLL`、`SO_BUSY_POLL_BUDGET` は、待つ間に
   デバイスをポーリングさせます。`SO_TXREHASH` は、答えの来ない接続に別の経路を試させます。
@@ -2331,7 +2341,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `ENETUNREACH` です。
   データグラムの `sendmsg` は、Linux の受け付けるほかの制御メッセージを確かめますが、それ以上の
   ことはしません。`IP_PKTINFO`、`IP_RETOPTS`、`IP_PROTOCOL`、`IPV6_PKTINFO`、`IPV6_FLOWINFO`、
-  拡張ヘッダー、`IPV6_DONTFRAG`（長さだけ）、`SOL_SOCKET` の `SO_MARK` と
+  拡張ヘッダー（長さだけ）、`SOL_SOCKET` の `SO_MARK` と
   `SO_PRIORITY` です。TCP のソケットの `sendmsg` も、
   `SO_MARK` と `SO_PRIORITY` の 2 つを確かめます。`SO_MARK` のメッセージは、オプションと同じく
   `CAP_NET_RAW` か `CAP_NET_ADMIN` が要り、なければ、長さを確かめる前に `EPERM` です。
@@ -2758,8 +2768,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   種類（IPv6 ではブロードキャストも）は `EOPNOTSUPP` です。ポリシーのルール
   （`RTM_NEWRULE`）も `EOPNOTSUPP` なので、ローカル、メイン、既定の表のほかは引き当てに
   使われません。
-  経路のメトリクス（`RTA_METRICS`）は保って見せますが、ソケットの動きは変えません。
-  経路が何を持っていても、MTU、ホップ制限、ウィンドウ、輻輳制御は既定のままです。経路が
+  経路のメトリクス（`RTA_METRICS`）は保って見せますが、ソケットの動きを変えるのは
+  ホップ制限だけです。経路が何を持っていても、MTU、ウィンドウ、輻輳制御は既定のままです。経路が
   指せる輻輳制御は `cubic` と `reno` だけで（ほかは `EINVAL`）、Linux では
   `CAP_NET_ADMIN` を持つ呼び出し元なら、先にそのモジュールを読み込みます。
   アドレスは寿命が尽きたときに消えます。Linux の確認は遅延可能な処理で、1 秒まで遅れ

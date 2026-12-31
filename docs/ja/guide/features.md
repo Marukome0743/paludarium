@@ -7855,7 +7855,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     データグラム全体ですが、`__ip_append_data` か `__ip6_append_data` がページに置く
     とき（ヘッダと確保する余白を合わせて `SKB_MAX_ALLOC` を超えるとき）は UDP ヘッダの
     終わりまでです。
-  - IPv4 のヘッダには `IP_TOS`、`DF`、`IP_TTL`、なければ経路の `hoplimit` のメトリック、それも
+  - IPv4 のヘッダには `IP_TOS`、`IP_MTU_DISCOVER` に従う `DF` と ID（下の経路 MTU）、`IP_TTL`、なければ経路の `hoplimit` のメトリック、それも
     なければ `net.ipv4.ip_default_ttl` の TTL と、接続したソケットなら `connect` が決める乱数から
     続く ID（ほかは乱数）が入ります。IPv6 のヘッダには `IPV6_UNICAST_HOPS`、なければ経路の
     `hoplimit` のメトリック、それもなければ出ていくデバイスの `hop_limit` のホップ限度（グループへの
@@ -8777,7 +8777,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     メッセージを加えません）、`IP_RECVERR`、`IP_RECVERR_RFC4884`、`IPV6_UNICAST_HOPS`、
     `IPV6_MINHOPCOUNT`、`IPV6_TCLASS`、`IPV6_RECVHOPLIMIT`、`IPV6_RECVTCLASS`、
     `IPV6_RECVPKTINFO`、`IPV6_RECVORIGDSTADDR`、`IPV6_RECVERR`、`IPV6_RECVERR_RFC4884`、
-    `IPV6_V6ONLY`。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
+    `IPV6_V6ONLY`、下の経路 MTU のオプション。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
     `ip_default_ttl` で、そのときはそれを読みます）か 1 から 255 を、1 バイトでも取ります。
     `IPV6_UNICAST_HOPS` は `int` で -1 から 255 を取り、-1 のときは、接続したソケットなら経路の
     `hoplimit` のメトリック、なければそのデバイスの `hop_limit`、ほかは `all` のものを読みます
@@ -8823,7 +8823,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     接続していてもいなくても保留中のエラーにはならず、ループバックが下がっていれば届きません。
     ほかへ接続したソケットはどちらも受けません。どのパケットにも収まらない
     長さのデータグラム（IPv4 のアドレスへは 65,507 バイトを超えて 65,535 バイトまで、IPv6 の
-    ものへは 65,527 バイトを超えるもの）は、経路のデバイスの MTU（IPv4 では 65,535 まで）を伴う
+    ものへは 65,527 バイトを超えるもの）と、経路 MTU のオプションが許すより長いものは、経路のデバイスの MTU（IPv4 では 65,535 まで）を伴う
     ローカルの `EMSGSIZE` を
     積み、これは保留中のエラーにはなりません（`ip_local_error`、`ipv6_local_error`）。
     `MSG_ERRQUEUE` の受信は TCP でも最初のエラーを取り、なければすぐ `EAGAIN` です。ICMP の
@@ -9184,6 +9184,16 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   `ECONNREFUSED` になります（`SO_ERROR` と `POLLERR` にも出ます）。53 番ポートへの
   データグラムで、受け取るゲストのソケットがないものは、これまでどおり DNS の代わりに
   届きます。
+- **経路 MTU**：`IP_MTU_DISCOVER` と `IPV6_MTU_DISCOVER` は `IP_PMTUDISC_DONT` から
+  `IP_PMTUDISC_OMIT` までを取ります。`DO`、`PROBE`、`INTERFACE` では、デバイスの MTU の
+  パケット 1 つに収まらないデータグラムは `EMSGSIZE` です。ソケットか `sendmsg` の制御メッセージに
+  `IPV6_DONTFRAG` がある IPv6 のデータグラムも同じです。ほかの値ではフラグメントに分けて送ります。
+  ソケットのフィルターや
+  送信のタイムスタンプが見せる IPv4 のパケットの DF ビットは Linux と同じです。データグラムでは
+  `DO` と `PROBE` のとき、また `WANT` で 1 つのパケットに収まるとき、TCP のセグメントでは `DO` と
+  `WANT` のとき立ちます。SYN-ACK と、閉じた側が自分の終わりが相手に届いた後に送るものでは、
+  いつも立ちます。DF の立つセグメントと、分割できないデータグラムの ID は、
+  Linux master と同じく 0 です（`ip_select_ident_segs`）。
 - **UDP のセグメント**：ソケットの `UDP_SEGMENT` か、`sendmsg` の制御メッセージのもの
   （`u16` で、ソケットのものより優先します）は、それより長いデータグラムをその大きさの
   セグメントに分けます。最後のものは短くなります。データグラムは 1 つのパケットとして、

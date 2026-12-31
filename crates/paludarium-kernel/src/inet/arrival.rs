@@ -52,9 +52,11 @@ pub(super) struct Sent {
     pub(super) tos: u8,
     /// A connected socket's IPv4 ID (`inet_id`, `ip_select_ident_segs`);
     /// `None` for one with no peer, whose ID `__ip_select_ident` hashes from
-    /// a secret, as it does for `IP_PMTUDISC_WANT`'s `ignore_df`: drawn at
-    /// random here, once for every copy.
+    /// a secret: drawn at random here, once for every copy. A packet that is
+    /// never fragmented has none ([`Self::ipv4`]).
     pub(super) id: Option<u16>,
+    /// `IP_MTU_DISCOVER`: what an IPv4 packet does about the MTU.
+    pub(super) discover: u8,
     drawn: OnceLock<u16>,
     /// The identification of an IPv6 datagram's fragments, which
     /// `ipv6_select_ident` hashes from a secret: drawn at random here, once
@@ -171,6 +173,7 @@ impl Sent {
             to,
             tos,
             id,
+            discover: super::WANT,
             drawn: OnceLock::new(),
             fragment: OnceLock::new(),
             hash,
@@ -242,7 +245,7 @@ impl Sent {
 
     /// Runs `filter` on the transport header and payload `data`, of
     /// protocol `proto`, whose first `cap` bytes it always keeps
-    /// (`pskb_trim` to `max(cap, pkt_len)`), `DF` set when it goes `whole`,
+    /// (`pskb_trim` to `max(cap, pkt_len)`), in one packet if `whole`,
     /// `linear` of its bytes in the linear part and `gso` its segments and
     /// their size, as it came `way`: how many bytes past `cap` it keeps, or `None` when it drops it.
     fn run(
@@ -451,16 +454,29 @@ impl Sent {
     }
 
     /// The IPv4 header of a packet of protocol `proto` and `len` bytes from
-    /// its transport header on, `DF` set when it goes whole
-    /// (`IP_PMTUDISC_WANT`).
+    /// its transport header on, of the ID `id`. `DF` is set as
+    /// `IP_MTU_DISCOVER` says: of a datagram where it goes `whole` with
+    /// `IP_PMTUDISC_WANT`, and always with `IP_PMTUDISC_DO` and
+    /// `IP_PMTUDISC_PROBE` (`__ip_make_skb`); of a segment with the first two
+    /// (`__ip_queue_xmit`). With it a packet that no one may fragment has an
+    /// ID of 0 (`ip_select_ident_segs`): any but `IP_PMTUDISC_WANT`'s
+    /// datagram, which its sender still may (`ignore_df`).
     fn ipv4(&self, proto: u8, len: usize, id: u16, whole: bool) -> Vec<u8> {
         let (IpAddr::V4(from), IpAddr::V4(to)) = (self.from.ip(), self.to.ip()) else {
             unreachable!("an IPv4 datagram has IPv4 addresses");
         };
+        let (marked, fixed) = match (proto, self.discover) {
+            (TCP, 1 | 2) | (_, 2) => (true, true),
+            (TCP, _) => (false, false),
+            (_, 3) => (true, true),
+            (_, 1) => (whole, false),
+            _ => (false, false),
+        };
+        let id = if fixed { 0 } else { id };
         let mut h = vec![0x45, self.tos];
         h.extend(((20 + len) as u16).to_be_bytes());
         h.extend(id.to_be_bytes());
-        h.extend(if whole { [0x40, 0] } else { [0, 0] });
+        h.extend(if marked { [0x40, 0] } else { [0, 0] });
         h.extend([self.ttl, proto, 0, 0]);
         h.extend(from.octets());
         h.extend(to.octets());
@@ -536,6 +552,18 @@ impl Tap for Listening {
             // The task whose call sent it, or for a timer's the socket's
             // owner.
             sent.ids = segment.ids.unwrap_or(sender.ids);
+            // A SYN-ACK (`ip_build_and_send_pkt`), and what no socket
+            // sends (`ip_send_unicast_reply`), a reset for no connection or
+            // what a closed side sends once its end has come, are never
+            // fragmented.
+            sent.discover = match segment {
+                Segment { syn: true, .. }
+                | Segment {
+                    reset: true, at: 0, ..
+                } => super::DO,
+                _ if link.held(self.from) => super::DO,
+                _ => sender.discover,
+            };
             sent.ttl = match segment {
                 Segment {
                     reset: true, at: 0, ..
@@ -696,6 +724,7 @@ impl Stamper for Stamping {
             sent.priority = sender.priority;
             sent.tos = sender.tos;
             sent.tclass = sender.tclass;
+            sent.discover = sender.discover;
             sent.ttl = sender.ttl;
             if let Some(network) = self.network.upgrade() {
                 sent.labelled = network.labels(sender.auto_label);
@@ -965,6 +994,34 @@ mod tests {
         let mut sum = add(0, &[127, 0, 0, 1, 127, 0, 0, 1, 0, UDP]);
         sum = add(sum, &12u16.to_be_bytes());
         assert_eq!(fold(add(sum, &data)), 0xffff);
+    }
+
+    #[test]
+    fn a_packet_is_marked_as_its_way_to_discover_the_mtu_says() {
+        let mut sent = Sent::new(
+            "127.0.0.1:5000".parse().unwrap(),
+            "127.0.0.1:6000".parse().unwrap(),
+            0,
+            Some(7),
+            0,
+            0,
+            (0, 0),
+        );
+        // Whether each kind has DF, and its ID: a datagram in one packet and
+        // in fragments, and a segment.
+        let mut of = |discover| {
+            sent.discover = discover;
+            [(UDP, true), (UDP, false), (TCP, true)].map(|(proto, whole)| {
+                let h = sent.ipv4(proto, 12, 7, whole);
+                (h[6] == 0x40, h[5])
+            })
+        };
+        assert_eq!(of(0), [(false, 7), (false, 7), (false, 7)]);
+        assert_eq!(of(1), [(true, 7), (false, 7), (true, 0)]);
+        assert_eq!(of(2), [(true, 0), (true, 0), (true, 0)]);
+        assert_eq!(of(3), [(true, 0), (true, 0), (false, 7)]);
+        assert_eq!(of(4), [(false, 7), (false, 7), (false, 7)]);
+        assert_eq!(of(5), [(false, 7), (false, 7), (false, 7)]);
     }
 
     #[test]

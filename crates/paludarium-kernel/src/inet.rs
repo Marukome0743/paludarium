@@ -2946,6 +2946,8 @@ struct Cork {
     dont_route: bool,
     /// Its place in the send buffer.
     buffer: Option<InBuffer>,
+    /// Its first send's `IPV6_DONTFRAG`.
+    dont_fragment: bool,
 }
 
 impl Cork {
@@ -2976,6 +2978,7 @@ impl Cork {
             segment,
             dont_route: false,
             buffer: None,
+            dont_fragment: false,
         }
     }
 }
@@ -3894,6 +3897,13 @@ struct Options {
     /// any.
     min_ttl: u8,
     min_hopcount: u8,
+    /// `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER` (`pmtudisc`): what the
+    /// packets it sends to an IPv4 or an IPv6 address do about the MTU of
+    /// their way, one of `IP_PMTUDISC_DONT` (0) to `IP_PMTUDISC_OMIT` (5).
+    mtu_discover: u8,
+    mtu_discover6: u8,
+    /// `IPV6_DONTFRAG`: an IPv6 datagram never goes in fragments.
+    dont_fragment: bool,
     /// `IP_RECVTTL` and `IPV6_RECVHOPLIMIT`: a datagram comes with its TTL
     /// (`IP_TTL`), or an IPv6 one with its hop limit (`IPV6_HOPLIMIT`).
     receive_ttl: bool,
@@ -3934,7 +3944,28 @@ struct Options {
     /// Those that change nothing here ([`kept`]).
     kept: kept::Kept,
 }
+/// `IP_PMTUDISC_WANT` and `IP_PMTUDISC_DO`: a packet is marked not to be
+/// fragmented where its sender need not do so itself, or always.
+const WANT: u8 = 1;
+const DO: u8 = 2;
 impl Options {
+    /// The most bytes a datagram in packets of at most `mtu` bytes holds,
+    /// to an IPv6 address if `v6`: what one packet does where it may not go
+    /// in fragments, as its way to discover the MTU says, or for IPv6
+    /// `dont_fragment`.
+    fn most(&self, v6: bool, mtu: usize, dont_fragment: bool) -> usize {
+        let (discover, headers) = if v6 {
+            (self.mtu_discover6, 48)
+        } else {
+            (self.mtu_discover, 28)
+        };
+        // `IP_PMTUDISC_DONT`, `IP_PMTUDISC_WANT` and `IP_PMTUDISC_OMIT`.
+        if matches!(discover, 0 | 1 | 5) && !(v6 && dont_fragment) {
+            datagram_most(v6)
+        } else {
+            datagram_most(v6).min(mtu.saturating_sub(headers))
+        }
+    }
     /// The narrowest scope of the IPv4 routes its lookups take
     /// (`ip_sock_rt_scope`): link scope with `SO_DONTROUTE`, else any; and
     /// link scope for a datagram sent with `MSG_DONTROUTE` too
@@ -4017,6 +4048,9 @@ impl Default for Options {
             unicast_hops: -1,
             min_ttl: 0,
             min_hopcount: 0,
+            mtu_discover: WANT,
+            mtu_discover6: WANT,
+            dont_fragment: false,
             receive_ttl: false,
             receive_hops: false,
             receive_tos: false,
@@ -6219,7 +6253,7 @@ impl InetSocket {
     }
     /// Adds `bytes` to the corked datagram, of which those from `fault` on
     /// cannot be read, as `__ip_append_data` does: past the most a datagram
-    /// holds it is `EMSGSIZE`, an error queued as a datagram's own would be;
+    /// holds ([`Options::most`]) it is `EMSGSIZE`, an error queued as a datagram's own would be;
     /// else each byte goes in the room its last packet has up to the MTU,
     /// in page fragments of the thread's `fragment`, or in a new packet,
     /// whose head takes them where it would be shorter than
@@ -6237,7 +6271,7 @@ impl InetSocket {
             return Ok(());
         };
         let v6 = !cork.v4;
-        let most = if v6 { 65_527 } else { 65_507 };
+        let most = options.most(v6, cork.mtu, cork.dont_fragment);
         if cork.bytes.len() + bytes.len() > most {
             let (to, mtu) = (cork.to, cork.mtu);
             let to = SocketAddr::new(plain(to.ip()), to.port());
@@ -6522,6 +6556,12 @@ impl InetSocket {
             (_, false) => 65_535,
             (_, true) => 65_575,
         };
+        // The most it holds then; what waited was checked as it was added.
+        let dont_fragment = control.dont_fragment.unwrap_or(options.dont_fragment);
+        let most = |v6: bool, mtu: usize| match &step {
+            Step::Push(..) => datagram_most(v6),
+            _ => options.most(v6, mtu, dont_fragment),
+        };
         // Out through the scope ID's device, of an address that needs one,
         // else the socket's, the sticky `IPV6_PKTINFO`'s, or the one for a
         // group or another address (`udpv6_sendmsg`).
@@ -6615,7 +6655,7 @@ impl InetSocket {
             }
             let (own_mac, link_mtu) = self.network.veth_link(index);
             let mtu = carried(v6, link_mtu);
-            if bytes.len() > if v6 { 65_527 } else { 65_507 } {
+            if bytes.len() > most(v6, mtu) {
                 if self.too_long(&mut s, &options, plain_to, mtu) {
                     drop(s);
                     self.report_error();
@@ -6631,6 +6671,7 @@ impl InetSocket {
                 let cork = Cork::new(to, bytes, (raw_control, ids), cork, v6);
                 s.cork = Some(Cork {
                     dont_route,
+                    dont_fragment,
                     buffer: buffer.take(),
                     ..cork
                 });
@@ -6810,7 +6851,7 @@ impl InetSocket {
         // takes as a datagram's error ([`Self::unreachable`]).
         if matches!(route, Dest::Rejected) {
             let mtu = carried(true, arrival::LO_MTU);
-            if bytes.len() > 65_527 {
+            if bytes.len() > most(true, mtu) {
                 if self.too_long(&mut s, &options, plain_to, mtu) {
                     drop(s);
                     self.report_error();
@@ -6830,6 +6871,7 @@ impl InetSocket {
                 let cork = (hold, mtu, segment);
                 let cork = Cork::new(to, bytes, (raw_control, ids), cork, true);
                 s.cork = Some(Cork {
+                    dont_fragment,
                     buffer: buffer.take(),
                     ..cork
                 });
@@ -6860,15 +6902,13 @@ impl InetSocket {
             if self.family == Family::V6 && options.v6_only && dest.is_ipv4() {
                 return Err(ENETUNREACH);
             }
-            // The most a datagram holds: 65535 bytes less the UDP header,
-            // and IPv4's. Past 65535 bytes an IPv4 one goes no further
+            // Past 65535 bytes an IPv4 one goes no further
             // (`udp_sendmsg`), and is no error to queue.
-            let most = if dest.is_ipv4() { 65_507 } else { 65_527 };
             if dest.is_ipv4() && bytes.len() > 65_535 {
                 return Err(EMSGSIZE);
             }
             let mtu = carried(dest.is_ipv6(), arrival::LO_MTU);
-            if bytes.len() > most {
+            if bytes.len() > most(dest.is_ipv6(), mtu) {
                 if self.too_long(&mut s, &options, dest, mtu) {
                     drop(s);
                     self.report_error();
@@ -6891,6 +6931,7 @@ impl InetSocket {
                 );
                 s.cork = Some(Cork {
                     dont_route,
+                    dont_fragment,
                     buffer: buffer.take(),
                     ..cork
                 });
@@ -6979,6 +7020,7 @@ impl InetSocket {
                 );
                 s.cork = Some(Cork {
                     dont_route,
+                    dont_fragment,
                     buffer: buffer.take(),
                     ..cork
                 });
@@ -7213,6 +7255,7 @@ impl InetSocket {
             options.priority as u32,
             ids,
         );
+        sent.discover = options.mtu_discover;
         sent.labelled = self.network.labels(options.auto_label);
         sent.ttl = self.unicast_ttl(options, to.is_ipv6(), out, metric);
         // sendmsg's control messages over the socket's own.
@@ -8386,6 +8429,7 @@ impl InetSocket {
             theirs.priority as u32,
             ids,
         );
+        sent.discover = DO;
         sent.labelled = self.network.labelled_from(way, theirs.auto_label);
         sent.ttl = ttl;
         sent.tclass = theirs.traffic_class;
@@ -8486,6 +8530,7 @@ impl InetSocket {
                 self.gid.load(Ordering::SeqCst),
             ),
             auto_label: options.auto_label,
+            discover: options.mtu_discover,
             ttl,
             answer_ttl,
             least,
@@ -8576,6 +8621,7 @@ impl InetSocket {
             options.priority as u32,
             ids,
         );
+        sent.discover = options.mtu_discover;
         sent.labelled = self.network.labels(options.auto_label);
         sent.ttl = self.segment_ttl(options, from.ip(), to);
         sent.tclass = options.traffic_class;
@@ -11336,6 +11382,11 @@ fn corked_to(s: &mut State, to: SocketAddr) {
         cork.to = to;
     }
 }
+/// The most bytes any datagram holds, of IPv6 if `v6`: 65535 less the UDP
+/// header, and IPv4's.
+fn datagram_most(v6: bool) -> usize {
+    if v6 { 65_527 } else { 65_507 }
+}
 /// The size of the segments a datagram of `len` bytes, of IPv6 if `v6`,
 /// sent with segments of `segment` bytes (0 for none) through a route of
 /// MTU `mtu`, goes in, as `udp_send_skb` (or `udp_v6_send_skb`) checks it
@@ -12163,6 +12214,8 @@ struct DatagramControl {
     key: Option<u32>,
     /// `UDP_SEGMENT`'s size, in place of the socket's.
     segment: Option<u16>,
+    /// `IPV6_DONTFRAG`, in place of the socket's.
+    dont_fragment: Option<bool>,
 }
 impl DatagramControl {
     /// The control buffer `control` of a datagram to an IPv4 address (`v4`)
@@ -12310,13 +12363,11 @@ impl DatagramControl {
                 50 | 2 if size < len(20) => return Err(Errno::EINVAL),
                 11 if size < len(4) => return Err(Errno::EINVAL),
                 54 | 3 | 4 | 59 | 55 | 57 | 5 if size < len(2) => return Err(Errno::EINVAL),
-                62 if !int(data)
-                    .filter(|_| size == len(4))
-                    .is_some_and(|d| d == 0 || d == 1) =>
-                {
-                    return Err(Errno::EINVAL);
-                }
-                50 | 2 | 11 | 54 | 3 | 4 | 59 | 55 | 57 | 5 | 62 => {}
+                62 => match int(data).filter(|_| size == len(4)) {
+                    Some(value @ (0 | 1)) => read.dont_fragment = Some(value == 1),
+                    _ => return Err(Errno::EINVAL),
+                },
+                50 | 2 | 11 | 54 | 3 | 4 | 59 | 55 | 57 | 5 => {}
                 _ => return Err(Errno::EINVAL),
             }
         }
@@ -12691,6 +12742,29 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             let mut options = socket.options();
             options.min_ttl = value as u8;
             socket.joins(&options, &socket.lock());
+        }
+        // `IP_MTU_DISCOVER`, of one byte too, or of none, which is 0; and
+        // `IPV6_MTU_DISCOVER`, of an `int`: what its packets do from now on.
+        (0, 10) => {
+            let value = option4_int(c, at, len)?;
+            if !(0..=5).contains(&value) {
+                return Err(Errno::EINVAL);
+            }
+            let mut options = socket.options();
+            options.mtu_discover = value as u8;
+            socket.joins(&options, &socket.lock());
+        }
+        (41, 23) if socket.family == Family::V6 => {
+            let value = option6_int(c, at, len)?;
+            if (len as u32 as i32) < 4 || !(0..=5).contains(&value) {
+                return Err(Errno::EINVAL);
+            }
+            socket.options().mtu_discover6 = value as u8;
+        }
+        // `IPV6_DONTFRAG`, which TCP takes and never uses.
+        (41, 62) if socket.family == Family::V6 => {
+            let value = option6_int(c, at, len)?;
+            socket.options().dont_fragment = value != 0;
         }
         // `IP_RECVTTL`, which TCP takes and never uses.
         (0, 12) => {
@@ -13429,6 +13503,9 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (0, 2) => options.unicast_ttl,
                 (0, 21) => i32::from(options.min_ttl),
                 (41, 73) if socket.family == Family::V6 => i32::from(options.min_hopcount),
+                (0, 10) => i32::from(options.mtu_discover),
+                (41, 23) if socket.family == Family::V6 => i32::from(options.mtu_discover6),
+                (41, 62) if socket.family == Family::V6 => i32::from(options.dont_fragment),
                 (0, 12) => i32::from(options.receive_ttl),
                 // `IPV6_UNICAST_HOPS`: while none, the `hop_limit` of the
                 // device of the route a connected socket keeps, else

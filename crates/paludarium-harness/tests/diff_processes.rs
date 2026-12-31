@@ -2557,6 +2557,11 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_neigh => ("veth-neigh", "veth-neigh", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        veth_path_mtu => ("veth-path-mtu", "veth-path-mtu", root),
+        // Only in master has a packet with the don't fragment bit an ID of 0 where it is a
+        // connection's segment or SYN, or a connected socket's datagram.
+        veth_path_mtu_ids => ("veth-path-mtu-ids", "veth-path-mtu", root, latest),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_pktinfo => ("veth-pktinfo", "veth-icmp-hop", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_recverr => ("veth-recverr", "veth-icmp-hop", root),
