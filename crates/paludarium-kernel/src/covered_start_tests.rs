@@ -245,6 +245,22 @@ fn events(e: &mut Env, fd: u64) -> String {
     told
 }
 
+/// The names `getdents64` lists in the directory `fd`, in order.
+fn listed(e: &mut Env, fd: u64) -> Vec<String> {
+    let length = e.call(217, [fd, OUT, 0x800, 0, 0]);
+    let mut left = vec![0; length.max(0) as usize];
+    e.m.read(GuestAddr(OUT), &mut left).unwrap();
+    let mut names = Vec::new();
+    let mut left = &left[..];
+    while !left.is_empty() {
+        let end = usize::from(u16::from_le_bytes([left[16], left[17]]));
+        let name = left[19..end].split(|&b| b == 0).next().unwrap();
+        names.push(String::from_utf8_lossy(name).into_owned());
+        left = &left[end..];
+    }
+    names.sort();
+    names
+}
 type Probe = fn(&mut Env, u64) -> String;
 /// Calls that show, compare or measure a path, which a cover on the working
 /// directory changes nothing of.
@@ -355,19 +371,7 @@ const PROBES: &[(&str, Probe)] = &[
         let mut told = String::new();
         for path in [".", "sub"] {
             let fd = open(e, dir, path, DIRECTORY) as u64;
-            let length = e.call(217, [fd, OUT, 0x800, 0, 0]);
-            let mut left = vec![0; length.max(0) as usize];
-            e.m.read(GuestAddr(OUT), &mut left).unwrap();
-            let mut names = Vec::new();
-            let mut left = &left[..];
-            while !left.is_empty() {
-                let end = usize::from(u16::from_le_bytes([left[16], left[17]]));
-                let name = left[19..end].split(|&b| b == 0).next().unwrap();
-                names.push(String::from_utf8_lossy(name).into_owned());
-                left = &left[end..];
-            }
-            names.sort();
-            told += &format!("{names:?} ");
+            told += &format!("{:?} ", listed(e, fd));
         }
         told
     }),
@@ -582,6 +586,8 @@ fn a_walk_starts_by_the_path_where_the_place_below_is_not_known() {
         (lost(&e, by_link), size(&mut e, by_link, "name")),
         (false, 3)
     );
+    // What it lists is what a name from it finds.
+    assert_eq!(listed(&mut e, by_link), [".", "..", "name", "own"]);
     // Another directory has its name by now.
     let (mut e, _) = uncovered();
     assert_eq!(on(&mut e, 83, "/tmp/t/dir/gone"), 0);

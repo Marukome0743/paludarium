@@ -2667,7 +2667,8 @@ still follow 7.0 and are moving to master
   `/proc/self/fd/3/name`). Such a link, and one to a file opened below a
   cover, still shows the name the file had before a rename there. The mount
   `statmount` gives by such a descriptor is not the one `statx` gives for its
-  name. A `rename` or `link` between two directories that are
+  name, and `open_tree` with `OPEN_TREE_CLONE` of such a descriptor itself
+  copies what covers the directory. A `rename` or `link` between two directories that are
   both covered is `EXDEV`, and so is a `linkat` of an unnamed file into one,
   where Linux does them. This is being implemented. A name from a directory
   opened before the process took another mount namespace (`unshare`, `setns`),

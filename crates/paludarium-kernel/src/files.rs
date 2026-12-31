@@ -1899,6 +1899,18 @@ impl Files {
     pub(crate) fn place_of(&self, file: &dyn FileHandle, path: Vec<u8>) -> Route {
         self.start_of(file, &path).or_path(|| path)
     }
+    /// Where the file of the descriptor `d` is: where a walk from it starts
+    /// if that is below a cover, so that a call on the descriptor and a name
+    /// from it are of one file, and else at its path.
+    pub(crate) fn place_of_descriptor(&self, d: &Descriptor) -> Route {
+        if d.file.left_mount().is_some() {
+            return Route::from_root(&d.path[..]);
+        }
+        match self.start_of(&*d.file, &walk_base(d)) {
+            Start::Below(at) => at,
+            Start::Path | Start::Lost => Route::from_root(&d.path[..]),
+        }
+    }
     /// Whether a walk from `dir`, a descriptor or `AT_FDCWD`, starts in a
     /// directory that a mount covers since and that is not known below it
     /// ([`Start::Lost`]): a relative path from there is walked by the path of
@@ -6817,7 +6829,7 @@ fn directory_entries(
             .devpts
             .entries(crate::devices::directory_stat().inode),
         _ => {
-            let place = c.files.place_of(&*d.file, d.path.clone());
+            let place = c.files.place_of_descriptor(&d);
             c.files.fs().read_dir(&place)?
         }
     };
@@ -12265,8 +12277,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // A descriptor's directory is entered where it is, below what
             // covers it since.
             let p = match entered_file {
-                Some(file) => c.files.place_of(&*file, p.into_shown()),
-                None => p,
+                // Not one that left its mount, which goes by its path.
+                Some(file) if matches!(out, Some(None)) => c.files.place_of(&*file, p.into_shown()),
+                _ => p,
             };
             // The root keeps its own task, which may be gone and its ID
             // handed out again.
