@@ -27,7 +27,7 @@ use paludarium_host::{FileHandle, FileStat, wake_key};
 use paludarium_types::{Errno, GuestAddr};
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak};
 
 mod arrival;
@@ -3302,6 +3302,8 @@ struct Datagram {
     tos: u8,
     arrival: Arrival,
     bytes: Vec<u8>,
+    /// An empty one a peek has seen, which one from `SO_PEEK_OFF` passes.
+    peeked: bool,
     /// What it takes of the receive buffer ([`truesize`]).
     size: usize,
     /// The size of the segments it was sent in, for a socket that took it
@@ -4417,6 +4419,10 @@ pub(crate) struct InetSocket {
     /// A connection in its listener's queue, which has no socket file yet
     /// (`sk_ino` 0 until `sock_graft`).
     embryo: AtomicBool,
+    /// `SO_PEEK_OFF`: where a peek starts, or below 0 at the first byte.
+    /// While it is not below 0 each peek moves it on and each read back.
+    /// Read and written with the state locked.
+    peek_offset: AtomicI32,
 }
 
 impl InetSocket {
@@ -4472,6 +4478,7 @@ impl InetSocket {
             cookie: OnceLock::new(),
             xattrs: Default::default(),
             embryo: AtomicBool::new(false),
+            peek_offset: AtomicI32::new(-1),
         });
         let mut sockets = network
             .sockets
@@ -5245,6 +5252,45 @@ impl InetSocket {
             options.send_timeout
         }
     }
+    /// Sets `SO_PEEK_OFF`.
+    fn set_peek(&self, value: i32) {
+        let _state = self.lock();
+        self.peek_offset.store(value, Ordering::SeqCst);
+    }
+    /// `SO_PEEK_OFF`, as it is between two receives.
+    fn peek(&self) -> i32 {
+        let _state = self.lock();
+        self.peek_offset.load(Ordering::SeqCst)
+    }
+    /// Puts `SO_PEEK_OFF` back by the `count` bytes a peek moved it on,
+    /// which then could not be copied out: not below 0.
+    pub(crate) fn unpeek(&self, count: usize) {
+        let _state = self.lock();
+        let at = self.peek_offset.load(Ordering::SeqCst);
+        if at >= 0 {
+            let count = i32::try_from(count).unwrap_or(i32::MAX);
+            self.peek_offset
+                .store(at.saturating_sub(count).max(0), Ordering::SeqCst);
+        }
+    }
+    /// Where a receive that `take`s so starts with `SO_PEEK_OFF` at `at`,
+    /// if not at the first byte.
+    fn starts(at: i32, take: Take) -> Option<usize> {
+        usize::try_from(at).ok().filter(|_| take == Take::Look)
+    }
+    /// Moves `SO_PEEK_OFF` from `at`, where the receive found it, by the
+    /// `count` bytes it returned: on for a peek, back for a read, not
+    /// below 0. The caller has held the state's lock since it read `at`.
+    fn move_peek(&self, at: i32, count: usize, take: Take) {
+        let count = i32::try_from(count).unwrap_or(i32::MAX);
+        let to = match take {
+            _ if at < 0 => return,
+            Take::Look => at.saturating_add(count),
+            Take::Away => at.saturating_sub(count).max(0),
+            Take::Spliced | Take::Ahead => return,
+        };
+        self.peek_offset.store(to, Ordering::SeqCst);
+    }
     /// Whether this is a TCP socket, whose writes go on until all is sent.
     pub(crate) fn is_stream(&self) -> bool {
         !self.datagram
@@ -5260,6 +5306,10 @@ impl InetSocket {
         if Self::joined(&s).is_some_and(|(link, side)| link.urgent_state(side).2.is_some()) {
             return crate::waits::Found::Other;
         }
+        // A peek from `SO_PEEK_OFF` may find nothing past the bytes there.
+        if self.peek_offset.load(Ordering::SeqCst) >= 0 {
+            return crate::waits::Found::Other;
+        }
         let (ready, phase) = stream.look();
         let open = s.error.is_none() && phase == Phase::Open && !ready.read_closed;
         // The bytes last: none come after the end.
@@ -5270,20 +5320,23 @@ impl InetSocket {
     /// `tcp_recvmsg`; a socket never connected is `ENOTCONN`. Whether the
     /// call `waits` matters to a UDP socket shut down for reading, and how
     /// many bytes of `buf` there is `room` to copy out to a UDP socket's
-    /// counters.
+    /// counters and to `SO_PEEK_OFF`.
     fn receive(
         &self,
         buf: &mut Target<'_>,
-        peek: bool,
+        (take, whole): (Take, bool),
         waits: bool,
         room: usize,
     ) -> Result<Received, Errno> {
         if self.datagram {
-            return self.receive_datagram(buf, peek, waits, room);
+            return self.receive_datagram(buf, (take, whole), waits, room);
         }
         self.settle();
         let inline = self.options().out_of_band_inline;
+        let peek = take.leaves();
         let mut s = self.lock();
+        let at = self.peek_offset.load(Ordering::SeqCst);
+        let from = Self::starts(at, take).unwrap_or(0);
         s.note();
         let Some(stream) = s.stream.clone() else {
             // An error kept over a disconnect goes first ([`Self::renew`]).
@@ -5294,7 +5347,7 @@ impl InetSocket {
             };
         };
         let ends = !peek && buf.len() > 0;
-        let queued = stream.queued().0;
+        let queued = stream.queued().0.saturating_sub(from);
         if s.read_shut && queued == 0 {
             s.eof_read |= ends && stream.readiness().read_closed;
             return Ok(Received::bytes(0));
@@ -5302,9 +5355,12 @@ impl InetSocket {
         // At least a byte, so that nothing queued yet still waits.
         let buf = buf.sized(queued.max(1))?;
         let read = match Self::joined(&s) {
-            Some((link, side)) => link.read(side, &stream, buf, (peek, inline)),
+            Some((link, side)) => link.read(side, &stream, buf, (peek.then_some(from), inline)),
+            None if peek => stream
+                .peek_from(from, buf)
+                .map(|(n, stamp)| (n, false, stamp)),
             None => stream
-                .read_stamped(buf, peek)
+                .read_stamped(buf, false)
                 .map(|(n, stamp)| (n, false, stamp)),
         };
         match read {
@@ -5313,6 +5369,10 @@ impl InetSocket {
                 if n > 0 && !peek {
                     s.counts.read += n as u64;
                     s.counts.came = self.now();
+                }
+                // What the call returns, unless its copy faults.
+                if n <= room {
+                    self.move_peek(at, n, take);
                 }
                 Ok(Received {
                     at_mark,
@@ -7217,6 +7277,7 @@ impl InetSocket {
             segment: one.segment,
             // A filter that keeps none of its bytes frees their pages
             // (`pskb_trim`).
+            peeked: false,
             _page: page.filter(|_| one.kept > 0).cloned(),
             _held: held,
         });
@@ -7295,11 +7356,16 @@ impl InetSocket {
     /// ready answer, in the order they came, and whether it is the answer
     /// (which has no time it came: it comes as it is read).
     fn first_datagram(&self, s: &State) -> Option<(Datagram, bool)> {
+        self.datagram_past(s, 0, 0)
+    }
+    /// [`Self::first_datagram`] past the first `queries` answers and the
+    /// first `inbox` datagrams.
+    fn datagram_past(&self, s: &State, queries: usize, inbox: usize) -> Option<(Datagram, bool)> {
         let answer = s
             .queries
-            .front()
+            .get(queries)
             .and_then(|query| Some((query.seq, query.from, self.answer(query)?)));
-        match (answer, s.inbox.front()) {
+        match (answer, s.inbox.get(inbox)) {
             (Some((seq, from, answer)), datagram)
                 if datagram.is_none_or(|datagram| seq < datagram.seq) =>
             {
@@ -7328,6 +7394,7 @@ impl InetSocket {
                     },
                     size: answer.len(),
                     segment: 0,
+                    peeked: false,
                     _page: None,
                     _held: HeldBytes::default(),
                     bytes: answer,
@@ -7343,11 +7410,12 @@ impl InetSocket {
     /// that `waits` on a socket shut down for reading ends at once with 0,
     /// as `__skb_wait_for_more_packets` does; another is `EAGAIN`. One whose
     /// copy would fault, having only `room` bytes to go to, is taken but
-    /// counts as a drop.
+    /// counts as a drop. A peek from `SO_PEEK_OFF` passes over whole
+    /// datagrams, and an empty one already peeked at.
     fn receive_datagram(
         &self,
         buf: &mut Target<'_>,
-        peek: bool,
+        (how, whole): (Take, bool),
         waits: bool,
         room: usize,
     ) -> Result<Received, Errno> {
@@ -7361,6 +7429,32 @@ impl InetSocket {
             return Err(error);
         }
         refill(&mut s);
+        let peek = how.leaves();
+        let at = self.peek_offset.load(Ordering::SeqCst);
+        let offset = Self::starts(at, how);
+        let mut skip = offset.unwrap_or(0);
+        let (mut queries, mut inbox) = (0, 0);
+        let found = loop {
+            let found = self.datagram_past(&s, queries, inbox);
+            let Some((datagram, answer)) = &found else {
+                break found;
+            };
+            let past =
+                offset.is_some() && skip >= datagram.bytes.len() && (skip != 0 || datagram.peeked);
+            if !past {
+                break found;
+            }
+            skip -= datagram.bytes.len();
+            if *answer {
+                queries += 1;
+            } else {
+                inbox += 1;
+                // The reader's queue passed, those that came join it.
+                if inbox == s.reader {
+                    s.reader = s.inbox.len();
+                }
+            }
+        };
         let Some((
             Datagram {
                 from,
@@ -7373,7 +7467,7 @@ impl InetSocket {
                 ..
             },
             answer,
-        )) = self.first_datagram(&s)
+        )) = found
         else {
             return if s.read_shut && waits {
                 Ok(Received::bytes(0))
@@ -7381,9 +7475,19 @@ impl InetSocket {
                 Err(Errno::EAGAIN)
             };
         };
-        let buf = buf.sized(bytes.len())?;
-        let n = buf.len().min(bytes.len());
-        if !peek {
+        // `udp_recvmsg` marks as cut one whose rest from `SO_PEEK_OFF` just
+        // fills the buffer too.
+        let truncated = buf.len() <= bytes.len() - skip && buf.len() < bytes.len();
+        let buf = buf.sized(bytes.len() - skip)?;
+        let n = buf.len().min(bytes.len() - skip);
+        if peek {
+            if bytes.is_empty()
+                && !answer
+                && let Some(datagram) = s.inbox.get_mut(inbox)
+            {
+                datagram.peeked = true;
+            }
+        } else {
             if answer {
                 s.queries.pop_front();
                 s.came.received += 1;
@@ -7403,7 +7507,11 @@ impl InetSocket {
             };
             self.network.mib.udp(v6, item);
         }
-        buf[..n].copy_from_slice(&bytes[..n]);
+        buf[..n].copy_from_slice(&bytes[skip..skip + n]);
+        // What the call returns, unless its copy faults.
+        if n <= room {
+            self.move_peek(at, if whole { bytes.len() } else { n }, how);
+        }
         let came = if answer && stamped {
             self.host.clock(paludarium_host::ClockId::Realtime).ok()
         } else {
@@ -7411,6 +7519,7 @@ impl InetSocket {
         };
         Ok(Received {
             length: bytes.len(),
+            truncated,
             from: Some(from),
             came,
             ttl,
@@ -8175,6 +8284,9 @@ impl InetSocket {
             self.signals.own_lowat.load(Ordering::SeqCst),
             Ordering::SeqCst,
         );
+        child
+            .peek_offset
+            .store(self.peek_offset.load(Ordering::SeqCst), Ordering::SeqCst);
         child
             .uid
             .store(self.uid.load(Ordering::SeqCst), Ordering::SeqCst);
@@ -9346,6 +9458,10 @@ impl InetSocket {
     /// bound itself is kept, and the soft error. One that was connecting, or
     /// connected and not closed on both sides, has `ECONNRESET` pending.
     fn renew(&self, s: &mut State) {
+        if !self.datagram {
+            // The caller holds the state's lock.
+            self.peek_offset.store(-1, Ordering::SeqCst);
+        }
         let counted = Self::changes(s);
         let mut old = std::mem::take(s);
         s.came.others = counted.0.max(counted.1) + 1;
@@ -9504,6 +9620,8 @@ impl Drop for InetSocket {
 struct Received {
     count: usize,
     length: usize,
+    /// A datagram was cut (`MSG_TRUNC`).
+    truncated: bool,
     from: Option<SocketAddr>,
     /// A stream's read stopped at its urgent mark.
     at_mark: bool,
@@ -9525,6 +9643,7 @@ impl Received {
         Self {
             count,
             length: count,
+            truncated: false,
             from: None,
             at_mark: false,
             urgent: false,
@@ -9656,7 +9775,7 @@ impl FileHandle for InetSocket {
     fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
         self.receive(
             &mut Target::Slice(buf),
-            false,
+            (Take::Away, false),
             !self.nonblocking(),
             usize::MAX,
         )
@@ -10670,12 +10789,9 @@ pub(crate) fn dispatch(
             let (received, faulted) =
                 receive_in_part(c, file, socket, (&mut bytes, len), a[3], room)?;
             if a[3] & MSG_TRUNC == 0 || socket.datagram {
-                fault_copied(
-                    c,
-                    crate::files::Memory::Guest(&segments),
-                    &bytes,
-                    (received.count, room, faulted),
-                )?;
+                let memory = crate::files::Memory::Guest(&segments);
+                let found = (&received, room, faulted);
+                peek_copied(c, socket, memory, &bytes, found, a[3])?;
             }
             if a[4] != 0 {
                 let address = received
@@ -10800,10 +10916,11 @@ pub(crate) fn dispatch(
             let (received, faulted) =
                 receive_in_part(c, file, socket, (&mut bytes, total), a[2], room)?;
             if a[2] & MSG_TRUNC == 0 || socket.datagram {
-                fault_copied(c, header.memory(), &bytes, (received.count, room, faulted))?;
+                let found = (&received, room, faulted);
+                peek_copied(c, socket, header.memory(), &bytes, found, a[2])?;
             }
             let mut flags = 0u32;
-            if socket.datagram && received.length > received.count {
+            if received.truncated {
                 flags |= MSG_TRUNC as u32;
             }
             // `tcp_recv_urg` marks the urgent byte, cut when no room took it.
@@ -11977,6 +12094,51 @@ impl Target<'_> {
         }
     }
 }
+/// What a receive does with what it finds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Take {
+    /// Takes it, and `SO_PEEK_OFF` moves back.
+    Away,
+    /// Takes it as a splice does.
+    Spliced,
+    /// Leaves it, starting from `SO_PEEK_OFF`, which moves on: `MSG_PEEK`.
+    Look,
+    /// Leaves it from the first byte, to tell what [`Take::Away`] would
+    /// take.
+    Ahead,
+}
+impl Take {
+    /// Whether what it finds stays.
+    fn leaves(self) -> bool {
+        matches!(self, Self::Look | Self::Ahead)
+    }
+}
+/// A splice from an inet socket into `buf`, without waiting if `nowait`.
+/// It leaves a connection's `SO_PEEK_OFF`; a datagram socket's moves back.
+pub(crate) fn splice(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    socket: &InetSocket,
+    buf: &mut [u8],
+    nowait: bool,
+) -> Result<usize, Errno> {
+    let take = if socket.datagram {
+        Take::Away
+    } else {
+        Take::Spliced
+    };
+    crate::files::wait_for_read(c, file, nowait, || {
+        let mut target = Target::Slice(buf);
+        socket
+            .receive(
+                &mut target,
+                (take, false),
+                !socket.nonblocking(),
+                usize::MAX,
+            )
+            .map(|received| received.count)
+    })
+}
 /// [`receive`] into a buffer of which only the first `room` bytes can be
 /// copied out, as `skb_copy_datagram_msg` copies up to the page that
 /// faults: a datagram longer than that is taken all the same, with its
@@ -11999,20 +12161,20 @@ fn receive_in_part(
 ) -> Result<(Received, bool), Errno> {
     // A stream's MSG_TRUNC copies nothing, and its urgent byte goes as it is.
     let copies = socket.datagram || flags & (MSG_TRUNC | MSG_OOB) == 0;
+    let peek = flags & MSG_PEEK != 0;
+    let take = if peek { Take::Look } else { Take::Away };
     if !copies || room >= len {
         let mut target = Target::Grow(buf, len);
-        return Ok((
-            receive(c, file, socket, &mut target, flags, usize::MAX)?,
-            false,
-        ));
+        let how = (take, usize::MAX);
+        return Ok((receive(c, file, socket, &mut target, flags, how)?, false));
     }
-    let peek = flags & MSG_PEEK != 0;
     let mut target = Target::Grow(buf, len);
-    let received = if socket.datagram {
-        receive(c, file, socket, &mut target, flags, room)?
+    let look = if socket.datagram || peek {
+        take
     } else {
-        receive(c, file, socket, &mut target, flags | MSG_PEEK, room)?
+        Take::Ahead
     };
+    let received = receive(c, file, socket, &mut target, flags, (look, room))?;
     if received.count > room {
         return Ok((received, true));
     }
@@ -12020,7 +12182,8 @@ fn receive_in_part(
         return Ok((received, false));
     }
     let mut target = Target::Grow(buf, room);
-    Ok((receive(c, file, socket, &mut target, flags, room)?, false))
+    let how = (take, room);
+    Ok((receive(c, file, socket, &mut target, flags, how)?, false))
 }
 /// A `read` or `readv` of an inet socket into `segments`, not every page
 /// of which can be written: its `recvmsg`, as `sock_read_iter` makes it
@@ -12064,30 +12227,49 @@ fn fault_copied(
     }
     Ok(())
 }
-/// Receives for recvfrom or recvmsg: `MSG_PEEK` keeps the bytes, and on
-/// TCP `MSG_WAITALL` waits until the buffer is full, the input ends or the
-/// read reaches the urgent mark, and `MSG_OOB` takes the urgent byte (UDP
-/// ignores it, as Linux's `udp_recvmsg`). `room` is
-/// [`InetSocket::receive_datagram`]'s.
+/// [`fault_copied`] for recvfrom and recvmsg. A peek had moved
+/// `SO_PEEK_OFF` on if there was room for what it found; should a page
+/// have gone since, it goes back.
+fn peek_copied(
+    c: &Context<'_>,
+    socket: &InetSocket,
+    memory: crate::files::Memory<'_>,
+    bytes: &[u8],
+    (received, room, faulted): (&Received, usize, bool),
+    flags: u64,
+) -> Result<(), Errno> {
+    let copied = fault_copied(c, memory, bytes, (received.count, room, faulted));
+    let peeked = flags & MSG_PEEK != 0 && (socket.datagram || flags & MSG_OOB == 0);
+    if copied.is_err() && peeked && !faulted {
+        socket.unpeek(returned(received, flags, socket.datagram));
+    }
+    copied
+}
+/// Receives for recvfrom or recvmsg, as `take` says: `MSG_PEEK` keeps the
+/// bytes, and on TCP `MSG_WAITALL` waits until the buffer is full, the
+/// input ends or the read reaches the urgent mark, and `MSG_OOB` takes the
+/// urgent byte (UDP ignores it, as Linux's `udp_recvmsg`). `room` is
+/// [`InetSocket::receive`]'s.
 fn receive(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     socket: &InetSocket,
     buf: &mut Target<'_>,
     flags: u64,
-    room: usize,
+    (take, room): (Take, usize),
 ) -> Result<Received, Errno> {
     if flags & MSG_OOB != 0 && !socket.datagram {
         return socket.receive_urgent(buf, flags & MSG_PEEK != 0);
     }
-    let peek = flags & MSG_PEEK != 0;
     let dontwait = flags & MSG_DONTWAIT != 0;
     let waits = !dontwait && !socket.nonblocking();
+    // With `MSG_TRUNC` a datagram's whole length is what the call returns.
+    let how = (take, flags & MSG_TRUNC != 0);
     let wait = crate::sockets::wait_for(c, socket.timeout(true))?;
     let mut received = crate::files::wait_for_read_until(c, file, dontwait, wait, || {
-        socket.receive(buf, peek, waits, room)
+        socket.receive(buf, how, waits, room)
     })?;
-    if socket.datagram || flags & MSG_WAITALL == 0 || peek {
+    if socket.datagram || flags & MSG_WAITALL == 0 || take != Take::Away {
         return Ok(received);
     }
     // One buffer for the rest, grown again on each turn.
@@ -12098,7 +12280,7 @@ fn receive(
             Target::Grow(_, cap) => Target::Grow(&mut more_bytes, *cap - received.count),
         };
         let more = crate::files::wait_for_read_until(c, file, dontwait, wait, || {
-            socket.receive(&mut rest, false, waits, room)
+            socket.receive(&mut rest, (Take::Away, false), waits, room)
         });
         match more {
             Ok(more) if more.count > 0 => {
@@ -13160,7 +13342,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             let seconds = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
             socket.options().linger = (on != 0).then_some(seconds);
         }
-        (1, 2 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 15 | 32 | 33 | 36 | 62)
+        (1, 2 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 15 | 32 | 33 | 36 | 42 | 62)
         | (6, 1 | 3 | 4 | 5 | 6 | 12 | 18 | 25)
         | (17, 1 | 103 | 104)
         | (0, 1)
@@ -13210,6 +13392,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                     socket.lock().stamps_follow(&options);
                 }
                 (1, 9) => options.keep_alive = value != 0,
+                (1, 42) => socket.set_peek(value),
                 (1, 10) => options.out_of_band_inline = value != 0,
                 // `SO_PRIORITY`: 0 to 6 of anyone.
                 (1, 12) => {
@@ -13500,6 +13683,7 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (1, 7) => options.send_buffer,
                 (1, 8) => options.receive_buffer,
                 (1, 9) => i32::from(options.keep_alive),
+                (1, 42) => socket.peek(),
                 (1, 10) => i32::from(options.out_of_band_inline),
                 (1, 12) => options.priority,
                 (1, 15) => i32::from(options.reuse_port),
@@ -14861,6 +15045,7 @@ mod tests {
                     bytes: Vec::new(),
                     size: 2304,
                     segment: 0,
+                    peeked: false,
                     _page: None,
                     _held: HeldBytes::default(),
                 });

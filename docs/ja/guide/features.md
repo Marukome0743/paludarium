@@ -8759,6 +8759,11 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     小さければ `POLLOUT`（`tcp_stream_memory_free`）、両方向を閉じたら `POLLHUP`、誤りが残っていれば
     `POLLERR` です。相手の終わりは、`tcp_fin` の `sk_state_change` と同じくすべての待ち手を起こすので、
     出力だけを待つエッジトリガーの `epoll` も、まだ書ける接続をもう一度報告します。
+  - **`SO_PEEK_OFF`**：`MSG_PEEK` が読み始める位置で、TCP と UDP でも AF_UNIX のソケットと同じです。
+    呼び出しが返した分だけ、覗くたびに進み、読み込むたびに戻ります（0 より下には戻りません）。
+    接続の緊急バイトは数えずに飛ばします。接続の `splice` では動かず、切断すると -1 になります。UDP では
+    データグラム単位で先へ進み、一度覗いた空のデータグラムも飛ばします。受け付けた接続は
+    リスナーの値を引き継ぎます。
   - **`TCP_NOTSENT_LOWAT`**：ソケットの低水位です。どんな値でも取り（設定したとおりに読み返し、
     初めは 0）、0 の間はネットワーク名前空間の `net.ipv4.tcp_notsent_lowat`（新しい名前空間では
     `UINT_MAX`、`proc_douintvec`）を使います。書き込みは最後のバッファを満たし、
@@ -8778,7 +8783,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     `getpeername`、`bind`、`FIONREAD`／`SIOCINQ`、`SIOCOUTQ`。
   - **オプション**：`SO_TYPE`、`SO_DOMAIN`、`SO_PROTOCOL`、`SO_ERROR`、
     `SO_ACCEPTCONN`、`SO_KEEPALIVE`、`SO_REUSEADDR`、`SO_REUSEPORT`、`SO_SNDBUF`、
-    `SO_RCVBUF`、`SO_RCVTIMEO`、`SO_SNDTIMEO`、`SO_LINGER`、`SO_PRIORITY`、
+    `SO_RCVBUF`、`SO_RCVTIMEO`、`SO_SNDTIMEO`、`SO_PEEK_OFF`、`SO_LINGER`、`SO_PRIORITY`、
     `SO_MARK`（`CAP_NET_RAW` か `CAP_NET_ADMIN` が要り、なければ `EPERM` です。変えると、
     接続が持つ経路を手放します。ここでは、どのポリシールールにも当たりません）、
     `SO_DONTROUTE`（IPv4 の経路を引くとき、リンクより狭いスコープの経路だけを使います。

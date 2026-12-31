@@ -692,11 +692,27 @@ impl Stream {
     /// `tcp_recvmsg` gives that of the segment it read from, even with an
     /// empty read; none at the end of input.
     pub fn read_stamped(&self, buf: &mut [u8], peek: bool) -> Result<(usize, Option<u64>), Errno> {
+        self.read_from(0, buf, peek)
+    }
+    /// A peek that starts `from` bytes into what has come, with their
+    /// time: `EAGAIN` while there is no more than that, as
+    /// [`Self::read_stamped`] of nothing.
+    pub fn peek_from(&self, from: usize, buf: &mut [u8]) -> Result<(usize, Option<u64>), Errno> {
+        self.read_from(from, buf, true)
+    }
+    fn read_from(
+        &self,
+        from: usize,
+        buf: &mut [u8],
+        peek: bool,
+    ) -> Result<(usize, Option<u64>), Errno> {
         let mut s = self.lock();
-        if !s.received.is_empty() {
-            let n = buf.len().min(s.received.len());
+        if s.received.len() > from {
+            let n = buf.len().min(s.received.len() - from);
             // In whole pieces: the queue's bytes lie in at most two.
             let (first, second) = s.received.as_slices();
+            let skip = from.min(first.len());
+            let (first, second) = (&first[skip..], &second[from - skip..]);
             let split = n.min(first.len());
             buf[..split].copy_from_slice(&first[..split]);
             buf[split..n].copy_from_slice(&second[..n - split]);
