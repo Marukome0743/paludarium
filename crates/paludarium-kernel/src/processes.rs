@@ -1554,8 +1554,9 @@ impl Processes {
             _ => return Err(Errno::EINVAL),
         })
     }
-    /// An effective or filesystem ID of thread `tid` changed: its process
-    /// becomes as dumpable as `fs.suid_dumpable` says (0, undumpable, by
+    /// An effective or filesystem ID of thread `tid` changed, or it gained
+    /// a capability ([`crate::credentials::Credentials::resets_dumpable`]):
+    /// its process becomes as dumpable as `fs.suid_dumpable` says (0, undumpable, by
     /// default) and the thread forgets its parent-death signal, as Linux's
     /// `commit_creds` does.
     pub(crate) fn credentials_changed(&self, pid: u32, tid: u32) {
@@ -5467,6 +5468,11 @@ impl Kernel {
             {
                 task.enter(credentials.place());
             }
+            // As any change of credentials (`commit_creds`).
+            if thread.state.credentials.resets_dumpable(&credentials) {
+                self.processes
+                    .credentials_changed(self.process.pid, thread.tid);
+            }
             self.group.set_task_ids(thread.tid, credentials.task_ids());
             self.group.own_keyrings(thread.tid);
             thread.state.credentials = credentials;
@@ -7693,7 +7699,8 @@ impl Kernel {
         // Linux decides from the IDs before exec, then installs the new ones
         // as a change of credentials (`commit_creds`). A program the thread
         // may not read runs as dumpable as `fs.suid_dumpable` says
-        // (`would_dump`), and so does one of other IDs.
+        // (`would_dump`), and so does one of other IDs or with a permitted
+        // capability the thread did not have.
         let changed = old.resets_dumpable(&credentials);
         let dumpable = old.euid == old.uid && old.egid == old.gid && unread.is_empty() && !changed;
         self.processes.executed_as(

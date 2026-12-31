@@ -1072,9 +1072,12 @@ kernel.
 - `/proc/sys/fs/suid_dumpable` (0 at first) is the machine's, a root's file
   of mode 0644 that takes an `int` from 0 to 2 (`proc_dointvec_minmax`,
   `EINVAL` otherwise): how dumpable a process is after a change of its
-  effective or filesystem IDs, and after an `execve` of a program it may not
-  read or of other IDs, as Linux's `commit_creds` and `begin_new_exec` set
-  it. 0 leaves it undumpable, 1 dumpable, and 2 dumpable only as root
+  effective or filesystem IDs or one that gains a capability (which a
+  `setns` into a user namespace is only when that namespace is not below
+  the thread's own through one its effective user made there), and after
+  an `execve` of a program it
+  may not read, of other IDs or that gains a permitted capability, as
+  Linux's `commit_creds` and `begin_new_exec` set it. 0 leaves it undumpable, 1 dumpable, and 2 dumpable only as root
   (`SUID_DUMP_ROOT`), which `PR_GET_DUMPABLE` reports as 2 and every other
   check takes as undumpable: its `/proc` files are root's, it is readable
   and traceable only with `CAP_SYS_PTRACE`, and it writes no core, as Linux
@@ -2477,7 +2480,10 @@ kernel.
   process that has exited, reaped or not, or one whose leader has ended while
   other threads go on, is `ESRCH`, and a descriptor it does not have `EBADF`.
   The copy shares the open file description and gets the lowest free number,
-  close-on-exec (`EMFILE` at `RLIMIT_NOFILE`).
+  close-on-exec (`EMFILE` at `RLIMIT_NOFILE`). `setns` by a pidfd of a
+  process whose leader has ended while other threads go on is `ESRCH` too,
+  whichever namespaces it asks for; a pidfd of a thread that goes on
+  (`PIDFD_THREAD`) enters that thread's.
 
 - Whether a caller may read or attach to a thread of another process is
   decided as Linux's `__ptrace_may_access` with the capability module and
@@ -5964,7 +5970,10 @@ kernel.
   ID does the same for the filesystem capabilities. A change of
   an effective or filesystem ID leaves the process as dumpable as
   `/proc/sys/fs/suid_dumpable` says (undumpable at first) and clears its
-  parent-death signal. `execve`
+  parent-death signal. So does a change that gains a capability: a
+  permitted one more, or a `setns` into a user namespace that is not below
+  the thread's own through one its effective user made there (a namespace
+  of its own making, by `unshare`, keeps both). `execve`
   of a set-user-ID program makes its owner the effective user ID, and of a
   set-group-ID program its group the effective group ID when the group may
   execute it. With `PR_SET_NO_NEW_PRIVS` it ignores those bits, and an exec
@@ -6004,8 +6013,10 @@ kernel.
   clears the parent-death signal and lowers the `RLIMIT_STACK` soft limit
   to 8 MiB. The process is dumpable again after `execve` unless its
   effective IDs differed from its real ones before it, it may not read the
-  program, or the exec changed an effective or filesystem ID, which also
-  clears its parent-death signal. The auxiliary vector and
+  program, or the exec changed an effective or filesystem ID or gave it a
+  permitted capability it did not have (a program with file capabilities,
+  or root's program after root dropped one), which also clears its
+  parent-death signal. The auxiliary vector and
   `/proc/self/status` show the IDs and capabilities. The files given at the
   start belong to root, and a file, directory, symbolic link or memfd a
   thread makes belongs to its filesystem user and group IDs, until `chown`
@@ -6384,7 +6395,8 @@ kernel.
   `oom_score_adj`, `loginuid`, `sessionid`, `coredump_filter`, `io`, `uid_map`, `gid_map`,
   `projid_map`, `setgroups`, `timers`, `timerslack_ns`, `patch_state`, `arch_status`, `ksm_merging_pages`, `ksm_stat`, `autogroup`, `timens_offsets`, `fd`, `map_files`, `fdinfo`, `ns` and `task`. They are owned by the process's
   effective user and group, or by root once it is not dumpable (after a
-  change of its IDs, until `PR_SET_DUMPABLE`), as Linux's `task_dump_owner`
+  change of its IDs or one that gains a capability, until
+  `PR_SET_DUMPABLE`), as Linux's `task_dump_owner`
   gives them: root of the user namespace its program runs in, or the first
   one's where that namespace maps no root, also once it has ended; the directory, `task` and `fdinfo` (0555) are the process's
   either way, and `/proc/self` itself is root's. `stat` shows that owner and
@@ -8519,7 +8531,8 @@ kernel.
   `EXIT` state: they count no more, keep their last count and times to be
   read, stay in their group and lead no new group (`ENODEV`). So does an
   `execve` that leaves the process not dumpable by its user (a set-ID
-  program, or real and effective IDs that differ), as `begin_new_exec` runs
+  program, real and effective IDs that differ, or a permitted capability
+  the process did not have), as `begin_new_exec` runs
   `perf_event_exit_task` once the new credentials are in place: the events
   that count the thread take the new program's `PERF_RECORD_COMM`, then its
   `PERF_RECORD_EXIT`, and are hung up (`POLLHUP`), and none of the new
