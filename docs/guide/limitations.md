@@ -2247,17 +2247,18 @@ still follow 7.0 and are moving to master
     `mkdir`, `mknod`, `symlink`, `link`, `rename`, `chmod`, `chown`,
     `utimensat` and `truncate` work as on Linux, but only on a path that names
     `/dev/mqueue` itself: one that reaches it through a symbolic link
-    elsewhere is looked up on the host. A read of a queue's file that a
-    truncate made shorter than its status line ends there, where Linux gives the
-    whole line, and `sendfile`, `splice` and `fallocate` take a queue, where Linux
+    elsewhere is looked up on the host. `sendfile`, `splice` and `fallocate` take a queue, where Linux
     refuses them, as does a `copy_file_range` to a file that counts as being on
     the queue's device here: for one that `mq_open` opened, or opened by a path
     in a new root without `/dev/mqueue`, a file of that root. Those calls tell no
-    watch of the queue, nor does a `read` or `pread` that so gives nothing. A read
+    watch of the queue. A read
     or write of one by a ring completes at once, where Linux has it wait for a
     message or for room (with `O_NONBLOCK`, only a write, and a read that got
     fewer bytes than it asked for but not none), and tells a watch only of a
-    queue that a path opened. A read by `io_submit` gives its bytes, where Linux
+    queue that a path opened, and such a read, like one by `io_submit` and a
+    `sendfile`, a `splice` or a `copy_file_range` from one, ends at the size a
+    truncate gave the queue's file, where a `read` gives the whole state line
+    as Linux does. A read by `io_submit` gives its bytes, where Linux
     refuses it (`EINVAL`), and tells no watch. These are in progress. The first namespace's root has the
     host's boot time until a queue is made or unlinked there, where Linux's is
     when the kernel made it as it booted, a little later.

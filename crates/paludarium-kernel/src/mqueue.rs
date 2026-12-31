@@ -81,8 +81,24 @@ pub(crate) const HARD_MSGSIZEMAX: i32 = 16 << 20;
 const MSG_MSG_SIZE: u64 = 48;
 const TREE_NODE_SIZE: u64 = 48;
 /// The size a queue's file reports (`FILENT_SIZE`) until a truncate
-/// changes it, and the most its state line takes.
-const FILENT_SIZE: usize = 80;
+/// changes it, and more than its state line ever takes: [`state_line`] cuts
+/// the line to one byte less, whatever its numbers are.
+pub(crate) const FILENT_SIZE: usize = 80;
+/// The state line of a queue holding `bytes`, with the kind, the signal and
+/// the process of its registration: 60 bytes while each number fits its
+/// column, and never as many as [`FILENT_SIZE`].
+pub(crate) fn state_line(
+    bytes: u64,
+    kind: impl std::fmt::Display,
+    signal: impl std::fmt::Display,
+    pid: impl std::fmt::Display,
+) -> Vec<u8> {
+    let mut line =
+        format!("QSIZE:{bytes:<10} NOTIFY:{kind:<5} SIGNO:{signal:<5} NOTIFY_PID:{pid:<6}\n")
+            .into_bytes();
+    line.truncate(FILENT_SIZE - 1);
+    line
+}
 /// The size the root's entries add to it (`DIRENT_SIZE`): it has two, `.`
 /// and `..`, and one for each queue.
 const DIRENT_SIZE: u64 = 20;
@@ -698,13 +714,7 @@ impl Queue {
             };
             (r.kind(), signal, r.owner.number(space))
         });
-        let mut line = format!(
-            "QSIZE:{:<10} NOTIFY:{kind:<5} SIGNO:{signal:<5} NOTIFY_PID:{pid:<6}\n",
-            state.bytes
-        )
-        .into_bytes();
-        line.truncate(FILENT_SIZE - 1);
-        line
+        state_line(state.bytes, kind, signal, pid)
     }
 }
 
