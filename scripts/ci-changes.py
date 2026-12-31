@@ -548,7 +548,6 @@ def self_test():
         ".github/actions/rust-toolchain/action.yml": ALL,
         "scripts/rust-toolchain.sh": ALL,
         "scripts/bump-pins.py": {"rust"},
-        ".github/workflows/bump-pins.yml": NONE,
         "fuzz/fuzz_targets/load_elf.rs": {"rust", "dependencies", "fuzz"},
         "packages/paludarium-wasm/index.mjs": {
             "wasm",

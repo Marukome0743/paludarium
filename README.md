@@ -125,12 +125,13 @@ or run a task.
   and the full quality run (macOS, Windows, Node.js, Chromium, Firefox and the
   real Safari, with and without the JIT). A failure opens an issue; the next
   passing night closes it.
-- `bump-pins.yml` (every Monday): moves the nightly pinned in
+- `release-pr.yml` (weekly pin jobs, every Monday): moves the nightly pinned in
   `rust-toolchain.toml`, the workspace's `rust-version` (the latest stable
   Rust) and the aube, ripgrep and coreutils guests in
   `tests/guests/programs/source-lock.json` to their latest releases
   (`scripts/bump-pins.py`), one pull request each from aletheia-works-bot that
-  merges itself once `ci-ok` passes. Workflows name the toolchain through
+  merges itself once `ci-ok` passes. To run the pin jobs by hand, dispatch
+  `release-pr.yml` with `operation=bump-pins`. Workflows name the toolchain through
   `$RUST_TOOLCHAIN` (`scripts/rust-toolchain.sh`), never the date.
 - `schedule-watch.yml` (every day): checks that each scheduled workflow
   started on time. A run that fails before its first job (`startup_failure`)

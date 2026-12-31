@@ -264,11 +264,19 @@ class Collector:
     def __init__(self, api, head):
         policy.require(bool(HEAD.fullmatch(head)), "invalid head")
         self.api, self.head = api, head
-        self.runs = listing(api, "actions/runs?head_sha=" + head, "workflow_runs")
+        self._runs = {}
         self._jobs, self._artifacts, self._downloads = {}, {}, {}
 
     def run(self, workflow):
-        return select_run(self.runs, workflow, self.head)
+        if workflow not in self._runs:
+            # Unrelated workflow_run events can accumulate at a release head.
+            # Scope to the evidence workflow, keeping the same fail-closed
+            # completeness and exact same-head/run uniqueness checks.
+            filename = workflow.removeprefix(".github/workflows/")
+            self._runs[workflow] = listing(
+                self.api, f"actions/workflows/{filename}/runs?head_sha={self.head}", "workflow_runs"
+            )
+        return select_run(self._runs[workflow], workflow, self.head)
 
     def jobs(self, run):
         if run["id"] not in self._jobs:

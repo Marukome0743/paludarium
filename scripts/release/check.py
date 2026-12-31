@@ -593,9 +593,13 @@ def fetch_acceptance(root):
     import zipfile
 
     head = os.environ["GITHUB_SHA"]
-    runs = github("actions/runs?head_sha=" + head + "&status=success&per_page=100")
+    runs = github(
+        "actions/workflows/release-acceptance.yml/runs?head_sha="
+        + head
+        + "&status=success&per_page=100"
+    )
     policy.require(
-        runs.get("total_count", 0) <= 100,
+        runs.get("total_count") == len(runs["workflow_runs"]) <= 100,
         "acceptance run pagination required; refusing incomplete listing",
     )
     candidates = []

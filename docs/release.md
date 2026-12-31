@@ -175,9 +175,9 @@ any real run, artifact or registration exists.
 ## Release Please
 
 `.github/workflows/release-pr.yml` runs Release Please every Monday (00:23
-UTC; GitHub often starts a schedule hours late) or on dispatch, with the
+UTC; GitHub often starts a schedule hours late) or on dispatch (`operation=release`), with the
 `aletheia-works-bot` App token (`vars.BOT_CLIENT_ID`,
-`secrets.BOT_PRIVATE_KEY`). It opens the release PR, or brings the open one
+GitHub Actions OIDC). It opens the release PR, or brings the open one
 up to date, and then enables its auto-merge: only one open, non-draft PR
 from the bot on the release-please branch with `autorelease: pending`,
 merged by squash at its current head once the required checks pass. Where

@@ -292,7 +292,7 @@ class ApiTests(unittest.TestCase):
         )
 
         def api(route):
-            if route.startswith("actions/runs?"):
+            if route.startswith("actions/workflows/release-acceptance.yml/runs?"):
                 return dict(
                     total_count=1,
                     workflow_runs=[
@@ -303,10 +303,15 @@ class ApiTests(unittest.TestCase):
 
         with (
             patch.dict(os.environ, self.env),
-            patch.object(check, "github", side_effect=api),
+            patch.object(check, "github", side_effect=api) as github,
             patch.object(check.urllib.request, "urlopen", return_value=io.BytesIO(raw)),
         ):
             self.assertEqual(check.fetch_acceptance(ROOT)["head"], "a" * 40)
+        self.assertTrue(
+            github.call_args_list[0]
+            .args[0]
+            .startswith("actions/workflows/release-acceptance.yml/runs?head_sha=")
+        )
         # The download ends as a ValueError whether GitHub answered an error or
         # never answered, even after the last try.
         for error, message in (
@@ -376,7 +381,7 @@ class ApiTests(unittest.TestCase):
             )
 
             def api(route):
-                if route.startswith("actions/runs?"):
+                if route.startswith("actions/workflows/release-acceptance.yml/runs?"):
                     return dict(
                         total_count=1,
                         workflow_runs=[

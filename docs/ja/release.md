@@ -9,7 +9,8 @@ paludarium の新しい版は、決まった流れで毎週月曜に自動的に
 1. **release PR**：[Release Please](https://github.com/googleapis/release-please) が、
    main に入ったコミットの種類（Conventional Commits）から次の版を決めて、版を更新する
    release PR を開くか、開いているものを新しくします。動くのは毎週月曜（00:23 UTC。GitHub の
-   都合で数時間遅れることがよくあります）と、人が `release-pr.yml` を起動したときだけです。
+   都合で数時間遅れることがよくあります）と、人が `release-pr.yml` を `operation=release`（既定値）で起動したときだけです。
+   Bot の認証には秘密鍵ではなく GitHub Actions の OIDC を使います。
    release PR を更新するたびに CI がすべて動くため、main への push では動きません。
    リリースするものがなければ、PR を開かずに成功で終わります。前の run の release PR がまだ開いて
    いれば、それは古くなっているので、自動マージを切り、開いたまま notice で知らせます。リリースノートは release PR の

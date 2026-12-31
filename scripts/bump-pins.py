@@ -14,7 +14,7 @@ release's Cargo.lock no longer has, since the audit denies an unused one.
 
 When the pin moves, the pull request title goes to stdout and its body to
 --body; when the pin is already the latest, nothing is printed.
-.github/workflows/bump-pins.yml runs it every week and opens the pull request.
+.github/workflows/release-pr.yml runs it every week and opens the pull request.
 """
 
 import argparse

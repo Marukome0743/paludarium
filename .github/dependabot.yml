@@ -20,7 +20,7 @@ updates:
     directories:
       - "/"
       - "/fuzz"
-      # The probe guest; aube and the nightly Rust move with bump-pins.yml.
+      # The probe guest; aube and the nightly Rust move with release-pr.yml.
       - "/tests/guests/programs/probe"
     schedule:
       interval: "daily"

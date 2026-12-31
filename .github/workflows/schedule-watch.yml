@@ -34,7 +34,6 @@ jobs:
           set -euo pipefail
           # workflow file, and the most hours a healthy schedule leaves between runs.
           watched='nightly.yml 30
-          bump-pins.yml 194
           release-pr.yml 194
           terraform-state-backup.yml 194'
           # Hours since an ISO 8601 time; the workflows API gives an offset such as +09:00.
@@ -67,6 +66,72 @@ jobs:
               echo "- \`$file\` has not run on schedule since $created: $url" >> "$RUNNER_TEMP/problems"
             fi
           done <<< "$watched"
+          # The shared entry point has three independent weekly schedules.
+          # Look back beyond the allowed interval, not a fixed run count:
+          # unrelated or more frequent runs cannot hide a missing operation.
+          api="repos/$GITHUB_REPOSITORY/actions/workflows/release-pr.yml"
+          since_date=$(date -u -d '16 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          runs=$(gh api --method GET "$api/runs" --paginate -f event=schedule \
+            -f "created=>=$since_date" -F per_page=100 --jq "$age"'
+            .workflow_runs[] | [.id, (.created_at | age), (.conclusion // "running"), .html_url] | @tsv')
+          : > "$RUNNER_TEMP/scheduled-jobs"
+          migrated_age=0
+          while IFS=$'\t' read -r id since conclusion url; do
+            if [ -z "$id" ]; then continue; fi
+            if [ "$conclusion" = startup_failure ]; then
+              # A later run of another cron does not recover a startup failure.
+              # Retain it until a rerun succeeds or its interval elapses.
+              if [ "$since" -le 194 ]; then
+                problem="- \`release-pr.yml\` failed to start: $url"
+                grep -Fxq -- "$problem" "$RUNNER_TEMP/problems" || printf '%s\n' "$problem" >> "$RUNNER_TEMP/problems"
+              fi
+              continue
+            fi
+            # Skipped jobs also identify the new workflow structure when the
+            # release-only schedule runs.
+            jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
+              --jq '.jobs[] | [.name, (.conclusion // "running")] | @tsv')
+            if grep -Eq '^Enable Dependabot auto-merge[[:space:]]|^Apply polyglot lint autofix[[:space:]]|^Bump ' <<< "$jobs"; then
+              if [ "$since" -gt "$migrated_age" ]; then migrated_age=$since; fi
+            fi
+            while IFS=$'\t' read -r job result; do
+              if [ -n "$job" ] && [ "$result" != skipped ]; then
+                printf '%s\t%s\t%s\n' "$job" "$since" "$url" >> "$RUNNER_TEMP/scheduled-jobs"
+              fi
+            done <<< "$jobs"
+          done <<< "$runs"
+          # If all schedules stopped beyond the lookback and only one has
+          # resumed, do not grant a second migration grace period. Consult
+          # older scheduled job metadata only when the recent history alone
+          # cannot establish that the consolidated workflow is old enough.
+          if [ "$migrated_age" -le 194 ]; then
+            cutoff=$(date -u -d '195 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+            older=$(gh api --method GET "$api/runs" --paginate -f event=schedule \
+              -f "created=<=$cutoff" -F per_page=100 --jq '
+              .workflow_runs[] | select(.conclusion != "startup_failure") | .id')
+            while IFS= read -r id; do
+              if [ -z "$id" ]; then continue; fi
+              names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" --jq '.jobs[].name')
+              if grep -Eq '^Enable Dependabot auto-merge$|^Apply polyglot lint autofix$|^Bump ' <<< "$names"; then
+                migrated_age=195
+                break
+              fi
+            done <<< "$older"
+          fi
+          for name in 'Update release PR and enable auto-merge' 'Bump toolchain' 'Bump kernel'; do
+            latest=$(awk -F '\t' -v name="$name" '$1 == name { if (!found || $2 < age) { age=$2; url=$3; found=1 } } END { if (found) print age "\t" url }' "$RUNNER_TEMP/scheduled-jobs")
+            if [ -n "$latest" ]; then
+              IFS=$'\t' read -r since url <<< "$latest"
+              if [ "$since" -gt 194 ]; then
+                echo "- \`release-pr.yml\` ($name) has not run on schedule recently: $url" >> "$RUNNER_TEMP/problems"
+              fi
+            elif [ "$migrated_age" -gt 194 ]; then
+              # Initial grace is based on observed migration run history, not
+              # the last file edit. A missing operation remains a problem even
+              # when its last run is already outside the lookback.
+              echo "- \`release-pr.yml\` ($name) has no recent scheduled run." >> "$RUNNER_TEMP/problems"
+            fi
+          done
           cat "$RUNNER_TEMP/problems" >> "$GITHUB_STEP_SUMMARY"
           numbers=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
             --json number,title,author \

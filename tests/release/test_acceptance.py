@@ -227,8 +227,10 @@ class FakeApi:
 
     def get(self, route):
         self.routes.append(route)
-        if route.startswith("actions/runs?head_sha=" + HEAD):
-            rows = self.listings["runs"]
+        scoped = re.fullmatch(r"actions/workflows/([^/]+)/runs\?head_sha=" + HEAD + r"&.*", route)
+        if scoped:
+            path = ".github/workflows/" + scoped.group(1)
+            rows = [row for row in self.listings["runs"] if row["path"] == path]
             return dict(total_count=len(rows), workflow_runs=copy.deepcopy(rows))
         found = re.fullmatch(r"actions/runs/(\d+)/(jobs|artifacts)\?.*", route)
         if not found:
@@ -283,7 +285,9 @@ class AcceptanceTests(unittest.TestCase):
     def test_success_document_shape(self):
         api = self.world.api()
         document = A.produce(api, HEAD)
-        self.assertTrue(all(r.startswith("actions/runs") for r in api.routes))
+        self.assertTrue(
+            all(r.startswith(("actions/workflows/", "actions/runs/")) for r in api.routes)
+        )
         self.assertEqual({r["purpose"] for r in document["quality"]}, policy.REQUIRED)
         self.assertEqual(len(document["quality"]), len(policy.REQUIRED))
         self.assertTrue(
@@ -504,9 +508,17 @@ class AcceptanceTests(unittest.TestCase):
 
     def test_paginated_listing_refused(self):
         api = self.world.api()
-        api.listings["runs"] = api.listings["runs"] * 30
+        api.listings["runs"] = api.listings["runs"] * 101
         with self.assertRaisesRegex(ValueError, "paginated listing refused"):
             A.produce(api, HEAD)
+
+    def test_unrelated_runs_do_not_fill_evidence_listing(self):
+        api = self.world.api()
+        unrelated = dict(self.world.runs[A.CI], path=".github/workflows/release-pr.yml")
+        api.listings["runs"].extend(dict(unrelated, id=1000 + i) for i in range(150))
+        document = A.produce(api, HEAD)
+        self.assertEqual({row["purpose"] for row in document["quality"]}, policy.REQUIRED)
+        self.assertFalse(any(route.startswith("actions/runs?") for route in api.routes))
 
     def test_rerun_uses_the_latest_attempt(self):
         def failed(document):
@@ -767,7 +779,7 @@ class AcceptanceIntegrationTests(unittest.TestCase):
         )
 
         def github(route):
-            if route.startswith("actions/runs?"):
+            if route.startswith("actions/workflows/release-acceptance.yml/runs?"):
                 return dict(
                     total_count=1,
                     workflow_runs=[

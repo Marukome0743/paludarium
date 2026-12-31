@@ -1,7 +1,7 @@
 name: Polyglot lint autofix
 
 # Runs `mise run lint:all:fix` on the pull request head with a read-only token
-# and uploads the resulting diff. lint-autofix-apply.yml checks that patch and
+# and uploads the resulting diff. release-pr.yml checks that patch and
 # pushes it to the pull request branch, as in the other aletheia-works
 # repositories. Actions are pinned by commit SHA.
 on:
