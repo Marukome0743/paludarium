@@ -18045,6 +18045,20 @@ fn landlock_before_open(
     if flags & O_PATH != 0 || c.process.credentials.landlock == Default::default() {
         return Ok(Some(crate::landlock::FS));
     }
+    landlock_before_open_at(c, p, flags, named, LANDLOCK_LINKS)
+}
+/// As many links as a walk follows (`MAXSYMLINKS`); past them the open itself
+/// refuses.
+const LANDLOCK_LINKS: u8 = 40;
+/// [`landlock_before_open`] of a domain's, where `p` may be the end of `links`
+/// more links that lead to no file yet.
+fn landlock_before_open_at(
+    c: &Context<'_>,
+    p: &Route,
+    flags: u32,
+    named: bool,
+    links: u8,
+) -> Result<Option<u64>, Errno> {
     let intent = crate::permissions::OpenIntent::of(flags);
     let follow = intent.may_follow();
     let Some(target) = landlock_target(c, p, follow) else {
@@ -18069,6 +18083,41 @@ fn landlock_before_open(
         Some(_) => follow && c.files.fs().metadata(p, true).is_err(),
         None => false,
     };
+    // A link to no file is no refusal where the open makes the file it
+    // leads to: that one's directory is asked, as were it named.
+    if refused
+        && links > 0
+        && intent.create
+        && !intent.makes_only()
+        && found.is_some_and(|stat| stat.mode & 0o170000 == 0o120000)
+        && c.files.fs().metadata(p, true).err() == Some(Errno::ENOENT)
+        && let Ok(to) = c.files.fs().readlink(&target)
+        // One that ends in a slash or in no name makes none (`EISDIR`,
+        // `ENOENT`), which the open finds.
+        && !matches!(to.rsplit(|&b| b == b'/').next(), Some(b"" | b"." | b".."))
+    {
+        // What the link names, from the caller's root or from the link's
+        // directory, and no higher than that root.
+        let root = c.files.root();
+        let root = &root[..];
+        let from = target.parent();
+        let from = match to.first() {
+            Some(b'/') => &b"/"[..],
+            _ if root == b"/" => from.shown(),
+            _ => from.shown().strip_prefix(root).unwrap_or(b"/"),
+        };
+        let Ok(inside) = paludarium_vfs::normalize_path(&[from, b"/", &to[..]].concat()) else {
+            return Ok(None);
+        };
+        let to = match root {
+            b"/" => Route::from_root(inside),
+            root => Route::from_root([root, &inside[..]].concat()),
+        };
+        // Only a refusal is taken from there: what the descriptor may do
+        // is asked of the file once it is open, as without the link.
+        landlock_before_open_at(c, &to, flags, named, links - 1)?;
+        return Ok(None);
+    }
     if refused {
         return Ok(None);
     }
@@ -18092,6 +18141,13 @@ fn landlock_before_open(
         None if intent.create && !named => Ok(None),
         None if intent.create => {
             let dir = target.parent();
+            // By a link, the read-only mount of the directory was not asked
+            // yet (`EROFS`), which the open finds first.
+            if links < LANDLOCK_LINKS
+                && crate::permissions::want_write(c.files, &dir, true).is_err()
+            {
+                return Ok(None);
+            }
             // A name in a file is ENOTDIR, which the open finds.
             if landlock_stat(c, &dir).is_none_or(|stat| stat.mode & 0o170000 == DIRECTORY) {
                 crate::landlock::check(c, &dir, crate::landlock::MAKE_REG)?;

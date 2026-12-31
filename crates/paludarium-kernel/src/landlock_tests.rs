@@ -521,6 +521,115 @@ fn an_open_adds_up_the_rules_above_the_file() {
     }
 }
 
+/// A file that an open makes where links lead is made in its own directory,
+/// and that one is asked for the right, by however many links it comes.
+#[test]
+fn a_file_made_through_links_is_asked_of_its_own_directory() {
+    const CREATE: u64 = 0o101;
+    for (opened, links) in [
+        ("/tmp/yes/one", &[("/tmp/no/new", "/tmp/yes/one")][..]),
+        ("/tmp/yes/one", &[("../no/new", "/tmp/yes/one")]),
+        (
+            "/tmp/yes/two",
+            &[("/tmp/no/new", "/tmp/yes/one"), ("one", "/tmp/yes/two")],
+        ),
+        (
+            "/tmp/yes/far",
+            &[
+                ("/tmp/no/new", "/tmp/yes/one"),
+                ("/dev/../tmp/yes/one", "/tmp/yes/far"),
+            ],
+        ),
+        (
+            "/tmp/yes/far",
+            &[
+                ("../no/new", "/tmp/yes/one"),
+                ("one", "/tmp/yes/two"),
+                ("/dev/../tmp/yes/two", "/tmp/yes/far"),
+            ],
+        ),
+    ] {
+        for allowed in [false, true] {
+            let mut e = Env::new();
+            for dir in ["/tmp/yes", "/tmp/no"] {
+                assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+            }
+            for (to, at) in links {
+                assert_eq!(e.two(SYMLINK, to, at), 0);
+            }
+            let rules = [("/tmp/yes", MKFILE), ("/tmp/no", MKFILE)];
+            e.restrict(&[(MKFILE, &rules[..1 + usize::from(allowed)])]);
+            let made = e.on(OPEN, opened, [CREATE, 0o644]);
+            let there = e.on(OPEN, "/tmp/no/new", [O_PATH, 0]);
+            let what = format!("{opened} by {links:?}, allowed {allowed}");
+            if allowed {
+                assert!(made >= 0 && there >= 0, "{what}: {made} {there}");
+            } else {
+                assert_eq!((made, there), (EACCES, ENOENT), "{what}");
+            }
+            // One named in the directory that has the right is made.
+            assert!(e.on(OPEN, "/tmp/yes/plain", [CREATE, 0o644]) >= 0);
+        }
+    }
+}
+
+/// A read-only mount where links lead is told before Landlock is asked, and
+/// a link is read from the caller's root.
+#[test]
+fn a_file_made_through_links_is_looked_for_as_the_open_does() {
+    const CREATE: u64 = 0o101;
+    const MOUNT: u64 = 165;
+    const CHROOT: u64 = 161;
+    const EROFS: i64 = -30;
+    let mut e = Env::new();
+    for dir in ["/tmp/yes", "/tmp/ro"] {
+        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+    }
+    let (at, kind) = (e.put(1, "/tmp/ro"), e.put(2, "tmpfs"));
+    assert_eq!(e.call(MOUNT, [at, at, kind, 1, 0]), 0);
+    assert_eq!(e.two(SYMLINK, "/tmp/ro/new", "/tmp/yes/one"), 0);
+    assert_eq!(e.two(SYMLINK, "/dev/../tmp/yes/one", "/tmp/yes/far"), 0);
+    e.restrict(&[(MKFILE, &[("/tmp/yes", MKFILE)])]);
+    for name in ["/tmp/ro/new", "/tmp/yes/one", "/tmp/yes/far"] {
+        assert_eq!(e.on(OPEN, name, [CREATE, 0o644]), EROFS, "{name}");
+    }
+
+    for allowed in [false, true] {
+        let mut e = Env::new();
+        for dir in [
+            "/tmp/r",
+            "/tmp/r/dev",
+            "/tmp/r/tmp",
+            "/tmp/r/tmp/yes",
+            "/tmp/r/tmp/no",
+        ] {
+            assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+        }
+        // The same names outside the root, where no rule is.
+        for dir in ["/tmp/yes", "/tmp/no"] {
+            assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+        }
+        let (from, at) = (e.put(0, "/dev"), e.put(1, "/tmp/r/dev"));
+        assert_eq!(e.call(MOUNT, [from, at, 0, 4096, 0]), 0);
+        assert_eq!(e.two(SYMLINK, "/tmp/no/new", "/tmp/r/tmp/yes/one"), 0);
+        assert_eq!(
+            e.two(SYMLINK, "/dev/../tmp/yes/one", "/tmp/r/tmp/yes/far"),
+            0
+        );
+        assert_eq!(e.on(CHROOT, "/tmp/r", [0, 0]), 0);
+        assert_eq!(e.on(80, "/", [0, 0]), 0);
+        let rules = [("/tmp/yes", MKFILE), ("/tmp/no", MKFILE)];
+        e.restrict(&[(MKFILE, &rules[..1 + usize::from(allowed)])]);
+        let made = e.on(OPEN, "/tmp/yes/far", [CREATE, 0o644]);
+        let there = e.on(OPEN, "/tmp/no/new", [O_PATH, 0]);
+        if allowed {
+            assert!(made >= 0 && there >= 0, "{made} {there}");
+        } else {
+            assert_eq!((made, there), (EACCES, ENOENT));
+        }
+    }
+}
+
 /// What `bind` and `connect` of a TCP socket are refused for, where no rule
 /// allows the port: a short address, then a family of another kind, then
 /// the port.
