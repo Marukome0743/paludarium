@@ -6530,6 +6530,15 @@ kernel.
   another user gets `EACCES`. `/proc` and `/dev` themselves are mount
   points in the root's directory: `rmdir` and `rename` of them are
   `EBUSY`, `unlink` `EISDIR` and the calls that make them `EEXIST`.
+  A name that is not there in `/dev` itself or `/dev/mqueue` and ends in a slash is
+  `ENOENT` to every call that makes it but `mkdir` and an `open` with
+  `O_CREAT` (`EISDIR`, as below), a `.` or `..` after it is `ENOENT`, and
+  a name of more than 255 bytes is `ENAMETOOLONG` before the permission to
+  write the directory and before the `EXDEV` of a `link` from a file of
+  another mount. A `link` is answered so from a file that is no queue and
+  none of the kernel's in `/proc` or `/dev`, and in `/dev` itself the calls
+  only for a path written without a `..`, on a way the caller may search,
+  with `/dev` not read-only; the rest answer as they did before.
 
 - Slashes at the end of a path, or of the text of the symbolic link it ends
   at, ask for a directory, however many there are: a file there is

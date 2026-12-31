@@ -6492,7 +6492,16 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     if !(old_raw.is_empty() && flags & AT_EMPTY_PATH != 0) {
         let new_raw = name_path(c, new_ptr)?;
         let old_path = path_from(c, old_dir, &old_raw);
-        let old_name = queue_name(&searched_first(c, old_dir, &old_raw, old_path)?);
+        let old_path = searched_first(c, old_dir, &old_raw, old_path)?;
+        let old_name = queue_name(&old_path);
+        // A file that is no queue and none of the kernel's in `/proc` or
+        // `/dev`: the new name's own lookup answers for such a one only.
+        let plain = old_name.is_none() && !generated(&old_path);
+        // The old name is looked up before the new one.
+        if plain && let Err(error) = queue_long(c, new_dir, &new_raw) {
+            link_old_there(c, (old_dir, &old_raw, follow), old_name.as_deref())?;
+            return Err(error);
+        }
         let new_name = queue_name(&named_parent_through(c, new_dir, new_raw.clone())?);
         if old_name.is_some() || new_name.is_some() {
             return link_queue(
@@ -6500,6 +6509,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
                 (old_dir, old_raw, follow),
                 (new_dir, &new_raw),
                 (old_name, new_name),
+                plain,
             );
         }
     }
@@ -6611,7 +6621,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         }
     };
     let new_seen = c.files.beside_a_node(&new, &old);
-    if let Some(error) = generated_names::link_to(c, &old, &new_raw, &new_seen) {
+    if let Some(error) = generated_names::link_to(c, new_dir, &old, &new_raw, &new_seen) {
         return Err(error);
     }
     // A file of `/proc` or `/dev` (a link in `/proc/self/fd` not followed)
@@ -12420,17 +12430,20 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             } else {
                 (a[0], name_path(c, a[1])?, a[2])
             };
+            queue_long(c, dir, &raw)?;
             let p = named_parent_through(c, dir, raw.clone())?;
+            let queue = queue_new(c, (dir, &raw), &p, true)?;
             if queue_root(&p) {
                 return Err(Errno::EEXIST);
             }
-            if let Some(name) = queue_name(&p) {
+            if let Some(name) = queue {
                 return crate::mqueue::make_mounted(c, &name, Err(Errno::EOPNOTSUPP), || {
                     landlock_name(c, &p, crate::landlock::MAKE_DIR)
                 });
             }
             if let Some(error) = generated_names::make(
                 c,
+                dir,
                 &raw,
                 &p,
                 generated_names::New::Directory,
@@ -12529,17 +12542,20 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             } else {
                 (a[1], name_path(c, a[2])?)
             };
+            queue_long(c, dir, &raw)?;
             let p = named_parent_through(c, dir, raw.clone())?;
+            let queue = queue_new(c, (dir, &raw), &p, false)?;
             if queue_root(&p) {
                 return Err(Errno::EEXIST);
             }
-            if let Some(name) = queue_name(&p) {
+            if let Some(name) = queue {
                 return crate::mqueue::make_mounted(c, &name, Err(Errno::EPERM), || {
                     landlock_name(c, &p, crate::landlock::MAKE_SYM)
                 });
             }
             if let Some(error) = generated_names::make(
                 c,
+                dir,
                 &raw,
                 &p,
                 generated_names::New::Other,
@@ -19348,6 +19364,60 @@ fn own_number(c: &Context<'_>) -> Result<u32, Errno> {
 pub(crate) fn shown_number(id: u32) -> Option<u32> {
     Some(crate::proc_mounts::current().map_or(id, |view| view.number(id)))
 }
+/// Whether the thread may search every directory on the way `raw` names
+/// from `dir`: a call that makes the last name answers by that name only
+/// then, and is left as it was where the walk has `EACCES` to give first.
+fn way_searched(c: &Context<'_>, dir: u64, raw: &[u8]) -> bool {
+    let searched = crate::permissions::search(c, &c.process.credentials, dir, raw, false);
+    !matches!(searched, Err(Errno::EACCES))
+}
+/// A path `raw` from `dir`, as written, whose first name in `/dev/mqueue` no
+/// directory can hold: `ENAMETOOLONG` from the root's lookup, once the root
+/// is searched (`EACCES`), whatever is written after the name, where the
+/// way to it is searched ([`way_searched`]). The walk to
+/// the last name's directory would say that the name is not there. Only a
+/// path that is written through `/dev/mqueue` is seen, not one a link leads
+/// there.
+fn queue_long(c: &Context<'_>, dir: u64, raw: &[u8]) -> Result<(), Errno> {
+    if raw.len() <= paludarium_vfs::NAME_MAX {
+        return Ok(());
+    }
+    let Ok(p) = c.files.joined(&c.files.root(), dir, raw.to_vec()) else {
+        return Ok(());
+    };
+    let first = p
+        .strip_prefix(b"/dev/mqueue/")
+        .and_then(|rest| rest.split(|&b| b == b'/').next());
+    match first {
+        Some(first) if first.len() > paludarium_vfs::NAME_MAX && way_searched(c, dir, raw) => {
+            crate::mqueue::mounted_there(c, first).map(|_| ())
+        }
+        _ => Ok(()),
+    }
+}
+/// The queue's name a call that makes the name `raw` (as written) finds at
+/// `p` ([`queue_name`]), none for a path that is not one. A name that is not
+/// there and ends in a slash is `ENOENT`, unless the call makes a directory
+/// (`directory`) or the way to it, from `dir` as written, is not searched
+/// ([`way_searched`]); the queues are asked whether it is there once the
+/// root is searched (`EACCES`).
+fn queue_new(
+    c: &Context<'_>,
+    (dir, raw): (u64, &[u8]),
+    p: &[u8],
+    directory: bool,
+) -> Result<Option<Vec<u8>>, Errno> {
+    let name = queue_name(p);
+    if let Some(name) = &name
+        && raw.ends_with(b"/")
+        && !directory
+        && way_searched(c, dir, raw)
+        && !crate::mqueue::mounted_there(c, name)?
+    {
+        return Err(Errno::ENOENT);
+    }
+    Ok(name)
+}
 /// The queue's name a path in `/dev/mqueue` gives, where the `mqueue`
 /// filesystem is mounted ([`crate::mqueue::mounted_name`]).
 fn queue_name(p: &[u8]) -> Option<Vec<u8>> {
@@ -19368,34 +19438,50 @@ fn parent_there(c: &Context<'_>, p: &Route) -> Result<(), Errno> {
     }
     Ok(())
 }
-/// `link` with a name in `/dev/mqueue`, the `mqueue` filesystem, as
-/// `do_linkat` checks it: the old name is there (`ENOENT`), the new one is
-/// not (`EEXIST`), both are on one mount (`EXDEV`), and the `mqueue` root
-/// has no `link` (`EPERM`).
-fn link_queue(
+/// The old name of a `link` with a name in `/dev/mqueue` is there
+/// (`ENOENT`): a queue of `name`, or the file `old_raw` leads to.
+fn link_old_there(
     c: &Context<'_>,
-    (old_dir, old_raw, follow): (u64, Vec<u8>, bool),
-    (new_dir, new_raw): (u64, &[u8]),
-    (old_name, new_name): (Option<Vec<u8>>, Option<Vec<u8>>),
-) -> Result<u64, Errno> {
-    match &old_name {
+    (old_dir, old_raw, follow): (u64, &[u8], bool),
+    name: Option<&[u8]>,
+) -> Result<(), Errno> {
+    match name {
         Some(name) => {
             if !crate::mqueue::mounted_there(c, name)? {
                 return Err(Errno::ENOENT);
             }
         }
         None => {
-            let (old, _) = lookup_linked(c, old_dir, old_raw.clone(), follow)?;
+            let (old, _) = lookup_linked(c, old_dir, old_raw.to_vec(), follow)?;
             if generated_stat(c, &old, follow)?.is_none() {
                 c.files.fs().metadata(&old, follow)?;
             }
         }
     }
+    Ok(())
+}
+/// `link` with a name in `/dev/mqueue`, the `mqueue` filesystem, as
+/// `do_linkat` checks it: the old name is there (`ENOENT`), the new one is
+/// not (`EEXIST`) and, not being there, ends in no slash (`ENOENT`, for an
+/// old file that is `plain`: no queue and none of the kernel's), both are
+/// on one mount (`EXDEV`), and the `mqueue` root has no `link` (`EPERM`).
+fn link_queue(
+    c: &Context<'_>,
+    (old_dir, old_raw, follow): (u64, Vec<u8>, bool),
+    (new_dir, new_raw): (u64, &[u8]),
+    (old_name, new_name): (Option<Vec<u8>>, Option<Vec<u8>>),
+    plain: bool,
+) -> Result<u64, Errno> {
+    link_old_there(c, (old_dir, &old_raw, follow), old_name.as_deref())?;
     let new = c.files.path(new_dir, new_raw.to_vec())?;
     match &new_name {
         Some(name) => {
             if crate::mqueue::mounted_there(c, name)? {
                 return Err(Errno::EEXIST);
+            }
+            // A name that is not there ends in no slash.
+            if plain && new_raw.ends_with(b"/") && way_searched(c, new_dir, new_raw) {
+                return Err(Errno::ENOENT);
             }
         }
         None => new_name_free(c, new_dir, new_raw, &new)?,
@@ -19605,15 +19691,16 @@ pub(crate) fn new_socket_name(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>,
         |raw| through_to_name(c, raw),
         |raw| named_parent_through(c, AT_FDCWD, raw.to_vec()),
     )?;
+    let queue = queue_new(c, (AT_FDCWD, &raw), &p, false)?;
     if queue_root(&p) {
         return Err(Errno::EEXIST);
     }
     let access = crate::landlock::MAKE_SOCK;
-    if let Some(name) = queue_name(&p) {
+    if let Some(name) = queue {
         crate::mqueue::make_mounted(c, &name, Err(Errno::EPERM), || landlock_name(c, &p, access))?;
         return Err(Errno::EPERM);
     }
-    match generated_names::make(c, &raw, &p, generated_names::New::Other, access) {
+    match generated_names::make(c, AT_FDCWD, &raw, &p, generated_names::New::Other, access) {
         Some(error) => Err(error),
         None => Ok((raw, p)),
     }
@@ -21532,11 +21619,13 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
         kind,
         0 | 0o100000 | 0o010000 | 0o140000 | 0o020000 | 0o060000
     ) {
+        queue_long(c, dir, raw)?;
         let p = named_parent_through(c, dir, raw.to_vec())?;
+        let queue = queue_new(c, (dir, raw), &p, false)?;
         if queue_root(&p) {
             return Err(Errno::EEXIST);
         }
-        if let Some(name) = queue_name(&p) {
+        if let Some(name) = queue {
             let device = matches!(kind, 0o020000 | 0o060000);
             let regular = matches!(kind, 0 | 0o100000)
                 .then_some(mode)
@@ -21553,7 +21642,7 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
         } else {
             generated_names::New::Other
         };
-        if let Some(error) = generated_names::make(c, raw, &p, new, access) {
+        if let Some(error) = generated_names::make(c, dir, raw, &p, new, access) {
             return Err(error);
         }
     }
