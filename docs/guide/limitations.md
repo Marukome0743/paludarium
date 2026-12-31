@@ -1993,15 +1993,11 @@ still follow 7.0 and are moving to master
   stopped sending too, as on Linux master (`io_poll_unmask`, 74c1f1048e44).
   On 7.0 that event wakes it again and again, and it may end with `EAGAIN`
   first, so the differential tests do not compare it.
-  A multishot poll of a terminal posts a completion at a wake-up for other
-  events than its own, where Linux lets it pass the poll by: one for
-  `POLLPRI` or `POLLRDNORM` without `POLLIN` at a stop or a start of the
-  output of a master in packet mode, and one for `POLLWRNORM` without
-  `POLLOUT` at room to write. A one-shot poll that such a wake-up passed by
-  reports, at the wake-up it hears next, every event of its own that the
-  terminal shows, where Linux reports those of that wake-up: after room to
-  write and then bytes, one for `POLLIN | POLLWRNORM` reports both, Linux
-  `POLLIN` alone.
+  A one-shot poll of a terminal's master in packet mode that a stop and a
+  start of the output both reach before it looks reports what the master
+  shows for input, where Linux reports the events of the first: after the two
+  typed in one write, one for `POLLIN | POLLPRI` reports both, Linux `POLLIN`
+  alone. The differential tests do not compare it, as it is a matter of time.
 - **Native AIO, in part**: every read, write and sync runs as `io_submit`
   takes it, as Linux's buffered I/O does; one of a file opened with
   `O_DIRECT` does not run in the background as on Linux, and a sync's event

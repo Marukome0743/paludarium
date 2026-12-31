@@ -588,6 +588,32 @@ impl State {
         };
         input.wrapping_add(output)
     }
+    /// The wake-ups at the side whose edges are `input` and `output`, by
+    /// their keys ([`FileHandle::wakes_by_key`]): with none, for `EPOLLIN`
+    /// alone ([`Self::flow_edge`], one a wake-up), for input and for output
+    /// (one a byte or a read, so more than one a wake-up).
+    fn by_key(&self, input: usize, output: usize) -> paludarium_host::WakesByKey {
+        let flow = if input == MASTER_IN {
+            self.flow_edges
+        } else {
+            0
+        };
+        let (plain_in, plain_out) = (self.unkeyed[input], self.unkeyed[output]);
+        [
+            (0, plain_in.wrapping_add(plain_out), false),
+            (IN, flow, true),
+            (
+                wake_key::INPUT,
+                self.edges[input].wrapping_sub(plain_in).wrapping_sub(flow),
+                false,
+            ),
+            (
+                wake_key::OUTPUT,
+                self.edges[output].wrapping_sub(plain_out),
+                false,
+            ),
+        ]
+    }
     fn edge(&mut self, which: usize) {
         self.edges[which] = self.edges[which].wrapping_add(1);
         self.watchers[which].woke(if matches!(which, SLAVE_IN | MASTER_IN) {
@@ -2872,6 +2898,9 @@ impl FileHandle for Master {
     fn wakes_heard(&self, events: u32) -> Option<u64> {
         Some(self.terminal.lock().heard(events, MASTER_IN, MASTER_OUT))
     }
+    fn wakes_by_key(&self) -> Option<paludarium_host::WakesByKey> {
+        Some(self.terminal.lock().by_key(MASTER_IN, MASTER_OUT))
+    }
     fn read(&self, out: &mut [u8]) -> Result<usize, Errno> {
         if out.is_empty() {
             return Ok(0);
@@ -2959,6 +2988,9 @@ impl FileHandle for Slave {
     }
     fn wakes_heard(&self, events: u32) -> Option<u64> {
         Some(self.terminal.lock().heard(events, SLAVE_IN, SLAVE_OUT))
+    }
+    fn wakes_by_key(&self) -> Option<paludarium_host::WakesByKey> {
+        Some(self.terminal.lock().by_key(SLAVE_IN, SLAVE_OUT))
     }
     fn read(&self, out: &mut [u8]) -> Result<usize, Errno> {
         self.read_once(out)

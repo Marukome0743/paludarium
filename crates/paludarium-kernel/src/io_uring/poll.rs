@@ -4,12 +4,14 @@
 //! A poll that waits is looked at with the requests that wait for their
 //! files ([`super::complete_ready`]). Its file's generations stand for the
 //! wake-ups Linux gives it ([`FileHandle::readiness`]), and what it reports
-//! of one is the wake-up's key ([`crate::aio::woken`]).
+//! of one is the wake-up's key ([`crate::aio::woken`]); a file that counts
+//! its wake-ups by key ([`FileHandle::wakes_by_key`], a terminal) tells the
+//! key itself ([`told`]).
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
-use paludarium_host::FileHandle;
+use paludarium_host::{FileHandle, WakesByKey};
 use paludarium_types::Errno;
 
 use super::{
@@ -68,12 +70,13 @@ pub(super) struct Remove {
 /// is, its file's generations and events when it last looked, and what a
 /// wake-up since gave that its task work has not seen: the events of the
 /// first, or 0 after more, which has it look again (`io_poll_check_events`).
-/// `heard` is the wake-ups its file says a wait for these events hears
-/// ([`crate::syscalls::wake_key`]), of a file whose other wake-ups pass a
-/// one-shot poll by though it would find what they tell of.
+/// `keys` is the wake-ups its file had by their keys when it last looked
+/// ([`FileHandle::wakes_by_key`]), of a file that tells them: a poll of one,
+/// one-shot or multishot, takes its events from the key of the wake-up, and
+/// one for other events passes it by though it would find what it tells of.
 pub(super) struct Watch {
     multi: bool,
-    heard: Option<(u64, u64)>,
+    keys: Option<WakesByKey>,
     seen: (u64, u64),
     previous: u32,
     woken: Option<u32>,
@@ -219,11 +222,9 @@ fn start(
         return Ok(());
     };
     let multi = poll.events & EPOLLONESHOT == 0;
-    let heard = if multi {
-        None
-    } else {
-        heard(&armed.polled, armed.mask)
-    };
+    // Before the look at the file: a wake-up between the two is then looked
+    // at once more, and none is lost.
+    let keys = armed.polled.wakes_by_key();
     let seen = generations(&armed.polled);
     let (events, queues) = aio::polled(&armed.polled);
     let found = events & armed.mask;
@@ -243,7 +244,7 @@ fn start(
     armed.id = id;
     armed.watch = Some(Watch {
         multi,
-        heard,
+        keys,
         seen,
         previous: events,
         woken: (found != 0).then_some(found),
@@ -279,13 +280,42 @@ fn generations(file: &Arc<dyn FileHandle>) -> (u64, u64) {
         .map_or((0, 0), |(_, input, output)| (input, output))
 }
 
-/// The wake-ups a one-shot poll of `file` for `mask` hears, where the file
-/// tells them apart from its others.
-fn heard(file: &Arc<dyn FileHandle>, mask: u32) -> Option<(u64, u64)> {
-    if file.keyed_wakeups() {
-        return None;
+/// What the wake-ups of `file` since it had `before` tell a poll for `mask`
+/// ([`FileHandle::wakes_by_key`]), and the counts now. The poll hears a
+/// wake-up whose key has some of its events, and one without a key. The
+/// wake-ups of one key tell the events of that key that the file still
+/// shows. What the file shows of the poll's events is told instead after a
+/// wake-up without a key, and after wake-ups for input and for output both;
+/// what it shows of them for input after wake-ups for input of two keys, or
+/// two of one whose count tells them apart. 0 with no wake-up that it hears,
+/// or with nothing of those events left to find.
+fn told(file: &Arc<dyn FileHandle>, before: &WakesByKey, mask: u32) -> (u32, WakesByKey) {
+    // The counts before the look at the file, as in `start`.
+    let now = file.wakes_by_key().unwrap_or(*before);
+    let (mut keys, mut plain, mut inputs, mut two, mut output) = (0, false, 0, false, false);
+    for ((key, was, each), (_, is, _)) in before.iter().zip(now) {
+        if *was == is || *key != 0 && key & mask == 0 {
+            continue;
+        }
+        keys |= key;
+        if *key == 0 {
+            plain = true;
+        } else if key & INPUT != 0 {
+            inputs += 1;
+            two |= *each && is.wrapping_sub(*was) > 1;
+        } else {
+            output = true;
+        }
     }
-    crate::syscalls::wake_key(file, mask)
+    let shown = aio::polled(file).0 & mask;
+    let events = if plain || inputs != 0 && output {
+        shown
+    } else if inputs > 1 || two {
+        shown & !OUTPUT
+    } else {
+        keys & shown
+    };
+    (events, now)
 }
 
 /// `io_poll_wake`: whether a wake-up came for the request `armed`, and its
@@ -303,15 +333,27 @@ pub(super) fn look(armed: &mut Armed) -> Look {
             Look::Waits
         };
     };
-    if !watch.multi {
+    if let Some(before) = watch.keys {
+        let (events, now) = told(&armed.polled, &before, armed.mask);
+        watch.keys = Some(now);
         // A wake-up for something else passed it by, whatever the file shows.
-        if let Some(before) = watch.heard {
-            let now = heard(&armed.polled, armed.mask);
-            if now == Some(before) {
-                return Look::Waits;
-            }
-            watch.heard = now;
+        if events == 0 {
+            return Look::Waits;
         }
+        if !watch.multi {
+            // Its task work looks again at what ends a poll.
+            watch.woken = Some(if events & ENDS != 0 { 0 } else { events });
+            return Look::Goes;
+        }
+        // More wake-ups than its task work has seen: that looks again.
+        if watch.woken.is_some() {
+            watch.woken = Some(0);
+            return Look::Waits;
+        }
+        watch.woken = Some(events);
+        return Look::More;
+    }
+    if !watch.multi {
         let found = aio::polled(&armed.polled).0 & armed.mask;
         if found == 0 {
             return Look::Waits;
@@ -359,8 +401,8 @@ pub(super) fn look(armed: &mut Armed) -> Look {
 }
 
 /// `io_poll_task_func` for a poll that waits no more: it was cancelled, or
-/// completes with the events of its wake-up, those its file has now if that
-/// carried no key, or waits again with none.
+/// completes with the events of its wake-up, those its file has now if the
+/// look left that to it ([`look`]), or waits again with none.
 pub(super) fn finished(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, armed: Armed) {
     if ring.unhash(armed.id) {
         cancelled(ring, armed);

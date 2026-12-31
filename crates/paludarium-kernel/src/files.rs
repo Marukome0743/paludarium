@@ -13531,6 +13531,9 @@ impl FileHandle for DetachedRoot {
     fn wakes_heard(&self, events: u32) -> Option<u64> {
         self.file.wakes_heard(events)
     }
+    fn wakes_by_key(&self) -> Option<paludarium_host::WakesByKey> {
+        self.file.wakes_by_key()
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         if self.own {
             Some(self)

@@ -2539,6 +2539,334 @@ fn an_io_uring_poll_of_a_terminal_waits_through_wakes_for_others() {
     }
 }
 
+/// An io_uring poll of a terminal, one-shot or multishot, completes with the
+/// events its wake-up told of, and here with what the terminal shows after a
+/// wake-up that told of none (a flush); one for other events passes it by.
+/// `uring-poll-steps.c` compares such polls with Linux, step after step.
+#[test]
+fn an_io_uring_poll_of_a_terminal_completes_with_its_wake_ups_events() {
+    const RDNORM: u64 = 0x40;
+    const WRNORM: u64 = 0x100;
+    const MORE: u32 = 2;
+    // The steps, whether the master's side is full or the output stopped
+    // first, the events, whether it is multishot, and the completion each
+    // step gives: its events and flags.
+    type Row = (&'static str, u8, u64, bool, &'static [Option<(u64, u32)>]);
+    let rows: &[Row] = &[
+        (
+            "sr",
+            b' ',
+            POLLIN,
+            true,
+            &[Some((1, MORE)), Some((1, MORE))],
+        ),
+        ("sr", b' ', POLLPRI, true, &[None, None]),
+        ("sr", b' ', POLLIN | POLLPRI, false, &[Some((1, 0)), None]),
+        (
+            "sr",
+            b' ',
+            POLLIN | POLLPRI,
+            true,
+            &[Some((1, MORE)), Some((1, MORE))],
+        ),
+        ("bs", b' ', RDNORM, true, &[Some((0x40, MORE)), None]),
+        (
+            "bs",
+            b' ',
+            POLLPRI | RDNORM,
+            true,
+            &[Some((0x40, MORE)), None],
+        ),
+        (
+            "bs",
+            b' ',
+            POLLIN | POLLPRI,
+            true,
+            &[Some((1, MORE)), Some((1, MORE))],
+        ),
+        (
+            "rb",
+            b's',
+            POLLPRI | RDNORM,
+            false,
+            &[None, Some((0x40, 0))],
+        ),
+        ("rb", b's', RDNORM, true, &[None, Some((0x40, MORE))]),
+        ("fb", b' ', POLLPRI, true, &[Some((2, MORE)), None]),
+        (
+            "fb",
+            b' ',
+            POLLPRI | RDNORM,
+            true,
+            &[Some((0x42, MORE)), Some((0x40, MORE))],
+        ),
+        (
+            "fb",
+            b' ',
+            POLLIN | POLLPRI,
+            true,
+            &[Some((3, MORE)), Some((1, MORE))],
+        ),
+        ("Rb", b'f', POLLOUT, true, &[Some((4, MORE)), None]),
+        ("Rb", b'f', WRNORM, true, &[None, None]),
+        ("Rb", b'f', POLLIN | WRNORM, false, &[None, Some((1, 0))]),
+        (
+            "Rb",
+            b'f',
+            POLLIN | POLLOUT,
+            true,
+            &[Some((4, MORE)), Some((1, MORE))],
+        ),
+        ("bR", b'f', POLLIN | WRNORM, true, &[Some((1, MORE)), None]),
+        (
+            "bR",
+            b'f',
+            POLLIN | POLLOUT,
+            true,
+            &[Some((1, MORE)), Some((4, MORE))],
+        ),
+    ];
+    for &(steps, first, events, multi, expected) in rows {
+        let mut e = Env::new();
+        let (m, s) = e.openpty();
+        e.ioctl_int(m, TIOCPKT, 1);
+        let (_, mut t) = e.get_termios(s);
+        (t.iflag, t.oflag, t.lflag) = (IXON, 0, 0);
+        assert_eq!(e.set_termios(s, &t), 0);
+        assert_eq!(e.fcntl(m, 4, 0x802), 0);
+        assert_eq!(e.fcntl(s, 4, 0x802), 0);
+        match first {
+            b's' => assert_eq!(e.ioctl(s, TCXONC, 0), 0),
+            b'f' => while e.write(m, &[b'x'; 1024]) > 0 {},
+            _ => {}
+        }
+        while e.read(m, 64).0 > 0 {}
+        e.put(ARG, &[0; 120]);
+        // Room for a completion at every read that makes room to write.
+        let ring = e.call(425, [128, ARG, 0, 0, 0, 0]) as u64;
+        assert!((ring as i64) >= 0, "{ring}");
+        let word = |e: &Env, at: u64| e.int(at) as u32;
+        let (array, cq_tail) = (u64::from(word(&e, ARG + 64)), u64::from(word(&e, ARG + 84)));
+        let cqes = u64::from(word(&e, ARG + 100));
+        let rings = e.call(9, [0, 0x2000, 3, 1, ring, 0]) as u64;
+        let sqes = e.call(9, [0, 0x2000, 3, 1, ring, 0x1000_0000]) as u64;
+        let mut sqe = [0; 64];
+        sqe[0] = 6;
+        sqe[4..8].copy_from_slice(&(m as i32).to_le_bytes());
+        sqe[24..28].copy_from_slice(&u32::from(multi).to_le_bytes());
+        sqe[28..32].copy_from_slice(&(events as u32).to_le_bytes());
+        e.put(sqes, &sqe);
+        e.put(rings + array, &0u32.to_le_bytes());
+        e.put(rings + 4, &1u32.to_le_bytes());
+        assert_eq!(e.call(426, [ring, 1, 0, 0, 0, 0]), 1);
+        let label = format!("{steps} {events:x} multi: {multi}");
+        let mut head = 0;
+        // The completions since the last look: the events of all, and the
+        // flags of the last.
+        let mut came = |e: &mut Env| {
+            assert_eq!(e.call(426, [ring, 0, 0, 1, 0, 0]), 0);
+            let tail = word(e, rings + cq_tail);
+            let mut found = None;
+            for at in head..tail {
+                let cqe = rings + cqes + 16 * u64::from(at);
+                let events = u64::from(word(e, cqe + 8)) | found.map_or(0, |(events, _)| events);
+                found = Some((events, word(e, cqe + 12)));
+            }
+            head = tail;
+            found
+        };
+        assert_eq!(came(&mut e), None, "{label} armed");
+        for (step, expected) in steps.bytes().zip(expected) {
+            match step {
+                b's' => assert_eq!(e.ioctl(s, TCXONC, 0), 0),
+                b'r' => assert_eq!(e.ioctl(s, TCXONC, 1), 0),
+                b'f' => assert_eq!(e.ioctl(s, TCFLSH, 0), 0),
+                b'b' => assert_eq!(e.write(s, b"b"), 1),
+                _ => while e.read(s, 4096).0 > 0 {},
+            }
+            assert_eq!(came(&mut e), *expected, "{label} after {}", step as char);
+        }
+    }
+}
+
+/// What main did, and this does: where one look of an io_uring poll finds
+/// two wake-ups of a terminal, or one for more than a byte, a wake-up whose
+/// events are gone again, or a hang-up that is over before its task work
+/// runs. But for two bytes typed to a raw slave (the guest
+/// `uring-poll-steps`), not compared with Linux by a test that stays.
+#[test]
+fn an_io_uring_poll_of_a_terminal_looks_again_where_a_key_is_not_enough() {
+    const ISIG: u32 = 0x1;
+    // The ring, and its completions since the last look: the events of all.
+    fn ring(e: &mut Env, fd: i64, events: u64, multi: bool, defer: bool) -> (u64, u64) {
+        e.put(ARG, &[0; 120]);
+        if defer {
+            // IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN.
+            e.put(ARG + 8, &(0x3000u32).to_le_bytes());
+        }
+        let ring = e.call(425, [16, ARG, 0, 0, 0, 0]) as u64;
+        assert!((ring as i64) >= 0, "{ring}");
+        let array = u64::from(e.int(ARG + 64) as u32);
+        let rings = e.call(9, [0, 0x1000, 3, 1, ring, 0]) as u64;
+        let sqes = e.call(9, [0, 0x1000, 3, 1, ring, 0x1000_0000]) as u64;
+        let mut sqe = [0; 64];
+        sqe[0] = 6;
+        sqe[4..8].copy_from_slice(&(fd as i32).to_le_bytes());
+        sqe[24..28].copy_from_slice(&u32::from(multi).to_le_bytes());
+        sqe[28..32].copy_from_slice(&(events as u32).to_le_bytes());
+        e.put(sqes, &sqe);
+        e.put(rings + array, &0u32.to_le_bytes());
+        e.put(rings + 4, &1u32.to_le_bytes());
+        assert_eq!(e.call(426, [ring, 1, 0, 0, 0, 0]), 1);
+        (ring, rings)
+    }
+    fn came(e: &mut Env, (ring, rings): (u64, u64), head: &mut u32) -> Option<u64> {
+        assert_eq!(e.call(426, [ring, 0, 0, 1, 0, 0]), 0);
+        let (cq_tail, cqes) = (
+            u64::from(e.int(ARG + 84) as u32),
+            u64::from(e.int(ARG + 100) as u32),
+        );
+        let tail = e.int(rings + cq_tail) as u32;
+        let mut found = None;
+        for at in *head..tail {
+            let res = e.int(rings + cqes + 16 * u64::from(at) + 8) as u32;
+            found = Some(u64::from(res) | found.unwrap_or(0));
+        }
+        *head = tail;
+        found
+    }
+    // A stop and a start typed in one write: the status of both shows.
+    {
+        let mut e = Env::new();
+        let (m, s) = e.openpty();
+        e.ioctl_int(m, TIOCPKT, 1);
+        let (_, mut t) = e.get_termios(s);
+        (t.iflag, t.oflag, t.lflag) = (IXON, 0, 0);
+        assert_eq!(e.set_termios(s, &t), 0);
+        let at = ring(&mut e, m, POLLIN | POLLPRI, true, false);
+        let mut head = 0;
+        assert_eq!(came(&mut e, at, &mut head), None);
+        assert_eq!(e.write(m, b"\x13\x11"), 2);
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN | POLLPRI));
+    }
+    // Input that an interrupt character discards again: nothing to read.
+    {
+        let mut e = Env::new();
+        let (m, s) = e.openpty();
+        let (_, mut t) = e.get_termios(s);
+        (t.iflag, t.oflag, t.lflag) = (0, 0, ISIG);
+        assert_eq!(e.set_termios(s, &t), 0);
+        let at = ring(&mut e, s, POLLIN | POLLOUT, true, false);
+        let mut head = 0;
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLOUT));
+        assert_eq!(e.write(m, b"a\x03"), 2);
+        assert_eq!(came(&mut e, at, &mut head), None);
+    }
+    // A slave that closed and is open again before the task work runs.
+    {
+        let mut e = Env::new();
+        let (m, s) = e.openpty();
+        let at = ring(&mut e, m, POLLIN, false, true);
+        let mut head = 0;
+        assert_eq!(came(&mut e, at, &mut head), None);
+        let (r, number) = e.ioctl_int(m, TIOCGPTN, -1);
+        assert_eq!(r, 0);
+        e.close(s);
+        let again = e.open(&format!("/dev/pts/{number}"), O_RDWR | O_NOCTTY);
+        assert!(again >= 0, "{again}");
+        assert_eq!(came(&mut e, at, &mut head), None);
+        assert_eq!(e.write(again, b"b"), 1);
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN));
+    }
+    // Two bytes of the slave's in one write, and a byte at a time: input.
+    for opost in [true, false] {
+        let mut e = Env::new();
+        let (m, s) = e.openpty();
+        if !opost {
+            let (_, mut t) = e.get_termios(s);
+            (t.iflag, t.oflag, t.lflag) = (0, 0, 0);
+            assert_eq!(e.set_termios(s, &t), 0);
+        }
+        let at = ring(&mut e, m, POLLIN | POLLOUT, true, false);
+        let mut head = 0;
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLOUT));
+        assert_eq!(e.write(s, b"ab"), 2);
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN), "{opost}");
+        assert_eq!(e.write(s, b"c"), 1);
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN), "{opost}");
+        assert_eq!(e.write(s, b"d"), 1);
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN), "{opost}");
+    }
+    // Two bytes typed to a raw slave in one write.
+    {
+        let mut e = Env::new();
+        let (m, s) = e.openpty();
+        let (_, mut t) = e.get_termios(s);
+        (t.iflag, t.oflag, t.lflag) = (0, 0, 0);
+        assert_eq!(e.set_termios(s, &t), 0);
+        let at = ring(&mut e, s, POLLIN | POLLOUT, true, false);
+        let mut head = 0;
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLOUT));
+        assert_eq!(e.write(m, b"ab"), 2);
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN));
+    }
+    // Two bytes that an interrupt character discards again.
+    {
+        let mut e = Env::new();
+        let (m, s) = e.openpty();
+        let (_, mut t) = e.get_termios(s);
+        (t.iflag, t.oflag, t.lflag) = (0, 0, ISIG);
+        assert_eq!(e.set_termios(s, &t), 0);
+        let at = ring(&mut e, s, POLLIN | POLLOUT, true, false);
+        let mut head = 0;
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLOUT));
+        assert_eq!(e.write(m, b"ab\x03"), 3);
+        assert_eq!(came(&mut e, at, &mut head), None);
+    }
+    // Two bytes that the master reads before the task work of a one-shot
+    // poll runs: the events of the look.
+    {
+        let mut e = Env::new();
+        let (m, s) = e.openpty();
+        let at = ring(&mut e, m, POLLIN, false, true);
+        let mut head = 0;
+        assert_eq!(came(&mut e, at, &mut head), None);
+        assert_eq!(e.write(s, b"ab"), 2);
+        assert_eq!(e.read(m, 16).0, 2);
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN));
+    }
+    // A byte typed to a slave that echoes: a wake-up for the master's input
+    // and one for its output, so all that the master shows.
+    {
+        let mut e = Env::new();
+        let (m, _s) = e.openpty();
+        let at = ring(&mut e, m, POLLIN | POLLOUT | 0x100, true, false);
+        let mut head = 0;
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLOUT | 0x100));
+        assert_eq!(e.write(m, b"a"), 1);
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN | POLLOUT | 0x100));
+    }
+    // An echo held while the output is stopped: the start wakes the
+    // master's input for its status and for the echo, so the status shows.
+    {
+        let mut e = Env::new();
+        let (m, s) = e.openpty();
+        e.ioctl_int(m, TIOCPKT, 1);
+        let (_, mut t) = e.get_termios(s);
+        (t.iflag, t.oflag, t.lflag) = (IXON, 0, ECHO);
+        assert_eq!(e.set_termios(s, &t), 0);
+        assert_eq!(e.ioctl(s, TCXONC, 0), 0);
+        assert!(e.read(m, 16).0 > 0);
+        let at = ring(&mut e, m, POLLIN | POLLPRI, true, false);
+        let mut head = 0;
+        assert_eq!(came(&mut e, at, &mut head), None);
+        assert_eq!(e.write(m, b"a"), 1);
+        assert_eq!(came(&mut e, at, &mut head), None);
+        assert_eq!(e.ioctl(s, TCXONC, 1), 0);
+        assert_eq!(came(&mut e, at, &mut head), Some(POLLIN | POLLPRI));
+    }
+}
+
 /// The wake-ups of a terminal that a sleeping `poll`, `select` or
 /// `epoll_wait` for `POLLPRI`, `POLLRDNORM` or `POLLWRNORM` alone hears: not a
 /// stop or a start of the output, which wakes the master for `POLLIN`, nor
