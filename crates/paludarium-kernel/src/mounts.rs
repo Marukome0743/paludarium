@@ -934,6 +934,7 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let new_proc = flags & changes == 0 && kind.as_deref() == Some(procfs::KIND.as_bytes());
     let new_dev = flags & changes == 0 && kind.as_deref() == Some(DEVTMPFS.as_bytes());
     let new_sys = flags & changes == 0 && kind.as_deref() == Some(sysfs::KIND.as_bytes());
+    let new_pts = flags & changes == 0 && kind.as_deref() == Some(devptsfs::KIND.as_bytes());
     let place = crate::files::string(c, a[1])?;
     let place = (
         AT_FDCWD,
@@ -1051,6 +1052,16 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             (&target, refused),
             data.as_deref(),
             mount_flags,
+            &namespaces.mnt,
+        );
+    }
+    if new_pts {
+        return new_devpts(
+            c,
+            source,
+            (&target, refused),
+            data.as_deref(),
+            (sb_flags, mount_flags),
             &namespaces.mnt,
         );
     }
@@ -1395,6 +1406,62 @@ fn devtmpfs_reconfigured(c: &Context<'_>, asked: &Tmpfs) -> Result<(), Refused> 
     Ok(())
 }
 
+/// `do_new_mount` of type devpts, with `source` its name: its options
+/// (`devpts_parse_param`, `EINVAL`, a second source too), then
+/// CAP_SYS_ADMIN in the first user namespace (`EPERM`; Linux asks for it in
+/// the caller's own, as the type is `FS_USERNS_MOUNT`, which is not here
+/// yet), then a new devpts with terminals of its own
+/// (`devpts_fill_super`: every mount is one, with or without
+/// `newinstance`), its `ptmx` owned by the caller's filesystem IDs, mounted on the target with the flags `mount_flags`
+/// ([`lock_mount`], `check_mnt`, `ENOTDIR` for a target that is no
+/// directory), its superblock with the flags `sb_flags` and those the
+/// options name.
+fn new_devpts(
+    c: &Context<'_>,
+    source: Option<Vec<u8>>,
+    (target, refused): (&[u8], bool),
+    data: Option<&[u8]>,
+    (sb_flags, mount_flags): (u64, u32),
+    ns: &Namespace,
+) -> Result<u64, Errno> {
+    let mut common = Tmpfs::fresh(c, None);
+    // The call's own source is the first one named.
+    let mut asked = devptsfs::Devpts::sourced(source.is_some());
+    for option in data.map(split_options).unwrap_or_default() {
+        let Some((key, value)) = option_pair(option) else {
+            continue;
+        };
+        asked.parse(c, &mut common, key, Value::of(value))?;
+    }
+    // Not yet in a user namespace of the caller's own, where Linux lets its
+    // root mount one.
+    if !c.process.credentials.capable(CAP_SYS_ADMIN) {
+        return Err(Errno::EPERM);
+    }
+    lock_mount(c, refused)?;
+    if !check_mnt(c, ns) {
+        return Err(Errno::EINVAL);
+    }
+    if !crate::files::mounts_directory(c, target)? {
+        return Err(Errno::ENOTDIR);
+    }
+    let sb_flags = (sb_flags | common.sb_set) & !common.sb_clear;
+    let (read_only, common) = (sb_flags & MS_RDONLY != 0, common_flags(sb_flags));
+    let namespaced = c.files.namespaced();
+    // The devpts keeps its superblock, so its device is its own for as long
+    // as a mount, a file open on one or an open side of a terminal keeps
+    // the devpts.
+    let superblock = namespaced.generated_super(read_only, common);
+    let creds = &c.process.credentials;
+    let reserve = Arc::ptr_eq(&c.files.mount_table(), c.files.first_mounts());
+    let owner = (creds.fsuid, creds.fsgid);
+    let devpts = (c.files.devpts).another(asked.options, superblock.clone(), owner, reserve);
+    let root = crate::files::devpts_root(c, mount_flags, &devpts);
+    let source = source.unwrap_or_else(|| b"none".to_vec());
+    namespaced.mount_generated_super(target, root, &superblock, source, 0)?;
+    Ok(0)
+}
+
 /// `do_new_mount` of type devtmpfs, which mounts the kernel's own devtmpfs
 /// again (`devtmpfs_get_tree`), with `source` its name: the options as a
 /// tmpfs takes them, then CAP_SYS_ADMIN in the first user namespace
@@ -1471,13 +1538,16 @@ fn reconfigure_superblock(
                 })?;
                 return Ok(None);
             }
-            // devpts, of which the machine has one: its `ptmx` takes its
-            // mode again, whatever a `chmod` had given it.
+            // devpts, the one the mount is of: its `ptmx` takes its mode
+            // again, whatever a `chmod` had given it.
             if let Some(pts) = pts {
                 let ptmx = crate::devices::Entry::Ptmx { devpts: true };
                 let mode = Some(pts.options.ptmx_mode);
-                c.files.devpts.set_options(pts.options);
-                c.files.dev_nodes.change(ptmx, mode, None, None, None);
+                let devpts = kept.and_then(crate::pty::Devpts::of);
+                let devpts = devpts.unwrap_or_else(|| Arc::clone(&c.files.devpts));
+                devpts.set_options(pts.options);
+                let nodes = devpts.nodes(&c.files.dev_nodes);
+                nodes.change(ptmx, mode, None, None, None);
                 return Ok(None);
             }
             let proc_super = kept.and_then(crate::proc_mounts::Super::of);

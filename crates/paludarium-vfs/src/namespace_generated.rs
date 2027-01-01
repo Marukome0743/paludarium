@@ -35,7 +35,7 @@ pub struct GeneratedSource {
     /// The file system it is of, when that is not the kernel's own (0): a
     /// proc file system `mount` made, as the device minor
     /// [`NamespacedFs::mount_generated`] gave it, by which the kernel knows
-    /// what it shows.
+    /// what it shows; a devpts `mount` made, as its superblock's device.
     pub instance: u64,
     /// What the kernel keeps of that file system (the PID namespace a proc
     /// file system shows), which a walk into it hands back.
@@ -78,8 +78,8 @@ pub struct CommonFlags {
 }
 /// The superblock of a file system the kernel generates the files of, which
 /// any number of mounts show ([`NamespacedFs::mount_generated_super`]): a
-/// sysfs's, one for each network namespace it is mounted in, and the one
-/// devtmpfs's. A remount of
+/// sysfs's, one for each network namespace it is mounted in, the one
+/// devtmpfs's, and the one of each devpts `mount` made. A remount of
 /// one mount changes it for all of them. Its mounts, the files open on them
 /// and whoever has one of these keep it.
 #[derive(Clone)]
@@ -554,14 +554,16 @@ impl NamespacedFs {
     /// alone has not (`path_pts`), and `ENODEV` with no devpts's root on it.
     /// With `up`, as the peer of an open master is found
     /// (`devpts_mntget`), a mount of `ptmx` alone is left for the directory
-    /// it is on, and a devpts that `path` itself is on is the one.
-    pub fn devpts_of(&self, path: &[u8], up: bool) -> Result<Vec<u8>, Errno> {
+    /// it is on, and a devpts that `path` itself is on is the one. With the
+    /// path comes what the kernel keeps of that devpts
+    /// ([`GeneratedSource::kept`]).
+    pub fn devpts_of(&self, path: &[u8], up: bool) -> Result<(Vec<u8>, Option<Kept>), Errno> {
         const ENODEV: Errno = Errno(19);
         let entries = self.table.snapshot();
         let devpts = |loc: &Loc| {
             let e = &entries[loc.at?];
             match &e.backing {
-                Backing::Generated(fs) if fs.0.kind == "devpts" => Some(e),
+                Backing::Generated(fs) if fs.0.kind == "devpts" => Some((e, fs.0.kept.clone())),
                 _ => None,
             }
         };
@@ -574,14 +576,14 @@ impl NamespacedFs {
             }
             loc.at = Self::runtime_index(&entries, entries[i].parent);
         }
-        if up && let Some(e) = devpts(&loc) {
-            return Ok(e.point.clone());
+        if up && let Some((e, kept)) = devpts(&loc) {
+            return Ok((e.point.clone(), kept));
         }
         loc.path = child_path(&parent_path(&loc.path), b"pts");
         self.lstat(&entries, &loc)?;
         let loc = self.cross(&entries, loc);
         match devpts(&loc) {
-            Some(e) if e.root == b"/" && e.point == loc.path => Ok(e.point.clone()),
+            Some((e, kept)) if e.root == b"/" && e.point == loc.path => Ok((e.point.clone(), kept)),
             _ => Err(ENODEV),
         }
     }
@@ -653,7 +655,8 @@ impl NamespacedFs {
     /// superblock with a device of its own, as `proc_get_tree` makes one
     /// every time, which it gives as its
     /// [`GeneratedSource::instance`] and returns. The device is free again
-    /// once its last mount is gone and nothing on one is open. With
+    /// once its last mount is gone, nothing on one is open and no file
+    /// system context keeps the superblock. With
     /// `read_only` the superblock is, and `common` are its other flags.
     pub fn mount_generated(
         &self,
@@ -678,11 +681,14 @@ impl NamespacedFs {
     /// own.
     #[must_use]
     pub fn generated_super(&self, read_only: bool, common: CommonFlags) -> GeneratedSuper {
+        // A detached mount nothing holds any more gives its number back
+        // first.
+        self.swept();
         GeneratedSuper::new(&self.table.numbers, read_only, common)
     }
     /// [`Self::mount_generated`] of a file system the kernel generates whose
     /// superblock `superblock` other mounts may show already (`mount -t
-    /// sysfs`, or `devtmpfs`), with its device: `EBUSY` on the root of a mount of the same
+    /// sysfs`, or `devtmpfs`; a new `devpts`'s, which no other shows yet), with its device: `EBUSY` on the root of a mount of the same
     /// superblock, also one that came there since the call began, before
     /// `ENOTDIR`.
     pub fn mount_generated_super(
@@ -831,7 +837,11 @@ impl NamespacedFs {
     ) -> Entry {
         let numbers = &self.table.numbers;
         let names = source.backing.clone();
-        let holds = names.map_or(Holds::Nothing, Holds::Generated);
+        // A devpts lives while a file on a mount of it is open; what the
+        // other kinds keep goes with their mounts.
+        let kept = source.kept.clone().filter(|_| source.kind == "devpts");
+        let kept = kept.map_or(Holds::Nothing, |_held| Holds::Kept { _held });
+        let holds = names.map_or(kept, Holds::Generated);
         let entry = Entry {
             token: Token::new(Numbers::take(&numbers.ids, 21), numbers, holds, state),
             parent,

@@ -1131,6 +1131,18 @@ fn searched_in_dev<'a>(
     names: impl Iterator<Item = &'a Vec<u8>>,
 ) -> Result<(), Errno> {
     use crate::devices::Entry;
+    // The root of a devpts `mount` made, which a walk from a descriptor or
+    // a working directory in it starts at: its own mode. `..` leaves it.
+    if let Some((_, [])) = crate::devices::pts_made(at) {
+        let nodes = files.nodes_of(at);
+        for name in names {
+            permission(creds, &nodes.stat(Entry::Pts), MAY_EXEC)?;
+            if name != b"." {
+                break;
+            }
+        }
+        return Ok(());
+    }
     let mut directory: &[u8] = match at {
         b"/dev" => b"/dev",
         b"/dev/pts" => b"/dev/pts",
@@ -1166,8 +1178,8 @@ fn as_it_is(files: &Files, path: &[u8], stat: FileStat) -> FileStat {
         return stat;
     }
     let shown = files.namespaced().generated_in(&files.root(), path, false);
-    match shown.and_then(|at| crate::devices::entry(&at.file)) {
-        Some(entry @ (Entry::Directory | Entry::Pts)) => files.dev_nodes.stat(entry),
+    match shown.and_then(|at| Some((crate::devices::entry(&at.file)?, at))) {
+        Some((entry @ (Entry::Directory | Entry::Pts), at)) => files.nodes_of(&at.file).stat(entry),
         _ => stat,
     }
 }

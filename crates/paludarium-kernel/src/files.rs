@@ -2355,6 +2355,18 @@ impl Files {
             None => p,
         }
     }
+    /// What keeps the changes of the node of `/dev` or of a devpts that the
+    /// kernel has at `path`: [`Self::dev_nodes`], or for the directory and
+    /// the `ptmx` of a devpts `mount` made, that file system's own (none
+    /// that stays for one that is gone).
+    pub(crate) fn nodes_of(&self, path: &[u8]) -> Arc<crate::devices::Changes> {
+        match crate::devices::pts_made(path) {
+            None => Arc::clone(&self.dev_nodes),
+            Some(_) => crate::pty::Devpts::at(&self.devpts, path)
+                .map(|pts| pts.nodes(&self.dev_nodes))
+                .unwrap_or_default(),
+        }
+    }
     /// Where the kernel finds the file at `p`, a path from the machine's
     /// root (its last link followed with `follow`), when a bind mount
     /// shows a file it generates there: that file's own path (`/dev/null`
@@ -2814,6 +2826,9 @@ impl Files {
                     // Below its process's by its path in `/proc`, whatever mount
                     // it was opened through.
                     walk_gone_or(task, &d.path, &p, at == root, named)?;
+                }
+                if !shows_its_devpts(self, &d) {
+                    return Err(Errno::ENOENT);
                 }
                 let left = d.file.left_mount();
                 // One opened through a mount of a generated directory goes on
@@ -4085,10 +4100,10 @@ fn change_generated_file(
                     ..Default::default()
                 });
             } else if let Some(number) = slave {
-                crate::pty::set_slave(c, number, Some(mode), None, None, None)?;
+                crate::pty::set_slave(c, &target, number, Some(mode), None, None, None)?;
             } else if let Some(entry) = node {
                 c.files
-                    .dev_nodes
+                    .nodes_of(&target)
                     .change(entry, Some(mode), None, None, None);
             } else if (mode ^ stat.mode) & 0o7777 != 0 {
                 return Err(Errno::EPERM);
@@ -4109,11 +4124,12 @@ fn change_generated_file(
                     mtime_ns: None,
                 });
             } else if let Some(number) = slave {
-                crate::pty::set_slave(c, number, None, uid, gid, None)?;
+                crate::pty::set_slave(c, &target, number, None, uid, gid, None)?;
             } else if let Some(entry) = node {
-                c.files.dev_nodes.change(entry, None, uid, gid, None);
+                let nodes = c.files.nodes_of(&target);
+                nodes.change(entry, None, uid, gid, None);
                 if stat.mode & 0o170000 != 0o040000 {
-                    let _ = c.files.dev_nodes.with_xattrs(entry, &mut |map| {
+                    let _ = nodes.with_xattrs(entry, &mut |map| {
                         crate::kept_xattrs::remove(map, crate::permissions::CAPS);
                     });
                 }
@@ -4124,9 +4140,11 @@ fn change_generated_file(
         Change::Times { touch, mtime } => {
             kernels_times(c, &target, opened, &stat, touch)?;
             if let Some(entry) = node {
-                c.files.dev_nodes.change(entry, None, None, None, mtime);
+                c.files
+                    .nodes_of(&target)
+                    .change(entry, None, None, None, mtime);
             } else if let Some(number) = slave {
-                crate::pty::set_slave(c, number, None, None, None, mtime)?;
+                crate::pty::set_slave(c, &target, number, None, None, None, mtime)?;
             } else if opened
                 .and_then(|d| crate::sysctl::opened_gone(&*d.file))
                 .map_or(sysctl || !target.starts_with(b"/proc/sys/"), |gone| !gone)
@@ -4366,11 +4384,22 @@ pub(crate) fn generated_source(
         flags,
         shallow: false,
         mount_namespace: None,
-        instance: view.as_ref().map_or(0, |view| view.device),
+        // A devpts `mount` made is the file system of its device, as its
+        // first mount has it ([`devpts_root`]).
+        instance: match &view {
+            Some(view) => view.device,
+            None if kind == "devpts" => {
+                crate::pty::Devpts::at(&c.files.devpts, &p).map_or(0, |devpts| devpts.device())
+            }
+            None => 0,
+        },
         kept: match view {
             Some(view) => Some(view.kept_again()),
             None if kind == "proc" => Some(crate::proc_mounts::Super::kept(&c.files.proc_super)),
-            None if kind == "devpts" => Some(crate::pty::Devpts::kept(&c.files.devpts)),
+            None if kind == "devpts" => {
+                let devpts = crate::pty::Devpts::at(&c.files.devpts, &p).ok_or(Errno::ENOENT)?;
+                Some(crate::pty::Devpts::kept(&devpts))
+            }
             None if kind == "devtmpfs" => Some(crate::mounts::DevSuper::kept(&c.files.dev_super)),
             None => None,
         },
@@ -4591,6 +4620,31 @@ pub(crate) fn devtmpfs_root(
         backing: Some(dev_backing(c)),
     })
 }
+/// The root of the new devpts `devpts` (`devpts_fill_super`), mounted with
+/// the flags `flags` ([`paludarium_vfs::mount_flags`]): the kernel has its
+/// files below [`crate::pty::Devpts::root`], and it is the file system of
+/// the devpts's device.
+pub(crate) fn devpts_root(
+    c: &Context<'_>,
+    flags: u32,
+    devpts: &Arc<crate::pty::Devpts>,
+) -> paludarium_vfs::GeneratedSource {
+    let nodes = devpts.nodes(&c.files.dev_nodes);
+    paludarium_vfs::GeneratedSource {
+        kind: "devpts",
+        options: "",
+        device: 0,
+        base: devpts.root(),
+        path: b"/".to_vec(),
+        stat: nodes.stat(crate::devices::Entry::Pts),
+        flags,
+        shallow: false,
+        mount_namespace: None,
+        instance: devpts.device(),
+        kept: Some(crate::pty::Devpts::kept(devpts)),
+        backing: None,
+    }
+}
 /// The root of a new proc file system (`proc_fill_super`): the files of
 /// the kernel's own `/proc`, with its `stat` and device, mounted with the
 /// flags `flags` ([`paludarium_vfs::mount_flags`]), showing PID namespace
@@ -4701,9 +4755,14 @@ pub(crate) fn takes_no_mount(
 /// `nodev`, `noexec` and `relatime`, `/dev/pts` `nosuid`, `noexec` and
 /// `relatime`, and `/dev` (a devtmpfs) `nosuid`, `noexec` and `relatime`,
 /// as systemd mounts it.
-fn generated_mount(p: &[u8]) -> Option<(&'static str, &'static [u8], u32)> {
+fn generated_mount(p: &[u8]) -> Option<(&'static str, &[u8], u32)> {
     use paludarium_vfs::mount_flags as mnt;
     let quiet = mnt::NOSUID | mnt::NOEXEC | mnt::RELATIME;
+    // A devpts `mount` made is no mount of the kernel's own: its root, and
+    // the flags a mount has that was given none.
+    if let Some((_, rest)) = crate::devices::pts_made(p) {
+        return Some(("devpts", &p[..p.len() - rest.len()], mnt::RELATIME));
+    }
     [
         ("proc", &b"/proc"[..], quiet | mnt::NODEV),
         ("devpts", b"/dev/pts", quiet),
@@ -4926,6 +4985,9 @@ pub(crate) fn mount_at(
     // One opened through a mount of a generated file names that mount,
     // where it is (`fsmount`'s own, a bind's).
     let d = *c.files.starting_descriptor(dir)?;
+    if !shows_its_devpts(c.files, &d) {
+        return Err(Errno::ENOENT);
+    }
     mount_path_in(c, (-100i32) as u64, d.shown.unwrap_or(d.path), false)
 }
 /// Whether the file of descriptor `fd` is on one of the kernel's internal
@@ -6757,10 +6819,11 @@ fn directory_entries(
         _ if crate::devices::entry(&d.path) == Some(crate::devices::Entry::Mqueue) => {
             crate::mqueue::mounted_entries(c, crate::devices::directory_stat().inode)
         }
-        _ if crate::devices::entry(&d.path) == Some(crate::devices::Entry::Pts) => c
-            .files
-            .devpts
-            .entries(crate::devices::directory_stat().inode),
+        _ if crate::devices::entry(&d.path) == Some(crate::devices::Entry::Pts) => {
+            crate::pty::Devpts::at(&c.files.devpts, &d.path)
+                .ok_or(Errno::ENOENT)?
+                .entries(crate::devices::directory_stat().inode)
+        }
         _ => c.files.fs().read_dir(&Route::from_root(&d.path[..]))?,
     };
     // Asked for with the first entry, which the last call has none of.
@@ -11067,6 +11130,20 @@ pub(crate) fn descriptor_device_in(fs: &dyn FileSystem, d: &Descriptor) -> u64 {
     if let Some(told) = d.told.as_ref().filter(|_| !crate::mqueue::is_its(&*d.file)) {
         return told.device();
     }
+    // A file of a devpts `mount` made is on that devpts's superblock: the
+    // one of the mount it was opened on, or for a slave a master found from
+    // elsewhere (`TIOCGPTPEER`), of its terminal's devpts.
+    if crate::devices::pts_made(&d.path).is_some() {
+        let held = d.keeps.as_ref().map(|pin| pin.mount());
+        let made = |path: &[u8]| crate::devices::pts_made(path).map(|(made, _)| made);
+        let held = held.filter(|mount| mount.kernels_root().and_then(made) == made(&d.path));
+        if let Some(device) = held
+            .and_then(|mount| mount.generated_device())
+            .or_else(|| crate::pty::device_of(&d.file))
+        {
+            return device;
+        }
+    }
     if !d.path.is_empty() {
         let device = d.file.mount_device().unwrap_or_else(|| {
             // A file the kernel makes in `/proc` is on that mount, whatever
@@ -11114,6 +11191,9 @@ fn metadata_on(c: &Context<'_>, path: &Route, follow: bool) -> Result<(FileStat,
 fn shown_device(c: &Context<'_>, path: &[u8], device: u64) -> u64 {
     if in_proc(path) {
         proc_device(c, device)
+    } else if crate::devices::pts_made(path).is_some() {
+        // A devpts `mount` made has its own, wherever a mount shows it.
+        crate::pty::Devpts::at(&c.files.devpts, path).map_or(device, |pts| pts.device())
     } else {
         device
     }
@@ -15282,6 +15362,21 @@ pub(crate) fn name_gone(file: &dyn FileHandle, path: &[u8]) -> bool {
 pub(crate) fn in_net(path: &[u8]) -> bool {
     path.windows(5).any(|part| part == b"/net/") && !path.starts_with(b"/proc/sys/")
 }
+/// Whether the place the file of `d` was opened at still shows the devpts
+/// `mount` made that the file is in, by a mount of the devpts or of one
+/// file of it: a walk that goes on from that place
+/// finds nothing where the mount is gone from it, or another is there. So
+/// for any other file.
+pub(crate) fn shows_its_devpts(files: &Files, d: &Descriptor) -> bool {
+    let (Some((made, _)), Some(place)) = (crate::devices::pts_made(&d.path), d.shown.as_deref())
+    else {
+        return true;
+    };
+    // The mount there is of that devpts: of its root, or of one file of it.
+    let of = |root: &[u8]| crate::devices::pts_made(root).map(|(made, _)| made);
+    let there = files.namespaced().held_mount(place, false);
+    there.is_some_and(|mount| mount.kernels_root().and_then(of) == Some(made))
+}
 /// Fills number `n` with the slave `file` at `path` that an open with `flags`
 /// of its master's (`TIOCGPTPEER`) gave, at the place `shown` if its devpts
 /// is mounted elsewhere, on the mount that it `keeps`, and tells the watches of
@@ -16652,7 +16747,9 @@ fn may_write_directory(c: &Context<'_>, p: &[u8], stat: &FileStat) -> Result<(),
 fn a_device(c: &Context<'_>, path: &[u8]) -> bool {
     use crate::devices::Entry;
     match crate::devices::entry(path) {
-        Some(Entry::Slave(number)) => number.is_some_and(|n| c.files.devpts.named(n).is_some()),
+        Some(Entry::Slave(number)) => number.is_some_and(|n| {
+            crate::pty::Devpts::at(&c.files.devpts, path).is_some_and(|pts| pts.named(n).is_some())
+        }),
         Some(Entry::Device(_) | Entry::Ptmx { .. } | Entry::Userfaultfd | Entry::Tty) => true,
         _ => false,
     }
@@ -16733,9 +16830,9 @@ fn open_path(
         let (stat, ..) = generated_stat(c, p, true)?.ok_or(Errno::ENOENT)?;
         let node = match entry {
             crate::devices::Entry::Slave(Some(index)) => {
-                Inode::Slave(crate::pty::SlaveNode::named(c, index)?)
+                Inode::Slave(crate::pty::SlaveNode::named(c, p, index)?)
             }
-            _ => Inode::Device(crate::devices::Node::new(entry, &c.files.dev_nodes)),
+            _ => Inode::Device(crate::devices::Node::new(entry, &c.files.nodes_of(p))),
         };
         let file = Shown::Node(stat, node);
         return Ok((Arc::new(PathOnly { file, flags }), p.to_vec()));
@@ -16760,12 +16857,12 @@ fn open_path(
             crate::devices::Entry::Ptmx { devpts } => {
                 crate::permissions::permission(
                     &c.process.credentials,
-                    &c.files.dev_nodes.stat(entry),
+                    &c.files.nodes_of(p).stat(entry),
                     open_mask(flags),
                 )?;
                 let place =
                     crate::proc_mounts::reached(p).map(crate::proc_mounts::Through::into_place);
-                crate::pty::open_master(c, flags, devpts, place)?
+                crate::pty::open_master(c, flags, devpts.then_some(&p[..]), place)?
             }
             // `may_open`'s `inode_permission` of the mode and owner the
             // terminal has now, before `tty_open` looks at its state.
@@ -16777,7 +16874,7 @@ fn open_path(
                         open_mask(flags),
                     )?;
                 }
-                crate::pty::open_named(c, n, flags)?
+                crate::pty::open_named(c, p, n, flags)?
             }
             // No controlling terminal here, in the session outside the
             // emulator: the host's `/dev/tty` where a mount shows it, else
@@ -16795,14 +16892,15 @@ fn open_path(
             // `may_open` of the mode `/dev` or `/dev/pts` has now, and an
             // `fstat` that shows it as it is then.
             crate::devices::Entry::Directory | crate::devices::Entry::Pts => {
+                let nodes = c.files.nodes_of(p);
                 if flags & O_PATH == 0 {
                     crate::permissions::permission(
                         &c.process.credentials,
-                        &c.files.dev_nodes.stat(entry),
+                        &nodes.stat(entry),
                         open_mask(flags),
                     )?;
                 }
-                let nodes = Arc::clone(&c.files.dev_nodes);
+                let of = Arc::clone(&nodes);
                 let names = c.files.dev_names.clone();
                 let stat = move || match entry {
                     crate::devices::Entry::Pts => nodes.stat(entry),
@@ -16810,7 +16908,7 @@ fn open_path(
                 };
                 Arc::new(
                     crate::proc::OwnDirectory::opened(flags, stat())
-                        .of_devices(crate::devices::Node::new(entry, &c.files.dev_nodes))
+                        .of_devices(crate::devices::Node::new(entry, &of))
                         .stat_from(Arc::new(stat)),
                 )
             }
@@ -17583,8 +17681,8 @@ fn kept_by_folder(
     let root = mount.kernels_root()?;
     const SHM: &[u8] = b"/dev/shm";
     let base = |path: &[u8]| match path.strip_prefix(SHM) {
-        Some([] | [b'/', ..]) => Some(SHM),
-        _ => generated_mount(path).map(|(_, base, _)| base),
+        Some([] | [b'/', ..]) => Some(SHM.to_vec()),
+        _ => generated_mount(path).map(|(_, base, _)| base.to_vec()),
     };
     let top = if scoped { &folder[..] } else { root };
     let names = |text: &[u8]| -> Vec<Vec<u8>> {
@@ -17625,7 +17723,7 @@ fn kept_by_folder(
             }
         }
         // Its files are a guest's, links among them.
-        if base(&at) == Some(SHM) {
+        if base(&at).as_deref() == Some(SHM) {
             return None;
         }
         at = next;
@@ -18176,7 +18274,19 @@ fn landlock_before_open_at(
                 paludarium_host::fs::lets_read(flags),
                 paludarium_host::fs::lets_write(flags),
             );
-            let rights = crate::landlock::open(c, &target, &stat, read, write, false)?;
+            // A file of a devpts `mount` made is asked for where the call
+            // found it, as [`landlock_peer`] asks: the kernel's own name
+            // of it is on no mount.
+            let place = crate::devices::pts_made(&target)
+                .and_then(|_| crate::proc_mounts::reached(&target))
+                .map(|through| Route::from_root(through.into_place()));
+            let rights = match place {
+                Some(place) => {
+                    let named = |p: &Route| identity(c, if *p == place { &target } else { p });
+                    crate::landlock::open_as(c, &named, &place, &stat, (read, write, false))?
+                }
+                None => crate::landlock::open(c, &target, &stat, read, write, false)?,
+            };
             if flags & 512 != 0
                 && stat.mode & 0o170000 == 0o100000
                 && rights & crate::landlock::TRUNCATE == 0
@@ -21091,7 +21201,7 @@ fn known_stat(
             known_stat(c, &Route::from_root(target), follow)
         }
         Some(crate::devices::Entry::Slave(number)) => {
-            let stat = crate::pty::slave_stat(c, number.ok_or(Errno::ENOENT)?)?;
+            let stat = crate::pty::slave_stat(c, path, number.ok_or(Errno::ENOENT)?)?;
             Ok(Some((stat, device(c, path), SMALL_BLOCK_SIZE)))
         }
         Some(crate::devices::Entry::Mqueue) => Ok(Some((
@@ -21107,7 +21217,7 @@ fn known_stat(
         Some(
             entry @ (crate::devices::Entry::Pts | crate::devices::Entry::Ptmx { devpts: true }),
         ) => Ok(Some((
-            c.files.dev_nodes.stat(entry),
+            c.files.nodes_of(path).stat(entry),
             device(c, path),
             SMALL_BLOCK_SIZE,
         ))),

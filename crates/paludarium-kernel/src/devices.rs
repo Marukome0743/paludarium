@@ -78,9 +78,46 @@ fn inode(entry: Entry) -> u64 {
         .position(|&(_, e)| e == entry)
         .map_or(DIRECTORY_INODE, |i| i as u64 + 2)
 }
+/// Where the machine's own devpts is.
+const PTS: &[u8] = b"/dev/pts";
+/// What the name of the root of a devpts `mount` made starts with, below
+/// [`PTS`], before its number.
+const MADE: &[u8] = b"/\0p";
+/// The root of the devpts file system `mount` made as the one with the
+/// number `made` (0 is the machine's own, `/dev/pts`), as the kernel names
+/// it: a path no program can name, since a name it gives ends at its first
+/// NUL, and a name the kernel walks may only start with one
+/// ([`paludarium_vfs::normalize_path`]). The letter after the NUL keeps it
+/// apart from the root of a detached tree of mounts, which is a NUL and a
+/// number alone. The files of that file system are below it, by their names.
+pub(crate) fn pts_root(made: u64) -> Vec<u8> {
+    match made {
+        0 => PTS.to_vec(),
+        made => [PTS, MADE, made.to_string().as_bytes()].concat(),
+    }
+}
+/// The number of the devpts `mount` made that `path` is in
+/// ([`pts_root`]), and its path from that file system's root (none for the
+/// root itself); `None` for a path anywhere else, the machine's own
+/// `/dev/pts` too.
+pub(crate) fn pts_made(path: &[u8]) -> Option<(u64, &[u8])> {
+    let named = path.strip_prefix(PTS)?.strip_prefix(MADE)?;
+    let digits = named.iter().take_while(|b| b.is_ascii_digit()).count();
+    let rest = &named[digits..];
+    if !rest.is_empty() && rest[0] != b'/' {
+        return None;
+    }
+    let made = std::str::from_utf8(&named[..digits]).ok()?.parse().ok()?;
+    Some((made, rest))
+}
 pub(crate) fn entry(path: &[u8]) -> Option<Entry> {
     if path == b"/dev" || path == b"/dev/" {
         return Some(Entry::Directory);
+    }
+    // A file of a devpts `mount` made is what the same name is in the
+    // machine's own; whose it is, the path tells ([`pts_made`]).
+    if let Some((_, rest)) = pts_made(path) {
+        return entry(&[PTS, rest].concat());
     }
     let name = path.strip_prefix(b"/dev/")?;
     if name == b"pts/" {
@@ -133,9 +170,10 @@ pub(crate) fn directory_stat() -> FileStat {
     }
 }
 /// What `chmod`, `chown` and `utimensat` changed of `/dev`'s own nodes and
-/// of devpts's directory and `ptmx`, one devtmpfs and one devpts for the
-/// whole machine, by whose the node is and its inode: Linux keeps them in
-/// the node's inode for as long as the machine runs.
+/// of a devpts's directory and `ptmx`, by whose the node is and its inode:
+/// one for the machine's devtmpfs and the devpts it starts with, and one
+/// for each devpts `mount` made ([`crate::pty::Devpts::nodes`]). Linux
+/// keeps them in the node's inode for as long as its file system lasts.
 #[derive(Default)]
 pub(crate) struct Changes {
     nodes: Mutex<BTreeMap<(bool, u64), Changed>>,
