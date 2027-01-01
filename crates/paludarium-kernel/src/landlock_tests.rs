@@ -573,6 +573,88 @@ fn a_file_made_through_links_is_asked_of_its_own_directory() {
     }
 }
 
+/// A name is asked of the directory it is made in or removed from, however
+/// the path comes there: the calls that make or remove a name answer as they
+/// do for the name given in that directory itself.
+#[test]
+fn a_name_is_asked_of_the_directory_it_is_made_or_removed_in() {
+    const MKNOD: u64 = 133;
+    const RMDIR_CALL: u64 = 84;
+    const FIFO: u64 = 0o010_644;
+    let rights = MOVE | (1 << 9) | (1 << 10) | (1 << 12);
+    // The same directory by its own name, and by a way that comes to it.
+    for way in ["/tmp/no", "/tmp/yes/l/.."] {
+        for allowed in [false, true] {
+            let mut e = Env::new();
+            for dir in ["/tmp/yes", "/tmp/no", "/tmp/no/sub", "/tmp/no/old"] {
+                assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+            }
+            for file in [
+                "/tmp/no/file",
+                "/tmp/no/from",
+                "/tmp/yes/own",
+                "/tmp/yes/out",
+            ] {
+                assert!(e.on(OPEN, file, [0o101, 0o644]) >= 0);
+            }
+            assert_eq!(e.two(SYMLINK, "/tmp/no/sub", "/tmp/yes/l"), 0);
+            let rules = [("/tmp/yes", rights), ("/tmp/no", rights)];
+            e.restrict(&[(rights, &rules[..1 + usize::from(allowed)])]);
+            let at = |name: &str| format!("{way}/{name}");
+            let socket = e.unix(STREAM);
+            let (path, len) = e.address(0x50, &at("socket"));
+            let got = [
+                e.on(MKDIR, &at("made"), [0o755, 0]),
+                e.on(MKNOD, &at("fifo"), [FIFO, 0]),
+                e.two(SYMLINK, "to", &at("link")),
+                e.two(LINK, "/tmp/yes/own", &at("hard")),
+                e.two(RENAME, "/tmp/yes/out", &at("in")),
+                e.two(RENAME, &at("from"), "/tmp/yes/taken"),
+                e.call(BIND, [socket, path, len, 0, 0]),
+                e.on(UNLINK, &at("file"), [0, 0]),
+                e.on(RMDIR_CALL, &at("old"), [0, 0]),
+            ];
+            let want = if allowed { 0 } else { EACCES };
+            assert_eq!(got, [want; 9], "{way}, allowed {allowed}");
+        }
+    }
+}
+
+/// What a walk refuses on the way to a name is told before Landlock is
+/// asked of a directory the walk does not come to: a file that is no
+/// directory, and a link on a mount that follows none.
+#[test]
+fn a_way_that_the_walk_refuses_is_told_before_landlock() {
+    const RMDIR_CALL: u64 = 84;
+    const MOUNT: u64 = 165;
+    const ENOTDIR: i64 = -20;
+    const ELOOP: i64 = -40;
+    let mut e = Env::new();
+    for dir in ["/tmp/yes", "/tmp/no", "/tmp/no/sub", "/tmp/held"] {
+        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+    }
+    for file in ["/tmp/no/f", "/tmp/no/sub/f", "/tmp/no/x"] {
+        assert!(e.on(OPEN, file, [0o101, 0o644]) >= 0);
+    }
+    assert_eq!(e.two(SYMLINK, "/tmp/no/f", "/tmp/yes/fl"), 0);
+    assert_eq!(e.two(SYMLINK, "/tmp/no/sub", "/tmp/yes/l"), 0);
+    // A mount that follows no link, with a link in it.
+    let (kind, at) = (e.put(0, "tmpfs"), e.put(1, "/tmp/held"));
+    assert_eq!(e.call(MOUNT, [kind, at, kind, 256, 0]), 0);
+    assert_eq!(e.two(SYMLINK, "/tmp/no/sub", "/tmp/held/l"), 0);
+    let rights = MOVE | (1 << 12);
+    e.restrict(&[(rights, &[("/tmp/yes", rights), ("/tmp/held", rights)])]);
+    let got = [
+        e.on(MKDIR, "/tmp/yes/fl/../made", [0o755, 0]),
+        e.two(SYMLINK, "to", "/tmp/yes/fl/../link"),
+        e.on(UNLINK, "/tmp/yes/fl/../x", [0, 0]),
+        e.on(RMDIR_CALL, "/tmp/yes/l/f/..", [0, 0]),
+        e.on(MKDIR, "/tmp/held/l/../made", [0o755, 0]),
+        e.on(UNLINK, "/tmp/held/l/../x", [0, 0]),
+    ];
+    assert_eq!(got, [ENOTDIR, ENOTDIR, ENOTDIR, ENOTDIR, ELOOP, ELOOP]);
+}
+
 /// A read-only mount where links lead is told before Landlock is asked, and
 /// a link is read from the caller's root.
 #[test]
