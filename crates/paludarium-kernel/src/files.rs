@@ -8092,17 +8092,27 @@ fn send(
         return Err(Errno::EBADF);
     }
     let pipe = crate::sockets::pipe(&output);
-    // A file with no read to give is refused first by the greatest size of
-    // a file of /proc, which either of the two may be: bytes that would
-    // end past it are `EOVERFLOW` from it on, and not counted, and are cut
-    // to it from before it.
+    // A file with no read to give, and a plain file, are refused first by
+    // the greatest size of a file of /proc, which the output may be, and
+    // the first of them too: bytes that would end past it are `EOVERFLOW`
+    // from it on, and not counted, and are cut to it from before it.
     let no_read = gives_no_read(&input);
+    // A plain file: a regular one that no kernel made. Asked only where
+    // one of the two files is of the kernel, and where nothing is sent.
+    let plain = |regular: bool| {
+        no_read.is_none() && regular && !made_by_kernel(&input) && !crate::mqueue::is_queue(&*input)
+    };
+    let regular = || {
+        input
+            .stat()
+            .is_ok_and(|source| source.mode & 0o170000 == REGULAR)
+    };
     let most = [&input, &output]
         .into_iter()
         .filter(|file| made_by_kernel(file))
         .map(most_bytes)
         .min()
-        .filter(|_| no_read.is_some());
+        .filter(|_| no_read.is_some() || plain(regular()));
     let count = match most {
         Some(most) if from.saturating_add(count) > most => {
             if from >= most {
@@ -8168,15 +8178,22 @@ fn send(
     if source.mode & 0o170000 != REGULAR || queue && pipe.is_none() {
         return Err(Errno::EINVAL);
     }
-    let count = match queue {
+    let limited = match queue {
         true => count,
         false => count.min(read_limit(&input, &source).saturating_sub(from)),
     };
-    if count == 0 {
+    if limited == 0 {
+        // Bytes asked of a plain file that has none there are refused, and
+        // not counted, where what is no pipe has no room for them after
+        // its position.
+        if pipe.is_none() && plain(true) {
+            area(&output, count, output.seek(0, 1).unwrap_or(0))?;
+        }
         // The file is not looked at again after a wait for the pipe, nor
         // is its position touched: what it grew by meanwhile is not sent.
         return nothing(c);
     }
+    let count = limited;
     if !has_write_iter(&*output) {
         return Err(Errno::EINVAL);
     }
