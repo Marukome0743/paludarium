@@ -256,6 +256,26 @@ impl Walks {
         above.start = place.start.clone();
         Some(above)
     }
+    /// `place` on the topmost of the mounts on it, for the directory a walk
+    /// started in on a mount below one that covers it since: where a `..`
+    /// leads that stays there, at the root of all or of a process.
+    ///
+    /// None where nothing is on it, for a place with no start, which is
+    /// walked from the root, and for one below the start directory: the names
+    /// to it are looked up from the start and come into what covers them, so
+    /// what is on its path on the start's mount may be a mount the walk is
+    /// not on. None too at the root of a tree that was taken off, where a
+    /// lookup stays.
+    #[must_use]
+    pub fn into_cover(&self, place: &Route) -> Option<Route> {
+        let (on, at) = place.start()?;
+        let tree_root = crate::namespace::detached(at) && !at[2..].contains(&b'/');
+        if place.path != at || tree_root {
+            return None;
+        }
+        let top = self.0.over(on, at)?;
+        (top.unique() != on.unique()).then(|| Route::on(top, at.to_vec()))
+    }
     /// Where `..` leads from `place`, a path as [`Route::climb`] takes: the
     /// directory that holds it, and on into what is mounted on that one. Like
     /// [`Route::climb`] while that directory is inside the one the walk
@@ -273,9 +293,7 @@ impl Walks {
     #[must_use]
     pub fn up(&self, place: &Route) -> Option<Route> {
         if place.path == b"/" {
-            let (on, at) = place.start()?;
-            let top = self.0.over(on, at)?;
-            return (top.unique() != on.unique()).then(|| Route::on(top, at.to_vec()));
+            return self.into_cover(place);
         }
         let mut above = place.clone();
         above.climb();
