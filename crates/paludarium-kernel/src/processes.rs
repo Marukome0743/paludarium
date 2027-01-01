@@ -78,6 +78,28 @@ impl Dumpable {
     }
 }
 
+/// A [`Dumpable`] that the processes sharing their memory have in common:
+/// each of them reads what any of them set. It is read and set in the
+/// process table's lock, where a process comes to point at one.
+#[derive(Clone, Debug)]
+struct Shared(Arc<std::sync::atomic::AtomicU8>);
+
+impl Shared {
+    fn new(value: Dumpable) -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicU8::new(value as u8)))
+    }
+    fn get(&self) -> Dumpable {
+        match self.0.load(Ordering::SeqCst) {
+            1 => Dumpable::User,
+            2 => Dumpable::Root,
+            _ => Dumpable::Disable,
+        }
+    }
+    fn set(&self, to: Dumpable) {
+        self.0.store(to as u8, Ordering::SeqCst);
+    }
+}
+
 /// Whom a process let attach to it with Yama's `PR_SET_PTRACER`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ptracer {
@@ -132,8 +154,12 @@ struct Entry {
     /// The IDs of the last of its threads to exit, which its children's
     /// parent-death signals come from.
     last_thread: Option<(u32, TaskIds)>,
-    /// PR_SET_DUMPABLE, recorded for PR_GET_DUMPABLE.
-    dumpable: Dumpable,
+    /// How dumpable the process is (PR_SET_DUMPABLE, PR_GET_DUMPABLE): one
+    /// value for all the processes that share their memory, which point at
+    /// the same one from when each is added ([`Processes::insert`]) until it
+    /// runs a program ([`Processes::executed_as`]) or is gone. One that has
+    /// ended has it still, with whatever those that go on set.
+    dumpable: Shared,
     /// The user namespace its program runs in, where a reader of an
     /// undumpable process needs `CAP_SYS_PTRACE` (Linux's
     /// `exec_state->user_ns`): set at exec, kept across fork.
@@ -631,7 +657,7 @@ impl Processes {
                     limits: DEFAULT_LIMITS,
                     death_signals: BTreeMap::new(),
                     last_thread: None,
-                    dumpable: Dumpable::User,
+                    dumpable: Shared::new(Dumpable::User),
                     exec_user: crate::users::UserNs::default(),
                     stop_report: None,
                     continue_report: false,
@@ -1037,7 +1063,7 @@ impl Processes {
         pid: u32,
         (parent, maker): (u32, u32),
         group: Arc<ThreadGroup>,
-        (exit_signal, vfork): (Option<i32>, Option<Arc<AtomicBool>>),
+        (exit_signal, vfork, shares_memory): (Option<i32>, Option<Arc<AtomicBool>>, bool),
         task: TaskCharge,
         space: Arc<Namespace>,
     ) {
@@ -1049,7 +1075,7 @@ impl Processes {
                         pid,
                         0,
                         DEFAULT_LIMITS,
-                        (Dumpable::User, Default::default()),
+                        (Shared::new(Dumpable::User), Default::default()),
                         (0, 0),
                         (None, self.autogroups.make()),
                     )
@@ -1059,7 +1085,16 @@ impl Processes {
                         p.pgid,
                         p.sid,
                         p.limits(),
-                        (p.dumpable, p.exec_user.clone()),
+                        (
+                            // In the table's lock: the child is never seen
+                            // with another value than its maker's.
+                            if shares_memory {
+                                p.dumpable.clone()
+                            } else {
+                                Shared::new(p.dumpable.get())
+                            },
+                            p.exec_user.clone(),
+                        ),
                         p.oom,
                         (p.terminal.clone(), Arc::clone(&p.autogroup)),
                     )
@@ -1141,16 +1176,17 @@ impl Processes {
                 Ok(None)
             }
             2 => Ok(Some(entry.death_signals.get(&tid).copied().unwrap_or(0))),
-            // PR_GET_DUMPABLE, PR_SET_DUMPABLE
+            // PR_GET_DUMPABLE, PR_SET_DUMPABLE: of the process and each that
+            // shares its memory.
             // PR_GET_DUMPABLE gives 2 too, which PR_SET_DUMPABLE does not
             // take (`EINVAL`).
-            3 => Ok(Some(entry.dumpable as i32)),
+            3 => Ok(Some(entry.dumpable.get() as i32)),
             4 if a[1] <= 1 => {
-                entry.dumpable = if a[1] == 1 {
+                entry.dumpable.set(if a[1] == 1 {
                     Dumpable::User
                 } else {
                     Dumpable::Disable
-                };
+                });
                 Ok(None)
             }
             // PR_SET_CHILD_SUBREAPER, PR_GET_CHILD_SUBREAPER (written out by
@@ -1556,14 +1592,14 @@ impl Processes {
     }
     /// An effective or filesystem ID of thread `tid` changed, or it gained
     /// a capability ([`crate::credentials::Credentials::resets_dumpable`]):
-    /// its process becomes as dumpable as `fs.suid_dumpable` says (0, undumpable, by
-    /// default) and the thread forgets its parent-death signal, as Linux's
-    /// `commit_creds` does.
+    /// its process, and each that shares its memory, becomes as dumpable as
+    /// `fs.suid_dumpable` says (0, undumpable, by default), and the thread
+    /// forgets its parent-death signal, as Linux's `commit_creds` does.
     pub(crate) fn credentials_changed(&self, pid: u32, tid: u32) {
         let after = Dumpable::after_change(self.sysctls.suid_dumpable());
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = entries.get_mut(&pid) {
-            entry.dumpable = after;
+            entry.dumpable.set(after);
             entry.death_signals.remove(&tid);
         }
     }
@@ -1721,7 +1757,9 @@ impl Processes {
         };
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = entries.get_mut(&pid) {
-            entry.dumpable = dumpable;
+            // The program has a value of its own: those that shared the
+            // memory it left keep theirs.
+            entry.dumpable = Shared::new(dumpable);
             entry.exec_user = exec_user;
             if forget_death_signal {
                 entry.death_signals.clear();
@@ -1920,7 +1958,7 @@ impl Processes {
             rss_limit: entry.limits[5].0,
             queue_limit: entry.limits[crate::sigpending::RLIMIT_SIGPENDING].0,
             limits: entry.limits(),
-            dumpable: entry.dumpable,
+            dumpable: entry.dumpable.get(),
             exec_user: entry.exec_user.clone(),
             zombie: entry.status.is_some(),
             exit_code: wait_code(entry.status, entry.dumped, &entry.group),
@@ -2727,7 +2765,7 @@ impl Processes {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = entries.get(&pid)?;
         let limit = entry.limits[4].0;
-        (entry.dumpable.user() && limit >= crate::coredump::MIN_LIMIT).then_some(limit)
+        (entry.dumpable.get().user() && limit >= crate::coredump::MIN_LIMIT).then_some(limit)
     }
     /// Who `pid` is, for its core, whose leader has the IDs `leader`.
     pub(crate) fn core_identity(
@@ -3942,7 +3980,7 @@ pub(crate) struct Described {
     /// Its process's parent.
     pub parent: u32,
     pub credentials: crate::credentials::Credentials,
-    /// How dumpable its process is, or was as it ended.
+    /// How dumpable its process is; one that has ended has the value still.
     pub dumpable: Dumpable,
 }
 /// What pidfs keeps of a task that pidfds name (Linux's `struct
@@ -4093,7 +4131,7 @@ impl PidFd {
             pid,
             parent: entry.parent,
             credentials,
-            dumpable: entry.dumpable,
+            dumpable: entry.dumpable.get(),
         })
     }
     /// What `/proc/self/fdinfo` adds for it, as Linux's
@@ -5844,6 +5882,7 @@ impl Kernel {
             (
                 (flags & CLONE_PARENT == 0).then_some((flags & 0xff) as i32),
                 release.clone(),
+                flags & 0x100 != 0,
             ),
             task,
             space,
@@ -6199,7 +6238,7 @@ impl Kernel {
     /// Whether the caller may read a thread of another process, as Linux's
     /// `__ptrace_may_access` with `PTRACE_MODE_READ_REALCREDS` decides
     /// ([`crate::credentials::Credentials::may_read_task`] with the real
-    /// IDs). A zombie keeps the dumpability it had, as Linux 7.1 and later
+    /// IDs). A zombie keeps its dumpability, as Linux 7.1 and later
     /// keep it in the task's `exec_state` (before, a task with no `mm`
     /// skipped the check).
     fn may_read(

@@ -836,7 +836,8 @@ kernel.
   `get_robust_list` gives another process's thread's head to a caller that may
   read it, as Linux's `ptrace_may_access` with `PTRACE_MODE_READ_REALCREDS`
   decides (`EPERM` before the addresses are written), and 0 for a zombie. A
-  zombie keeps the dumpability it had for that check, and for `kcmp`,
+  zombie keeps its dumpability (with what the processes still in the memory
+  it shared set after it) for that check, and for `kcmp`,
   `pidfd_getfd`, `migrate_pages` and `move_pages`, as Linux 7.1 and later keep
   it (before, a process with no memory left skipped it).
 
@@ -6707,7 +6708,7 @@ kernel.
   process with no memory before they check the reader, nor does its
   `smaps_rollup` (`ESRCH` for any reader, `smaps_rollup_open`), as for a
   leader that ended before its other threads. Its files stay its
-  own, as in Linux master (see limitations), or root's if it was not dumpable,
+  own, as in Linux master (see limitations), or root's while it is not dumpable,
   and a reader their mode does not let open them gets `EACCES`.
 
 - `personality` of a process or of a thread, 0400 and of size 0, is the
@@ -10152,7 +10153,13 @@ kernel.
   the process exits, even if the parent goes on, and again as each thread
   the process is then a child of exits), `PR_SET_DUMPABLE` (0 or 1, else
   `EINVAL`; `PR_GET_DUMPABLE` gives 2 too after `fs.suid_dumpable` 2 set it;
-  `execve` makes the process dumpable again, but for the cases above), `PR_SET_KEEPCAPS` (per thread, cleared
+  `execve` makes the process dumpable again, but for the cases above; processes
+  that share their memory (`vfork`, `CLONE_VM`) have one value, so each reads
+  what any of them set, by this or by a change of its IDs, from when the
+  child is made until it runs a program; one that has ended and is not
+  waited for yet has the value still, as the others set it. A `fork`'s child
+  starts with its parent's value and has its own from then on, and so has a
+  new program), `PR_SET_KEEPCAPS` (per thread, cleared
   by `execve`), the capability module's `PR_CAPBSET_READ`, `PR_CAPBSET_DROP`
   (with `CAP_SETPCAP`), `PR_GET_SECUREBITS`, `PR_SET_SECUREBITS` (which
   changes no locked bit; without `CAP_SETPCAP` only the two bits for exec's

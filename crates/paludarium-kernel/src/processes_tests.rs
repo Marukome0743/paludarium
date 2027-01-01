@@ -364,6 +364,112 @@ mod process {
         assert!(sharer.group.killed() && !child.group.killed());
         assert_eq!(child.checkpoint(&mut child_thread, &m), killed);
     }
+    /// Processes that share their memory have one dumpable value: each reads
+    /// what any of them set, by `PR_SET_DUMPABLE` or by a change of its IDs,
+    /// and whoever asks about one of them is told the same. One that has
+    /// ended has the value still, with what the other sets after it.
+    #[test]
+    fn processes_that_share_their_memory_have_one_dumpable_value() {
+        let (mut k, mut t, m) = setup();
+        let get = [3, 0, 0, 0, 0, 0];
+        let set = |to| [4, to, 0, 0, 0, 0];
+        syscall(&mut k, &mut t, &m, 56, [0x100 | 17, 0, 0, 0, 0, 0]);
+        let (mut sharer, mut sharer_thread) = k.take_child().unwrap();
+        let seen = |k: &Kernel, pid: u32| k.processes.view(pid).unwrap().dumpable as i32;
+        let other = sharer_thread.tid;
+        let both = |k: &Kernel| [seen(k, 1), seen(k, other)];
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, get), 1);
+        assert_eq!(both(&k), [1, 1]);
+
+        assert_eq!(syscall(&mut sharer, &mut sharer_thread, &m, 157, set(0)), 0);
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, get), 0);
+        assert_eq!(both(&k), [0, 0]);
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, set(1)), 0);
+        assert_eq!(syscall(&mut sharer, &mut sharer_thread, &m, 157, get), 1);
+        assert_eq!(both(&k), [1, 1]);
+
+        // A change of IDs, and the parent-death signal that it takes is the
+        // thread's own.
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, [1, 10, 0, 0, 0, 0]), 0);
+        let user = [1000, 1000, 1000, 0, 0, 0];
+        assert_eq!(syscall(&mut sharer, &mut sharer_thread, &m, 117, user), 0);
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, get), 0);
+        assert_eq!(both(&k), [0, 0]);
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, [2, DATA, 0, 0, 0, 0]), 0);
+        let mut signal = [0; 4];
+        m.read(GuestAddr(DATA), &mut signal).unwrap();
+        assert_eq!(i32::from_le_bytes(signal), 10);
+
+        // The one that ended, before it is waited for.
+        finish(&mut sharer, &mut sharer_thread, &m, ExitStatus::Exited(0));
+        assert_eq!(both(&k), [0, 0]);
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, set(1)), 0);
+        assert_eq!(both(&k), [1, 1]);
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, set(0)), 0);
+        assert_eq!(both(&k), [0, 0]);
+    }
+    /// A process is seen with its maker's value from when it is there to be
+    /// asked about, whatever it has shown of itself by then.
+    #[test]
+    fn a_new_process_is_seen_with_its_makers_value_before_it_shows_its_memory() {
+        let seen = |k: &Kernel, pid: u32| k.processes.view(pid).unwrap().dumpable as i32;
+        for shares in [false, true] {
+            let (mut k, mut t, m) = setup();
+            assert_eq!(syscall(&mut k, &mut t, &m, 157, [4, 0, 0, 0, 0, 0]), 0);
+            let flags = if shares { 0x100 | 17 } else { 17 };
+            syscall(&mut k, &mut t, &m, 56, [flags, 0, 0, 0, 0, 0]);
+            let (child, thread) = k.take_child().unwrap();
+            // As it was before it published its memory.
+            let mut public = child.group.public(thread.tid).unwrap();
+            public.memory = None;
+            child.group.publish(thread.tid, public);
+            assert_eq!(seen(&k, thread.tid), 0, "shares {shares}");
+        }
+    }
+    /// A copy of the memory (`fork`) and a new program have values of their
+    /// own.
+    #[test]
+    fn a_copy_of_the_memory_and_a_new_program_have_values_of_their_own() {
+        let (mut k, mut t, m) = exec_setup();
+        let get = [3, 0, 0, 0, 0, 0];
+        let set = |to| [4, to, 0, 0, 0, 0];
+        let seen = |k: &Kernel, pid: u32| k.processes.view(pid).unwrap().dumpable as i32;
+        // The copy starts with the value.
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, set(0)), 0);
+        let (mut copy, mut copy_thread, copy_memory) = fork(&mut k, &mut t, &m);
+        let in_copy = |k: &mut Kernel, t: &mut Thread, a| syscall(k, t, &copy_memory, 157, a);
+        assert_eq!(in_copy(&mut copy, &mut copy_thread, get), 0);
+        assert_eq!(in_copy(&mut copy, &mut copy_thread, set(1)), 0);
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, get), 0);
+        assert_eq!([seen(&k, 1), seen(&k, copy_thread.tid)], [0, 1]);
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, set(1)), 0);
+        assert_eq!(in_copy(&mut copy, &mut copy_thread, set(0)), 0);
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, get), 1);
+        assert_eq!([seen(&k, 1), seen(&k, copy_thread.tid)], [1, 0]);
+        // A change of IDs in the copy is the copy's.
+        let (mut other, mut other_thread, other_memory) = fork(&mut k, &mut t, &m);
+        let user = [1000, 1000, 1000, 0, 0, 0];
+        let changed = syscall(&mut other, &mut other_thread, &other_memory, 117, user);
+        assert_eq!(changed, 0);
+        assert_eq!([seen(&k, 1), seen(&k, other_thread.tid)], [1, 0]);
+
+        // A process in the memory that runs a program leaves it: the program
+        // is dumpable, and those in the memory it left keep their value.
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, set(0)), 0);
+        syscall(&mut k, &mut t, &m, 58, [0; 6]);
+        let (mut child, mut child_thread) = k.take_child().unwrap();
+        assert_eq!(seen(&k, child_thread.tid), 0);
+        let exec = [DATA, 0, 0, 0, 0, 0];
+        assert_eq!(syscall(&mut child, &mut child_thread, &m, 59, exec), 0);
+        let own = child.take_exec_memory().unwrap();
+        assert_eq!(syscall(&mut child, &mut child_thread, &own, 157, get), 1);
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, get), 0);
+        assert_eq!([seen(&k, 1), seen(&k, child_thread.tid)], [0, 1]);
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, set(1)), 0);
+        assert_eq!(syscall(&mut child, &mut child_thread, &own, 157, set(0)), 0);
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, get), 1);
+        assert_eq!([seen(&k, 1), seen(&k, child_thread.tid)], [1, 0]);
+    }
     /// A `vfork` child that runs another program shares its parent's memory
     /// no more from when the parent goes on.
     #[test]
@@ -5426,6 +5532,44 @@ mod limits {
             syscall(&mut e, &mut et, &em, 57, [0; 6]),
             Errno::EAGAIN.to_syscall_return()
         );
+    }
+    /// A program that one of several threads runs is dumpable again, as one
+    /// that the only thread runs.
+    #[test]
+    fn a_program_that_a_thread_runs_is_dumpable_again() {
+        let (mut k, mut t, m) = exec_setup();
+        let seen = |k: &Kernel, pid: u32| k.processes.view(pid).unwrap().dumpable as i32;
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, [4, 0, 0, 0, 0, 0]), 0);
+        syscall(&mut k, &mut t, &m, 56, [THREAD, 0, 0, 0, 0, 0]);
+        let (mut e, mut et) = k.take_child().unwrap();
+        assert_eq!(seen(&k, 1), 0);
+        // The leader ends first, so execve need not wait for it.
+        k.finish_thread(&mut t, &m);
+        assert_eq!(syscall(&mut e, &mut et, &m, 59, [DATA, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(seen(&e, 1), 1);
+        let em = e.take_exec_memory().unwrap();
+        assert_eq!(syscall(&mut e, &mut et, &em, 157, [4, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(seen(&e, 1), 0);
+    }
+    /// And a process in the memory the threads left keeps the value it had.
+    #[test]
+    fn a_program_that_a_thread_runs_leaves_the_value_of_the_memory_it_left() {
+        let (mut k, mut t, m) = exec_setup();
+        let seen = |k: &Kernel, pid: u32| k.processes.view(pid).unwrap().dumpable as i32;
+        syscall(&mut k, &mut t, &m, 56, [0x100 | 17, 0, 0, 0, 0, 0]);
+        let (_sharer, sharer_thread) = k.take_child().unwrap();
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, [4, 0, 0, 0, 0, 0]), 0);
+        assert_eq!([seen(&k, 1), seen(&k, sharer_thread.tid)], [0, 0]);
+        syscall(&mut k, &mut t, &m, 56, [THREAD, 0, 0, 0, 0, 0]);
+        let (mut e, mut et) = k.take_child().unwrap();
+        // The leader ends first, so execve need not wait for it.
+        k.finish_thread(&mut t, &m);
+        assert_eq!(syscall(&mut e, &mut et, &m, 59, [DATA, 0, 0, 0, 0, 0]), 0);
+        assert_eq!([seen(&e, 1), seen(&e, sharer_thread.tid)], [1, 0]);
+        let em = e.take_exec_memory().unwrap();
+        assert_eq!(syscall(&mut e, &mut et, &em, 157, [4, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut e, &mut et, &em, 157, [4, 1, 0, 0, 0, 0]), 0);
+        assert_eq!([seen(&e, 1), seen(&e, sharer_thread.tid)], [1, 0]);
     }
     #[test]
     fn open_files_are_capped_as_by_nr_open() {
