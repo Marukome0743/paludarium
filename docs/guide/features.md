@@ -4130,7 +4130,8 @@ kernel.
   `fsopen("devpts")` makes one the same way, its `fsconfig` parameters
   being those options (a `source` among them is the name the mount shows),
   and `fsmount` gives its mount, whose `ptmx` opens
-  before the mount has a place; the user namespace of the caller of
+  before the mount has a place (its master then opens its terminal, by
+  `TIOCGPTPEER`, where `move_mount` put the mount since); the user namespace of the caller of
   `fsopen` is the one asked for `CAP_SYS_ADMIN` when it is made, and owns
   it. Its `ptmx`, which has the filesystem user and group
   of the caller of `mount` or of `FSCONFIG_CMD_CREATE`, opens a terminal of it, and so does the `ptmx`
@@ -4138,6 +4139,10 @@ kernel.
   copies `open_tree` and a new mount namespace make, show the same
   terminals; a remount of any of them changes that devpts alone. The
   terminals of every devpts count together against the most a machine has.
+  A file opened through the link of a directory's descriptor
+  (`/proc/self/fd/N/name`) is the one an `openat` from that directory
+  finds: on the devpts's device, named where the devpts is mounted, and
+  keeping its mount in use.
   `umount2` of it while a file on it is open is `EBUSY`; detached with
   `MNT_DETACH`, it stays for as long as a terminal of it or a file on it is
   open. A Landlock domain is asked for

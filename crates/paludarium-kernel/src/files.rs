@@ -2281,7 +2281,7 @@ impl Files {
     /// [`Self::descriptor`] for a call that does not keep the file until it
     /// ends ([`Self::hold`]).
     pub(crate) fn unheld(&self, fd: u64) -> Result<Descriptor, Errno> {
-        let d = self
+        let mut d = self
             .fds
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2289,6 +2289,9 @@ impl Files {
             .cloned()
             .ok_or(Errno::EBADF)?;
         crate::proc_mounts::enter(d.proc_view.clone());
+        if let Some(now) = self.shown_by_kept(&d) {
+            d.shown = Some(now);
+        }
         // Its mount is the one it was opened through, with the flags that
         // has now.
         if let Some(shown) = d
@@ -2299,6 +2302,22 @@ impl Files {
             crate::proc_mounts::reach(&d.path, crate::proc_mounts::Through::Place(shown.clone()));
         }
         Ok(d)
+    }
+    /// Where the mount that `d` keeps shows its file now, for a file of a
+    /// devpts `mount` or `fsopen` made: the mount may have a place since the open, or
+    /// another (`move_mount`). Read from the mount each time; none for any
+    /// other file, and while the caller's namespace has no such mount,
+    /// where [`Descriptor::shown`] stays what the open noted.
+    fn shown_by_kept(&self, d: &Descriptor) -> Option<Vec<u8>> {
+        crate::devices::pts_made(&d.path)?;
+        let root = (self.namespaced()).generated_root_on(d.keeps.as_ref()?.unique())?;
+        let below = crate::permissions::trimmed(&d.path).strip_prefix(&root.file[..])?;
+        match below {
+            [] => Some(root.place),
+            [b'/', ..] if root.place == b"/" => Some(below.to_vec()),
+            [b'/', ..] => Some([&root.place[..], below].concat()),
+            _ => None,
+        }
     }
     /// Whether another thread or process may close a descriptor here while a
     /// call uses it: it has the same table.
@@ -3473,6 +3492,21 @@ fn descriptor_directory(c: &Context<'_>, d: &Descriptor) -> Result<Route, Errno>
     let stat = d.file.stat()?;
     if stat.mode & 0o170000 != 0o040000 || d.file.as_any().is_some_and(|v| v.is::<LinkPath>()) {
         return Err(Errno::ENOTDIR);
+    }
+    // One of a devpts `mount` or `fsopen` made goes on where an `openat` from it does
+    // ([`walk_base`]): at the place its mount shows it, which finds its
+    // files on that mount again.
+    // The place is the one its mount shows now, for another task's
+    // descriptor too; one whose mount the caller's namespace does not show
+    // goes on by the kernel's own name, with no place.
+    if crate::devices::pts_made(&d.path).is_some() {
+        let mut now = d.clone();
+        if let Some(shown) = c.files.shown_by_kept(d) {
+            now.shown = Some(shown);
+        }
+        if shows_its_devpts(c.files, &now) {
+            return Ok(Route::from_root(walk_base(&now)));
+        }
     }
     let path = Route::from_root(d.file.guest_path_hint().unwrap_or_else(|| d.path.clone()));
     // The path still names the directory, or it was removed.

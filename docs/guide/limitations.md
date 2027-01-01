@@ -2523,21 +2523,11 @@ still follow 7.0 and are moving to master
   of CI's runners takes it, so the differential test leaves it out and a
   unit test has it. Once its mount is detached, an open directory of it still lists
   its names, but `openat` and the other calls that take that directory's
-  descriptor find none (`ENOENT`), where Linux opens them (in progress). A
-  file opened through the link of a directory's descriptor
-  (`/proc/self/fd/N/ptmx`) in a devpts `mount` or `fsopen` made has no place noted: a
-  master gets `ENOENT` from `TIOCGPTPEER`, where Linux opens its terminal;
-  the file does not keep the mount in use, and its link in `/proc/self/fd`
-  reads as its name from the devpts's root alone. `fstat` of a master or a
-  slave opened so gives the devpts's own device, but of a directory or an
-  `O_PATH` descriptor the device of the devpts on `/dev/pts` (in progress).
-  A master opened by the descriptor of a mount `fsmount` gave, before
-  `move_mount` gives the mount a place, opens its terminal by `TIOCGPTPEER`
-  until then, and gets `ENOENT` from it afterwards, as it keeps the place
-  it was opened at (not compared with Linux; in progress).
-  `statmount` by a descriptor (`STATMOUNT_BY_FD`) of a file or directory of
-  a devpts `mount` or `fsopen` made is `ENOENT`, where Linux describes the mount (not
-  compared; in progress). All devpts together have 4096 pairs, of which one mounted
+  descriptor find none (`ENOENT`), where Linux opens them (in progress). `statmount` by a
+  descriptor (`STATMOUNT_BY_FD`) of a file of a devpts `mount` or `fsopen`
+  made describes the mount the descriptor keeps, but is `ENOENT` once that
+  mount is detached, where Linux 7.4 still describes it, and before
+  `move_mount` gives it a place (not measured; only unit tests have these). All devpts together have 4096 pairs, of which one mounted
   from another mount namespace than the first leaves 1024, as Linux's
   `kernel.pty.max` and `kernel.pty.reserve` start (not measured). A proc file system may be mounted, or moved
   with `move_mount`, on the generated `/proc` itself. Once Linux's checks
