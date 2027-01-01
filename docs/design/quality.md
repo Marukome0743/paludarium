@@ -614,11 +614,17 @@ version. ripgrep, coreutils and brush now allow the yanked `serde`,
 (RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659); coreutils also
 allows the yanked `pin-project-lite` 0.2.17, which it locks through tokio, and
 brush the yanked `pin-project-lite` 0.2.18. Each gives its reason
-in its ignore entry. An exception that no crate matches fails the audit. So when a release's `Cargo.lock` no
+in its ignore entry. An exception that no crate matches fails the audit, and the
+build stops before the audit when the guest's `Cargo.lock` does not lock the
+exact crate version an exception names. So when a release's `Cargo.lock` no
 longer has the crate, the weekly bump (`scripts/bump-pins.py`) removes the
 exception in the same pull request. `tests/guests/programs/evidence.py`
 lists every exception, and `source-lock.json` names them with the exact crate
-versions.
+versions. The native Linux, macOS and Windows oracles check the built guests
+they receive against the build's receipt, and the receipt against
+`source-lock.json` of their own checkout: the toolchain, the target, and the
+revision and `Cargo.lock` hash of aube, ripgrep, coreutils and brush. The
+probe is this repository's own code and has no entry there.
 
 ## Acceptance before a release
 
