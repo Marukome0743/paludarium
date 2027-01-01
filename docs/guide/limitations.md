@@ -209,8 +209,8 @@ still follow 7.0 and are moving to master
   that is an unsigned `int` (`fs.nr_open`, `fs.pipe-max-size`,
   `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
   `fib_multipath_hash_fields`, `fib_multipath_use_neigh`,
-  `tcp_shrink_window`, `tcp_notsent_lowat`, `auto_flowlabels` and
-  `ip_default_ttl`) returns the bytes it read and moves the file past them
+  `tcp_shrink_window`, `tcp_notsent_lowat`, `auto_flowlabels`,
+  `ip_nonlocal_bind` and `ip_default_ttl`) returns the bytes it read and moves the file past them
   (b96b5c6708ea), where 7.0 returns the whole write's length and leaves the
   file where it was; and `icmp_ratelimit` and IPv6's `icmp/ratelimit` read
   back a negative value as written
@@ -722,9 +722,32 @@ still follow 7.0 and are moving to master
   sockets and name resolution work ([Network](./features#network)):
   - A guest serves only its own sockets, on its loopback
     ([Loopback servers](./features#loopback-servers)): neither the host nor
-    another machine can connect to it, and `bind` takes only the loopback's
-    addresses and the unspecified one (`EADDRNOTAVAIL` for any other, where
-    Linux takes each of the machine's own).
+    another machine can connect to it, and `bind` takes only the addresses
+    of the guest's network namespace and the unspecified one
+    (`EADDRNOTAVAIL` for any other, where Linux takes each of the machine's
+    own), or any address with `IP_FREEBIND`, `IP_TRANSPARENT` or
+    `ip_nonlocal_bind`.
+  - From an address its namespace does not have
+    ([`IP_FREEBIND`](./features#network)), a connection that waits is not
+    sent again when the address comes: it still ends in `ETIMEDOUT`. A
+    datagram to an IPv4 address that waits for more (`MSG_MORE`,
+    `UDP_CORK`) is checked as it is pushed: if the socket is transparent
+    no longer by then, the push is `ENETUNREACH` and the datagram is lost.
+    A disconnect keeps the address. A TCP socket bound with port 0 and
+    disconnected twice in a row loses its address with the disconnect
+    after its next connection, whatever it was bound to: a transparent
+    one's connection after that goes from the loopback's address and is
+    answered. Such a socket sends nothing
+    out through a veth end (`ENETUNREACH`), whatever its options are by
+    then, where Linux is expected to send for a transparent or an IPv6
+    one; that is not compared. Nor are, for such a socket: a transparent
+    one that sends to a multicast group (`ENETUNREACH` here); one that
+    sends into a route that rejects; the order of `ENETUNREACH` and a
+    control message's error; and `OutNoRoutes`, which that `ENETUNREACH`
+    does not count.
+  - A socket bound to an address that was there and is then taken away
+    from the namespace goes on as if it were there: it sends and connects from it
+    on the loopback. Linux 7.4 refuses each with `ENETUNREACH`.
   - A UDP socket reaches the DNS stub and the guest's own sockets on the
     loopback; a datagram to any other address is `ENETUNREACH`. One
     connected elsewhere to a peer the policy does not allow, or in
@@ -3504,7 +3527,8 @@ still follow 7.0 and are moving to master
   the four buffer files of `core`,
   `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
   `fib_multipath_hash_fields`, `fib_multipath_use_neigh`,
-  `tcp_shrink_window`, `tcp_notsent_lowat`, `auto_flowlabels`, `ip_default_ttl`, the
+  `tcp_shrink_window`, `tcp_notsent_lowat`, `auto_flowlabels`, `ip_default_ttl`,
+  `ip_nonlocal_bind`, the
   neighbour tables' parameters of `ipv4/neigh` and `ipv6/neigh`, ICMP's limits (whose
   `icmp_msgs_per_sec` and `icmp_msgs_burst` start at Linux master's 10000,
   where 7.0's start at 1000 and 50; unit tests check them, as the
