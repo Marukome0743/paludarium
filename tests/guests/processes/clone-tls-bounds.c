@@ -1,11 +1,12 @@
-/* Which addresses clone and clone3 take as the new task's fs base with
- * CLONE_SETTLS, for a new process and for a new thread, and whether the new
- * task reads that base back. The new task runs no C: its fs base is not
+/* Which addresses take as the new task's fs base, with CLONE_SETTLS, a
+ * clone of a process, a clone3 of a process and a clone of a thread, and
+ * whether the new task reads that base back. The new task runs no C: its fs base is not
  * one that C's own storage for a thread can use.
  *
  * Left out are the bases that arch_prctl takes with five levels of page
  * tables and refuses with four (from a page under bit 47 to two pages under
- * bit 56); clone was measured with four levels only. */
+ * bit 56): what clone answers for those was measured with four levels
+ * only. */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdint.h>
@@ -105,15 +106,29 @@ int main(void) {
         result = spawn(435, (long)args, sizeof args, 0, base, 0);
         told("clone3 of a process", bases[i].name, result, of_process(result));
 
-        static volatile int seen;
-        seen = 0;
+        /* One for each base: a thread that is late tells its own. */
+        static volatile int told_by[sizeof bases / sizeof *bases];
+        volatile int *seen = &told_by[i];
         char *stack = mmap(0, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        result = spawn(56, THREAD | CLONE_SETTLS, (long)(stack + 0x10000), (long)base, base, &seen);
-        for (int tries = 0; result > 0 && !seen && tries < 2000; tries++) {
-            usleep(1000);
+        result = spawn(56, THREAD | CLONE_SETTLS, (long)(stack + 0x10000), (long)base, base, seen);
+        for (int tries = 0; result > 0 && !*seen && tries < 2000; tries++) {
+            usleep(2000);
         }
-        int thread = seen;
+        int thread = *seen;
         told("clone of a thread", bases[i].name, result, thread);
+    }
+    /* A base that is refused, with flags that are refused too: which error
+     * comes first. CLONE_THREAD with no CLONE_SIGHAND, CLONE_SIGHAND with no
+     * CLONE_VM, and CLONE_NEWNS with CLONE_FS. */
+    static const struct { const char *name; long flags; } refused[] = {
+        {"a thread that shares no handlers", 0x10000 | 0x100},
+        {"handlers shared without the memory", 0x800},
+        {"a mount namespace with a shared root", 0x20000 | 0x200},
+    };
+    for (unsigned i = 0; i < sizeof refused / sizeof *refused; i++) {
+        char *stack = mmap(0, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        long result = spawn(56, refused[i].flags | SIGCHLD | CLONE_SETTLS, (long)(stack + 0x10000), -1, ~0ull, 0);
+        told("clone of", refused[i].name, result, of_process(result));
     }
     puts("done");
     return 0;

@@ -1121,9 +1121,10 @@ fn memory_syscalls_map_protect_unmap_and_brk() {
     assert_eq!(f.ret(nr::BRK, &[0x1000]), 0x20_2000);
 }
 
-/// `clone` with `CLONE_SETTLS` takes an fs base below `TASK_SIZE_MAX`, a
-/// page under bit 47, for a thread and for a process, as Linux 7.4 has it
-/// with four levels of page tables.
+/// `clone` with `CLONE_SETTLS` refuses an fs base from `TASK_SIZE_MAX`, a
+/// page under bit 47, on, for a thread and for a process, and a thread gets
+/// the one just below it, as Linux 7.4 has it with four levels of page
+/// tables.
 #[test]
 fn a_clone_takes_an_fs_base_below_the_end_of_user_space() {
     const SETTLS: u64 = 0x80000;

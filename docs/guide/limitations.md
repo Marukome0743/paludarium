@@ -1722,8 +1722,12 @@ still follow 7.0 and are moving to master
   `arch_prctl` refuses (`EPERM`) a base for `%fs` or `%gs` from a page under
   bit 47 on, where a machine with five levels (a Xeon Platinum 8370C) takes
   one two pages under bit 56 and refuses one a page under it; `clone` with
-  `CLONE_SETTLS` has the same limit here, and was measured with four levels
-  only. A
+  `CLONE_SETTLS` has the same limit here, and what it answers for the bases
+  between was measured with four levels only. Where such a `clone` has
+  another fault as well, flags that do not go together are `EINVAL` first,
+  as Linux 7.4 gives it; against the other faults (a namespace, a limit) it
+  is `EPERM` for the base here, and which error Linux gives first was not
+  measured. A
   far `jmp` or `call` with REX.W takes an `m16:64` pointer, as
   Intel's CPUs do, where AMD's read `m16:32`. `set_thread_area` is not implemented,
   so the GDT's thread-local entries stay empty, and the limit of the CPU
