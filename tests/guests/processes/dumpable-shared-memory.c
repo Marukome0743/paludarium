@@ -46,6 +46,11 @@ static int ends_at_once(void *unused) {
     (void)unused;
     return 0;
 }
+/* What a process that ended gave as it ended, or -1 for one a signal ended:
+   no row expects that. */
+static int gave(int status) {
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
 static int waits(pid_t pid) {
     int status = 0;
     if (pid < 0 || waitpid(pid, &status, 0) != pid) {
@@ -63,9 +68,10 @@ static int sharer(void *unused) {
     char byte;
     (void)unused;
     syscall(SYS_prctl, PR_SET_DUMPABLE, 0, 0, 0, 0);
+    /* It ends the whole run: this one's parent would wait on for its turn. */
     if (write(from_sharer[1], "", 1) != 1 || read(to_sharer[0], &byte, 1) != 1) {
         cut("the turns of the process in this memory");
-        return 1;
+        syscall(SYS_exit_group, 1);
     }
     sharer_read = syscall(SYS_prctl, PR_GET_DUMPABLE, 0, 0, 0, 0) == 1;
     return 0;
@@ -196,8 +202,8 @@ int main(int argc, char **argv) {
         sets(0);
         _exit(value());
     }
-    status = waits(pid);
-    printf("after a forked process set 0 (it read %d): %d\n", status >> 8, value());
+    status = gave(waits(pid));
+    printf("after a forked process set 0 (it read %d): %d\n", status, value());
     pid = fork();
     if (pid == 0) {
         if (setresuid(1000, 1000, 1000)) {
@@ -206,8 +212,8 @@ int main(int argc, char **argv) {
         }
         _exit(value());
     }
-    status = waits(pid);
-    printf("after a forked process changed its IDs (it read %d): %d\n", status >> 8, value());
+    status = gave(waits(pid));
+    printf("after a forked process changed its IDs (it read %d): %d\n", status, value());
 
     /* So is a new program's. */
     sets(0);
@@ -223,7 +229,10 @@ int main(int argc, char **argv) {
     sets(1);
     int to[2], from[2];
     char byte;
-    if (pipe(to) || pipe(from) || to[0] != 3 || to[1] != 4) cut("pipes at 3 and 4");
+    if (pipe(to) || pipe(from) || to[0] != 3 || to[1] != 4) {
+        cut("pipes at 3 and 4");
+        return 1;
+    }
     pid = fork();
     if (pid == 0) {
         /* Its end to write at takes the place of this one's. */
