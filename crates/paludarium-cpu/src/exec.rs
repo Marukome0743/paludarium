@@ -355,6 +355,73 @@ pub(crate) fn fails_cleanly(i: &Instruction) -> bool {
     }
 }
 
+/// The exception of the access of `i` at `addr`, an address that is not
+/// canonical and so the business of no page table: 12, a stack fault, where
+/// the access goes by the stack segment, else 13, a general protection
+/// fault. By the stack segment go the stack of a push, a pop, a call, a
+/// return, `leave` and `enter`, and a memory operand whose base is `rsp` or
+/// `rbp` with no `fs` or `gs` before it. `s` is as before the instruction.
+///
+/// An instruction with both a stack and another memory operand has the
+/// exception of the access that faulted. A pop reads its stack first, so the
+/// fault is the stack's where `addr` is in the slot at `rsp` (its operand is
+/// written after `rsp` moved, and is not looked for); the others read their
+/// operand first, so the fault is the operand's where `addr` is in it.
+#[cold]
+#[inline(never)]
+pub(crate) fn not_canonical_access(
+    s: &mut CpuState,
+    mem: &AddressSpace,
+    i: &Instruction,
+    addr: GuestAddr,
+) -> u8 {
+    let uses_stack = matches!(
+        i.mnemonic,
+        Mnemonic::Push
+            | Mnemonic::Pop
+            | Mnemonic::Call
+            | Mnemonic::CallFar
+            | Mnemonic::Ret
+            | Mnemonic::RetFar
+            | Mnemonic::Leave
+            | Mnemonic::Enter
+            | Mnemonic::Pushf
+            | Mnemonic::Pushfq
+            | Mnemonic::Popf
+            | Mnemonic::Popfq
+            | Mnemonic::PushSegment
+            | Mnemonic::PopSegment
+    );
+    let operand = i.operands().find_map(|o| match o {
+        Operand::Memory(m) => Some(m),
+        _ => None,
+    });
+    let by_stack = match operand {
+        Some(m) => {
+            let based_on_stack = m.segment == Segment::None
+                && matches!(
+                    m.base,
+                    Some(Register::Gpr { index, .. })
+                        if matches!(usize::from(index), reg::RSP | reg::RBP)
+                );
+            let rsp = s.gpr[reg::RSP];
+            let of_operand = if i.mnemonic == Mnemonic::Pop {
+                addr.0.wrapping_sub(rsp) >= u64::from(i.implicit_size)
+            } else {
+                // A far pointer is up to ten bytes.
+                let size = if i.mnemonic == Mnemonic::CallFar {
+                    10
+                } else {
+                    u64::from(m.size.max(1))
+                };
+                addr.0.wrapping_sub(Exec { s, mem, i }.linear(&m).0) < size
+            };
+            based_on_stack || (uses_stack && !of_operand)
+        }
+        None => uses_stack,
+    };
+    if by_stack { 12 } else { 13 }
+}
 pub(crate) fn is_string(m: Mnemonic) -> bool {
     is_comparison_string(m)
         || matches!(
@@ -625,8 +692,10 @@ impl Exec<'_> {
     fn ret_far(&mut self) -> Result<u64> {
         let size = self.i.implicit_size;
         let rsp = self.s.gpr[reg::RSP];
-        let offset = self.load(GuestAddr(rsp), size)?;
+        // CS first, as the fault of a stack that cannot be read is at its
+        // slot (Linux 7.4 on a Xeon Platinum 8573C and an EPYC 7763).
         let selector = self.load(GuestAddr(rsp.wrapping_add(u64::from(size))), size)? as u16;
+        let offset = self.load(GuestAddr(rsp), size)?;
         let cs = self.far_target(selector, offset, true)?;
         let extra = match self.i.operand(0) {
             Some(Operand::Immediate(extra)) => extra & 0xffff,

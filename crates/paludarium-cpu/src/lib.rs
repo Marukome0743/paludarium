@@ -706,6 +706,29 @@ fn memory_fault(rip: GuestAddr, f: paludarium_mmu::Fault, write: bool, fetch: bo
     }
 }
 
+/// The stop for the fault `f` of the instruction `insn` at `rip`: a stack
+/// fault or a general protection fault where it reads or writes at an
+/// address that is not canonical ([`exec::not_canonical_access`]), as an x86-64
+/// CPU looks at no page for one, else [`memory_fault`].
+#[cold]
+#[inline(never)]
+fn access_fault(
+    state: &mut CpuState,
+    mem: &AddressSpace,
+    insn: &Instruction,
+    rip: GuestAddr,
+    f: paludarium_mmu::Fault,
+) -> ExitReason {
+    if f.fetch || exec::near_target(f.addr.0).is_ok() {
+        return memory_fault(rip, f, f.write, f.fetch);
+    }
+    ExitReason::SegmentFault {
+        rip,
+        trap: exec::not_canonical_access(state, mem, insn, f.addr),
+        error: 0,
+    }
+}
+
 fn fetch_and_decode(state: &CpuState, mem: &AddressSpace) -> Result<Instruction, ExitReason> {
     let rip = state.rip;
     let mut bytes = [0u8; MAX_INSTRUCTION_LEN];
@@ -883,7 +906,7 @@ fn execute_decoded(
         state.repeat_continuation = None;
     }
     result.map_err(|stop| match stop {
-        Stop::Fault(f) => memory_fault(rip, f, f.write, f.fetch),
+        Stop::Fault(f) => access_fault(state, mem, insn, rip, f),
         Stop::Invalid => ExitReason::InvalidOpcode {
             rip,
             bytes: instruction_bytes(mem, rip, insn.len),
@@ -2470,6 +2493,210 @@ mod tests {
                 present: false
             }
         );
+    }
+
+    /// An instruction that reads or writes at an address that is not
+    /// canonical takes a stack fault where the access goes by the stack
+    /// segment (its own stack, or an operand based on `rsp` or `rbp`) and
+    /// else a general protection fault, with every register as it was
+    /// (Linux 7.4 on two AMD processors and one of Intel, `noncanon-access`).
+    /// At a canonical address that is not mapped it takes the page fault as
+    /// before. So do the far forms and a `pop` to memory.
+    #[test]
+    fn an_access_at_no_canonical_address_is_no_page_fault() {
+        const DATA: u64 = STACK_TOP - 0x100;
+        // The code, the register that holds the address, another register
+        // and its value, the exception, and whether it writes under `rsp`.
+        type Form = (&'static [u8], usize, (usize, u64), u8, bool);
+        let forms: [Form; 32] = [
+            // mov rcx, [rax]; mov [rax], rcx; ss: mov rcx, [rax]
+            (&[0x48, 0x8b, 0x08], reg::RAX, (reg::RCX, 7), 13, false),
+            (&[0x48, 0x89, 0x08], reg::RAX, (reg::RCX, 7), 13, false),
+            (
+                &[0x36, 0x48, 0x8b, 0x08],
+                reg::RAX,
+                (reg::RCX, 7),
+                13,
+                false,
+            ),
+            // mov rcx, [rbp]; ds: mov rcx, [rbp]; gs: mov rcx, [rbp]
+            (
+                &[0x48, 0x8b, 0x4d, 0x00],
+                reg::RBP,
+                (reg::RCX, 7),
+                12,
+                false,
+            ),
+            (
+                &[0x3e, 0x48, 0x8b, 0x4d, 0x00],
+                reg::RBP,
+                (reg::RCX, 7),
+                12,
+                false,
+            ),
+            (
+                &[0x65, 0x48, 0x8b, 0x4d, 0x00],
+                reg::RBP,
+                (reg::RCX, 7),
+                13,
+                false,
+            ),
+            // mov rcx, [rbx + rax]; mov rcx, [rbp + rax]; mov rcx, [rax + rbp]
+            (
+                &[0x48, 0x8b, 0x0c, 0x03],
+                reg::RAX,
+                (reg::RBX, 0),
+                13,
+                false,
+            ),
+            (
+                &[0x48, 0x8b, 0x4c, 0x05, 0x00],
+                reg::RAX,
+                (reg::RBP, 0),
+                12,
+                false,
+            ),
+            (
+                &[0x48, 0x8b, 0x0c, 0x28],
+                reg::RAX,
+                (reg::RBP, 0),
+                13,
+                false,
+            ),
+            // push rcx; pop rcx; mov rcx, [rsp + 8]; ret; call; leave
+            (&[0x51], reg::RSP, (reg::RCX, 7), 12, true),
+            (&[0x59], reg::RSP, (reg::RCX, 7), 12, false),
+            (
+                &[0x48, 0x8b, 0x4c, 0x24, 0x08],
+                reg::RSP,
+                (reg::RCX, 7),
+                12,
+                false,
+            ),
+            (&[0xc3], reg::RSP, (reg::RCX, 7), 12, false),
+            (&[0xe8, 0, 0, 0, 0], reg::RSP, (reg::RCX, 7), 12, true),
+            (&[0xc9], reg::RBP, (reg::RCX, 7), 12, false),
+            // enter 0, 0; pushfq; popfq
+            (&[0xc8, 0, 0, 0], reg::RSP, (reg::RCX, 7), 12, true),
+            (&[0x9c], reg::RSP, (reg::RCX, 7), 12, true),
+            (&[0x9d], reg::RSP, (reg::RCX, 7), 12, false),
+            // call [rax]; jmp [rax]; push [rax]; pop [rax]
+            (&[0xff, 0x10], reg::RAX, (reg::RCX, 7), 13, false),
+            (&[0xff, 0x20], reg::RAX, (reg::RCX, 7), 13, false),
+            (&[0xff, 0x30], reg::RAX, (reg::RCX, 7), 13, false),
+            (&[0x8f, 0x00], reg::RAX, (reg::RCX, 7), 13, false),
+            // push [rax], its stack at the address
+            (&[0xff, 0x30], reg::RSP, (reg::RAX, DATA), 12, true),
+            // pop [rax] and pop fs:[rax], their stack at the address, which
+            // they read first
+            (&[0x8f, 0x00], reg::RSP, (reg::RAX, DATA), 12, false),
+            (&[0x64, 0x8f, 0x00], reg::RSP, (reg::RAX, 0), 12, false),
+            // retf; rex.W call far [rax], its stack at the address
+            (&[0xcb], reg::RSP, (reg::RCX, 7), 12, false),
+            (&[0x48, 0xff, 0x18], reg::RSP, (reg::RAX, DATA), 12, true),
+            // rep movsb to it; rep stosb
+            (&[0xf3, 0xa4], reg::RDI, (reg::RSI, DATA), 13, false),
+            (&[0xf3, 0xaa], reg::RDI, (reg::RSI, DATA), 13, false),
+            // add [rax], rcx; movups xmm0, [rax]; fld qword [rax]
+            (&[0x48, 0x01, 0x08], reg::RAX, (reg::RCX, 7), 13, false),
+            (&[0x0f, 0x10, 0x00], reg::RAX, (reg::RCX, 7), 13, false),
+            (&[0xdd, 0x00], reg::RAX, (reg::RCX, 7), 13, false),
+        ];
+        const KERNEL_HALF: u64 = 0xffff_8000_0000_0000;
+        for (code, holder, (other, value), trap, under) in forms {
+            for stepping in [false, true] {
+                let stopped = |address: u64| {
+                    let (mut s, mem) = machine(code);
+                    // A far pointer into the code, for the far call.
+                    mem.write(GuestAddr(DATA), &CODE.to_le_bytes()).unwrap();
+                    mem.write(GuestAddr(DATA + 8), &[0x33, 0]).unwrap();
+                    if code[0] == 0xf3 {
+                        s.gpr[reg::RCX] = 16;
+                    }
+                    // Room on the stack, for the ones that pop.
+                    s.gpr[reg::RSP] = STACK_TOP - 0x200;
+                    s.gpr[other] = value;
+                    s.gpr[holder] = address;
+                    let before = (s.gpr, s.rflags);
+                    let reason = if stepping {
+                        step(&mut s, &mem).unwrap_err()
+                    } else {
+                        run(&mut s, &mem, 10)
+                    };
+                    assert_eq!(s.rip.0, CODE, "{code:02x?} at {address:#x}");
+                    assert_eq!((s.gpr, s.rflags), before, "{code:02x?} at {address:#x}");
+                    reason
+                };
+                let not_canonical = [
+                    1 << 63,
+                    1 << 56,
+                    1 << 62,
+                    (1 << 47) + 0x1000,
+                    0x7fff_ffff_ffff_f000,
+                    KERNEL_HALF - 0x1000,
+                ];
+                for address in not_canonical {
+                    assert_eq!(
+                        stopped(address),
+                        ExitReason::SegmentFault {
+                            rip: GuestAddr(CODE),
+                            trap,
+                            error: 0
+                        },
+                        "{code:02x?} at {address:#x}"
+                    );
+                }
+                // From the first address of the kernel's half, what is
+                // written under the stack pointer is at no canonical one, with
+                // four levels of page tables (Linux 7.4 on an EPYC 7763, an
+                // EPYC 9V45 and a Xeon 6975P-C; with five, as on a Xeon
+                // Platinum 8573C, it is canonical and a page fault).
+                for address in [KERNEL_HALF, 0x1_0000] {
+                    let reason = stopped(address);
+                    if under && address == KERNEL_HALF {
+                        assert_eq!(
+                            reason,
+                            ExitReason::SegmentFault {
+                                rip: GuestAddr(CODE),
+                                trap: 12,
+                                error: 0
+                            },
+                            "{code:02x?} at {address:#x}"
+                        );
+                    } else {
+                        assert!(
+                            matches!(
+                                reason,
+                                ExitReason::PageFault { rip, fetch: false, mapped: false, .. }
+                                    if rip.0 == CODE
+                            ),
+                            "{code:02x?} at {address:#x}: {reason:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A `pop` to `fs:[rsp]` whose stack is good and whose destination, by
+    /// the `fs` base, is at no canonical address: a general protection
+    /// fault, though the destination is counted from the stack pointer after
+    /// the pop (Linux 7.4 on a Xeon 6975P-C and an EPYC 9V45, which have four
+    /// levels of page tables; with five the address is canonical).
+    #[test]
+    fn a_pop_to_no_canonical_address_by_fs_is_a_general_protection_fault() {
+        // push rax; pop fs:[rsp]
+        let (mut s, mem) = machine(&[0x50, 0x64, 0x8f, 0x04, 0x24]);
+        s.fs_base = 0x7fff_ffff_f000;
+        assert_eq!(
+            run(&mut s, &mem, 10),
+            ExitReason::SegmentFault {
+                rip: GuestAddr(CODE + 1),
+                trap: 13,
+                error: 0
+            }
+        );
+        assert_eq!(s.gpr[reg::RSP], STACK_TOP - 8);
     }
 
     /// A near `jmp`, `call` or `ret` whose target, from a register, from
