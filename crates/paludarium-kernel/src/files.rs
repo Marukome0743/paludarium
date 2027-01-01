@@ -20028,7 +20028,12 @@ fn kernels_name(raw: &[u8], p: &[u8]) -> bool {
 /// directory (`ENOTDIR`), one in `/dev` or `/proc` the kernel's own. The way
 /// to it was walked to find `p`, and is not searched again.
 fn holder_there(c: &Context<'_>, p: &Route) -> Result<(), Errno> {
-    if path_stat(c, &p.parent(), true)?.mode & 0o170000 != 0o040000 {
+    // Without the slashes after the last name, which are not its directory.
+    let holder = match crate::permissions::trimmed(p) {
+        [] => p.parent(),
+        name => p.prefix(name.len()).parent(),
+    };
+    if path_stat(c, &holder, true)?.mode & 0o170000 != 0o040000 {
         return Err(Errno::ENOTDIR);
     }
     Ok(())

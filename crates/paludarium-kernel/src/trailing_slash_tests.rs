@@ -686,6 +686,10 @@ fn a_way_that_is_not_searched_answers_for_a_name_removed_or_moved() {
     // The old name's directory is found before the new name's way refuses.
     assert_eq!(e.two(82, "/proc/none/x", "/tmp/priv/dev/null"), ENOENT);
     assert_eq!(e.two(82, "/dev/null/x", "/tmp/priv/dev/null"), ENOTDIR);
+    // An old name with a slash after it is not its own directory.
+    for old in ["/tmp/m/f/", "/tmp/m/none/", "/proc/version/", "/dev/null/"] {
+        assert_eq!(e.two(82, old, "/tmp/priv/dev/null"), EACCES, "{old}");
+    }
     // So is one the old name comes to through the working directory's link.
     for (old, answer) in [
         ("/proc/self/cwd/none/x", ENOENT),

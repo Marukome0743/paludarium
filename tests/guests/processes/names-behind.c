@@ -84,8 +84,10 @@ static void here(void) {
    behind the closed directory, and an old name whose directory is not
    there. */
 static void mixed(void) {
-    static const char *const olds[] = {"/dev/null", "/proc/version", NULL, NULL, "/proc/none/x", "/dev/null/x"};
-    static const char *const news[] = {NULL, NULL, "/proc/new", "/dev/new", "dev/null", "dev/null"};
+    static const char *const olds[] = {"/dev/null", "/proc/version", NULL,          NULL,       "/proc/none/x",
+                                       "/dev/null/x", "/proc/version/", "/dev/null/", "/tmp/",   "/proc/none/"};
+    static const char *const news[] = {NULL,       NULL,       "/proc/new", "/dev/new", "dev/null",
+                                       "dev/null", "dev/null", "dev/null",  "dev/null", "dev/null"};
     for (unsigned i = 0; i < COUNT(olds); i++) {
         char old[128], new[128];
         snprintf(old, sizeof old, "%s", olds[i] ? olds[i] : "");
