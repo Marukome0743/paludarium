@@ -265,65 +265,6 @@ impl Walks {
         above.start = place.start.clone();
         Some(above)
     }
-    /// `place` on the topmost of the mounts on it, for the directory a walk
-    /// started in on a mount below one that covers it since: where a `..`
-    /// leads that stays there, at the root of all or of a process.
-    ///
-    /// None where nothing is on it, for a place with no start, which is
-    /// walked from the root, and for one below the start directory: the names
-    /// to it are looked up from the start and come into what covers them, so
-    /// what is on its path on the start's mount may be a mount the walk is
-    /// not on. None too at the root of a tree that was taken off, where a
-    /// lookup stays.
-    #[must_use]
-    pub fn into_cover(&self, place: &Route) -> Option<Route> {
-        let (on, at) = place.start()?;
-        let tree_root = crate::namespace::detached(at) && !at[2..].contains(&b'/');
-        if place.path != at || tree_root {
-            return None;
-        }
-        let top = self.0.over(on, at)?;
-        (top.unique() != on.unique()).then(|| Route::on(top, at.to_vec()))
-    }
-    /// Where `..` leads from `place`, a path as [`Route::climb`] takes: the
-    /// directory that holds it, and on into what is mounted on that one. Like
-    /// [`Route::climb`] while that directory is inside the one the walk
-    /// started in; at that one and above it, the directory is the one on the
-    /// mount the walk started on, whatever was mounted above it since. It is
-    /// the step of a walk: what asks which directory holds a file, as a check
-    /// that goes upwards does, takes [`Self::holder`], which enters no mount.
-    /// It knows no root of a process either: its caller stops there.
-    ///
-    /// None for the root, unless the walk started there below what is mounted
-    /// on it since: the step stays at the root and goes on into that. None
-    /// too for a start that is on a mount here which no directory holds, as
-    /// the root of a tree that was taken off. A start whose mount is not
-    /// here is walked by its text, and so is the step up from it.
-    #[must_use]
-    pub fn up(&self, place: &Route) -> Option<Route> {
-        if place.path == b"/" {
-            return self.into_cover(place);
-        }
-        let mut above = place.clone();
-        above.climb();
-        let Some((on, at)) = place.start() else {
-            return Some(above);
-        };
-        if above.path.len() > at.len() {
-            return Some(above);
-        }
-        if place.path != at {
-            let top = self.0.over(on, at).unwrap_or_else(|| on.clone());
-            return Some(Route::on(top, at.to_vec()));
-        }
-        // One look at the mounts tells which of the three it is.
-        match self.0.step_up(on, at) {
-            StepUp::To(top, above) => Some(Route::on(top, above)),
-            StepUp::Stays => None,
-            // By the text, as the place is walked.
-            StepUp::NotHere => Some(above),
-        }
-    }
     /// [`Route::normalized`], with each `..` leading where [`Self::up`] says.
     ///
     /// # Errors
@@ -354,6 +295,65 @@ impl<'a> Walks<&'a dyn FileSystem> {
 }
 /// The calls of a [`FileSystem`], each on a [`Route`].
 impl<F: OfFiles> Walks<F> {
+    /// `place` on the topmost of the mounts on it, for the directory a walk
+    /// started in on a mount below one that covers it since: where a `..`
+    /// leads that stays there, at the root of all or of a process.
+    ///
+    /// None where nothing is on it, for a place with no start, which is
+    /// walked from the root, and for one below the start directory: the names
+    /// to it are looked up from the start and come into what covers them, so
+    /// what is on its path on the start's mount may be a mount the walk is
+    /// not on. None too at the root of a tree that was taken off, where a
+    /// lookup stays.
+    #[must_use]
+    pub fn into_cover(&self, place: &Route) -> Option<Route> {
+        let (on, at) = place.start()?;
+        let tree_root = crate::namespace::detached(at) && !at[2..].contains(&b'/');
+        if place.path != at || tree_root {
+            return None;
+        }
+        let top = self.0.files().over(on, at)?;
+        (top.unique() != on.unique()).then(|| Route::on(top, at.to_vec()))
+    }
+    /// Where `..` leads from `place`, a path as [`Route::climb`] takes: the
+    /// directory that holds it, and on into what is mounted on that one. Like
+    /// [`Route::climb`] while that directory is inside the one the walk
+    /// started in; at that one and above it, the directory is the one on the
+    /// mount the walk started on, whatever was mounted above it since. It is
+    /// the step of a walk: what asks which directory holds a file, as a check
+    /// that goes upwards does, takes [`Self::holder`], which enters no mount.
+    /// It knows no root of a process either: its caller stops there.
+    ///
+    /// None for the root, unless the walk started there below what is mounted
+    /// on it since: the step stays at the root and goes on into that. None
+    /// too for a start that is on a mount here which no directory holds, as
+    /// the root of a tree that was taken off. A start whose mount is not
+    /// here is walked by its text, and so is the step up from it.
+    #[must_use]
+    pub fn up(&self, place: &Route) -> Option<Route> {
+        if place.path == b"/" {
+            return self.into_cover(place);
+        }
+        let mut above = place.clone();
+        above.climb();
+        let Some((on, at)) = place.start() else {
+            return Some(above);
+        };
+        if above.path.len() > at.len() {
+            return Some(above);
+        }
+        if place.path != at {
+            let top = self.0.files().over(on, at).unwrap_or_else(|| on.clone());
+            return Some(Route::on(top, at.to_vec()));
+        }
+        // One look at the mounts tells which of the three it is.
+        match self.0.files().step_up(on, at) {
+            StepUp::To(top, above) => Some(Route::on(top, above)),
+            StepUp::Stays => None,
+            // By the text, as the place is walked.
+            StepUp::NotHere => Some(above),
+        }
+    }
     /// `call` on the file system of [`Walks::at`] and the path there.
     fn walked<T>(&self, route: &Route, call: impl FnOnce(&dyn FileSystem, &[u8]) -> T) -> T {
         let fs = self.0.files();
