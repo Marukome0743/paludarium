@@ -7176,6 +7176,27 @@ fn seeks_nowhere(file: &dyn std::any::Any) -> Option<Result<u64, Errno>> {
         None
     }
 }
+/// Whether the file takes a position though it does not seek: a pidfd and a
+/// namespace file, which are opened with FMODE_PREAD and FMODE_PWRITE.
+fn positioned_without_seek(file: &Arc<dyn FileHandle>) -> bool {
+    file.as_any().is_some_and(|any| {
+        any.is::<crate::processes::PidFd>() || any.is::<crate::namespaces::NamespaceFile>()
+    })
+}
+/// Whether `sendfile` is refused what it asks of the file, and if so whether
+/// it is refused even no bytes when it sends to what is no pipe: so it is
+/// from a pidfd, a namespace file and a secret memfd, and not from
+/// `/proc/<pid>/clear_refs`, which refuses only once bytes are asked for.
+fn gives_no_read(file: &Arc<dyn FileHandle>) -> Option<bool> {
+    let any = file.as_any()?;
+    if any.is::<crate::proc::ClearRefsFile>() {
+        return Some(false);
+    }
+    let secret = any
+        .downcast_ref::<crate::memfd::Memfd>()
+        .is_some_and(crate::memfd::Memfd::is_secret);
+    (secret || positioned_without_seek(file)).then_some(true)
+}
 /// The file a positioned read or write uses, checked in the order of Linux's
 /// `ksys_pread64` and `ksys_pwrite64` since its 697f252a941c: the descriptor
 /// (EBADF), a position past `i64::MAX`, a negative one, for a file other than
@@ -7192,12 +7213,7 @@ fn positioned(
     if (offset as i64) < 0 && !unsigned_offsets(&file) {
         return Err(Errno::EINVAL);
     }
-    // A pidfd and a namespace file do not seek, but are opened with
-    // FMODE_PREAD and FMODE_PWRITE.
-    let positioned = file.as_any().is_some_and(|any| {
-        any.is::<crate::processes::PidFd>() || any.is::<crate::namespaces::NamespaceFile>()
-    });
-    if !positioned {
+    if !positioned_without_seek(&file) {
         file.seek(0, 1).map_err(|_| Errno::ESPIPE)?;
     }
     // These seek (Linux's `noop_llseek`, or nowhere at all) but are not
@@ -7223,7 +7239,7 @@ fn positioned(
         return Err(Errno::EBADF);
     }
     // Neither has a read or a write.
-    if positioned {
+    if positioned_without_seek(&file) {
         return Err(Errno::EINVAL);
     }
     Ok(file)
@@ -8042,6 +8058,7 @@ fn send(
     // input is at 0 and fails below as no regular file.
     let position = input.seek(0, 1);
     let from = match offset {
+        Some(offset) if positioned_without_seek(&input) => offset,
         Some(offset) => position.map(|_| offset).map_err(|_| Errno::ESPIPE)?,
         None => position.unwrap_or(0),
     };
@@ -8060,26 +8077,65 @@ fn send(
         return Err(Errno::EBADF);
     }
     let pipe = crate::sockets::pipe(&output);
+    // A file with no read to give is refused first by the greatest size of
+    // a file of /proc, which either of the two may be: bytes that would
+    // end past it are `EOVERFLOW` from it on, and not counted, and are cut
+    // to it from before it.
+    let no_read = gives_no_read(&input);
+    let most = [&input, &output]
+        .into_iter()
+        .filter(|file| made_by_kernel(file))
+        .map(most_bytes)
+        .min()
+        .filter(|_| no_read.is_some());
+    let count = match most {
+        Some(most) if from.saturating_add(count) > most => {
+            if from >= most {
+                return Err(Errno::EOVERFLOW);
+            }
+            most - from
+        }
+        _ => count,
+    };
     // do_splice_direct refuses O_APPEND; a pipe output does not use it.
     // It has both files by then, so the call counts, unless the bytes have
     // no room after the file's position, which is looked at before.
-    if pipe.is_none() && output.flags() & 0o2000 != 0 {
+    let fits = || {
         let end = output.seek(0, 1).unwrap_or(0).checked_add(count);
-        if end.is_some_and(|end| end <= i64::MAX as u64) {
+        end.is_some_and(|end| end <= i64::MAX as u64)
+    };
+    if pipe.is_none() && output.flags() & 0o2000 != 0 {
+        if fits() {
             crate::io_accounting::reached();
         }
+        return Err(Errno::EINVAL);
+    }
+    // A pipe answers for its room and its readers though there is nothing
+    // to move.
+    let nothing = |c: &mut Context<'_>| match pipe {
+        Some(to) => splice::room_for_a_file(c, &output, to).map(|()| 0),
+        None => Ok(0),
+    };
+    // So it does before a file with no read to give is refused, which
+    // counts. None of such a file is 0 to a pipe; to anything else only
+    // where the file has a read to refuse.
+    if let Some(at_all) = no_read {
+        // Not counted either: bytes that what is no pipe has no room for
+        // after its position.
+        if pipe.is_none() {
+            area(&output, count, output.seek(0, 1).unwrap_or(0))?;
+        }
+        nothing(c)?;
+        if count == 0 && (pipe.is_some() || !at_all) {
+            return Ok(0);
+        }
+        crate::io_accounting::reached();
         return Err(Errno::EINVAL);
     }
     if count == 0 && pipe.is_none() {
         return Ok(0);
     }
     let source = input.stat()?;
-    // A pipe answers for its room and its readers though there is nothing
-    // to move, once the file's size has said so.
-    let nothing = |c: &mut Context<'_>| match pipe {
-        Some(to) => splice::room_for_a_file(c, &output, to).map(|()| 0),
-        None => Ok(0),
-    };
     if count == 0 {
         return match source.mode & 0o170000 == REGULAR {
             true => nothing(c),

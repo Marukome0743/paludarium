@@ -3234,7 +3234,18 @@ still follow 7.0 and are moving to master
 - **`sendfile` from the end of a file that grows while the call waits for a
   pipe**: a `sendfile` that starts at or past the end of its file and waits for
   room in a pipe returns 0 once the pipe has room. Linux looks at the file
-  after the wait, and sends what the file grew by meanwhile.
+  after the wait, and sends what the file grew by meanwhile. (A file with no
+  read to give is refused after the wait, as on Linux.)
+- **`sendfile` of a plain file past what its output can take**: bytes asked
+  of a plain file, though it has none at its position, are 0 where the
+  output is neither a pipe nor opened to append and has no room for them
+  after its position, and where the output is a file of `/proc` and the
+  offset is 2³¹ - 1 or more; where that file of `/proc` is opened to
+  append, they are `EINVAL` and counted. Linux refuses the first with
+  `EINVAL` and the others with `EOVERFLOW`, and counts none of them in
+  `/proc/<pid>/io`. No bytes of `/proc/<pid>/clear_refs` into a socket or
+  an eventfd that `fcntl` set to append are 0, where Linux refuses them
+  (`EINVAL`).
 - **Share of deadline tasks, in part**: there is no
   `sched/fair_server` in debugfs, which sets what each CPU keeps from
   deadline tasks: it is Linux's default, 5%.
