@@ -289,6 +289,55 @@ fn the_walk_of_the_permissions_steps_up_on_the_mount_it_started_on() {
     }
 }
 
+/// A path that a check resolves by hand from a directory it is handed with
+/// its mount comes to the places the walk of the permissions does, and from
+/// the same path alone to what main finds.
+#[test]
+fn a_path_resolved_by_hand_steps_up_on_the_mount_it_started_on() {
+    use crate::files::looked_up_at;
+    use paludarium_vfs::Route;
+    for bind in [false, true] {
+        let (mut e, _fd) = uncovered();
+        let dir = Route::from_root("/tmp/t/dir");
+        let held = e.k.files.fs().held_there(&dir).unwrap();
+        cover(&mut e, bind);
+        let below = Route::on(held, b"/tmp/t/dir".to_vec());
+        let size = |e: &Env, start: &Route, raw: &[u8]| {
+            let files = &e.k.files;
+            let found = looked_up_at(files, &start.clone().followed_by(b"/").followed_by(raw))?;
+            files.fs().metadata(&found, true).ok().map(|stat| stat.size)
+        };
+        let names: [&[u8]; 7] = [
+            b"name",
+            b"sub/name",
+            b"./sub/./name",
+            b"sub/../name",
+            b"../dir/name",
+            b"sub/../../dir/sub/name",
+            b"../../t/dir/name",
+        ];
+        let sizes = |e: &Env, start: &Route| names.map(|raw| size(e, start, raw));
+        // By the path alone, all on top, as on main.
+        assert_eq!(sizes(&e, &dir), [Some(5); 7], "bind {bind}");
+        let own = [
+            Some(3),
+            Some(3),
+            Some(3),
+            Some(5),
+            Some(5),
+            Some(5),
+            Some(5),
+        ];
+        assert_eq!(sizes(&e, &below), own, "bind {bind}");
+        // A mount above since hides the path, not the way up to the mount
+        // the walk started on.
+        mount(&mut e, "", "/tmp");
+        assert_eq!(sizes(&e, &dir), [None; 7], "bind {bind}");
+        let own = [Some(3), Some(3), Some(3), Some(5), Some(5), Some(5), None];
+        assert_eq!(sizes(&e, &below), own, "bind {bind}");
+    }
+}
+
 /// The walk of the permissions stays at the root of the process, also where
 /// it is handed that directory with its mount, below what covers it: a `..`
 /// there goes on into the cover, as each step of a lookup does.

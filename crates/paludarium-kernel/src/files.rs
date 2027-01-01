@@ -18966,12 +18966,18 @@ fn resolved_stat<F: OfFiles>(
     let mut last = None;
     while let Some(part) = pending.next() {
         if part == b".." {
-            if at != root {
+            if at.shown() != root.shown() {
                 if last.is_some_and(|stat| !goes_up(fs, &at, &stat)) {
                     return None;
                 }
-                at.climb();
+                // From the directory the walk started in and above, on the
+                // mount it started on.
+                at = fs.up(&at).unwrap_or(at);
                 last = None;
+            } else {
+                // It stays, and where the walk started in this directory goes
+                // on into what covers it since.
+                at = fs.into_cover(&at).unwrap_or(at);
             }
             continue;
         }
