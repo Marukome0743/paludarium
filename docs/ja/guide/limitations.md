@@ -1356,9 +1356,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （`EPERM`）。5 段の機械（Xeon Platinum 8370C）は、ビット 56 の 2 ページ下のベースを
   受け付け、1 ページ下のベースを断ります。`CLONE_SETTLS` を付けた `clone` もここでは
   同じ上限で、その間のベースへの答えを測ったのは 4 段の機械だけです。そのような `clone` に
-  ほかの誤りもあるとき、組み合わせられないフラグの `EINVAL` が先です（Linux 7.4 と同じ）。
-  それ以外の誤り（名前空間、上限）に対しては、ここではベースの `EPERM` が先で、Linux が
-  どちらのエラーを先に返すかは測っていません。
+  ほかの誤りもあるとき、測ったのは 3 つです。`CLONE_SIGHAND` のない `CLONE_THREAD`、
+  `CLONE_VM` のない `CLONE_SIGHAND`、`CLONE_FS` を付けた `CLONE_NEWNS` は、Linux 7.4 でも
+  ここでも `EINVAL` が先です。それ以外の誤りについては、Linux がどちらのエラーを先に返すかを
+  測っていません。ここでは、ベースより後に確かめる誤りはベースの `EPERM` に隠れます。
+  `CLONE_SYSVSEM` を付けた `CLONE_NEWIPC` や、タスク数の上限がそうです。
   REX.W の付いた far の `jmp` と `call` は、Intel の CPU と同じく `m16:64` の
   ポインタを取ります。AMD の CPU は `m16:32` を読みます。
   `set_thread_area` は実装していないので、GDT のスレッドローカルのエントリは空のままで、CPU

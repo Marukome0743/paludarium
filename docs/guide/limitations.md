@@ -1724,10 +1724,12 @@ still follow 7.0 and are moving to master
   one two pages under bit 56 and refuses one a page under it; `clone` with
   `CLONE_SETTLS` has the same limit here, and what it answers for the bases
   between was measured with four levels only. Where such a `clone` has
-  another fault as well, flags that do not go together are `EINVAL` first,
-  as Linux 7.4 gives it; against the other faults (a namespace, a limit) it
-  is `EPERM` for the base here, and which error Linux gives first was not
-  measured. A
+  another fault as well, three were measured: `CLONE_THREAD` with no
+  `CLONE_SIGHAND`, `CLONE_SIGHAND` with no `CLONE_VM`, and `CLONE_NEWNS`
+  with `CLONE_FS` are `EINVAL` first, on Linux 7.4 and here. For every other
+  fault, which error Linux gives first was not measured; here the ones
+  checked after the base give way to its `EPERM`, among them `CLONE_NEWIPC`
+  with `CLONE_SYSVSEM` and the limits on tasks. A
   far `jmp` or `call` with REX.W takes an `m16:64` pointer, as
   Intel's CPUs do, where AMD's read `m16:32`. `set_thread_area` is not implemented,
   so the GDT's thread-local entries stay empty, and the limit of the CPU
