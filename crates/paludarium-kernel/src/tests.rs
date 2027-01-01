@@ -21818,12 +21818,91 @@ mod inotify {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
+    /// Bytes asked of a plain file that has none at its position are
+    /// refused, and not counted, where the output has no place for them:
+    /// no room after the position of what is no pipe (EINVAL; EOVERFLOW
+    /// for `/proc/<pid>/mem`), and an offset at or past the greatest size
+    /// of a file of `/proc` written to, before that file's append is
+    /// refused (EOVERFLOW). The rows are Linux 7.4's (`sendfile-special.c`).
+    #[test]
+    fn a_sendfile_of_an_empty_file_is_refused_where_its_output_has_no_place() {
+        let mut f = fixture();
+        let empty = put(&f, DATA + 0x6c0, b"/tmp/nothing-in-it");
+        let empty = f.ret(2, &[empty, 0o100, 0o600]);
+        let name = put(&f, DATA + 0x600, b"last");
+        let last = f.ret(319, &[name, 0]);
+        assert_eq!(f.ret(8, &[last, i64::MAX as u64, 0]), i64::MAX as u64);
+        let near = f.ret(319, &[name, 0]);
+        assert_eq!(
+            f.ret(8, &[near, i64::MAX as u64 - 5, 0]),
+            i64::MAX as u64 - 5
+        );
+        let path = put(&f, DATA + 0x680, b"/proc/self/comm");
+        let comm = f.ret(2, &[path, 1, 0]);
+        let comm_appending = f.ret(2, &[path, 0o2001, 0]);
+        let mem = put(&f, DATA + 0x6e0, b"/proc/self/mem");
+        let mem = f.ret(2, &[mem, 1, 0]);
+        assert_eq!(f.ret(8, &[mem, -4096i64 as u64, 0]), -4096i64 as u64);
+        let (refused, over) = (-(Errno::EINVAL.0 as i64), -(Errno::EOVERFLOW.0 as i64));
+        let (none, counted) = ((0, [1; 2]), (refused, [1; 2]));
+        let (no_room, past) = ((refused, [0; 2]), (over, [0; 2]));
+        let most = i32::MAX as u64;
+        let far = Some(1 << 31);
+        let mut wrong = Vec::new();
+        for (what, out, at, count, expected) in [
+            ("the last position", last, None, 0, none),
+            ("the last position", last, None, 16, no_room),
+            ("the last position", last, Some(0), 16, no_room),
+            ("the last position", last, Some(most), 1, no_room),
+            ("near the last position", near, None, 0, none),
+            ("near the last position", near, None, 16, no_room),
+            ("near the last position", near, Some(most + 1), 1, none),
+            ("near the last position", near, Some(most + 1), 16, no_room),
+            ("comm", comm, None, 16, none),
+            ("comm", comm, far, 0, past),
+            ("comm", comm, far, 16, past),
+            ("comm", comm, Some(most - 1), 16, none),
+            ("comm", comm, Some(most), 0, none),
+            ("comm", comm, Some(most), 1, past),
+            ("comm", comm, Some(most + 1), 0, past),
+            ("comm, appending", comm_appending, None, 0, counted),
+            ("comm, appending", comm_appending, Some(0), 16, counted),
+            ("comm, appending", comm_appending, far, 0, past),
+            ("comm, appending", comm_appending, far, 16, past),
+            (
+                "comm, appending",
+                comm_appending,
+                Some(most - 1),
+                16,
+                counted,
+            ),
+            ("comm, appending", comm_appending, Some(most), 0, counted),
+            ("comm, appending", comm_appending, Some(most), 1, past),
+            ("comm, appending", comm_appending, Some(most + 1), 0, past),
+            ("mem at -4096", mem, None, 16, none),
+            ("mem at -4096", mem, None, 4095, none),
+            ("mem at -4096", mem, None, 4096, past),
+            ("mem at -4096", mem, Some(0), 4097, past),
+            ("mem at -4096", mem, Some(most - 1), 16, none),
+            ("mem at -4096", mem, Some(most), 0, none),
+            ("mem at -4096", mem, Some(most), 1, past),
+            ("mem at -4096", mem, Some(most + 1), 0, past),
+        ] {
+            let got = sent_from(&mut f, out, empty, at, count);
+            if got != expected {
+                wrong.push(format!(
+                    "{count} to {what} at {at:?}: {got:?}, not {expected:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
     /// `/proc/<pid>/mem` opened to append, at a position with its top bit,
     /// refuses a `sendfile` from a file with no read to give, and from a
     /// plain one, and counts nothing. This is what the emulator does; Linux
     /// was not measured there.
     #[test]
-    fn a_sendfile_to_the_memory_file_opened_to_append_is_not_counted() {
+    fn a_sendfile_to_the_memory_file_appending_at_a_high_position_is_not_counted() {
         let mut f = fixture();
         let mem = put(&f, DATA + 0x6e0, b"/proc/self/mem");
         let mem = f.ret(2, &[mem, 0o2001, 0]);

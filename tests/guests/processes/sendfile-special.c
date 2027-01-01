@@ -4,7 +4,7 @@
    offset and without, to each kind of pipe and to other files, also where
    the bytes have no room after the output's position, and none, one and
    16 bytes at offsets about 2 GiB, with what /proc/self/io counts of each
-   and whether a SIGPIPE came; an empty plain file is beside them. Opening
+   and whether a SIGPIPE came; and the same of an empty plain file. Opening
    clear_refs to read takes root. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -16,6 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/signalfd.h>
+#include <sys/timerfd.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -76,14 +78,12 @@ static void sent(const char *what, int out, int in, int positioned, size_t count
 }
 #define INPUTS 6
 static int inputs[INPUTS];
-/* How many of them a section sends: all, or all but the empty file. */
-static int sent_inputs = INPUTS;
 static const char *names[INPUTS] = {"a namespace's file", "clear_refs",    "a secret memfd",
                                     "a secret memfd of a page", "a pidfd", "an empty file"};
 static void to(const char *name, int out) {
     char what[96];
     puts(name);
-    for (int i = 0; i < sent_inputs; i++) {
+    for (int i = 0; i < INPUTS; i++) {
         if (inputs[i] < 0) {
             printf(" %s: not opened, %d\n", names[i], inputs[i]);
             continue;
@@ -107,7 +107,7 @@ static void edges(const char *name, int out) {
     char what[128];
     puts(name);
     at_name = "";
-    for (int i = 0; i < sent_inputs; i++) {
+    for (int i = 0; i < INPUTS; i++) {
         if (inputs[i] < 0) continue;
         for (int place = 0; place < 3; place++) {
             for (int count = 0; count < 3; count++) {
@@ -126,7 +126,7 @@ static void edges(const char *name, int out) {
 static void more(const char *name, int out, size_t left) {
     char what[128];
     puts(name);
-    for (int i = 0; i < sent_inputs; i++) {
+    for (int i = 0; i < INPUTS; i++) {
         if (inputs[i] < 0) continue;
         for (int count = -1; count < 2; count++) {
             for (int positioned = 0; positioned < 2; positioned++) {
@@ -182,10 +182,18 @@ int main(void) {
         fail("the files at far positions");
     /* A position of /proc/<pid>/mem is an address, which may have its top bit. */
     int high_placed = lseek(high, -4096, SEEK_SET) == -4096;
-    /* Not a socket or an eventfd set to append, to which none of clear_refs
-       is 0 and not refused, a difference the guide lists. */
     int null_appending = open("/dev/null", O_WRONLY | O_APPEND), zero_appending = open("/dev/zero", O_WRONLY | O_APPEND);
     if (null_appending < 0 || zero_appending < 0) fail("the other files to send to");
+    /* Other files that no open makes. Not these, nor a socket or an
+       eventfd, set to append: they do not keep the O_APPEND of F_SETFL
+       here, which F_GETFL shows, so they refuse nothing for it, a
+       difference the guide lists. */
+    sigset_t some;
+    sigemptyset(&some);
+    sigaddset(&some, SIGUSR2);
+    int pidfd = syscall(SYS_pidfd_open, getpid(), 0), timer = timerfd_create(CLOCK_MONOTONIC, 0);
+    int signals = signalfd(-1, &some, 0);
+    if (pidfd < 0 || timer < 0 || signals < 0) fail("the files that no open makes");
     int half_placed = lseek(half, INT64_MIN, SEEK_SET) == INT64_MIN;
     if (pipe(room) || pipe2(full, O_NONBLOCK) || pipe(waits) || pipe(gone) || pipe(gone_full)) fail("pipe");
     fill(full[1]);
@@ -211,19 +219,12 @@ int main(void) {
     /* Where the bytes asked for have no room after the output's position,
        and where the offset is past what a file of /proc may be long. */
     printf("the last position of a memfd: %ld\n", placed);
-    /* Not the empty file: bytes of a plain file with no room after the
-       output's position, or from past what a file of /proc may be long,
-       are 0 and not refused, a difference the guide lists. */
-    sent_inputs = INPUTS - 1;
     if (!placed) to("to a memfd at the last position", last);
-    sent_inputs = INPUTS;
     to("to a file of /proc", comm);
     at = (off_t)1 << 31;
     at_name = "at 2 GiB";
     to("to a pipe with room", room[1]);
     to("to a plain file", plain);
-    /* Nor from here on, where the positions are far. */
-    sent_inputs = INPUTS - 1;
     to("to a file of /proc", comm);
     to("to a file opened to append", appending);
     to("to a file of /proc opened to append", comm_appending);
@@ -256,6 +257,9 @@ int main(void) {
         {"to an eventfd", event},
         {"to /dev/null opened to append", null_appending},
         {"to /dev/zero opened to append", zero_appending},
+        {"to a pidfd", pidfd},
+        {"to a timerfd", timer},
+        {"to a signalfd", signals},
     };
     for (size_t i = 0; i < sizeof others / sizeof *others; i++) {
         if (others[i].out < 0) continue;

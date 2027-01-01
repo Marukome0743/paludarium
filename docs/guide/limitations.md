@@ -3273,20 +3273,16 @@ still follow 7.0 and are moving to master
   room in a pipe returns 0 once the pipe has room. Linux looks at the file
   after the wait, and sends what the file grew by meanwhile. (A file with no
   read to give is refused after the wait, as on Linux.)
-- **`sendfile` of a plain file past what its output can take**: bytes asked
-  of a plain file, though it has none at its position, are 0 where the
-  output is neither a pipe nor opened to append and has no room for them
-  after its position, and where the output is a file of `/proc` and the
-  offset is 2³¹ - 1 or more; where that file of `/proc` is opened to
-  append, they are `EINVAL` and counted. Linux refuses the first with
-  `EINVAL`, as measured with a memfd at its last position, and the others
-  with `EOVERFLOW`, and counts none of them in `/proc/<pid>/io`.
-  `/proc/<pid>/mem` at a position with its top bit is not among these
-  outputs: what Linux gives a plain file there was not measured, and
-  opened to append at such a position it gives an `EINVAL` that is not
-  counted here. No bytes of `/proc/<pid>/clear_refs` into a socket or an
-  eventfd that `fcntl` set to append are 0, where Linux refuses them
-  (`EINVAL`); only those two kinds of file were measured.
+- **`sendfile` into a file set to append**: a socket, an eventfd, a pidfd,
+  a timerfd and a signalfd do not keep the `O_APPEND` that
+  `fcntl(F_SETFL)` sets, and `F_GETFL` does not show it, where Linux's
+  does. So a `sendfile` into one is not refused for it: no bytes of
+  `/proc/<pid>/clear_refs`, and bytes of a plain file that has none at
+  its position, are 0, where Linux gives `EINVAL`. A plain file that has
+  bytes there was not measured. Only those five kinds of file were
+  measured. `/proc/<pid>/mem` opened to append, at a
+  position with its top bit, gives an `EINVAL` that is not counted in
+  `/proc/<pid>/io`; Linux was not measured there.
 - **Share of deadline tasks, in part**: there is no
   `sched/fair_server` in debugfs, which sets what each CPU keeps from
   deadline tasks: it is Linux's default, 5%.
