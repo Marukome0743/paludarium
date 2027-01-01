@@ -8820,6 +8820,16 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     接続の緊急バイトは数えずに飛ばします。接続の `splice` では動かず、切断すると -1 になります。UDP では
     データグラム単位で先へ進み、一度覗いた空のデータグラムも飛ばします。受け付けた接続は
     リスナーの値を引き継ぎます。
+  - **`SO_RCVLOWAT`**：ループバックの TCP 接続で、Linux の `tcp_set_rcvlowat` と同じに働きます。
+    `poll`、`epoll`、`SIGIO` が接続を読めると見るのは、そのバイト数が待っているとき、バッファーが
+    いっぱいのときのように読むまでそれ以上届かないとき、入力の終わり、エラーのときだけです。ブロックする `recv` と `read` は、この値
+    （バッファーのほうが短ければその長さ、`MSG_WAITALL` ではバッファーの長さ）だけ読むまで続けます。
+    眠っている読み込みを起こすのは、この値ぶんのバイト、緊急バイト、入力の終わり、エラーです。
+    時間切れになると、そこにあるだけを読みます。いくらか読んだあとに来たエラーは、次の呼び出しに
+    残ります。値は `SO_RCVBUF` の半分までです。ゲストが `SO_RCVBUF` を設定していなければ、バッファーが
+    伸びられる最大の半分までで、バッファーは値の 2 倍に伸びます。0 は 1、負の値は最大です。
+    バイトがもう待っているところに設定すると、待っている側を起こし、エッジトリガーの `epoll` にも
+    伝わります。
   - **`TCP_NOTSENT_LOWAT`**：ソケットの低水位です。どんな値でも取り（設定したとおりに読み返し、
     初めは 0）、0 の間はネットワーク名前空間の `net.ipv4.tcp_notsent_lowat`（新しい名前空間では
     `UINT_MAX`、`proc_douintvec`）を使います。書き込みは最後のバッファを満たし、
@@ -8839,7 +8849,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     `getpeername`、`bind`、`FIONREAD`／`SIOCINQ`、`SIOCOUTQ`。
   - **オプション**：`SO_TYPE`、`SO_DOMAIN`、`SO_PROTOCOL`、`SO_ERROR`、
     `SO_ACCEPTCONN`、`SO_KEEPALIVE`、`SO_REUSEADDR`、`SO_REUSEPORT`、`SO_SNDBUF`、
-    `SO_RCVBUF`、`SO_RCVTIMEO`、`SO_SNDTIMEO`、`SO_PEEK_OFF`、`SO_LINGER`、`SO_PRIORITY`、
+    `SO_RCVBUF`、`SO_RCVTIMEO`、`SO_SNDTIMEO`、`SO_PEEK_OFF`、`SO_RCVLOWAT`（ループバックの接続）、`SO_LINGER`、`SO_PRIORITY`、
     `SO_MARK`（`CAP_NET_RAW` か `CAP_NET_ADMIN` が要り、なければ `EPERM` です。変えると、
     接続が持つ経路を手放します。ここでは、どのポリシールールにも当たりません）、
     `SO_DONTROUTE`（IPv4 の経路を引くとき、リンクより狭いスコープの経路だけを使います。

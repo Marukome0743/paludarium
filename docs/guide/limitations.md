@@ -759,7 +759,8 @@ still follow 7.0 and are moving to master
     socket bound to it with `IPV6_FREEBIND` times out, where Linux 7.4
     answers it. A link-local address or `::1` that only another device
     than the one the socket names has is missing to `bind` alone, which
-    takes it with one of those options: the socket then goes on as one
+    takes it with `IP_FREEBIND`, `IP_TRANSPARENT` or `ip_nonlocal_bind`,
+    or IPv6's own of them: the socket then goes on as one
     bound to an address that is here, while any device has it, and counts
     as bound to one that is not once none does. Neither is compared with
     Linux.
@@ -2984,7 +2985,13 @@ still follow 7.0 and are moving to master
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
   TCP and UDP levels that the [features](./features) do not list, such as
   `IP_RETOPTS` and every UDP one but `UDP_CORK`, `UDP_SEGMENT` and
-  `UDP_GRO`, and `SO_RCVMARK`, which is being implemented. `IP_MTU` and
+  `UDP_GRO`, and `SO_RCVMARK`, which is being implemented. `SO_RCVLOWAT`
+  is of a TCP connection of the loopback alone: a socket that is not
+  connected, a listener, a connection the host carries and a UDP socket
+  refuse it and do not tell it, and a connection that `connect` with
+  `AF_UNSPEC` ends loses it. A blocking `MSG_PEEK` under it is not held
+  back and takes what there is. Whether Linux finds such a connection
+  readable before its buffer is full was not compared. `IP_MTU` and
   `IPV6_MTU` are `ENOPROTOOPT` (this is being implemented), and the path
   MTU options do not reach a connection the host carries. What a closed
   side of a connection sends once its end has reached the other side always
@@ -3526,7 +3533,10 @@ still follow 7.0 and are moving to master
   queue each way, where Linux's has one for each possible CPU, and no
   `IFLA_AF_SPEC`. The interface requests and netlink change no other flag
   than `IFF_UP`, and no device's MTU once it is made, `lo`'s included
-  (`SIOCSIFMTU` is `ENOTTY`); changing the MTU is being implemented. The first namespace shows `lo` alone too, where Linux
+  (`SIOCSIFMTU` is `ENOTTY`); changing the MTU is being implemented. The
+  interface requests that set or delete an address (`SIOCSIFADDR`,
+  `SIOCSIFBRDADDR`, `SIOCSIFNETMASK`, `SIOCSIFDSTADDR`, `SIOCDIFADDR`) are
+  `ENOTTY` too: netlink sets the addresses. The first namespace shows `lo` alone too, where Linux
   shows the host's interfaces. Netlink has only `NETLINK_ROUTE`,
   `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC` (`EPROTONOSUPPORT` for the
   rest). Socket diagnostics tell only of AF_UNIX, TCP and UDP sockets:
