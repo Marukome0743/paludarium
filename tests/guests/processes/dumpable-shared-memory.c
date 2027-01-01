@@ -68,10 +68,9 @@ static int sharer(void *unused) {
     char byte;
     (void)unused;
     syscall(SYS_prctl, PR_SET_DUMPABLE, 0, 0, 0, 0);
-    /* It ends the whole run: this one's parent would wait on for its turn. */
     if (write(from_sharer[1], "", 1) != 1 || read(to_sharer[0], &byte, 1) != 1) {
         cut("the turns of the process in this memory");
-        syscall(SYS_exit_group, 1);
+        return 1;
     }
     sharer_read = syscall(SYS_prctl, PR_GET_DUMPABLE, 0, 0, 0, 0) == 1;
     return 0;
@@ -88,7 +87,20 @@ static void shared(void) {
         cut("a process in this memory");
         return;
     }
+    /* The end the other writes at: were that one to end before its turn, this
+       one's read would see the end and not wait for ever. It keeps the other
+       pipe's end to read at, so that its own write there is no SIGPIPE. */
+    close(from_sharer[1]);
     int told = read(from_sharer[0], &byte, 1) == 1;
+    if (!told) {
+        /* It said why as it ended; the rows of its turns cannot be told. */
+        cut("the first turn of the process in this memory");
+        waits(pid);
+        close(to_sharer[0]);
+        close(to_sharer[1]);
+        close(from_sharer[0]);
+        return;
+    }
     printf("after a process in its memory set 0: %d (told %d)\n", value(), told);
     sets(1);
     told = write(to_sharer[1], "", 1) == 1;
@@ -98,7 +110,6 @@ static void shared(void) {
     close(to_sharer[0]);
     close(to_sharer[1]);
     close(from_sharer[0]);
-    close(from_sharer[1]);
 }
 
 /* The program started again: it has memory of its own. */

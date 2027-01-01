@@ -506,8 +506,9 @@ still follow 7.0 and are moving to master
   zombie, or a leader that ended before its other threads) keeps its files,
   as in Linux master, so `environ`, `auxv` and `pagemap` are `ESRCH` to its
   user; in Linux 7.0 all but its directory are root's, and those three
-  `EACCES` to that user. The differential tests compare whose they are on
-  the latest kernel alone, and leave out those three files, and the lines
+  `EACCES` to that user. Where the two kernels differ in whose they are, the
+  differential tests compare it on the latest kernel alone; they leave out
+  those three files, and the lines
   of a perf event's `fdinfo`, which 7.0 does not have.
   `meminfo` shows the fixed 4 GiB that `sysinfo` reports, all of it free
   (`MemFree`, `MemAvailable`) whatever is used. Of what is used it counts
