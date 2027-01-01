@@ -605,11 +605,14 @@ archive in a directory of its own, which must hold that revision's directory
 and nothing beside it, and compares the tree with that hash, also where the
 source directory was already there. The weekly bump takes the revision of the
 new release's tag from GitHub and writes the two hashes from that revision's
-archive. The bump stops at three shapes of an archive that unpacking may
-write in more than one way: a file or link given twice under one name, a link
-whose text is not normalized, and a line break in a name or a link's text. It
-does not name every such shape. Where its hash is not the unpacked tree's,
-the build stops at the tree mismatch: the build's comparison is the check.
+archive. The bump stops at a release whose tag has a character other than
+letters, digits, `.`, `_` and `-`, as the tag is written into files. It also
+stops at some shapes of an archive that unpacking may write in more than one
+way, among them a file or link given twice under one name and a link whose
+text is not normalized, and at a line break in a name or a link's text, with
+which two trees could give one hash. It does not name every such shape. Where
+its hash is not the unpacked tree's, the build stops at the tree mismatch: the
+build's comparison is the check.
 
 Before a guest program is built, its dependencies must pass `cargo deny`
 under the root policy. The build fetches the RustSec database once, trying
