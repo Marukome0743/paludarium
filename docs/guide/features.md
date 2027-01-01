@@ -4585,11 +4585,12 @@ kernel.
   nothing is the thread's until each check has passed; a time namespace
   needs the thread alone in its memory (`EUSERS`), a mount namespace,
   entered by itself or with others, a working directory no other thread
-  shares (`EINVAL`) and `CAP_SYS_CHROOT`, both in the user namespace the
+  shares (`EINVAL`), and `CAP_SYS_CHROOT` in the user namespace the
   thread is to be in (the one entered with it, or else its own), and each
   one `CAP_SYS_ADMIN` in the user namespace that owns it and in the one the
   thread is to be in (`EPERM`), and a
   PID namespace must be the thread's own or one nested in it (`EINVAL`).
+  A thread that has entered a user namespace has every capability in it.
   Entering a mount namespace moves the working directory to its root, and
   entering a PID namespace makes it the one the thread's children are
   numbered in; entering a network namespace makes it

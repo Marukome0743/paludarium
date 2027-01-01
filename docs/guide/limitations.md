@@ -509,7 +509,10 @@ still follow 7.0 and are moving to master
   zombie, or a leader that ended before its other threads) keeps its files,
   as in Linux master, so `environ`, `auxv` and `pagemap` are `ESRCH` to its
   user; in Linux 7.0 all but its directory are root's, and those three
-  `EACCES` to that user. The differential tests leave this out, and the lines
+  `EACCES` to that user. Of whose they are where the two kernels differ, the
+  differential tests compare one zombie's on the latest kernel alone (one
+  that shared its memory), and nothing of such a leader; they leave out
+  those three files, and the lines
   of a perf event's `fdinfo`, which 7.0 does not have.
   `meminfo` shows the fixed 4 GiB that `sysinfo` reports, all of it free
   (`MemFree`, `MemAvailable`) whatever is used. Of what is used it counts
@@ -2292,7 +2295,8 @@ still follow 7.0 and are moving to master
     `EREMOTE` (ee8323fdc827), where 7.0 and the kernel of the x86-64 CI
     runners open its namespaces, so the differential tests leave this out;
     and a zombie the caller may not read is `EACCES` (9688a4680293), where
-    7.0 gives `ESRCH`. A zombie that was not dumpable is `EACCES` too, as
+    7.0 gives `ESRCH`. A zombie that is not dumpable is `EACCES` too (one that shared its
+    memory is what those still in it set), as
     the flag outlives its memory since 6b1c66c9 (7.2); only a unit test
     covers that. A PID namespace file's `NS_GET_PID_FROM_PIDNS` and its kin
     follow master too: a number no task has is `ESRCH` (725ecd80688b),

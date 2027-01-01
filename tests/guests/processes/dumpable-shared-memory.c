@@ -46,6 +46,11 @@ static int ends_at_once(void *unused) {
     (void)unused;
     return 0;
 }
+/* What a process that ended gave as it ended, or -1 for one a signal ended:
+   no row expects that. */
+static int gave(int status) {
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
 static int waits(pid_t pid) {
     int status = 0;
     if (pid < 0 || waitpid(pid, &status, 0) != pid) {
@@ -82,7 +87,22 @@ static void shared(void) {
         cut("a process in this memory");
         return;
     }
+    /* The end the other writes at: were that one to end before its turn, this
+       one's read would see the end and not wait for ever. It keeps the other
+       pipe's end to read at, so that its own write there is no SIGPIPE. */
+    close(from_sharer[1]);
     int told = read(from_sharer[0], &byte, 1) == 1;
+    if (!told) {
+        /* The rows of its turns cannot be told. If it has not ended, it waits
+           for its turn, so it gets one before it is waited for. */
+        cut("the first turn of the process in this memory");
+        if (write(to_sharer[1], "", 1) != 1) cut("the turn to give");
+        waits(pid);
+        close(to_sharer[0]);
+        close(to_sharer[1]);
+        close(from_sharer[0]);
+        return;
+    }
     printf("after a process in its memory set 0: %d (told %d)\n", value(), told);
     sets(1);
     told = write(to_sharer[1], "", 1) == 1;
@@ -92,7 +112,6 @@ static void shared(void) {
     close(to_sharer[0]);
     close(to_sharer[1]);
     close(from_sharer[0]);
-    close(from_sharer[1]);
 }
 
 /* The program started again: it has memory of its own. */
@@ -196,8 +215,8 @@ int main(int argc, char **argv) {
         sets(0);
         _exit(value());
     }
-    status = waits(pid);
-    printf("after a forked process set 0 (it read %d): %d\n", status >> 8, value());
+    status = gave(waits(pid));
+    printf("after a forked process set 0 (it read %d): %d\n", status, value());
     pid = fork();
     if (pid == 0) {
         if (setresuid(1000, 1000, 1000)) {
@@ -206,8 +225,8 @@ int main(int argc, char **argv) {
         }
         _exit(value());
     }
-    status = waits(pid);
-    printf("after a forked process changed its IDs (it read %d): %d\n", status >> 8, value());
+    status = gave(waits(pid));
+    printf("after a forked process changed its IDs (it read %d): %d\n", status, value());
 
     /* So is a new program's. */
     sets(0);
@@ -223,7 +242,10 @@ int main(int argc, char **argv) {
     sets(1);
     int to[2], from[2];
     char byte;
-    if (pipe(to) || pipe(from) || to[0] != 3 || to[1] != 4) cut("pipes at 3 and 4");
+    if (pipe(to) || pipe(from) || to[0] != 3 || to[1] != 4) {
+        cut("pipes at 3 and 4");
+        return 1;
+    }
     pid = fork();
     if (pid == 0) {
         /* Its end to write at takes the place of this one's. */
