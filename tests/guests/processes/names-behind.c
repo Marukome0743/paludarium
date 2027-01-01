@@ -66,6 +66,20 @@ static void ask(const char *label, int dir, const char *name) {
     printf("\n");
 }
 
+/* From a working directory behind the closed directory: an old name whose
+   directory is not there, or is a file, answers before the new name's way,
+   and a way that steps up into the closed directory is closed itself. */
+static void here(void) {
+    static const char *const olds[] = {"none/x", "file/x", "../dev/null/x"};
+    char new[128];
+    snprintf(new, sizeof new, "%s/dev/null", closed);
+    for (unsigned i = 0; i < COUNT(olds); i++) {
+        char old[128];
+        snprintf(old, sizeof old, "/proc/self/cwd/%s", olds[i]);
+        printf("moved from here %u: %d\n", i, rename(old, new) ? errno : 0);
+    }
+}
+
 /* A name of the kernel's that is reached, moved to or from a plain name
    behind the closed directory, and an old name whose directory is not
    there. */
@@ -172,12 +186,16 @@ int main(void) {
     if (symlink(behind, name)) return 1;
     snprintf(name, sizeof name, "%s/plain/d", closed);
     if (mkdir(name, 0777)) return 1;
+    snprintf(name, sizeof name, "%s/plain/file", closed);
+    if (mknod(name, S_IFREG | 0644, 0)) return 1;
     closed_fd = open(closed, O_PATH | O_DIRECTORY | O_CLOEXEC);
     if (closed_fd < 0) return 1;
     fflush(stdout);
     pid_t child = fork();
     if (!child) {
-        if (setegid(65534) || seteuid(65534)) _exit(1);
+        snprintf(name, sizeof name, "%s/plain", closed);
+        if (chdir(name) || setegid(65534) || seteuid(65534)) _exit(1);
+        here();
         all();
         others();
         mixed();
@@ -199,6 +217,9 @@ int main(void) {
     int inner_there = access(name, F_OK) ? errno : 0;
     printf("queue still %d, file still %d, spare %d", queue_there, file_there, spare_there);
     printf(", directory %d\n", inner_there);
+    snprintf(name, sizeof name, "%s/plain/file", closed);
+    unlink(name);
+    snprintf(name, sizeof name, "%s/plain/d", closed);
     mq_unlink("/" QUEUE);
     if (unlink(spare)) rmdir(spare);
     rmdir(name);

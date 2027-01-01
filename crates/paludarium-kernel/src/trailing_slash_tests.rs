@@ -509,7 +509,8 @@ fn a_link_with_a_slash_is_the_name_not_the_way() {
     // Nor is it followed by a call that removes the name or moves it.
     for path in ["/tmp/l/", "/dev/l/"] {
         let at = e.put(8, path);
-        assert_ne!(e.call(84, [at, 0, 0, 0, 0]), ENOENT, "rmdir {path}");
+        let kept = if path == "/tmp/l/" { -1 } else { EACCES };
+        assert_eq!(e.call(84, [at, 0, 0, 0, 0]), kept, "rmdir {path}");
         assert_eq!(e.call(87, [at, 0, 0, 0, 0]), ENOTDIR, "unlink {path}");
         assert_eq!(e.two(82, path, "/tmp/m/spare"), -18, "from {path}");
         assert_eq!(e.two(82, "/tmp/m/f", path), -18, "to {path}");
@@ -638,6 +639,10 @@ fn a_way_that_is_not_searched_answers_for_a_name_removed_or_moved() {
     let socket = e.call(41, [1, 1, 0, 0, 0]);
     assert!(fd >= 0 && socket >= 0);
     let (fd, socket, cwd) = (fd as u64, socket as u64, (-100i64) as u64);
+    let file = e.put(8, "/tmp/priv/plain/file");
+    assert_eq!(e.call(133, [file, 0o100644, 0, 0, 0]), 0);
+    let here = e.put(8, "/tmp/priv/plain");
+    assert_eq!(e.call(80, [here, 0, 0, 0, 0]), 0);
     assert_eq!(e.call(SETRESUID, [1000, 1000, 1000, 0, 0]), 0);
     let mut wrong = Vec::new();
     for dir in ["dev", "queues", "proc", "plain"] {
@@ -681,6 +686,15 @@ fn a_way_that_is_not_searched_answers_for_a_name_removed_or_moved() {
     // The old name's directory is found before the new name's way refuses.
     assert_eq!(e.two(82, "/proc/none/x", "/tmp/priv/dev/null"), ENOENT);
     assert_eq!(e.two(82, "/dev/null/x", "/tmp/priv/dev/null"), ENOTDIR);
+    // So is one the old name comes to through the working directory's link.
+    for (old, answer) in [
+        ("/proc/self/cwd/none/x", ENOENT),
+        ("/proc/self/cwd/file/x", ENOTDIR),
+        // A way that steps up into the closed directory is closed itself.
+        ("/proc/self/cwd/../dev/null/x", EACCES),
+    ] {
+        assert_eq!(e.two(82, old, "/tmp/priv/dev/null"), answer, "{old}");
+    }
     // Nothing the user can see was removed or moved.
     for there in ["/dev/mqueue/there", "/tmp/m/f"] {
         assert!(e.there(there), "{there}");

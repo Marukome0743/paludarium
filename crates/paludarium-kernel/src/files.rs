@@ -12531,7 +12531,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     return Err(Errno::EACCES);
                 }
                 if way_closed(c, new_dir, &new_raw) {
-                    holder_there(c, (old_dir, &old_raw))?;
+                    holder_there(c, &old)?;
                     return Err(Errno::EACCES);
                 }
             }
@@ -19988,10 +19988,10 @@ fn way_searched(c: &Context<'_>, dir: u64, raw: &[u8]) -> bool {
     let searched = crate::permissions::search(c, &c.process.credentials, dir, raw, false);
     !matches!(searched, Err(Errno::EACCES))
 }
-/// Whether a directory on the way to the new name `raw`, from `dir`, may
-/// not be searched, asked before the call looks at the name: without the
-/// slashes after the last name, which would have a link there followed,
-/// where the call that makes the name follows none. A way that jumped
+/// Whether a directory on the way to the name `raw`, from `dir`, may not be
+/// searched, asked before a call that makes, removes or moves the name
+/// looks at it: without the slashes after the last name, which would have
+/// a link there followed, where such a call follows none. A way that jumped
 /// through a magic link is known by its text as read, so one with such
 /// slashes is not asked here and is left to the call.
 fn way_closed(c: &Context<'_>, dir: u64, raw: &[u8]) -> bool {
@@ -20024,15 +20024,14 @@ fn kernels_name(raw: &[u8], p: &[u8]) -> bool {
     let queues = queue_root(p) || queue_name(p).is_some() || p.starts_with(b"/dev/mqueue/");
     queues || !crate::permissions::last_is_name(raw) || generated_names::holds(raw, p)
 }
-/// The directory the last name of a walk is in is there (`ENOENT`) and a
-/// directory (`ENOTDIR`), as a walk comes to it.
-fn holder_there(c: &Context<'_>, (dir, raw): Walk<'_>) -> Result<(), Errno> {
-    let raw = crate::permissions::trimmed(raw);
-    let end = raw.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
-    let holds = [&raw[..end], b"."].concat();
-    lookup_linked(c, dir, holds, true)
-        .and_then(|(p, _)| path_stat(c, &p, true))
-        .map(|_| ())
+/// The directory the last name of `p` is in is there (`ENOENT`) and a
+/// directory (`ENOTDIR`), one in `/dev` or `/proc` the kernel's own. The way
+/// to it was walked to find `p`, and is not searched again.
+fn holder_there(c: &Context<'_>, p: &Route) -> Result<(), Errno> {
+    if path_stat(c, &p.parent(), true)?.mode & 0o170000 != 0o040000 {
+        return Err(Errno::ENOTDIR);
+    }
+    Ok(())
 }
 /// [`named_parent_through`] for a call that makes the name `raw` from
 /// `dir`: a name in a directory the kernel generates, or in `/dev/mqueue`,
