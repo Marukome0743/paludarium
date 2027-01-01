@@ -2457,9 +2457,9 @@ still follow 7.0 and are moving to master
   `chown` gives a file, and those of a file a guest makes there, are kept
   only while the emulator runs, not on the host file. The next run sees
   every file there as root's again.
-- **proc file systems, in part**: Landlock checks a file of a proc file system mounted elsewhere, or
-  of a bind mount of `/proc`, by its path in the kernel's own `/proc`, so
-  a rule on the mount's directory does not reach it (an open by a link in
+- **proc file systems, in part**: Landlock checks a file of a proc file system mounted inside a
+  directory the kernel makes (`/proc`, `/dev`), or of a bind mount of `/proc`
+  there, by its path in the kernel's own `/proc` (an open by a link in
   `/proc/<pid>/fd`, or by a `cwd` or `root` link, asks for the directories
   above the mount the file was opened through, or the directory is on, as
   well). A call that takes two

@@ -3821,3 +3821,43 @@ fn a_tasks_mount_is_told_with_its_directory_alone() {
     assert!(view.on_mount_at(true, b"/").is_some());
     assert_eq!(view.on_mount_at(true, b"/a"), None);
 }
+
+/// A file the kernel makes, opened by its name below a bind mount or in a proc
+/// file system made elsewhere, is below where that mount is and what is above
+/// it there.
+#[test]
+fn a_file_of_the_kernels_by_its_name_is_below_where_its_mount_is() {
+    const A: i64 = EACCES;
+    // Under a rule on /dev, /proc, /tmp, /tmp/p, /b and on what was bound, or
+    // on / for a proc file system made there.
+    let cases = [
+        ("", "/tmp/p/version", [A, A, 0, 0, A, 0]),
+        ("", "/tmp/p/sys/kernel/ostype", [A, A, 0, 0, A, 0]),
+        ("/dev/pts", "/tmp/p/0", [A, A, 0, 0, A, 0]),
+        ("/dev", "/tmp/p/null", [0, A, 0, 0, A, 0]),
+        ("/dev", "/tmp/p/pts/0", [0, A, 0, 0, A, 0]),
+        ("/proc", "/tmp/p/version", [A, 0, 0, 0, A, 0]),
+        ("/proc", "/tmp/p/sys/kernel/ostype", [A, 0, 0, 0, A, 0]),
+        ("/proc/sys", "/tmp/p/kernel/ostype", [A, A, 0, 0, A, 0]),
+    ];
+    for (from, file, allowed) in cases {
+        let last = if from.is_empty() { "/" } else { from };
+        let rules = ["/dev", "/proc", "/tmp", "/tmp/p", "/b", last];
+        for (rule, allowed) in rules.into_iter().zip(allowed) {
+            let mut e = Env::new();
+            e.dirs(&["/tmp/p", "/b"]);
+            master_of(&mut e, "/dev/ptmx");
+            if from.is_empty() {
+                let words = ["none", "/tmp/p", "proc"];
+                let [none, at, kind] = [0, 1, 2].map(|i| e.put(i, words[i as usize]));
+                assert_eq!(e.call(165, [none, at, kind, 0, 0]), 0); // mount
+            } else {
+                e.mount_from(from, "/tmp/p", 0x5000);
+            }
+            let handled = READ | WRITE;
+            e.restrict(&[(handled, &[(rule, handled)])]);
+            let got = e.on(OPEN, file, [NOCTTY, 0]).min(0);
+            assert_eq!(got, allowed, "{from}, {file}, rule on {rule}");
+        }
+    }
+}

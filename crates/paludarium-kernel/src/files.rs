@@ -18451,13 +18451,44 @@ fn landlock_before_open_at(
             let place = crate::devices::pts_made(&target)
                 .and_then(|_| crate::proc_mounts::reached(&target))
                 .map(|through| Route::from_root(through.into_place()));
+            // A file of the kernel's that the call reached through a mount
+            // elsewhere is below where that mount is.
+            let elsewhere = || {
+                if place.is_some() || !Generated::of(&target).kernels() {
+                    return None;
+                }
+                let through = crate::proc_mounts::reached(&target)?;
+                let at = Route::from_root(through.into_place());
+                // One inside the kernel's own names is asked for by them.
+                if Generated::of(&at).kernels() {
+                    return None;
+                }
+                let mount = c.files.fs().held_there(&at)?;
+                let own = kernels_mount(c, &target)?;
+                if mount.unique() == own.unique() {
+                    return None;
+                }
+                let (stat, device, _) = crate::files::named(c, &target, true).ok()?;
+                let mut objects = kernels_above(c, &target, &mount, (device, stat.inode))?;
+                let fs = c.files.namespaced();
+                objects.extend(objects_of(c, fs.above_mount(mount.unique())?)?);
+                Some(objects)
+            };
             let rights = match place {
                 Some(place) => {
                     let named = |p: &Route| identity(c, if *p == place { &target } else { p });
                     let named = crate::landlock::Identity::of(c, &named);
                     crate::landlock::open_as(c, named, &place, &stat, (read, write, false))?
                 }
-                None => crate::landlock::open(c, &target, &stat, read, write, false)?,
+                None => match elsewhere() {
+                    Some(objects) => crate::landlock::open_among(
+                        c,
+                        objects.into_iter(),
+                        &stat,
+                        (read, write, false),
+                    )?,
+                    None => crate::landlock::open(c, &target, &stat, read, write, false)?,
+                },
             };
             if flags & 512 != 0
                 && stat.mode & 0o170000 == 0o100000
