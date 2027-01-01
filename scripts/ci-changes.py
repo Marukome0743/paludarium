@@ -182,6 +182,9 @@ RULES = (
     ({"rust", "wasm"}, ("tests/guests/processes/x87.c", "tests/guests/processes/build.sh")),
     # The Rust events guest, a workspace of its own, which cargo-deny also checks.
     ({"rust", "dependencies"}, ("tests/guests/events/rust/",)),
+    # The weekly bump gives the guests' hashes the build checks; the guest
+    # programs' runner tests compare the two.
+    ({"rust", "programs"}, ("scripts/bump-pins.py",)),
     # Guests, coverage scripts and their tests are used by the Rust jobs.
     ({"rust"}, ("tests/", "scripts/", "tools/")),
     ({"wasm"}, PLAYWRIGHT),
@@ -547,7 +550,7 @@ def self_test():
         ".github/workflows/ci.yml": ALL,
         ".github/actions/rust-toolchain/action.yml": ALL,
         "scripts/rust-toolchain.sh": ALL,
-        "scripts/bump-pins.py": {"rust"},
+        "scripts/bump-pins.py": {"rust", "programs"},
         "fuzz/fuzz_targets/load_elf.rs": {"rust", "dependencies", "fuzz"},
         "packages/paludarium-wasm/index.mjs": {
             "wasm",

@@ -409,6 +409,9 @@ def bump_guest(name, get=fetch):
     lock = json.loads((ROOT / SOURCE_LOCK).read_text())[name]
     release = json.loads(get(f"https://api.github.com/repos/{repository}/releases/latest"))
     tag = release["tag_name"]
+    # The tag is written into source-lock.json, the design pages and links.
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", tag):
+        raise SystemExit(f"{repository}'s latest release has a tag with other characters: {tag!r}")
     # A repository may release other packages too; only a tag named like the
     # pinned one, up to its version, is a release of the guest.
     if re.sub(r"\d.*", "", tag) != re.sub(r"\d.*", "", lock["tag"]):
@@ -710,6 +713,14 @@ def self_test():
             assert "is not named like v2" in str(refused), refused
         else:
             raise AssertionError("a release with another name was taken")
+        # The tag goes into source-lock.json, the design pages and links.
+        for odd in ('v2.10.0"', "v2.10.0`x`", "v2.10.0 x", "v2.10.0\n", "v2.10.0/x", "v2.10.0é"):
+            try:
+                bump_guest("aube", aube_get(odd))
+            except SystemExit as refused:
+                assert "has a tag with other characters" in str(refused), refused
+            else:
+                raise AssertionError(f"the tag {odd!r} was taken")
         title, body = bump_guest("aube", aube_get("v2.10.0"))
         assert title == "chore(guests): bump aube to v2.10.0", title
         locks = json.loads((ROOT / SOURCE_LOCK).read_text())
