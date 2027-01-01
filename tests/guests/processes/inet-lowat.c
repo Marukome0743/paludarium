@@ -307,5 +307,6 @@ int main(int argc, char **argv) {
         low_water(families[i]);
         waits(families[i]);
     }
+    printf("the end, at %ld ms of the clock\n", now_ms());
     return 0;
 }
