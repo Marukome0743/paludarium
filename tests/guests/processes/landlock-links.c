@@ -1,6 +1,6 @@
-// What a Landlock domain says of an open by the link of a descriptor
-// (/proc/self/fd/3): it asks for the file the link leads to, where that is by
-// now. Each row is a rule on one place, and the errors of the
+// What a Landlock domain says of an open by a link of a process's directory
+// (/proc/self/fd/3, cwd, root, exe): it asks for the file the link leads to,
+// where that is by now. Each row is a rule on one place, and the errors of the
 // opens under it, with the links themselves let through. Mounts file systems, as
 // root.
 #define _GNU_SOURCE
@@ -31,8 +31,10 @@
 
 static void need(long r, const char *what) {
     if (r < 0) {
-        printf("SETUP %s: errno %d\n", what, errno);
+        int error = errno;
+        printf("SETUP %s: errno %d\n", what, error);
         fflush(stdout);
+        dprintf(2, "cut short: %s: errno %d\n", what, error);
         _exit(1);
     }
 }
@@ -88,11 +90,20 @@ static void enforce(int ruleset) {
     close(ruleset);
 }
 
+// The rows of the first process that ended early: none of them told what it
+// was for. Any process that ends early is told on the standard error, which
+// the comparison refuses.
+static int cut_short;
+
 static void done(pid_t child) {
     int status;
     need(waitpid(child, &status, 0), "waitpid");
-    if (status)
+    if (status) {
         printf(" ended with %x\n", status);
+        fflush(stdout);
+        dprintf(2, "cut short: a row ended with %x\n", status);
+        cut_short++;
+    }
 }
 
 static pid_t begin(void) {
@@ -178,6 +189,7 @@ static void of_directories(const char *place) {
     need(fd, "a");
     if (place)
         beneath(rules, place);
+    need(chdir("a"), "a");
     let_links(rules);
     enforce(rules);
     char path[64];
@@ -187,6 +199,12 @@ static void of_directories(const char *place) {
     snprintf(path, sizeof path, "/proc/self/fd/%d/f", fd);
     printf(" through %d", opens(path, O_RDONLY));
     printf("/%d", opens(path, O_RDWR));
+    printf(" cwd %d", opens("/proc/self/cwd", O_RDONLY));
+    printf("/%d", opens("/proc/self/cwd", O_WRONLY));
+    printf(" by cwd %d", opens("/proc/self/cwd/f", O_RDONLY));
+    printf("/%d", opens("/proc/self/cwd/f", O_RDWR));
+    printf(" root %d", opens("/proc/self/root", O_RDONLY));
+    printf(" exe %d", opens("/proc/self/exe", O_RDONLY));
     end();
 }
 
@@ -259,6 +277,7 @@ static void refused_first(void) {
     need(file, "ro/f");
     need(directory, "ro");
     need(null, "null");
+    need(chdir("ro"), "ro");
     need(kill(ended, SIGKILL), "kill");
     need(waitpid(ended, NULL, 0), "wait");
     beneath(rules, "/proc");
@@ -267,9 +286,9 @@ static void refused_first(void) {
     int fds[] = {file, directory, null};
     for (int i = 0; i < 3; i++)
         snprintf(links[i], sizeof links[i], "/proc/self/fd/%d", fds[i]);
-    const char *const paths[] = {links[0], links[1], links[2]};
-    static const char *const names[] = {"file", "directory", "null"};
-    for (int i = 0; i < 3; i++) {
+    const char *const paths[] = {links[0], links[1], "/proc/self/cwd", "/proc/self/exe", links[2]};
+    static const char *const names[] = {"file", "directory", "cwd", "exe", "null"};
+    for (int i = 0; i < 5; i++) {
         printf(" %s", names[i]);
         printf(" %d", opens(paths[i], O_RDONLY));
         printf("/%d", opens(paths[i], O_WRONLY));
@@ -280,6 +299,30 @@ static void refused_first(void) {
     snprintf(ended_task, sizeof ended_task, "/proc/self/fd/%d", gone);
     printf(" ended %d", opens(ended_task, O_RDONLY));
     printf("/%d", opens(ended_task, O_WRONLY));
+    end();
+}
+
+// The running program under a domain that lets it be read, or written too, but
+// not emptied.
+static void of_the_program(uint64_t allowed) {
+    char program[256];
+    ssize_t n = readlink("/proc/self/exe", program, sizeof program - 1);
+    need(n, "exe");
+    program[n] = 0;
+    int rules = ruleset();
+    struct __attribute__((packed)) {
+        uint64_t access;
+        int32_t fd;
+    } rule = {allowed, open(program, O_PATH | O_CLOEXEC)};
+    need(rule.fd, "program");
+    need(syscall(SYS_landlock_add_rule, rules, 1, &rule, 0), "rule");
+    beneath(rules, "/proc");
+    enforce(rules);
+    const char *link = "/proc/self/exe";
+    printf(" %d", opens(link, O_RDONLY));
+    printf("/%d", opens(link, O_WRONLY));
+    printf("/%d", opens(link, O_RDONLY | O_TRUNC));
+    printf("/%d", opens(link, O_WRONLY | O_TRUNC));
     end();
 }
 
@@ -631,9 +674,19 @@ int main(void) {
     if (!(child = begin()))
         in_no_hierarchy();
     done(child);
+    for (int i = 0; i < 2; i++) {
+        printf("the program, to read%s:", i ? " and write" : "");
+        if (!(child = begin()))
+            of_the_program(i ? READ_FILE | WRITE_FILE : READ_FILE);
+        done(child);
+    }
     need(chdir("/"), "/");
     need(umount2(top, MNT_DETACH), top);
     need(rmdir(top), top);
+    if (cut_short) {
+        printf("cut short: %d rows\n", cut_short);
+        return 1;
+    }
     puts("the end");
     return 0;
 }
