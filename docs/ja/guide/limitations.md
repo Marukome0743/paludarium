@@ -622,8 +622,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     数えない `OutNoRoutes`。どのデバイスも持たず、local の経路（`ip -6 route add local`）だけが覆う
     IPv6 のアドレスは、ここでは名前空間にないアドレスです。`IPV6_FREEBIND` でそこに bind したソケットからの
     接続は時間切れになり、Linux 7.4 では答えられます。ソケットが指定したデバイスとは別のデバイスだけが
-    持つリンクローカルのアドレスと `::1` を「ない」と見るのは `bind` だけで、`bind` は上のオプションの
-    どれかがあれば取ります。そのあとのソケットは、どれかのデバイスがそのアドレスを持つあいだ、名前空間に
+    持つリンクローカルのアドレスと `::1` を「ない」と見るのは `bind` だけで、`bind` は `IP_FREEBIND`、
+    `IP_TRANSPARENT`、`ip_nonlocal_bind` か、その IPv6 版があれば取ります。そのあとのソケットは、どれかのデバイスがそのアドレスを持つあいだ、名前空間に
     あるアドレスに bind したソケットと同じに動き、どのデバイスも持たなくなると、名前空間にないアドレスに
     bind したソケットとして扱われます。どちらも Linux とは比べていません。
   - bind したときにあったアドレスがそのあと名前空間から取り除かれても、ソケットはアドレスがあるときと同じに
@@ -2399,7 +2399,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `ENOPROTOOPT` で断ります。Linux は受け付けます。AF_UNIX とインターネット以外の
   ソケットのフィルターと、[機能](./features)に挙げていない IP、IPv6、TCP、UDP のレベルの
   オプション（`IP_RETOPTS`、`UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO` を除く UDP のものすべてなど）と、
-  `SO_RCVMARK` です。`SO_RCVMARK` は実装中です。`IP_MTU` と `IPV6_MTU` は
+  `SO_RCVMARK` です。`SO_RCVMARK` は実装中です。`SO_RCVLOWAT` があるのは、ループバックの TCP 接続
+  だけです。接続していないソケット、リスナー、ホストが運ぶ接続、UDP のソケットでは、設定も読み出しも
+  断ります。`AF_UNSPEC` の `connect` で終えた接続では、値がなくなります。この値のもとでも、
+  ブロックする `MSG_PEEK` は待たされず、そこにあるだけを返します。バッファーがいっぱいになる前に
+  Linux がこうした接続を読めると見るかどうかは、比べていません。`IP_MTU` と `IPV6_MTU` は
   `ENOPROTOOPT` です（実装中です）。経路 MTU のオプションは、ホストが運ぶ接続には伝わりません。
   接続の閉じた側が、自分の終わりが相手に届いた後に送るものには、いつも DF ビットが立ちます。
   相手がその終わりを自分の終わりと一緒にだけ確認する場合に Linux がどうするかは、測っていません。
@@ -2823,7 +2827,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   Linux では 1 秒遅れることがあります。そのため動作状態は、伝えるときに決まります。送受信のキューはそれぞれ 1 つで、Linux では
   ありうる CPU ごとに 1 つです。`IFLA_AF_SPEC` はありません。インターフェースの
   リクエストと netlink は `IFF_UP` のほかのフラグも、作ったあとのデバイスの MTU（`lo` を含む）も変えません
-  （`SIOCSIFMTU` は `ENOTTY` です）。MTU の変更は実装中です。最初の名前空間でも `lo` しか見えません。
+  （`SIOCSIFMTU` は `ENOTTY` です）。MTU の変更は実装中です。アドレスを設定したり消したりする
+  インターフェースのリクエスト（`SIOCSIFADDR`、`SIOCSIFBRDADDR`、`SIOCSIFNETMASK`、
+  `SIOCSIFDSTADDR`、`SIOCDIFADDR`）も `ENOTTY` です。アドレスは netlink で設定します。最初の名前空間でも `lo` しか見えません。
   Linux ではホストのインターフェースが見えます。
   netlink には `NETLINK_ROUTE`、`NETLINK_SOCK_DIAG`、`NETLINK_GENERIC` しかありません
   （ほかは `EPROTONOSUPPORT`）。ソケット診断が伝えるのは AF_UNIX、TCP、UDP のソケット

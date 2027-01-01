@@ -153,6 +153,11 @@ struct State {
     /// The receive window's scale, and the size of the segments that come.
     scale: u8,
     segment: usize,
+    /// How many bytes a reader waits for ([`Stream::set_low`]): 1 but for a
+    /// connection of the loopback whose guest set more. And the most bytes
+    /// that came at once.
+    low: usize,
+    largest: usize,
     /// `tcp_shrink_window` of the connection's network namespace.
     shrink: Option<Arc<AtomicBool>>,
     send_shut: bool,
@@ -214,6 +219,23 @@ impl State {
     fn window_left(&self) -> usize {
         let end = self.told_at + self.told as u64;
         usize::try_from(end.saturating_sub(self.came)).unwrap_or(usize::MAX)
+    }
+    /// Whether no more can come before a read: the buffer is full, or the
+    /// window a sender was told has no more than a segment left, by the
+    /// largest that came and at least 536 bytes.
+    fn stopped(&self) -> bool {
+        self.received.len() >= self.receive_limit
+            || (self.segment != BUFFER && self.window_left() <= self.largest.max(536))
+    }
+    /// Whether a reader that passes over `skip` bytes need wait no more:
+    /// as many as it waits for are there ([`Stream::set_low`]), or some
+    /// are and no more can come before a read, or the input ended or the
+    /// connection failed.
+    fn heard(&self, skip: usize) -> bool {
+        let n = self.received.len();
+        self.received_end
+            || matches!(self.life, Life::Failed(_))
+            || (n > skip && (n - skip >= self.low || self.stopped()))
     }
     /// The window to offer now, as Linux chooses it. While less than half
     /// the buffer is free, the free room is cut to the scale's steps, and
@@ -547,6 +569,8 @@ impl Stream {
                 sending: VecDeque::new(),
                 queued_in_all: 0,
                 receive_limit: BUFFER,
+                low: 1,
+                largest: 0,
                 send_limit: BUFFER,
                 told: 0,
                 told_at: 0,
@@ -584,8 +608,12 @@ impl Stream {
     pub fn set_limits(&self, send: usize, receive: usize) {
         {
             let mut s = self.lock();
+            let waited = s.low > 1 && !s.heard(0);
             s.send_limit = send;
             s.receive_limit = receive;
+            // A reader under a mark that a smaller buffer lets wait no
+            // more: as an arrival, for an edge-triggered wait.
+            s.arrivals += u64::from(waited && s.heard(0));
         }
         self.kick();
     }
@@ -828,7 +856,7 @@ impl Stream {
         let waits = s.sending.len();
         let room = s.send_limit.saturating_sub(waits);
         let ready = Readiness {
-            readable: !s.received.is_empty() || s.received_end || failed,
+            readable: s.heard(0),
             writable: match s.life {
                 Life::Connecting => false,
                 Life::Open => s.send_shut || (room > 0 && room >= waits / 2),
@@ -842,6 +870,34 @@ impl Stream {
             departures: s.departures,
         };
         (ready, s.phase())
+    }
+    /// How many bytes a reader waits for.
+    #[must_use]
+    pub fn low(&self) -> usize {
+        self.lock().low
+    }
+    /// Has a reader wait for `low` bytes, as Linux's `SO_RCVLOWAT` a TCP
+    /// socket: fewer are not readable and wake no one ([`Self::unheard`]).
+    /// Where the reader need not wait as it is set, that counts as an
+    /// arrival, and the caller wakes its waiters: whether it is so.
+    pub fn set_low(&self, low: usize) -> bool {
+        let mut s = self.lock();
+        s.low = low.max(1);
+        let heard = s.heard(0);
+        s.arrivals += u64::from(heard);
+        heard
+    }
+    /// Whether bytes that came wake no one, being fewer than the reader
+    /// waits for.
+    #[must_use]
+    pub fn unheard(&self) -> bool {
+        let s = self.lock();
+        s.low > 1 && !s.heard(0)
+    }
+    /// Whether a reader that passes over `skip` bytes need not wait.
+    #[must_use]
+    pub fn holds_past(&self, skip: usize) -> bool {
+        self.lock().heard(skip)
     }
     /// The bytes waiting to be read and waiting to be sent.
     #[must_use]
@@ -1043,6 +1099,7 @@ impl Stream {
             }
         }
         s.came += n as u64;
+        s.largest = s.largest.max(n);
         if n > 0 {
             s.arrivals += 1;
             // Read under the lock, so a later delivery's time is the

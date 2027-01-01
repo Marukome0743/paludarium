@@ -10258,6 +10258,10 @@ fn read_waiting(
     {
         return crate::sockets::read(c, file, b, nowait);
     }
+    // So does a TCP connection's with a mark of its own.
+    if let Some(result) = crate::inet::read(c, file, b, nowait) {
+        return result;
+    }
     let result = wait_for_read(c, file, nowait, || file.read(b));
     // A pipe read signals the writer as it ends, with data or not, unless a
     // signal interrupts it, as Linux's `pipe_read`.

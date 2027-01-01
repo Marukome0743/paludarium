@@ -4379,6 +4379,9 @@ fn stream_waker(
                 signals.send(Reason::Out);
             }
             Event::Failed => signals.error(),
+            // Bytes short of `SO_RCVLOWAT` wake no one (`tcp_data_ready`).
+            Event::Received | Event::ReceivedAt(_)
+                if stream.as_ref().is_some_and(|s| s.unheard()) => {}
             Event::Received => signals.waking(Reason::In),
             // `tcp_data_ready` wakes its waiters as the segment comes.
             Event::ReceivedAt(at) => signals.waking_at(at),
@@ -5279,6 +5282,63 @@ impl InetSocket {
         let _state = self.lock();
         self.peek_offset.store(value, Ordering::SeqCst);
     }
+    /// The stream `SO_RCVLOWAT` is kept with: that of a TCP connection of
+    /// the loopback, and of no other socket. One the host carries, a
+    /// listener and a socket not connected have none, and refuse the
+    /// option as before.
+    fn marked(&self) -> Option<Arc<Stream>> {
+        let s = self.lock();
+        Self::joined(&s).and(s.stream.clone())
+    }
+    /// `SO_RCVLOWAT`: how many bytes a connection's reader waits for, 1
+    /// unless the guest set more on a connection of the loopback.
+    pub(crate) fn low_water(&self) -> usize {
+        self.lock().stream.as_ref().map_or(1, |stream| stream.low())
+    }
+    /// Sets `SO_RCVLOWAT` on `stream`, a negative one the largest there is
+    /// and 0 one, as Linux's `tcp_set_rcvlowat`: at most half the receive
+    /// buffer, or half of the largest it may grow to unless the guest set
+    /// it, which then grows to hold that many bytes. Where the bytes are
+    /// there already it wakes the waiters.
+    fn set_low_water(&self, stream: &Stream, options: &mut Options, value: i32) {
+        let most = if options.receive_buffer_set {
+            options.receive_buffer.cast_unsigned() / 2
+        } else {
+            tcp_info::RMEM_MAX / 2
+        };
+        let low = u32::try_from(value).unwrap_or(i32::MAX as u32).min(most);
+        if stream.set_low(low as usize) {
+            self.signals.waking(Reason::In);
+        }
+        self.hub.changed();
+        if !options.receive_buffer_set {
+            // At most `RMEM_MAX`, so it fits.
+            options.receive_buffer = options.receive_buffer.max((low * 2).cast_signed());
+            self.lock().stamps_follow(options);
+        }
+    }
+    /// Whether what has come wakes a read that sleeps under a mark above
+    /// 1: as many bytes as the mark, or fewer while no more can come
+    /// ([`Stream::unheard`]), an urgent byte ahead, an error, or the end.
+    fn heard(&self) -> bool {
+        let s = self.lock();
+        s.read_shut
+            || s.error.is_some()
+            || Self::joined(&s).is_some_and(|(link, side)| link.urgent_state(side).2.is_some())
+            || s.stream.as_ref().is_none_or(|stream| !stream.unheard())
+    }
+    /// Whether a read that has some bytes takes no more: an error waits,
+    /// which the next call is to find, or the input is over and read.
+    fn spent(&self) -> bool {
+        let s = self.lock();
+        let Some(stream) = s.stream.as_ref() else {
+            return true;
+        };
+        let ready = stream.readiness();
+        s.error.is_some()
+            || ready.failed
+            || (stream.queued().0 == 0 && (s.read_shut || ready.read_closed))
+    }
     /// `SO_PEEK_OFF`, as it is between two receives.
     fn peek(&self) -> i32 {
         let _state = self.lock();
@@ -5330,6 +5390,10 @@ impl InetSocket {
         }
         // A peek from `SO_PEEK_OFF` may find nothing past the bytes there.
         if self.peek_offset.load(Ordering::SeqCst) >= 0 {
+            return crate::waits::Found::Other;
+        }
+        // Nor does a read under `SO_RCVLOWAT` take fewer than it waits for.
+        if stream.low() > 1 {
             return crate::waits::Found::Other;
         }
         let (ready, phase) = stream.look();
@@ -9891,7 +9955,7 @@ impl FileHandle for InetSocket {
             });
         let mut readable = ready.readable;
         if at_mark && !ready.read_closed {
-            readable = stream.queued().0 > 1;
+            readable = stream.holds_past(1);
         }
         let mask = match phase {
             Phase::Connecting => 0,
@@ -12395,6 +12459,101 @@ fn peek_copied(
     }
     copied
 }
+/// A `read` of an inet socket whose connection has `SO_RCVLOWAT` above 1:
+/// its recvmsg, as `sock_read_iter` makes it, without waiting if `nowait`
+/// (`RWF_NOWAIT`). Every other socket reads as a file does.
+pub(crate) fn read(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    buf: &mut [u8],
+    nowait: bool,
+) -> Option<Result<usize, Errno>> {
+    let socket = of(file).filter(|socket| !socket.datagram && socket.low_water() > 1)?;
+    let flags = if nowait { MSG_DONTWAIT } else { 0 };
+    let how = (Take::Away, usize::MAX);
+    Some(receive(c, file, socket, &mut Target::Slice(buf), flags, how).map(|got| got.count))
+}
+/// Waits for a connection's input with `read` under `SO_RCVLOWAT` above 1.
+/// As `tcp_data_ready` wakes a sleeping read only once that many bytes
+/// wait, a read that has slept takes nothing until then
+/// ([`InetSocket::heard`]); as its time is up it takes what there is.
+fn wait_marked<T>(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    socket: &InetSocket,
+    (dontwait, wait): (bool, crate::sockets::Wait),
+    mut read: impl FnMut() -> Result<T, Errno>,
+) -> Result<T, Errno> {
+    let mut slept = false;
+    // Bytes may wait that this read has not looked at.
+    let mut held = false;
+    let result = crate::files::wait_for_read_until(c, file, dontwait, wait, || {
+        held = std::mem::replace(&mut slept, true) && !socket.heard();
+        if held {
+            return Err(Errno::EAGAIN);
+        }
+        read()
+    });
+    match result {
+        Err(e) if held => match read() {
+            Err(none) if none == Errno::EAGAIN => Err(e),
+            found => found,
+        },
+        result => result,
+    }
+}
+/// [`receive`] that takes the bytes of a connection with `SO_RCVLOWAT`
+/// above 1, as `tcp_recvmsg` does: it goes on until it has `target` bytes,
+/// the mark or the buffer's length, or with `MSG_WAITALL` the buffer's
+/// length, unless the input ends, it reaches the urgent mark, an error
+/// waits, its time is up or it does not wait. An error that comes once it
+/// has bytes stays for the next call.
+fn receive_marked(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    socket: &InetSocket,
+    buf: &mut Target<'_>,
+    (target, room): (usize, usize),
+    (dontwait, wait): (bool, crate::sockets::Wait),
+) -> Result<Received, Errno> {
+    let waits = !dontwait && !socket.nonblocking();
+    let how = (Take::Away, false);
+    let wait = (dontwait, wait);
+    let mut received = wait_marked(c, file, socket, wait, || {
+        socket.receive(buf, how, waits, room)
+    })?;
+    // One buffer for the rest, grown again on each turn.
+    let mut more_bytes = Vec::new();
+    while (1..target).contains(&received.count) && !received.at_mark {
+        let mut rest = match buf {
+            Target::Slice(buf) => Target::Slice(&mut buf[received.count..]),
+            Target::Grow(_, cap) => Target::Grow(&mut more_bytes, *cap - received.count),
+        };
+        let more = wait_marked(c, file, socket, wait, || {
+            if socket.spent() {
+                return Ok(None);
+            }
+            socket.receive(&mut rest, how, waits, room).map(Some)
+        });
+        match more {
+            Ok(Some(more)) if more.count > 0 => {
+                if let Target::Grow(buf, _) = buf {
+                    join_rest(
+                        buf,
+                        received.count,
+                        &more_bytes[..more.count.min(more_bytes.len())],
+                    );
+                }
+                received.count += more.count;
+                received.at_mark = more.at_mark;
+                received.came = more.came.or(received.came);
+            }
+            _ => break,
+        }
+    }
+    received.length = received.count;
+    Ok(received)
+}
 /// Receives for recvfrom or recvmsg, as `take` says: `MSG_PEEK` keeps the
 /// bytes, and on TCP `MSG_WAITALL` waits until the buffer is full, the
 /// input ends or the read reaches the urgent mark, and `MSG_OOB` takes the
@@ -12416,6 +12575,17 @@ fn receive(
     // With `MSG_TRUNC` a datagram's whole length is what the call returns.
     let how = (take, flags & MSG_TRUNC != 0);
     let wait = crate::sockets::wait_for(c, socket.timeout(true))?;
+    if take == Take::Away && !socket.datagram {
+        let low = socket.low_water();
+        if low > 1 {
+            let target = if flags & MSG_WAITALL != 0 {
+                buf.len()
+            } else {
+                low.min(buf.len())
+            };
+            return receive_marked(c, file, socket, buf, (target, room), (dontwait, wait));
+        }
+    }
     let mut received = crate::files::wait_for_read_until(c, file, dontwait, wait, || {
         socket.receive(buf, how, waits, room)
     })?;
@@ -13516,7 +13686,9 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             let seconds = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
             socket.options().linger = (on != 0).then_some(seconds);
         }
-        (1, 2 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 15 | 32 | 33 | 36 | 42 | 62)
+        // `SO_RCVLOWAT` is of a connection of the loopback alone.
+        (1, 18) if socket.marked().is_none() => return Err(ENOPROTOOPT),
+        (1, 2 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 15 | 18 | 32 | 33 | 36 | 42 | 62)
         | (6, 1 | 3 | 4 | 5 | 6 | 12 | 18 | 25)
         | (17, 1 | 103 | 104)
         | (0, 1)
@@ -13566,6 +13738,11 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                     socket.lock().stamps_follow(&options);
                 }
                 (1, 9) => options.keep_alive = value != 0,
+                (1, 18) => {
+                    if let Some(stream) = socket.marked() {
+                        socket.set_low_water(&stream, &mut options, value);
+                    }
+                }
                 (1, 42) => socket.set_peek(value),
                 (1, 10) => options.out_of_band_inline = value != 0,
                 // `SO_PRIORITY`: 0 to 6 of anyone.
@@ -13691,7 +13868,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
         }
         _ => return Err(ENOPROTOOPT),
     }
-    if tcp && level == 1 && matches!(name, 7 | 8 | 32 | 33) {
+    if tcp && level == 1 && matches!(name, 7 | 8 | 18 | 32 | 33) {
         let now = *socket.options();
         let stream = {
             let s = socket.lock();
@@ -13699,6 +13876,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
         };
         if let Some(stream) = stream {
             size_buffers(&stream, &now);
+            socket.hub.changed();
         }
     }
     Ok(0)
@@ -13732,7 +13910,8 @@ fn bind_to_device(
 /// the doubled `SO_SNDBUF` (`sk_wmem_queued`), and what has arrived by half
 /// of the doubled `SO_RCVBUF` (the window `tcp_adv_win_scale` 1 leaves).
 /// One the guest did not set stays [`paludarium_host::net::BUFFER`], where
-/// Linux grows it as it tunes the connection.
+/// Linux grows it as it tunes the connection, or holds the `SO_RCVLOWAT`
+/// of the stream if that is more.
 fn size_buffers(stream: &Stream, options: &Options) {
     let set = |set: bool, bytes: i32| {
         if set {
@@ -13741,10 +13920,13 @@ fn size_buffers(stream: &Stream, options: &Options) {
             paludarium_host::net::BUFFER
         }
     };
-    stream.set_limits(
-        set(options.send_buffer_set, options.send_buffer),
-        set(options.receive_buffer_set, options.receive_buffer / 2),
-    );
+    let receive = set(options.receive_buffer_set, options.receive_buffer / 2);
+    let receive = if options.receive_buffer_set {
+        receive
+    } else {
+        receive.max(stream.low())
+    };
+    stream.set_limits(set(options.send_buffer_set, options.send_buffer), receive);
 }
 /// `getsockopt` of an inet socket: the options [`set_option`] keeps (the
 /// device as `SO_BINDTODEVICE`'s name and `SO_BINDTOIFINDEX`'s index), and
@@ -13857,6 +14039,7 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (1, 7) => options.send_buffer,
                 (1, 8) => options.receive_buffer,
                 (1, 9) => i32::from(options.keep_alive),
+                (1, 18) if socket.marked().is_some() => socket.low_water() as i32,
                 (1, 42) => socket.peek(),
                 (1, 10) => i32::from(options.out_of_band_inline),
                 (1, 12) => options.priority,

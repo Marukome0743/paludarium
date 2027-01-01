@@ -10579,6 +10579,20 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     uncounted, a connection's splice does not move it, and a disconnect sets it to -1. On
     UDP a peek passes over whole datagrams, and over an empty one already
     peeked at. An accepted connection takes its listener's.
+  - **`SO_RCVLOWAT`**: on a TCP connection of the loopback, as Linux's
+    `tcp_set_rcvlowat`. `poll`, `epoll` and `SIGIO` find the connection
+    readable only once that many bytes wait, or fewer once no more can
+    come before a read, as when its buffer is full, at the end of the input
+    and on an error. A blocking `recv` or
+    `read` goes on until it has as many bytes as the mark, or as its buffer
+    if that is shorter, and with `MSG_WAITALL` as its buffer. One that
+    sleeps is woken by the mark's bytes, an urgent byte, the end of the
+    input or an error; as its time is up it takes what there is. An error
+    that comes once it has bytes stays for the next call. The mark is at
+    most half of `SO_RCVBUF`, or half of the largest the buffer may grow to
+    unless the guest set it: the buffer then grows to twice the mark. 0
+    is 1, and a negative value the largest. Setting it where its bytes wait
+    wakes the waiters, and an edge-triggered `epoll` hears of it.
   - **`TCP_NOTSENT_LOWAT`**: the low-water mark of a socket, any value
     (read back as set, 0 at first), or while it is 0 its network
     namespace's `net.ipv4.tcp_notsent_lowat` (`UINT_MAX` in a new one,
@@ -10604,7 +10618,7 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
   - **Options**: `SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`, `SO_ERROR`,
     `SO_ACCEPTCONN`, `SO_KEEPALIVE`, `SO_REUSEADDR`, `SO_REUSEPORT`,
     `SO_SNDBUF`, `SO_RCVBUF`, `SO_RCVTIMEO`, `SO_SNDTIMEO`,
-    `SO_PEEK_OFF`, `SO_LINGER`, `SO_PRIORITY`, `SO_MARK` (with `CAP_NET_RAW` or `CAP_NET_ADMIN`, else
+    `SO_PEEK_OFF`, `SO_RCVLOWAT` (a loopback connection), `SO_LINGER`, `SO_PRIORITY`, `SO_MARK` (with `CAP_NET_RAW` or `CAP_NET_ADMIN`, else
     `EPERM`; a change lets the route a connection keeps go, and no policy
     rule matches it here), `SO_DONTROUTE` (an IPv4 lookup then takes only
     routes of link scope or narrower, as one for a send with

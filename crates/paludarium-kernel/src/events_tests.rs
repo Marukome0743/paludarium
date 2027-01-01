@@ -5811,6 +5811,83 @@ fn an_address_taken_away_at_a_veth_end_changes_nothing() {
     let rows = [sent, connected, then, stream].map(|r| r as i64);
     assert_eq!((rows, heard), ([1, 0, 1, -115], 1));
 }
+/// A link-local address that only another device than the one the socket
+/// names has is missing to `bind` alone, which takes it with
+/// `IPV6_FREEBIND`. The socket then connects as one bound to an address
+/// that is here, while a device has it, and as one bound elsewhere once
+/// none does.
+#[test]
+fn only_bind_misses_an_address_another_device_has() {
+    let mut f = Fixture::new();
+    f.host.now.store(10_000_000_000, Ordering::SeqCst);
+    let (ns_a, _) = pair_of_namespaces(&mut f);
+    enter(&mut f, ns_a);
+    let request = |f: &mut Fixture, kind: u16, flags: u16, payload: &[u8]| {
+        let fd = f.ret(41, [16, 3, 0, 0, 0, 0]);
+        let len = netlink_request(f, DATA, kind, flags, 1, payload);
+        assert_eq!(f.ret(44, [fd, DATA, len, 0, 0, 0]), len);
+        assert_eq!(netlink_replies(f, fd)[0].4[..4], [0; 4], "{kind}");
+    };
+    request(
+        &mut f,
+        16,
+        0x405,
+        &[0u32, 1, 1, 1].map(u32::to_le_bytes).concat(),
+    );
+    // fe80::5 on the veth end, with `IFA_F_NODAD`.
+    let mut local = [0u8; 16];
+    (local[0], local[1], local[15]) = (0xfe, 0x80, 5);
+    let mut address = vec![10, 64, 2, 0];
+    address.extend(1000u32.to_le_bytes());
+    address.extend([20, 0, 2, 0]);
+    address.extend(local);
+    request(&mut f, 20, 0x405, &address);
+    let listener = f.ret(41, [10, 1, 0, 0, 0, 0]);
+    f.mem
+        .write(GuestAddr(DATA + 0x100), &{
+            let mut any = [0u8; 28];
+            any[0] = 10;
+            any
+        })
+        .unwrap();
+    assert_eq!(f.ret(49, [listener, DATA + 0x100, 28, 0, 0, 0]), 0);
+    assert_eq!(f.ret(50, [listener, 4, 0, 0, 0, 0]), 0);
+    let name = name_of(&mut f, 51, listener);
+    let port = u16::from_be_bytes([name[2], name[3]]);
+    // Named with the loopback's scope, which is the socket's device then.
+    let scoped = |f: &Fixture| {
+        let mut raw = [0; 28];
+        raw[0] = 10;
+        raw[8..24].copy_from_slice(&local);
+        raw[24..28].copy_from_slice(&1u32.to_le_bytes());
+        f.mem.write(GuestAddr(DATA + 0x100), &raw).unwrap();
+    };
+    let client = |f: &mut Fixture, freebind: u32| {
+        let fd = f.ret(41, [10, 1 | 0o4000, 0, 0, 0, 0]);
+        f.mem
+            .write(GuestAddr(DATA + 0x200), &freebind.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [fd, 41, 78, DATA + 0x200, 4, 0]), 0);
+        scoped(f);
+        (fd, f.ret(49, [fd, DATA + 0x100, 28, 0, 0, 0]) as i64)
+    };
+    assert_eq!(client(&mut f, 0).1, -99);
+    let (first, second) = (client(&mut f, 1), client(&mut f, 1));
+    assert_eq!((first.1, second.1), (0, 0));
+    let connect = |f: &mut Fixture, fd: u64| {
+        loopback6(f, DATA + 0x100, 10, port);
+        f.ret(42, [fd, DATA + 0x100, 28, 0, 0, 0]) as i64
+    };
+    // While the veth end has it, the connection is answered.
+    assert_eq!(connect(&mut f, first.0), -115);
+    assert_eq!(readable(&mut f, listener) & 1, 1);
+    assert!(f.ret(43, [listener, 0, 0, 0, 0, 0]) < 1024);
+    assert_eq!(readable(&mut f, listener) & 1, 0);
+    // Once no device has it, nothing answers.
+    request(&mut f, 21, 5, &address);
+    assert_eq!(connect(&mut f, second.0), -115);
+    assert_eq!(readable(&mut f, listener) & 1, 0);
+}
 /// A listener on an address its namespace does not have yet (`IP_FREEBIND`)
 /// is not reached before that comes, and is once it has.
 #[test]
@@ -6246,6 +6323,241 @@ fn receive_bytes(f: &mut Fixture, fd: u64, len: u64, flags: u64) -> Result<Vec<u
     let mut got = vec![0; usize::try_from(r).map_err(|_| r)?];
     f.mem.read(GuestAddr(DATA + 0x400), &mut got).unwrap();
     Ok(got)
+}
+/// `SO_RCVLOWAT` of a connection of the loopback: poll does not find it
+/// readable with fewer bytes, and a blocking `recv` or `read` that has
+/// fewer than it and its buffer ask for waits until its time is up and then
+/// takes them; one that does not wait takes what there is. Setting it where
+/// the bytes are there counts as an arrival. The end of the input is no
+/// less than any mark.
+#[test]
+fn so_rcvlowat_holds_a_loopback_connections_readers_back() {
+    const LOWAT: u64 = 18;
+    const DONTWAIT: u64 = 0x40;
+    const WAITALL: u64 = 0x100;
+    let mut f = network_fixture(&[]);
+    let (listener, port) = loopback_listener(&mut f, 16);
+    let client = loopback_client(&mut f, port);
+    let server = f.ret(288, [listener, 0, 0, 0, 0, 0]);
+    assert_eq!(socket_int(&mut f, server, LOWAT, None), 1);
+    assert_eq!(socket_int(&mut f, server, LOWAT, Some(10)), 10);
+    assert_eq!(socket_int(&mut f, client, LOWAT, None), 1);
+    // SO_RCVTIMEO of 100 ms.
+    let mut time = [0; 16];
+    time[8..].copy_from_slice(&100_000u64.to_le_bytes());
+    f.mem.write(GuestAddr(DATA + 0x300), &time).unwrap();
+    assert_eq!(f.ret(54, [server, 1, 20, DATA + 0x300, 16, 0]), 0);
+    let timed = |f: &mut Fixture, len: u64, flags: Option<u64>| {
+        let start = f.host.now.load(Ordering::SeqCst);
+        let got = match flags {
+            Some(flags) => receive_bytes(f, server, len, flags).map(|bytes| bytes.len()),
+            None => Ok(f.ret(0, [server, DATA + 0x400, len, 0, 0, 0]) as usize),
+        };
+        let waited = f.host.now.load(Ordering::SeqCst) - start >= 90_000_000;
+        (got, waited)
+    };
+    send_bytes(&mut f, client, b"01234567", 0);
+    assert_eq!(readable(&mut f, server) & 1, 0);
+    // A peek is not held back.
+    assert_eq!(timed(&mut f, 20, Some(2)), (Ok(8), false));
+    // No more than the buffer's length is waited for.
+    assert_eq!(timed(&mut f, 5, Some(0)), (Ok(5), false));
+    assert_eq!(timed(&mut f, 20, Some(DONTWAIT)), (Ok(3), false));
+    assert_eq!(timed(&mut f, 20, Some(DONTWAIT)), (Err(-11), false));
+    send_bytes(&mut f, client, b"01234567", 0);
+    assert_eq!(timed(&mut f, 20, Some(0)), (Ok(8), true));
+    send_bytes(&mut f, client, b"01234567", 0);
+    assert_eq!(timed(&mut f, 20, None), (Ok(8), true));
+    send_bytes(&mut f, client, b"01234567", 0);
+    assert_eq!(timed(&mut f, 9, Some(WAITALL)), (Ok(8), true));
+    send_bytes(&mut f, client, b"01234567", 0);
+    send_bytes(&mut f, client, b"8", 0);
+    assert_eq!(readable(&mut f, server) & 1, 0);
+    send_bytes(&mut f, client, b"9", 0);
+    assert_eq!(readable(&mut f, server) & 1, 1);
+    assert_eq!(socket_int(&mut f, server, LOWAT, Some(11)), 11);
+    assert_eq!(readable(&mut f, server) & 1, 0);
+    // An edge-triggered epoll hears of a mark set where its bytes are.
+    let epoll = f.ret(291, [0, 0, 0, 0, 0, 0]);
+    let mut event = [0u8; 12];
+    event[..4].copy_from_slice(&(1u32 | 1 << 31).to_le_bytes());
+    f.mem.write(GuestAddr(DATA + 0x500), &event).unwrap();
+    assert_eq!(f.ret(233, [epoll, 1, server, DATA + 0x500, 0, 0]), 0);
+    assert_eq!(f.ret(232, [epoll, DATA + 0x500, 1, 0, 0, 0]), 0);
+    assert_eq!(socket_int(&mut f, server, LOWAT, Some(12)), 12);
+    assert_eq!(f.ret(232, [epoll, DATA + 0x500, 1, 0, 0, 0]), 0);
+    assert_eq!(socket_int(&mut f, server, LOWAT, Some(10)), 10);
+    assert_eq!(f.ret(232, [epoll, DATA + 0x500, 1, 0, 0, 0]), 1);
+    assert_eq!(f.ret(232, [epoll, DATA + 0x500, 1, 0, 0, 0]), 0);
+    assert_eq!(socket_int(&mut f, server, LOWAT, Some(9)), 9);
+    assert_eq!(f.ret(232, [epoll, DATA + 0x500, 1, 0, 0, 0]), 1);
+    assert_eq!(socket_int(&mut f, server, LOWAT, Some(11)), 11);
+    assert_eq!(timed(&mut f, 20, Some(0)), (Ok(10), true));
+    send_bytes(&mut f, client, b"ab", 0);
+    assert_eq!(readable(&mut f, server) & 1, 0);
+    assert_eq!(f.ret(48, [client, 1, 0, 0, 0, 0]), 0);
+    assert_eq!(readable(&mut f, server) & 1, 1);
+    assert_eq!(timed(&mut f, 20, Some(0)), (Ok(2), false));
+    assert_eq!(timed(&mut f, 20, Some(0)), (Ok(0), false));
+}
+/// `SO_RCVLOWAT` is at most half of the receive buffer, which grows to hold
+/// it unless the guest set it: then the bytes of a mark above seven eighths
+/// of the buffer are still waited for, and read whole. A negative one is
+/// the largest there is, and 0 is 1.
+#[test]
+fn so_rcvlowat_is_held_by_the_receive_buffer() {
+    const LOWAT: u64 = 18;
+    let mut f = network_fixture(&[]);
+    let (listener, port) = loopback_listener(&mut f, 16);
+    let client = loopback_client(&mut f, port);
+    let server = f.ret(288, [listener, 0, 0, 0, 0, 0]);
+    let buffer = socket_int(&mut f, server, 8, None);
+    assert_eq!(socket_int(&mut f, server, LOWAT, Some(0)), 1);
+    assert_eq!(socket_int(&mut f, server, 8, None), buffer);
+    assert_eq!(socket_int(&mut f, server, LOWAT, Some(-5)), 16 << 20);
+    assert_eq!(socket_int(&mut f, server, 8, None), 32 << 20);
+    assert_eq!(socket_int(&mut f, server, LOWAT, Some(400_000)), 400_000);
+    assert_eq!(socket_int(&mut f, server, 8, None), 32 << 20);
+    assert_eq!(f.ret(72, [client, 4, 0o4000, 0, 0, 0]), 0);
+    let came = |f: &mut Fixture, fd: u64| {
+        assert_eq!(f.ret(16, [fd, 0x541b, DATA + 0x900, 0, 0, 0]), 0);
+        let mut raw = [0; 4];
+        f.mem.read(GuestAddr(DATA + 0x900), &mut raw).unwrap();
+        i32::from_le_bytes(raw)
+    };
+    let piece = [7u8; 2000];
+    let mut most = 0;
+    // The sender goes on as its acknowledgements come, some after a while.
+    for step in 0..400u64 {
+        if step < 200 {
+            send_bytes(&mut f, client, &piece, 0);
+        } else {
+            f.host.now.fetch_add(50_000_000, Ordering::SeqCst);
+        }
+        let ready = readable(&mut f, server) & 1;
+        let here = came(&mut f, server);
+        assert!(ready == 0 || here == 400_000, "{step}: {here}");
+        most = most.max(here);
+        if ready == 1 {
+            break;
+        }
+    }
+    assert_eq!((most, readable(&mut f, server) & 1), (400_000, 1));
+    for _ in 0..200 {
+        assert_eq!(f.ret(45, [server, DATA, 2000, 0x40, 0, 0]), 2000);
+    }
+    assert_eq!(f.ret(45, [server, DATA, 2000, 0x40, 0, 0]) as i64, -11);
+
+    // One the guest set keeps its size, and the mark is half of it at most.
+    let client = loopback_client(&mut f, port);
+    let server = f.ret(288, [listener, 0, 0, 0, 0, 0]);
+    assert_eq!(socket_int(&mut f, server, 8, Some(10_000)), 20_000);
+    assert_eq!(socket_int(&mut f, server, LOWAT, Some(1_000_000)), 10_000);
+    assert_eq!(socket_int(&mut f, server, 8, None), 20_000);
+    // A smaller buffer leaves the mark, and is readable once it is full.
+    assert_eq!(socket_int(&mut f, server, 8, Some(2500)), 5000);
+    assert_eq!(socket_int(&mut f, server, LOWAT, None), 10_000);
+    assert_eq!(f.ret(72, [client, 4, 0o4000, 0, 0, 0]), 0);
+    let mut ready = 0;
+    for _ in 0..200 {
+        f.mem.write(GuestAddr(DATA), &[7; 500]).unwrap();
+        let _ = f.ret(44, [client, DATA, 500, 0, 0, 0]);
+        f.host.now.fetch_add(50_000_000, Ordering::SeqCst);
+        ready = readable(&mut f, server) & 1;
+        if ready == 1 {
+            break;
+        }
+    }
+    assert_eq!(ready, 1);
+    // An edge-triggered epoll hears of a buffer made no larger than what
+    // waits.
+    let epoll = f.ret(291, [0, 0, 0, 0, 0, 0]);
+    let mut event = [0u8; 12];
+    event[..4].copy_from_slice(&(1u32 | 1 << 31).to_le_bytes());
+    f.mem.write(GuestAddr(DATA + 0x500), &event).unwrap();
+    assert_eq!(f.ret(233, [epoll, 1, server, DATA + 0x500, 0, 0]), 0);
+    assert_eq!(f.ret(232, [epoll, DATA + 0x500, 1, 0, 0, 0]), 1);
+    assert_eq!(f.ret(232, [epoll, DATA + 0x500, 1, 0, 0, 0]), 0);
+    let full = came(&mut f, server);
+    assert!((1..10_000).contains(&full), "{full}");
+}
+/// An error that comes to a connection once a read under `SO_RCVLOWAT` has
+/// bytes stays for the next call.
+#[test]
+fn a_read_under_so_rcvlowat_leaves_the_reset_for_the_next() {
+    let mut f = network_fixture(&[]);
+    let (listener, port) = loopback_listener(&mut f, 16);
+    let client = loopback_client(&mut f, port);
+    let server = f.ret(288, [listener, 0, 0, 0, 0, 0]);
+    assert_eq!(socket_int(&mut f, server, 18, Some(100)), 100);
+    send_bytes(&mut f, client, &[7; 50], 0);
+    // `SO_LINGER` of no time: the close resets.
+    f.mem
+        .write(GuestAddr(DATA + 0x300), &[1, 0, 0, 0, 0, 0, 0, 0])
+        .unwrap();
+    assert_eq!(f.ret(54, [client, 1, 13, DATA + 0x300, 8, 0]), 0);
+    assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        receive_bytes(&mut f, server, 200, 0).map(|b| b.len()),
+        Ok(50)
+    );
+    assert_eq!(receive_bytes(&mut f, server, 200, 0), Err(-104));
+    assert_eq!(
+        receive_bytes(&mut f, server, 200, 0).map(|b| b.len()),
+        Ok(0)
+    );
+}
+/// The interface requests that set or delete an address (`SIOCSIFADDR`,
+/// `SIOCSIFBRDADDR`, `SIOCSIFNETMASK`, `SIOCSIFDSTADDR`, `SIOCDIFADDR`)
+/// are not here: `ENOTTY`, on an IPv4 and on an IPv6 socket.
+#[test]
+fn the_requests_that_set_an_interfaces_address_are_not_here() {
+    let mut f = network_fixture(&[]);
+    let mut request = [0u8; 40];
+    request[..2].copy_from_slice(b"lo");
+    request[16] = 2;
+    request[20..24].copy_from_slice(&[127, 0, 0, 2]);
+    for family in [2, 10] {
+        let fd = f.ret(41, [family, 2, 0, 0, 0, 0]);
+        for name in [0x8916u64, 0x891a, 0x891c, 0x8918, 0x8936] {
+            f.mem.write(GuestAddr(DATA), &request).unwrap();
+            assert_eq!(
+                f.ret(16, [fd, name, DATA, 0, 0, 0]) as i64,
+                -25,
+                "{name:#x}"
+            );
+        }
+    }
+}
+/// `SO_RCVLOWAT` is of a connection of the loopback alone: a socket not
+/// connected, a listener, one that has disconnected and a UDP socket refuse
+/// it and do not tell it, as before.
+#[test]
+fn so_rcvlowat_is_of_no_other_socket() {
+    let mut f = network_fixture(&[]);
+    let low = |f: &mut Fixture, fd: u64| {
+        f.mem
+            .write(GuestAddr(DATA + 0x300), &[5, 0, 0, 0, 4, 0, 0, 0])
+            .unwrap();
+        let set = f.ret(54, [fd, 1, 18, DATA + 0x300, 4, 0]) as i64;
+        (
+            set,
+            f.ret(55, [fd, 1, 18, DATA + 0x300, DATA + 0x304, 0]) as i64,
+        )
+    };
+    let stream = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    assert_eq!(low(&mut f, stream), (-92, -92));
+    let datagram = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    assert_eq!(low(&mut f, datagram), (-92, -92));
+    let (listener, port) = loopback_listener(&mut f, 16);
+    assert_eq!(low(&mut f, listener), (-92, -92));
+    let client = loopback_client(&mut f, port);
+    assert_eq!(low(&mut f, client), (0, 0));
+    assert_eq!(socket_int(&mut f, client, 18, None), 5);
+    // `connect` with `AF_UNSPEC` ends the connection, and the mark with it.
+    f.mem.write(GuestAddr(DATA + 0x100), &[0; 16]).unwrap();
+    assert_eq!(f.ret(42, [client, DATA + 0x100, 16, 0, 0, 0]), 0);
+    assert_eq!(low(&mut f, client), (-92, -92));
 }
 /// A loopback connection whose accepted end, the first, gives up a receive
 /// after 100 ms.
