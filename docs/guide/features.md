@@ -6592,7 +6592,9 @@ kernel.
   rest answer as they did before. A directory on the way to the name that
   the caller may not search comes before all of it (`EACCES`), for any name
   in a directory the kernel generates or in `/dev/mqueue`, and for a
-  `link`'s new name anywhere once its old name is found.
+  `link`'s new name anywhere once its old name is found. The calls that
+  remove such a name or move it (`unlink`, `rmdir`, `rename`) ask the way
+  first too.
 
 - Slashes at the end of a path, or of the text of the symbolic link it ends
   at, ask for a directory, however many there are: a file there is

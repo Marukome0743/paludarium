@@ -12523,6 +12523,18 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             renames_no_dots(c, (old_dir, &old_raw), (new_dir, &new_raw), flags)?;
             let old = named_parent_through(c, old_dir, old_raw.clone())?;
             let new = named_parent_through(c, new_dir, new_raw.clone())?;
+            // Where either name is answered by what is there, both ways are
+            // asked first, and the old name's directory is found before the
+            // new name's way refuses.
+            if kernels_name(&old_raw, &old) || kernels_name(&new_raw, &new) {
+                if way_closed(c, old_dir, &old_raw) {
+                    return Err(Errno::EACCES);
+                }
+                if way_closed(c, new_dir, &new_raw) {
+                    holder_there(c, &old)?;
+                    return Err(Errno::EACCES);
+                }
+            }
             let names = (queue_name(&old), queue_name(&new));
             if names.0.is_some() || names.1.is_some() {
                 let walks = ((old_dir, &old_raw[..]), (new_dir, &new_raw[..]));
@@ -12683,7 +12695,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             } else {
                 ((-100i32) as u64, name_path(c, a[0])?, n == 84)
             };
-            let p = named_parent_through(c, at_dir, raw.clone())?;
+            let p = gone_parent_through(c, at_dir, &raw)?;
             if let Some(name) = paludarium_vfs::normalize_path(&p)
                 .ok()
                 .as_deref()
@@ -19981,10 +19993,10 @@ fn way_searched(c: &Context<'_>, dir: u64, raw: &[u8]) -> bool {
     let searched = crate::permissions::search(c, &c.process.credentials, dir, raw, false);
     !matches!(searched, Err(Errno::EACCES))
 }
-/// Whether a directory on the way to the new name `raw`, from `dir`, may
-/// not be searched, asked before the call looks at the name: without the
-/// slashes after the last name, which would have a link there followed,
-/// where the call that makes the name follows none. A way that jumped
+/// Whether a directory on the way to the name `raw`, from `dir`, may not be
+/// searched, asked before a call that makes, removes or moves the name
+/// looks at it: without the slashes after the last name, which would have
+/// a link there followed, where such a call follows none. A way that jumped
 /// through a magic link is known by its text as read, so one with such
 /// slashes is not asked here and is left to the call.
 fn way_closed(c: &Context<'_>, dir: u64, raw: &[u8]) -> bool {
@@ -19996,6 +20008,40 @@ fn way_closed(c: &Context<'_>, dir: u64, raw: &[u8]) -> bool {
         return false;
     }
     !way_searched(c, dir, trimmed)
+}
+/// [`named_parent_through`] for a call that removes the name `raw` from
+/// `dir`: one the call answers for by what is there ([`kernels_name`]) has
+/// the way to it asked first (`EACCES`), as the walk of any other name is by
+/// the call itself.
+fn gone_parent_through(c: &Context<'_>, dir: u64, raw: &[u8]) -> Result<Route, Errno> {
+    let p = named_parent_through(c, dir, raw.to_vec())?;
+    if kernels_name(raw, &p) && way_closed(c, dir, raw) {
+        return Err(Errno::EACCES);
+    }
+    Ok(p)
+}
+/// Whether a call that removes or moves `raw`, which leads to `p`, answers
+/// for it by what is there before it walks the way itself: a name in a
+/// directory the kernel generates or in `/dev/mqueue`, and a `.`, a `..`
+/// or a root.
+fn kernels_name(raw: &[u8], p: &[u8]) -> bool {
+    // A name no directory can hold is in `/dev/mqueue` as it is written.
+    let queues = queue_root(p) || queue_name(p).is_some() || p.starts_with(b"/dev/mqueue/");
+    queues || !crate::permissions::last_is_name(raw) || generated_names::holds(raw, p)
+}
+/// The directory the last name of `p` is in is there (`ENOENT`) and a
+/// directory (`ENOTDIR`), one in `/dev` or `/proc` the kernel's own. The way
+/// to it was walked to find `p`, and is not searched again.
+fn holder_there(c: &Context<'_>, p: &Route) -> Result<(), Errno> {
+    // Without the slashes after the last name, which are not its directory.
+    let holder = match crate::permissions::trimmed(p) {
+        [] => p.parent(),
+        name => p.prefix(name.len()).parent(),
+    };
+    if path_stat(c, &holder, true)?.mode & 0o170000 != 0o040000 {
+        return Err(Errno::ENOTDIR);
+    }
+    Ok(())
 }
 /// [`named_parent_through`] for a call that makes the name `raw` from
 /// `dir`: a name in a directory the kernel generates, or in `/dev/mqueue`,
