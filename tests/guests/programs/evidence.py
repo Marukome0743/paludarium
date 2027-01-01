@@ -57,9 +57,10 @@ BRUSH_LICENSE_SUFFIX = "".join(
 # the yanked 0.2.17 on 2026-12-03 until it is no longer locked. Only coreutils
 # still locks it (aube v2.11.3 locks 0.2.19, which is not yanked).
 # serde, serde_core and serde_derive 1.0.229 were yanked later; they stay
-# allowed the same way until aube, ripgrep and coreutils lock 1.0.230.
-# serde_json 1.0.151 (coreutils) and 1.0.154 (aube, ripgrep) have three advisories
+# allowed the same way until ripgrep and coreutils lock 1.0.230.
+# serde_json 1.0.151 (coreutils) and 1.0.154 (ripgrep) have three advisories
 # filed on 2026-12-06; the user allowed them on 2026-12-11 until each locks 1.0.157.
+# aube locks none of these any more, and has no exception left.
 # brush 0.5.0 locks the yanked pin-project-lite 0.2.18, the yanked serde crates
 # and serde_json 1.0.154; the user allowed these seven for brush alone on
 # 2027-01-01, the same way.
@@ -396,6 +397,32 @@ def record_source_after(upstream, receipt, key="source"):
     if not unchanged:
         receipt["exit"] = 1
         receipt["source_error"] = "upstream source changed during build or audit"
+
+
+def tree_digest(directory):
+    """One hash of all of `directory`: each file by its path and content, each
+    symbolic link by its path and text. Directories count only by what they
+    hold. File modes and empty directories are not counted. A link counts by
+    the text it has here; `scripts/bump-pins.py` gives the same for a
+    release's archive as the build unpacks it. A name or a link's text with a
+    line break is refused, so that no two trees give the same lines."""
+    import os
+
+    entries = []
+    for root, directories, files in os.walk(directory):
+        for name in [*directories, *files]:
+            path = pathlib.Path(root, name)
+            relative = path.relative_to(directory).as_posix()
+            if "\n" in relative or (path.is_symlink() and "\n" in os.readlink(path)):
+                raise ValueError(f"{relative!r} has a line break in its name or text")
+            if path.is_symlink():
+                entries.append(f"l {relative}\0{os.readlink(path)}\n")
+            elif path.is_file():
+                entries.append(f"f {relative}\0{digest(path)}\n")
+            elif not path.is_dir():
+                raise ValueError(f"{relative} is no file, link or directory")
+    text = "".join(sorted(entries))
+    return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
 
 
 def snapshot(directory):

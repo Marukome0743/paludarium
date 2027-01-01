@@ -595,6 +595,22 @@ comments on the open one, and names the check that did not finish. GitHub also
 cancels a job that runs into its time limit. Such a job is not rerun, and the
 Issue names it the same night. A night a person cancels is not reported.
 
+The source of aube, ripgrep, coreutils and brush is fixed in
+`tests/guests/programs/source-lock.json` by its revision, the hash of its
+`Cargo.lock` and one hash of its whole tree (every file by its path and
+content, every symbolic link by its path and text; file modes and empty
+directories are not counted, and a name or a link's text with a line break is
+refused). The build unpacks each
+archive in a directory of its own, which must hold that revision's directory
+and nothing beside it, and compares the tree with that hash, also where the
+source directory was already there. The weekly bump takes the revision of the
+new release's tag from GitHub and writes the two hashes from that revision's
+archive. The bump stops at three shapes of an archive that unpacking may
+write in more than one way: a file or link given twice under one name, a link
+whose text is not normalized, and a line break in a name or a link's text. It
+does not name every such shape. Where its hash is not the unpacked tree's,
+the build stops at the tree mismatch: the build's comparison is the check.
+
 Before a guest program is built, its dependencies must pass `cargo deny`
 under the root policy. The build fetches the RustSec database once, trying
 up to three times, and checks every guest offline against that same copy,
@@ -623,7 +639,7 @@ lists every exception, and `source-lock.json` names them with the exact crate
 versions. The native Linux, macOS and Windows oracles check the built guests
 they receive against the build's receipt, and the receipt against
 `source-lock.json` of their own checkout: the toolchain, the target, and the
-revision and `Cargo.lock` hash of aube, ripgrep, coreutils and brush. The
+revision, `Cargo.lock` hash and tree hash of aube, ripgrep, coreutils and brush. The
 probe is this repository's own code and has no entry there.
 
 ## Acceptance before a release
