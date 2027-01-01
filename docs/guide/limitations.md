@@ -641,6 +641,14 @@ still follow 7.0 and are moving to master
   `O_PATH | O_NOFOLLOW` of `/proc/<pid>/ns/net` is `EACCES`, where Linux 7.4
   opens the link itself, and one with `O_NOFOLLOW` alone is `EACCES` too,
   where Linux gives `ELOOP` (in progress).
+- **A new name written with a slash after it, on a way through a magic
+  link**: a call that makes a name in `/dev`, `/dev/mqueue` or `/proc` asks
+  the way to it first (`EACCES` where a directory on it may not be searched).
+  For a path that goes through a magic link (such as `/proc/self/cwd`) and
+  ends in a slash, the way is asked only where the call's own walk asks it,
+  so a name the kernel generates may still answer before a directory on the
+  way refuses. Linux 7.4 was measured for this form only with a new name in
+  `/dev`.
 - **`RESOLVE_CACHED` finds every name but a magic link**: Linux gives
   `EAGAIN` wherever its walk would wait, also for a name that is not in its
   cache. Here it is `EAGAIN` only at a magic link that would be followed, so
