@@ -2,8 +2,8 @@
  * and what is read back. Each in a child, which a signal may end.
  *
  * Left out are the bases that Linux takes with five levels of page tables
- * and refuses with four: from a page under bit 47 to two pages under bit
- * 56. */
+ * and refuses with four: from a page under bit 47 on, measured up to two
+ * pages under bit 56 (a page under bit 56 is refused by both). */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdint.h>

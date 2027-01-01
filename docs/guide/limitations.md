@@ -1721,7 +1721,9 @@ still follow 7.0 and are moving to master
   (a Xeon Platinum 8573C) gives the `SIGSEGV` of a page fault, and
   `arch_prctl` refuses (`EPERM`) a base for `%fs` or `%gs` from a page under
   bit 47 on, where a machine with five levels (a Xeon Platinum 8370C) takes
-  one up to two pages under bit 56. A
+  one two pages under bit 56 and refuses one a page under it; `clone` with
+  `CLONE_SETTLS` has the same limit here, and was measured with four levels
+  only. A
   far `jmp` or `call` with REX.W takes an `m16:64` pointer, as
   Intel's CPUs do, where AMD's read `m16:32`. `set_thread_area` is not implemented,
   so the GDT's thread-local entries stay empty, and the limit of the CPU

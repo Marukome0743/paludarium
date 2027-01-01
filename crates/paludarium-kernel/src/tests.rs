@@ -1121,6 +1121,32 @@ fn memory_syscalls_map_protect_unmap_and_brk() {
     assert_eq!(f.ret(nr::BRK, &[0x1000]), 0x20_2000);
 }
 
+/// `clone` with `CLONE_SETTLS` takes an fs base below `TASK_SIZE_MAX`, a
+/// page under bit 47, for a thread and for a process, as Linux 7.4 has it
+/// with four levels of page tables.
+#[test]
+fn a_clone_takes_an_fs_base_below_the_end_of_user_space() {
+    const SETTLS: u64 = 0x80000;
+    const THREAD: u64 = 0x50f00;
+    let mut f = fixture();
+    for base in [0x7fff_ffff_f000, 0x7fff_ffff_ffff, 1 << 47, u64::MAX] {
+        for flags in [THREAD | SETTLS, 17 | SETTLS] {
+            assert_eq!(
+                f.ret(56, &[flags, DATA + 0x7000, 0, 0, base]),
+                errno(Errno::EPERM),
+                "{flags:#x} {base:#x}"
+            );
+        }
+    }
+    let child = f.ret(
+        56,
+        &[THREAD | SETTLS, DATA + 0x7000, 0, 0, 0x7fff_ffff_efff],
+    );
+    assert!((child as i64) > 0, "{child:#x}");
+    let (_kernel, thread) = f.kernel.take_child().unwrap();
+    assert_eq!(thread.cpu.fs_base, 0x7fff_ffff_efff);
+}
+
 #[test]
 fn process_setup_syscalls() {
     let mut f = fixture();
