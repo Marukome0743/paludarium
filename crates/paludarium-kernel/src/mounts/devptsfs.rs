@@ -14,7 +14,8 @@ pub(super) struct Devpts {
     /// Every option, as each starts at its default, not at what the file
     /// system had.
     pub(super) options: MountOptions,
-    /// It named a source, which changes nothing and may be named once.
+    /// It named a source, which may be named once; `common` keeps the name,
+    /// which the mount of a context shows.
     source: bool,
 }
 impl Devpts {
@@ -102,6 +103,7 @@ impl Devpts {
                 if std::mem::replace(&mut self.source, true) {
                     return Err(Refused::plain("Multiple sources".into()));
                 }
+                common.source = Some(text.to_vec());
             }
             _ => return refused(format!("Unknown parameter '{name}'")),
         }

@@ -2500,11 +2500,8 @@ still follow 7.0 and are moving to master
   file systems and bind mounts, and mounts sysfs and the kernel's own
   devtmpfs again;
   any other type is `ENODEV`, as from a kernel without it, for `fsopen`
-  too. `mount` makes a new devpts as well, but `fsopen("devpts")` is
-  `ENODEV` (in progress; Linux makes one), and `mount` makes one only with
-  `CAP_SYS_ADMIN` in the first user namespace (`EPERM` in a user namespace
-  of the caller's own, where Linux lets its root mount one; in progress).
-  In a devpts `mount` made, a new
+  too, but for devpts, which both make anew.
+  In a devpts `mount` or `fsopen` made, a new
   directory or regular file is `EOPNOTSUPP`, as Linux master answers, where
   Linux 7.4 answers `EPERM` and `EACCES`; `rename` and `link` from one
   devpts to another are `EPERM`, where Linux answers `EXDEV`; and a
@@ -2515,14 +2512,18 @@ still follow 7.0 and are moving to master
   its names, but `openat` and the other calls that take that directory's
   descriptor find none (`ENOENT`), where Linux opens them (in progress). A
   file opened through the link of a directory's descriptor
-  (`/proc/self/fd/N/ptmx`) in a devpts `mount` made has no place noted: a
+  (`/proc/self/fd/N/ptmx`) in a devpts `mount` or `fsopen` made has no place noted: a
   master gets `ENOENT` from `TIOCGPTPEER`, where Linux opens its terminal;
   the file does not keep the mount in use, and its link in `/proc/self/fd`
   reads as its name from the devpts's root alone. `fstat` of a master or a
   slave opened so gives the devpts's own device, but of a directory or an
   `O_PATH` descriptor the device of the devpts on `/dev/pts` (in progress).
+  A master opened by the descriptor of a mount `fsmount` gave, before
+  `move_mount` gives the mount a place, opens its terminal by `TIOCGPTPEER`
+  until then, and gets `ENOENT` from it afterwards, as it keeps the place
+  it was opened at (not compared with Linux; in progress).
   `statmount` by a descriptor (`STATMOUNT_BY_FD`) of a file or directory of
-  a devpts `mount` made is `ENOENT`, where Linux describes the mount (not
+  a devpts `mount` or `fsopen` made is `ENOENT`, where Linux describes the mount (not
   compared; in progress). All devpts together have 4096 pairs, of which one mounted
   from another mount namespace than the first leaves 1024, as Linux's
   `kernel.pty.max` and `kernel.pty.reserve` start (not measured). A proc file system may be mounted, or moved
@@ -2591,7 +2592,7 @@ still follow 7.0 and are moving to master
   privileged owner a bind mount of `/proc` without `MS_REC` is made, where
   Linux refuses it (`EINVAL`) if it has a locked mount below, as
   `binfmt_misc`'s. A file system context makes only a tmpfs, a BPF, a
-  proc file system, and sysfs and the kernel's own devtmpfs again, as `mount` does,
+  proc file system, a devpts, and sysfs and the kernel's own devtmpfs again, as `mount` does,
   and logs no message but those of its parameters and of a
   reconfiguration; one of a superblock from start-up
   takes only the common flags (`ro`, `sync`, ...). A detached tree from
