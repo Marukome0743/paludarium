@@ -236,7 +236,7 @@ kernel.
   and bytes that would end past 2³¹ - 1, from that offset on, where `clear_refs` is read or a
   file of `/proc` written (`EOVERFLOW`, before an output opened to append is refused); from
   before that offset they are cut to it. Bytes asked of a plain file that has none at its
-  position are refused in those two ways as well, and are 0 otherwise. Nor is the `EINVAL`
+  position are refused in those two ways as well, and not counted. Nor is the `EINVAL`
   of `/proc/<pid>/mem` opened to
   append, at a position with its top bit, counted. Into a
   pipe it is a `splice`, as Linux's `splice_file_to_pipe`: once the pipe has

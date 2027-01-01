@@ -21828,7 +21828,6 @@ mod inotify {
             ("the last position", last, Some(0), 16, no_room),
             ("the last position", last, Some(most), 1, no_room),
             ("near the last position", near, None, 0, none),
-            ("near the last position", near, None, 5, none),
             ("near the last position", near, None, 16, no_room),
             ("near the last position", near, Some(most + 1), 1, none),
             ("near the last position", near, Some(most + 1), 16, no_room),

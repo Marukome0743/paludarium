@@ -3256,8 +3256,9 @@ still follow 7.0 and are moving to master
   `fcntl(F_SETFL)` sets, and `F_GETFL` does not show it, where Linux's
   does. So a `sendfile` into one is not refused for it: no bytes of
   `/proc/<pid>/clear_refs`, and bytes of a plain file that has none at
-  its position, are 0, where Linux gives `EINVAL`. Only those five kinds
-  of file were measured. `/proc/<pid>/mem` opened to append, at a
+  its position, are 0, where Linux gives `EINVAL`. Bytes that a plain
+  file has are sent; Linux was not measured with such a file. Only those
+  five kinds of file were measured. `/proc/<pid>/mem` opened to append, at a
   position with its top bit, gives an `EINVAL` that is not counted in
   `/proc/<pid>/io`; Linux was not measured there.
 - **Share of deadline tasks, in part**: there is no
