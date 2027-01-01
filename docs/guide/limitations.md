@@ -751,10 +751,20 @@ still follow 7.0 and are moving to master
     one that sends to a multicast group (`ENETUNREACH` here); one that
     sends into a route that rejects; the order of `ENETUNREACH` and a
     control message's error; and `OutNoRoutes`, which that `ENETUNREACH`
-    does not count.
+    does not count. An IPv6 address that no device has and a local route
+    covers (`ip -6 route add local`) is not here: a connection from a
+    socket bound to it with `IPV6_FREEBIND` times out, where Linux 7.4
+    answers it. A link-local address or `::1` that only another device
+    than the one the socket names has is missing to `bind` alone, which
+    takes it with one of those options: the socket then goes on as one
+    bound to an address that is here, while any device has it, and counts
+    as bound to one that is not once none does. Neither is compared with
+    Linux.
   - A socket bound to an address that was there and is then taken away
     from the namespace goes on as if it were there: it sends and connects from it
-    on the loopback. Linux 7.4 refuses each with `ENETUNREACH`.
+    on the loopback. Linux 7.4 answers `ENETUNREACH` to an IPv4 socket's
+    `sendto`, a UDP one's `connect` and a TCP one's, each with no option
+    set. A transparent socket and an IPv6 one are not compared.
   - A UDP socket reaches the DNS stub and the guest's own sockets on the
     loopback; a datagram to any other address is `ENETUNREACH`. One
     connected elsewhere to a peer the policy does not allow, or in
