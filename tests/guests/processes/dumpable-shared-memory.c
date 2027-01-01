@@ -93,8 +93,10 @@ static void shared(void) {
     close(from_sharer[1]);
     int told = read(from_sharer[0], &byte, 1) == 1;
     if (!told) {
-        /* It said why as it ended; the rows of its turns cannot be told. */
+        /* The rows of its turns cannot be told. If it has not ended, it waits
+           for its turn, so it gets one before it is waited for. */
         cut("the first turn of the process in this memory");
+        if (write(to_sharer[1], "", 1) != 1) cut("the turn to give");
         waits(pid);
         close(to_sharer[0]);
         close(to_sharer[1]);
