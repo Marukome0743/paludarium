@@ -12508,6 +12508,18 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             renames_no_dots(c, (old_dir, &old_raw), (new_dir, &new_raw), flags)?;
             let old = named_parent_through(c, old_dir, old_raw.clone())?;
             let new = named_parent_through(c, new_dir, new_raw.clone())?;
+            // Where either name is answered by what is there, both ways are
+            // asked first, and the old name's directory is found before the
+            // new name's way refuses.
+            if kernels_name(&old_raw, &old) || kernels_name(&new_raw, &new) {
+                if way_closed(c, old_dir, &old_raw) {
+                    return Err(Errno::EACCES);
+                }
+                if way_closed(c, new_dir, &new_raw) {
+                    holder_there(c, (old_dir, &old_raw))?;
+                    return Err(Errno::EACCES);
+                }
+            }
             let names = (queue_name(&old), queue_name(&new));
             if names.0.is_some() || names.1.is_some() {
                 let walks = ((old_dir, &old_raw[..]), (new_dir, &new_raw[..]));
@@ -12668,7 +12680,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             } else {
                 ((-100i32) as u64, name_path(c, a[0])?, n == 84)
             };
-            let p = named_parent_through(c, at_dir, raw.clone())?;
+            let p = gone_parent_through(c, at_dir, &raw)?;
             if let Some(name) = paludarium_vfs::normalize_path(&p)
                 .ok()
                 .as_deref()
@@ -19880,6 +19892,36 @@ fn way_closed(c: &Context<'_>, dir: u64, raw: &[u8]) -> bool {
         return false;
     }
     !way_searched(c, dir, trimmed)
+}
+/// [`named_parent_through`] for a call that removes the name `raw` from
+/// `dir`: one the call answers for by what is there ([`kernels_name`]) has
+/// the way to it asked first (`EACCES`), as the walk of any other name is by
+/// the call itself.
+fn gone_parent_through(c: &Context<'_>, dir: u64, raw: &[u8]) -> Result<Route, Errno> {
+    let p = named_parent_through(c, dir, raw.to_vec())?;
+    if kernels_name(raw, &p) && way_closed(c, dir, raw) {
+        return Err(Errno::EACCES);
+    }
+    Ok(p)
+}
+/// Whether a call that removes or moves `raw`, which leads to `p`, answers
+/// for it by what is there before it walks the way itself: a name in a
+/// directory the kernel generates or in `/dev/mqueue`, and a `.`, a `..`
+/// or a root.
+fn kernels_name(raw: &[u8], p: &[u8]) -> bool {
+    // A name no directory can hold is in `/dev/mqueue` as it is written.
+    let queues = queue_root(p) || queue_name(p).is_some() || p.starts_with(b"/dev/mqueue/");
+    queues || !crate::permissions::last_is_name(raw) || generated_names::holds(raw, p)
+}
+/// The directory the last name of a walk is in is there (`ENOENT`) and a
+/// directory (`ENOTDIR`), as a walk comes to it.
+fn holder_there(c: &Context<'_>, (dir, raw): Walk<'_>) -> Result<(), Errno> {
+    let raw = crate::permissions::trimmed(raw);
+    let end = raw.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+    let holds = [&raw[..end], b"."].concat();
+    lookup_linked(c, dir, holds, true)
+        .and_then(|(p, _)| path_stat(c, &p, true))
+        .map(|_| ())
 }
 /// [`named_parent_through`] for a call that makes the name `raw` from
 /// `dir`: a name in a directory the kernel generates, or in `/dev/mqueue`,

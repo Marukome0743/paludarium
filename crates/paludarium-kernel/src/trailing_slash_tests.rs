@@ -506,6 +506,21 @@ fn a_link_with_a_slash_is_the_name_not_the_way() {
         let at = e.put(8, path);
         assert_eq!(e.call(MKDIR, [at, 0o755, 0, 0, 0]), EEXIST, "mkdir {path}");
     }
+    // Nor is it followed by a call that removes the name or moves it.
+    for path in ["/tmp/l/", "/dev/l/"] {
+        let at = e.put(8, path);
+        assert_ne!(e.call(84, [at, 0, 0, 0, 0]), ENOENT, "rmdir {path}");
+        assert_eq!(e.call(87, [at, 0, 0, 0, 0]), ENOTDIR, "unlink {path}");
+        assert_eq!(e.two(82, path, "/tmp/m/spare"), -18, "from {path}");
+        assert_eq!(e.two(82, "/tmp/m/f", path), -18, "to {path}");
+    }
+    // A queue's descriptor given a new name: the way to it is searched.
+    let name = e.put(0, "own");
+    let queue = e.call(240, [name, 0o100 | 2, 0o600, 0, 0]);
+    assert!(queue >= 0);
+    let (empty, at) = (e.put(1, ""), e.put(8, "/tmp/priv/x"));
+    let cwd = (-100i64) as u64;
+    assert_eq!(e.call(265, [queue as u64, empty, cwd, at, 0x1000]), EACCES);
     // Through the working directory's own link as well.
     for (cwd, path) in [("/tmp", "/proc/self/cwd/l/"), ("/dev", "/proc/self/cwd/l/")] {
         let at = e.put(8, cwd);
@@ -517,6 +532,9 @@ fn a_link_with_a_slash_is_the_name_not_the_way() {
             EEXIST,
             "mkdir {cwd} {path}"
         );
+        assert_eq!(e.call(87, [at, 0, 0, 0, 0]), ENOTDIR, "unlink {cwd} {path}");
+        assert_eq!(e.two(82, path, "/tmp/m/spare"), -18, "from {cwd} {path}");
+        assert_eq!(e.two(82, "/tmp/m/f", path), -18, "to {cwd} {path}");
     }
 }
 
@@ -594,5 +612,77 @@ fn a_new_name_in_dev_is_left_alone_where_the_call_stops_earlier() {
         assert_eq!(e.call(133, [at, 0o010644, 0, 0, 0]), EACCES, "{path}");
         assert_eq!(e.call(SYMLINK, [target, at, 0, 0, 0]), EACCES, "{path}");
         assert_eq!(e.call(86, [from, at, 0, 0, 0]), EACCES, "{path}");
+    }
+}
+
+/// The way to a name is searched before a call that removes or moves it
+/// answers by the name, and a socket's name is bound behind no directory
+/// the caller may not search: `EACCES` wherever the way leads.
+#[test]
+fn a_way_that_is_not_searched_answers_for_a_name_removed_or_moved() {
+    let mut e = Env::new();
+    e.directory("/tmp/priv", 0o700, 0);
+    e.directory("/tmp/priv/plain", 0o777, 0);
+    e.directory("/tmp/priv/plain/d", 0o777, 0);
+    for (to, link) in [
+        ("/dev", "/tmp/priv/dev"),
+        ("/dev/mqueue", "/tmp/priv/queues"),
+        ("/proc", "/tmp/priv/proc"),
+    ] {
+        assert_eq!(e.two(SYMLINK, to, link), 0);
+    }
+    let queue = e.put(8, "/dev/mqueue/there");
+    assert_eq!(e.call(133, [queue, 0o100644, 0, 0, 0]), 0);
+    let closed = e.put(8, "/tmp/priv");
+    let fd = e.call(2, [closed, 0o200000 | 0o10000000, 0, 0, 0]);
+    let socket = e.call(41, [1, 1, 0, 0, 0]);
+    assert!(fd >= 0 && socket >= 0);
+    let (fd, socket, cwd) = (fd as u64, socket as u64, (-100i64) as u64);
+    assert_eq!(e.call(SETRESUID, [1000, 1000, 1000, 0, 0]), 0);
+    let mut wrong = Vec::new();
+    for dir in ["dev", "queues", "proc", "plain"] {
+        for name in ["null", "there", "self", "d", "new", "new/", ".", ".."] {
+            let path = format!("/tmp/priv/{dir}/{name}");
+            let at = e.put(8, &path);
+            let (other, spare) = (e.put(0, "/tmp/m/f"), e.put(1, "/tmp/m/spare"));
+            let mut answers = vec![
+                e.call(87, [at, 0, 0, 0, 0]),
+                e.call(84, [at, 0, 0, 0, 0]),
+                e.call(82, [at, spare, 0, 0, 0]),
+                e.call(82, [other, at, 0, 0, 0]),
+                e.call(316, [cwd, other, cwd, at, 2]),
+            ];
+            let rel = e.put(8, &path["/tmp/priv/".len()..]);
+            answers.extend([
+                e.call(263, [fd, rel, 0, 0, 0]),
+                e.call(263, [fd, rel, 512, 0, 0]),
+                e.call(264, [fd, rel, cwd, spare, 0]),
+                e.call(264, [cwd, other, fd, rel, 0]),
+            ]);
+            let address = e.put(8, &format!("\u{1}\u{0}{path}"));
+            answers.push(e.call(49, [socket, address, (2 + path.len() + 1) as u64, 0, 0]));
+            if answers.iter().any(|&answer| answer != EACCES) {
+                wrong.push(format!("{path}: {answers:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // A name of the kernel's that is reached, moved to or from a plain name
+    // behind the closed directory: the plain name's way answers too.
+    for (old, new) in [
+        ("/dev/null", "/tmp/priv/plain/new"),
+        ("/proc/version", "/tmp/priv/plain/new"),
+        ("/tmp/priv/plain/d", "/proc/new"),
+        ("/tmp/priv/plain/d", "/dev/new"),
+        ("/tmp/m/missing", "/tmp/priv/dev/null"),
+    ] {
+        assert_eq!(e.two(82, old, new), EACCES, "{old} {new}");
+    }
+    // The old name's directory is found before the new name's way refuses.
+    assert_eq!(e.two(82, "/proc/none/x", "/tmp/priv/dev/null"), ENOENT);
+    assert_eq!(e.two(82, "/dev/null/x", "/tmp/priv/dev/null"), ENOTDIR);
+    // Nothing the user can see was removed or moved.
+    for there in ["/dev/mqueue/there", "/tmp/m/f"] {
+        assert!(e.there(there), "{there}");
     }
 }
