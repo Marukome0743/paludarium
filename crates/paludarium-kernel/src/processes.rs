@@ -5680,8 +5680,9 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         pidfd_allowed(flags, &a, &parent.state.credentials)?;
+        // CLONE_SETTLS: the fs base, as arch_prctl(ARCH_SET_FS) takes it.
         if a[1] >= paludarium_types::USER_ADDRESS_LIMIT
-            || flags & 0x80000 != 0 && a[4] >= paludarium_types::USER_ADDRESS_LIMIT
+            || flags & 0x80000 != 0 && a[4] >= crate::vsyscall::TASK_SIZE_MAX
         {
             return Err(Errno::EPERM);
         }

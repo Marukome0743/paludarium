@@ -1520,6 +1520,7 @@ mod linux {
         // Only master has clone3's CLONE_AUTOREAP and CLONE_NNP
         // (a2900f5aa4), which the CI runners' 7.0 refuses (EINVAL).
         processes_clone3_latest => ("clone3-latest", "process", latest),
+        processes_clone_tls_bounds => ("clone-tls-bounds", "clone-tls-bounds"),
         processes_context_switches => ("context-switches", "process"),
         processes_contexts => ("contexts", "process"),
         // Changes IDs as root.
