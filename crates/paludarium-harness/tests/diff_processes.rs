@@ -597,6 +597,10 @@ mod linux {
             ) {
                 host.measure_cpu_time();
             }
+            // It looks at the standard input that the native run has.
+            if mode == "poll-standard-streams" {
+                host.make_null(paludarium_host::StreamId::Stdin);
+            }
             // Their IPv6 connections take a path by a random hash each.
             if matches!(mode, "veth-answers" | "veth-ipv6-source") {
                 host.vary_random();
@@ -1496,6 +1500,7 @@ mod linux {
         // Makes a network namespace with its loopback up (CAP_SYS_ADMIN,
         // CAP_NET_ADMIN).
         poll_normal_bits => ("poll-normal-bits", "poll-normal-bits", root),
+        poll_standard_streams => ("poll-standard-streams", "poll-standard-streams"),
         // Asks as other users and mounts file systems.
         proc_access => ("proc-access", "proc-access", root),
         // An ended task's directories are root's.
