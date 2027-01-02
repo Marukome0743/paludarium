@@ -2414,6 +2414,8 @@ mod linux {
         removed_working_directory => ("removed-working-directory", "removed-working-directory", root),
         // Mounts, and becomes another user.
         rename_dots => ("rename-dots", "rename-dots", root),
+        // Mounts a tmpfs in a mount namespace of its own, and becomes another user.
+        rename_link_order => ("rename-link-order", "rename-link-order", root),
         // Its root in a directory that is renamed is made by chroot.
         rename_spelled => ("rename-spelled", "rename-spelled", root),
         // Linux master keeps to the hop found through the device named (d25e7e9d8a6c);

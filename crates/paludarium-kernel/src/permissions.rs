@@ -1689,7 +1689,8 @@ impl RenameAccess {
 /// before the names are looked up), then what `do_renameat2` refuses
 /// before the security hooks see the rename. What the rename then asks of
 /// the caller's permissions comes after those hooks ([`RenameAccess`]),
-/// `None` when it asks nothing.
+/// `None` when it asks nothing. `holder_there` says what is wrong with the
+/// directory that holds the last name of `old`, or, given true, of `new`.
 pub(crate) fn rename(
     at: &(impl Walked + ?Sized),
     creds: &Credentials,
@@ -1697,12 +1698,18 @@ pub(crate) fn rename(
     new: (u64, &[u8]),
     (old_found, new_found): (&Route, &Route),
     flags: u32,
-    devices: impl Fn() -> bool,
+    (holder_there, devices): (impl Fn(bool) -> Result<(), Errno>, impl Fn() -> bool),
 ) -> Result<Option<RenameAccess>, Errno> {
     let files = at.files();
     let from = search(at, creds, old.0, last_itself(old.1), false)?;
-    let to = search(at, creds, new.0, last_itself(new.1), false)?;
+    let to = search(at, creds, new.0, last_itself(new.1), false)
+        .or_else(|e| holder_there(false).and(Err(e)))?;
     let names = Renamed::of(files, (old.1, old_found), (new.1, new_found))?;
+    // Both ways are walked before either last name is looked up.
+    if names.is_none() {
+        holder_there(false)?;
+        holder_there(true)?;
+    }
     // `filename_renameat2`: two names in directories of one mount
     // (else EXDEV, which the call finds), then that mount writable.
     if files.fs().any_read_only()
