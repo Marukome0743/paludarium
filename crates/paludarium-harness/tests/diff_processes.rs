@@ -1095,6 +1095,7 @@ mod linux {
         fdinfo_reads => ("fdinfo-reads", "fdinfo-reads", root),
         // Gives a new process the number of one that ended.
         fdinfo_table => ("fdinfo-table", "fdinfo-table", root),
+        fetch_refused => ("fetch-refused", "fetch-refused"),
         fifo_links => ("fifo-links", "fifo-links"),
         // Makes a network namespace, and its checks depend on CAP_NET_ADMIN.
         freebind => ("freebind", "freebind", root),
@@ -2521,6 +2522,8 @@ mod linux {
         userfaultfd_events => ("userfaultfd-events", "userfaultfd", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_faults => ("userfaultfd-faults", "userfaultfd", root),
+        // Its files take the kernel's faults too (CAP_SYS_PTRACE).
+        userfaultfd_fetch => ("userfaultfd-fetch", "userfaultfd-fetch", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_gup => ("userfaultfd-gup", "userfaultfd", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
